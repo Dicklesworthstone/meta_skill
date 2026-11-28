@@ -766,6 +766,114 @@ fn test_sync_keeps_the_local_copy_when_the_remote_copy_cannot_be_read() -> Resul
 }
 
 #[test]
+fn test_sync_complete_package_loads_on_another_machine() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_complete_package_producer")?;
+    let source = pair.fixture.skills_dirs["project"].join("alpha-notes");
+    fs::create_dir_all(source.join("scripts"))?;
+    fs::create_dir_all(source.join("references"))?;
+    fs::create_dir_all(source.join("assets"))?;
+    fs::write(source.join("scripts/run.sh"), "echo portable-alpha\n")?;
+    fs::write(
+        source.join("references/guide.md"),
+        "Captured alpha reference\n",
+    )?;
+    fs::write(source.join("assets/sample.bin"), [0, 255, 128, 1])?;
+    let output = pair.fixture.run_ms(&["--robot", "index"]);
+    pair.fixture
+        .assert_success(&output, "capture source companions");
+    let output = pair.sync(&["--push-only"]);
+    pair.fixture
+        .assert_success(&output, "push complete package");
+    assert_eq!(
+        output.json()["reports"][0]["pushed"],
+        json!(["alpha-notes"])
+    );
+
+    let mut consumer = E2EFixture::new("sync_complete_package_consumer");
+    let output = consumer.init();
+    consumer.assert_success(&output, "initialize second machine");
+    let url = pair.remote.path().to_string_lossy().to_string();
+    let output = run_in_home(
+        &mut consumer,
+        &[
+            "--robot",
+            "remote",
+            "add",
+            "shared",
+            &url,
+            "--remote-type",
+            "filesystem",
+        ],
+        &[],
+    );
+    consumer.assert_success(&output, "configure shared remote");
+    let output = run_in_home(
+        &mut consumer,
+        &["--robot", "sync", "shared", "--pull-only"],
+        &[],
+    );
+    consumer.assert_success(&output, "pull complete package");
+    let output = consumer.run_ms(&["--robot", "load", "alpha-notes", "--complete", "--no-track"]);
+    consumer.assert_success(&output, "load complete package on second machine");
+    let payload = output.json();
+    let files = payload["data"]["assets"]["files"]
+        .as_array()
+        .expect("captured companions");
+    assert_eq!(files.len(), 3);
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == "scripts/run.sh"
+                && file["content"] == "echo portable-alpha\n")
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file["path"] == "references/guide.md"
+                && file["content"] == "Captured alpha reference\n")
+    );
+    assert!(files.iter().any(|file| file["path"] == "assets/sample.bin"
+        && file["encoding"] == "base64"
+        && file["content"] == "AP+AAQ=="));
+
+    let spec_before = fs::read(pair.local_spec("alpha-notes"))?;
+    fs::write(
+        source.join("scripts/run.sh"),
+        "echo portable-alpha-updated\n",
+    )?;
+    let output = pair.fixture.run_ms(&["--robot", "index"]);
+    pair.fixture
+        .assert_success(&output, "capture changed companion");
+    assert_eq!(fs::read(pair.local_spec("alpha-notes"))?, spec_before);
+    let output = pair.sync(&["--push-only"]);
+    pair.fixture
+        .assert_success(&output, "push companion-only update");
+    let output = run_in_home(
+        &mut consumer,
+        &["--robot", "sync", "shared", "--pull-only"],
+        &[],
+    );
+    consumer.assert_success(&output, "pull companion-only update");
+    assert_eq!(
+        output.json()["reports"][0]["pulled"],
+        json!(["alpha-notes"])
+    );
+    let output = consumer.run_ms(&["--robot", "load", "alpha-notes", "--complete", "--no-track"]);
+    consumer.assert_success(&output, "load updated companion");
+    assert!(
+        output.json()["data"]["assets"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| {
+                file["path"] == "scripts/run.sh"
+                    && file["content"] == "echo portable-alpha-updated\n"
+            })
+    );
+    Ok(())
+}
+
+#[test]
 fn test_sync_keeps_the_remote_copy_when_the_local_copy_cannot_be_read() -> Result<()> {
     let mut pair = SyncedPair::new("sync_hold_remote_copy")?;
     let spec = pair.local_spec("alpha-notes");
@@ -817,7 +925,9 @@ fn test_sync_force_holds_a_conflict_that_would_delete() -> Result<()> {
     let spec_path = pair.local_spec("alpha-notes");
     let mut spec: Value = serde_json::from_str(&fs::read_to_string(&spec_path)?)?;
     spec["metadata"]["description"] = json!("Edited on this machine");
-    fs::write(&spec_path, serde_json::to_string(&spec)?)?;
+    // Publish the local edit: sync transfers coherent committed packages.
+    let local = ms::storage::GitArchive::open(pair.fixture.ms_root.join("archive"))?;
+    local.write_skill(&serde_json::from_value(spec)?)?;
     fs::write(pair.remote_spec("alpha-notes"), "{ not json")?;
 
     let output = pair.sync(&["--force"]);

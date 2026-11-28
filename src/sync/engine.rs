@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use git2::{Cred, RemoteCallbacks, Repository, build::CheckoutBuilder};
@@ -10,10 +10,11 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::config::RuConfig;
-use crate::core::SkillSpec;
+use crate::core::assets::AssetSnapshot;
+use crate::core::{BlockType, SkillEvidenceIndex, SkillLayer, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::security::secret_scanner::contains_secrets;
-use crate::storage::{Database, GitArchive, TxManager};
+use crate::storage::{Database, GitArchive, GlobalLock, TxManager};
 
 use super::SyncConfig;
 use super::config::{ConflictStrategy, RemoteAuth, RemoteConfig, RemoteType, validate_remote_name};
@@ -85,6 +86,96 @@ struct SkillSnapshot {
     hash: String,
     id: String,
     modified: DateTime<Utc>,
+}
+
+/// Portable content; derived caches and machine-local usage do not sync.
+/// Absent legacy companions mean empty, never "keep the destination's files".
+#[derive(Clone, Serialize)]
+struct SkillPackage {
+    spec: SkillSpec,
+    evidence: SkillEvidenceIndex,
+    assets: AssetSnapshot,
+}
+
+impl SkillPackage {
+    fn read(archive: &GitArchive, id: &str) -> Result<Self> {
+        let head = archive.repo().head().ok().and_then(|head| head.target());
+        let spec = archive.read_skill(id)?;
+        if spec.metadata.id != id {
+            return Err(MsError::ValidationFailed(format!(
+                "skill archive ID {id} does not match spec ID {}",
+                spec.metadata.id
+            )));
+        }
+        let committed = archive.read_committed_skill(id)?.ok_or_else(|| {
+            MsError::ValidationFailed(format!(
+                "skill {id} has no committed specification; publish it before syncing"
+            ))
+        })?;
+        if serde_json::to_value(&spec)? != serde_json::to_value(&committed)? {
+            return Err(MsError::ValidationFailed(format!(
+                "skill {id} has an uncommitted specification; recover or publish it before syncing"
+            )));
+        }
+        let evidence = archive.read_committed_evidence(id)?.unwrap_or_else(|| {
+            let mut evidence = SkillEvidenceIndex::default();
+            evidence.coverage.total_rules = spec
+                .sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .filter(|block| block.block_type == BlockType::Rule)
+                .count();
+            evidence
+        });
+        let assets = archive.read_committed_assets(id)?.unwrap_or_default();
+        if archive.repo().head().ok().and_then(|head| head.target()) != head {
+            return Err(MsError::TransactionFailed(format!(
+                "archive changed while reading skill {id}; retry with a fresh snapshot"
+            )));
+        }
+        Ok(Self {
+            spec,
+            evidence,
+            assets,
+        })
+    }
+
+    fn hash(&self) -> Result<String> {
+        // Value canonicalizes nested map ordering, including user metadata maps.
+        let bytes = serde_json::to_vec(&serde_json::to_value(self)?)?;
+        Ok(format!("package-v1:{}", hex::encode(Sha256::digest(bytes))))
+    }
+
+    fn read_snapshot(archive: &GitArchive, snapshot: &SkillSnapshot) -> Result<Self> {
+        let package = Self::read(archive, &snapshot.id)?;
+        if package.hash()? != snapshot.hash {
+            return Err(MsError::TransactionFailed(format!(
+                "skill {} changed during sync; retry with a fresh snapshot",
+                snapshot.id
+            )));
+        }
+        Ok(package)
+    }
+
+    fn write_archive(&self, archive: &GitArchive) -> Result<()> {
+        archive.write_skill_packages(&[(&self.spec, Some(&self.evidence), Some(&self.assets))])?;
+        Ok(())
+    }
+
+    fn check_destination(
+        archive: &GitArchive,
+        id: &str,
+        expected: Option<&SkillSnapshot>,
+    ) -> Result<()> {
+        if let Some(snapshot) = expected {
+            Self::read_snapshot(archive, snapshot)?;
+        } else if archive.skill_path(id).is_some_and(|path| path.exists()) {
+            return Err(MsError::TransactionFailed(format!(
+                "skill {id} appeared during sync; retry with a fresh snapshot"
+            )));
+        }
+        Ok(())
+    }
 }
 
 pub struct SyncEngine {
@@ -1090,8 +1181,8 @@ impl SyncEngine {
         // A skill that could not be read is missing from its snapshot, which looks exactly
         // like a deletion, so a sync with any read error deletes nothing.
         let hold_deletions = !local_errors.is_empty() || !remote_errors.is_empty();
-        report.errors.extend(local_errors);
-        report.errors.extend(remote_errors);
+        report.errors.extend(local_errors.values().cloned());
+        report.errors.extend(remote_errors.values().cloned());
 
         let mut all_ids = HashSet::new();
         all_ids.extend(local_map.keys().cloned());
@@ -1165,6 +1256,12 @@ impl SyncEngine {
                 continue;
             }
 
+            // An unreadable package is not absent. Never overwrite its remaining data.
+            if local_errors.contains_key(&id) || remote_errors.contains_key(&id) {
+                report.skipped.push(id);
+                continue;
+            }
+
             let mut final_status = status.clone();
             let mut effective_local_hash = local.map(|s| s.hash.clone());
             let mut effective_remote_hash = remote_snap.map(|s| s.hash.clone());
@@ -1177,8 +1274,9 @@ impl SyncEngine {
                     if allow_push {
                         if let Some(l) = local {
                             if !options.dry_run {
-                                let spec = self.git.read_skill(&id)?;
-                                remote_git.write_skill(&spec)?;
+                                let package = SkillPackage::read_snapshot(&self.git, l)?;
+                                SkillPackage::check_destination(remote_git, &id, remote_snap)?;
+                                package.write_archive(remote_git)?;
                                 if remote.remote_type == RemoteType::Git {
                                     needs_git_push = true;
                                 }
@@ -1205,8 +1303,8 @@ impl SyncEngine {
                     if allow_pull {
                         if let Some(r) = remote_snap {
                             if !options.dry_run {
-                                let spec = remote_git.read_skill(&id)?;
-                                tx_mgr.write_skill_locked(&spec)?;
+                                let package = SkillPackage::read_snapshot(remote_git, r)?;
+                                self.write_local_package(&package, local, &tx_mgr)?;
                             }
                             effective_local_hash = Some(r.hash.clone());
                             report.pulled.push(id.clone());
@@ -1344,6 +1442,35 @@ impl SyncEngine {
         self.sync_with_archive(remote, options, report, &remote_git)
     }
 
+    fn write_local_package(
+        &self,
+        package: &SkillPackage,
+        expected: Option<&SkillSnapshot>,
+        tx_mgr: &TxManager,
+    ) -> Result<()> {
+        let _lock = GlobalLock::acquire_timeout(&self.ms_root, Duration::from_secs(30))?
+            .ok_or_else(|| {
+                MsError::TransactionFailed("timeout waiting for global lock".to_string())
+            })?;
+        SkillPackage::check_destination(&self.git, &package.spec.metadata.id, expected)?;
+        let layer = self
+            .db
+            .get_skill(&package.spec.metadata.id)?
+            .map(|record| match record.source_layer.as_str() {
+                "base" => SkillLayer::Base,
+                "org" => SkillLayer::Org,
+                "user" => SkillLayer::User,
+                _ => SkillLayer::Project,
+            })
+            .unwrap_or(SkillLayer::Project);
+        tx_mgr.write_skill_packages(&[(
+            &package.spec,
+            layer,
+            Some(&package.evidence),
+            Some(&package.assets),
+        )])
+    }
+
     fn apply_conflict_strategy(
         &self,
         id: &str,
@@ -1362,10 +1489,11 @@ impl SyncEngine {
         match strategy {
             ConflictStrategy::PreferLocal => {
                 if allow_push {
-                    if local.is_some() {
+                    if let Some(snapshot) = local {
                         if !options.dry_run {
-                            let spec = self.git.read_skill(id)?;
-                            remote_git.write_skill(&spec)?;
+                            let package = SkillPackage::read_snapshot(&self.git, snapshot)?;
+                            SkillPackage::check_destination(remote_git, id, remote_snap)?;
+                            package.write_archive(remote_git)?;
                             if remote_is_git {
                                 *needs_git_push = true;
                             }
@@ -1388,10 +1516,10 @@ impl SyncEngine {
             }
             ConflictStrategy::PreferRemote => {
                 if allow_pull {
-                    if remote_snap.is_some() {
+                    if let Some(snapshot) = remote_snap {
                         if !options.dry_run {
-                            let spec = remote_git.read_skill(id)?;
-                            tx_mgr.write_skill_locked(&spec)?;
+                            let package = SkillPackage::read_snapshot(remote_git, snapshot)?;
+                            self.write_local_package(&package, local, tx_mgr)?;
                         }
                         report.pulled.push(id.to_string());
                     } else {
@@ -1447,22 +1575,24 @@ impl SyncEngine {
                     return Ok(SkillSyncStatus::Conflict);
                 }
 
-                if remote_snap.is_some() {
+                if let Some(snapshot) = remote_snap {
                     let fork_id = unique_fork_id(&self.git, id)?;
                     if !options.dry_run {
-                        let mut spec = remote_git.read_skill(id)?;
-                        spec.metadata.id = fork_id.clone();
-                        spec.metadata.name = format!("{} (remote)", spec.metadata.name);
-                        tx_mgr.write_skill_locked(&spec)?;
+                        let mut package = SkillPackage::read_snapshot(remote_git, snapshot)?;
+                        package.spec.metadata.id = fork_id.clone();
+                        package.spec.metadata.name =
+                            format!("{} (remote)", package.spec.metadata.name);
+                        self.write_local_package(&package, None, tx_mgr)?;
                     }
                     report.forked.push(fork_id);
                 }
 
                 if allow_push {
-                    if local.is_some() {
+                    if let Some(snapshot) = local {
                         if !options.dry_run {
-                            let spec = self.git.read_skill(id)?;
-                            remote_git.write_skill(&spec)?;
+                            let package = SkillPackage::read_snapshot(&self.git, snapshot)?;
+                            SkillPackage::check_destination(remote_git, id, remote_snap)?;
+                            package.write_archive(remote_git)?;
                             if remote_is_git {
                                 *needs_git_push = true;
                             }
@@ -1481,18 +1611,20 @@ impl SyncEngine {
     fn snapshot_archive(
         &self,
         archive: &GitArchive,
-    ) -> Result<(HashMap<String, SkillSnapshot>, Vec<String>)> {
+    ) -> Result<(HashMap<String, SkillSnapshot>, HashMap<String, String>)> {
         let ids = archive.list_skill_ids()?;
-        let mut id_to_path = HashMap::new();
+        let mut id_to_paths = HashMap::new();
         let mut paths = Vec::new();
 
         for id in &ids {
             if let Some(skill_path) = archive.skill_path(id) {
-                let spec_path = skill_path.join("skill.spec.json");
-                if let Ok(rel) = spec_path.strip_prefix(archive.root()) {
-                    let rel_buf = rel.to_path_buf();
-                    id_to_path.insert(id.clone(), rel_buf.clone());
-                    paths.push(rel_buf);
+                if let Ok(relative) = skill_path.strip_prefix(archive.root()) {
+                    let package_paths: Vec<_> = ["skill.spec.json", "evidence.json", "assets.json"]
+                        .into_iter()
+                        .map(|name| relative.join(name))
+                        .collect();
+                    paths.extend(package_paths.iter().cloned());
+                    id_to_paths.insert(id.clone(), package_paths);
                 }
             }
         }
@@ -1501,43 +1633,47 @@ impl SyncEngine {
         let modified_times = archive.get_bulk_last_modified(&paths).unwrap_or_default();
 
         let mut map = HashMap::new();
-        let mut errors = Vec::new();
+        let mut errors = HashMap::new();
 
         for id in ids {
-            let spec = match archive.read_skill(&id) {
-                Ok(s) => s,
+            let package = match SkillPackage::read(archive, &id) {
+                Ok(package) => package,
                 Err(e) => {
-                    errors.push(format!("Failed to read skill {id}: {e}"));
+                    errors.insert(id.clone(), format!("Failed to read skill {id}: {e}"));
                     continue;
                 }
             };
 
-            let hash = match hash_skill_spec(&spec) {
+            let hash = match package.hash() {
                 Ok(h) => h,
                 Err(e) => {
-                    errors.push(format!("Failed to hash skill {id}: {e}"));
+                    errors.insert(id.clone(), format!("Failed to hash skill {id}: {e}"));
                     continue;
                 }
             };
 
-            // Determine modified time: check bulk result, fallback to FS
-            let modified = if let Some(rel_path) = id_to_path.get(&id) {
-                if let Some(time) = modified_times.get(rel_path) {
-                    *time
-                } else {
-                    // Fallback to FS metadata
-                    let abs_path = archive.root().join(rel_path);
-                    match std::fs::metadata(&abs_path) {
-                        Ok(metadata) => metadata
-                            .modified()
-                            .map_or_else(|_| Utc::now(), DateTime::<Utc>::from),
-                        Err(_) => Utc::now(),
-                    }
-                }
-            } else {
-                // Fallback (shouldn't happen if path logic is consistent)
-                Utc::now()
-            };
+            // Companion-only and evidence-only commits are real modifications too.
+            let modified = id_to_paths
+                .get(&id)
+                .and_then(|package_paths| {
+                    package_paths
+                        .iter()
+                        .filter_map(|path| modified_times.get(path).copied())
+                        .max()
+                        .or_else(|| {
+                            package_paths
+                                .iter()
+                                .filter_map(|path| {
+                                    std::fs::metadata(archive.root().join(path))
+                                        .ok()?
+                                        .modified()
+                                        .ok()
+                                        .map(DateTime::<Utc>::from)
+                                })
+                                .max()
+                        })
+                })
+                .unwrap_or_else(Utc::now);
 
             map.insert(id.clone(), SkillSnapshot { hash, id, modified });
         }
@@ -1908,6 +2044,371 @@ fn save_jfp_cloud_state(path: &Path, state: &JfpCloudState) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::{EvidenceCoverage, EvidenceLevel, EvidenceRef};
+    use std::fs;
+    use tempfile::{TempDir, tempdir};
+
+    fn package_fixture() -> (TempDir, SyncEngine, GitArchive, RemoteConfig) {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("local");
+        fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(Database::open(root.join("ms.db")).unwrap());
+        let git = Arc::new(GitArchive::open(root.join("archive")).unwrap());
+        let remote_git = GitArchive::open(dir.path().join("remote")).unwrap();
+        let remote = RemoteConfig::new(
+            "shared",
+            RemoteType::FileSystem,
+            remote_git.root().to_string_lossy(),
+        );
+        let engine = SyncEngine::new(
+            SyncConfig::default(),
+            MachineIdentity::generate("package-test".to_string(), None),
+            SyncState::default(),
+            git,
+            db,
+            root,
+            RuConfig::default(),
+        );
+        (dir, engine, remote_git, remote)
+    }
+
+    fn test_package(root: &Path, label: &str) -> SkillPackage {
+        let source = root.join(label);
+        for name in ["scripts", "references", "tests", "assets"] {
+            fs::create_dir_all(source.join(name)).unwrap();
+        }
+        fs::write(source.join("SKILL.md"), "# Portable\n").unwrap();
+        fs::write(source.join("scripts/run.sh"), format!("echo {label}\n")).unwrap();
+        fs::write(source.join("references/guide.md"), label).unwrap();
+        fs::write(source.join("tests/check.txt"), "expected output\n").unwrap();
+        fs::write(source.join("assets/example.bin"), [0, 255, 1, 128]).unwrap();
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: portable\nname: Portable\ndescription: Portable package\n---\n\n## Rules\n\n- Run the captured script.\n",
+        ).unwrap();
+        SkillPackage {
+            spec,
+            evidence: SkillEvidenceIndex {
+                rules: std::collections::BTreeMap::from([(
+                    "run-script".to_string(),
+                    vec![EvidenceRef {
+                        session_id: label.to_string(),
+                        message_range: (1, 3),
+                        snippet_hash: "original-session-hash".to_string(),
+                        excerpt: Some(format!("Verified {label}")),
+                        level: EvidenceLevel::Excerpt,
+                        confidence: 0.9,
+                    }],
+                )]),
+                coverage: EvidenceCoverage {
+                    total_rules: 1,
+                    rules_with_evidence: 1,
+                    avg_confidence: 0.9,
+                },
+            },
+            assets: crate::core::assets::discover(&source.join("SKILL.md")).unwrap(),
+        }
+    }
+
+    fn sync_packages(
+        engine: &mut SyncEngine,
+        remote_git: &GitArchive,
+        remote: &RemoteConfig,
+        options: &SyncOptions,
+    ) -> SyncReport {
+        let mut report = SyncReport::default();
+        engine
+            .sync_with_archive(remote, options, &mut report, remote_git)
+            .unwrap();
+        report
+    }
+
+    #[test]
+    fn packages_round_trip_companions_and_evidence_without_spec_changes() {
+        let (dir, mut engine, remote_git, remote) = package_fixture();
+        let original = test_package(dir.path(), "original");
+        original.write_archive(&engine.git).unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pushed, ["portable"]);
+        assert_eq!(
+            remote_git.read_committed_assets("portable").unwrap(),
+            Some(original.assets.clone())
+        );
+        assert_eq!(
+            SkillPackage::read(&remote_git, "portable")
+                .unwrap()
+                .hash()
+                .unwrap(),
+            original.hash().unwrap()
+        );
+
+        let changed = test_package(dir.path(), "changed");
+        assert_eq!(
+            serde_json::to_value(&original.spec).unwrap(),
+            serde_json::to_value(&changed.spec).unwrap()
+        );
+        changed.write_archive(&remote_git).unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pulled, ["portable"]);
+        assert_eq!(
+            engine.git.read_committed_assets("portable").unwrap(),
+            Some(changed.assets.clone())
+        );
+        let record = engine.db.get_skill("portable").unwrap().unwrap();
+        let metadata: crate::core::skill::SkillAssets =
+            serde_json::from_str(&record.assets_json).unwrap();
+        assert_eq!(metadata.files, changed.assets.metadata().files);
+        assert_eq!(
+            engine
+                .db
+                .get_rule_evidence("portable", "run-script")
+                .unwrap()[0]
+                .session_id,
+            "changed"
+        );
+        assert!(engine.db.list_incomplete_transactions().unwrap().is_empty());
+
+        let mut evidence_only = changed.clone();
+        evidence_only.evidence.rules.get_mut("run-script").unwrap()[0].session_id =
+            "additional-verification".to_string();
+        evidence_only.write_archive(&remote_git).unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pulled, ["portable"]);
+        assert_eq!(
+            engine
+                .db
+                .get_rule_evidence("portable", "run-script")
+                .unwrap()[0]
+                .session_id,
+            "additional-verification"
+        );
+        let mut asset_only = evidence_only;
+        asset_only.assets = test_package(dir.path(), "asset-only").assets;
+        asset_only.write_archive(&remote_git).unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pulled, ["portable"]);
+        assert_eq!(
+            engine.git.read_committed_assets("portable").unwrap(),
+            Some(asset_only.assets)
+        );
+
+        let empty = SkillPackage {
+            spec: changed.spec,
+            evidence: SkillEvidenceIndex::default(),
+            assets: AssetSnapshot::default(),
+        };
+        empty.write_archive(&remote_git).unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pulled, ["portable"]);
+        assert_eq!(
+            engine.git.read_committed_assets("portable").unwrap(),
+            Some(AssetSnapshot::default())
+        );
+        assert!(
+            engine
+                .db
+                .get_rule_evidence("portable", "run-script")
+                .unwrap()
+                .is_empty()
+        );
+        let record = engine.db.get_skill("portable").unwrap().unwrap();
+        let metadata: crate::core::skill::SkillAssets =
+            serde_json::from_str(&record.assets_json).unwrap();
+        assert!(metadata.files.is_empty());
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.skipped, ["portable"]);
+        assert!(report.pushed.is_empty() && report.pulled.is_empty());
+    }
+
+    #[test]
+    fn package_conflicts_keep_both_complete_versions() {
+        let (dir, mut engine, remote_git, remote) = package_fixture();
+        test_package(dir.path(), "base")
+            .write_archive(&engine.git)
+            .unwrap();
+        sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        let local = test_package(dir.path(), "local-edit");
+        let remote_package = test_package(dir.path(), "remote-edit");
+        local.write_archive(&engine.git).unwrap();
+        remote_package.write_archive(&remote_git).unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.conflicts, ["portable"]);
+        engine.config.sync.default_conflict_strategy = ConflictStrategy::KeepBoth;
+        let report = sync_packages(
+            &mut engine,
+            &remote_git,
+            &remote,
+            &SyncOptions {
+                force: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.forked, ["portable-remote"]);
+        assert_eq!(report.resolved, ["portable"]);
+        assert_eq!(
+            engine.git.read_committed_assets("portable-remote").unwrap(),
+            Some(remote_package.assets)
+        );
+        assert_eq!(
+            engine
+                .db
+                .get_rule_evidence("portable-remote", "run-script")
+                .unwrap()[0]
+                .session_id,
+            "remote-edit"
+        );
+        assert_eq!(
+            remote_git.read_committed_assets("portable").unwrap(),
+            Some(local.assets)
+        );
+    }
+
+    #[test]
+    fn package_sync_dry_run_does_not_publish_or_index() {
+        let (dir, mut engine, remote_git, remote) = package_fixture();
+        test_package(dir.path(), "remote-only")
+            .write_archive(&remote_git)
+            .unwrap();
+        let local_head = engine.git.repo().head().ok().and_then(|head| head.target());
+        let remote_head = remote_git.repo().head().unwrap().target();
+        let report = sync_packages(
+            &mut engine,
+            &remote_git,
+            &remote,
+            &SyncOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.pulled, ["portable"]);
+        assert_eq!(
+            engine.git.repo().head().ok().and_then(|head| head.target()),
+            local_head
+        );
+        assert_eq!(remote_git.repo().head().unwrap().target(), remote_head);
+        assert!(engine.db.get_skill("portable").unwrap().is_none());
+        assert!(!engine.git.skill_exists("portable"));
+    }
+
+    #[test]
+    fn unreadable_companion_never_gets_overwritten_on_first_or_forced_sync() {
+        let (dir, mut engine, remote_git, remote) = package_fixture();
+        let package = test_package(dir.path(), "valid");
+        package.write_archive(&engine.git).unwrap();
+        package.write_archive(&remote_git).unwrap();
+        let mut corrupt = serde_json::to_value(&package.assets).unwrap();
+        corrupt["files"][0]["sha256"] = serde_json::json!("invalid");
+        let relative = Path::new("skills/by-id/portable/assets.json");
+        fs::write(
+            remote_git.root().join(relative),
+            serde_json::to_vec(&corrupt).unwrap(),
+        )
+        .unwrap();
+        let repo = remote_git.repo();
+        let mut index = repo.index().unwrap();
+        index.add_path(relative).unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("test", "test@example.com").unwrap();
+        let corrupt_head = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "corrupt fixture",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        for force in [false, true] {
+            let report = sync_packages(
+                &mut engine,
+                &remote_git,
+                &remote,
+                &SyncOptions {
+                    force,
+                    ..Default::default()
+                },
+            );
+            assert!(!report.errors.is_empty());
+            assert!(report.pushed.is_empty() && report.pulled.is_empty());
+            assert_eq!(repo.head().unwrap().target(), Some(corrupt_head));
+            assert!(!engine.state.skill_states.contains_key("portable"));
+        }
+    }
+
+    #[test]
+    fn package_transfer_refuses_a_changed_source_snapshot() {
+        let (dir, engine, _, _) = package_fixture();
+        test_package(dir.path(), "first")
+            .write_archive(&engine.git)
+            .unwrap();
+        let (snapshots, errors) = engine.snapshot_archive(&engine.git).unwrap();
+        assert!(errors.is_empty());
+        test_package(dir.path(), "second")
+            .write_archive(&engine.git)
+            .unwrap();
+        assert!(SkillPackage::read_snapshot(&engine.git, &snapshots["portable"]).is_err());
+    }
+
+    #[test]
+    fn package_sync_refuses_a_pending_spec_paired_with_committed_companions() {
+        let (dir, mut engine, remote_git, remote) = package_fixture();
+        let package = test_package(dir.path(), "published");
+        package.write_archive(&engine.git).unwrap();
+        let mut pending = package.spec.clone();
+        pending.metadata.description = "Unfinished transaction".to_string();
+        fs::write(
+            engine
+                .git
+                .skill_path("portable")
+                .unwrap()
+                .join("skill.spec.json"),
+            serde_json::to_vec(&pending).unwrap(),
+        )
+        .unwrap();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("uncommitted specification"))
+        );
+        assert!(report.pushed.is_empty());
+        assert!(!remote_git.skill_exists("portable"));
+    }
+
+    #[test]
+    fn package_pull_rechecks_destination_under_the_write_lock() {
+        let (dir, engine, _, _) = package_fixture();
+        test_package(dir.path(), "previous")
+            .write_archive(&engine.git)
+            .unwrap();
+        let (snapshots, _) = engine.snapshot_archive(&engine.git).unwrap();
+        let concurrent = test_package(dir.path(), "concurrent");
+        concurrent.write_archive(&engine.git).unwrap();
+        let incoming = test_package(dir.path(), "incoming");
+        let manager = TxManager::new(
+            engine.db.clone(),
+            engine.git.clone(),
+            engine.ms_root.clone(),
+        )
+        .unwrap();
+        assert!(
+            engine
+                .write_local_package(&incoming, Some(&snapshots["portable"]), &manager)
+                .is_err()
+        );
+        assert!(
+            engine
+                .write_local_package(&incoming, None, &manager)
+                .is_err()
+        );
+        assert_eq!(
+            engine.git.read_committed_assets("portable").unwrap(),
+            Some(concurrent.assets)
+        );
+        assert!(engine.db.list_incomplete_transactions().unwrap().is_empty());
+    }
 
     fn make_snap(hash: &str, seconds_ago: i64) -> SkillSnapshot {
         SkillSnapshot {

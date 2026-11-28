@@ -165,21 +165,25 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
     }
 }
 
-/// A sync that held back deletions is unfinished, so it must not exit as a success.
+/// Unreadable archive packages make a sync incomplete even without pending deletions.
 fn held_back_error(reports: &[SyncReport]) -> Option<MsError> {
     let held: Vec<&str> = reports
         .iter()
         .flat_map(|report| &report.held_deletions)
         .map(String::as_str)
         .collect();
-    if held.is_empty() {
-        return None;
-    }
     let errors: Vec<&str> = reports
         .iter()
         .flat_map(|report| &report.errors)
         .map(String::as_str)
         .collect();
+    if held.is_empty() {
+        // RU imports expose per-file refusal in their partial index report.
+        return reports
+            .iter()
+            .any(|report| !report.is_ru && !report.errors.is_empty())
+            .then(|| MsError::Config(format!("sync incomplete: {}", errors.join("; "))));
+    }
     Some(MsError::Config(format!(
         "sync held back {} deletion(s) because not every skill could be read: {}. Read errors: {}",
         held.len(),
@@ -284,6 +288,16 @@ fn status(ctx: &AppContext, _args: &SyncArgs) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+
+    #[test]
+    fn unreadable_archive_package_fails_without_pending_deletions() {
+        let report = super::SyncReport {
+            errors: vec!["Failed to read skill portable: invalid companion hash".to_string()],
+            ..Default::default()
+        };
+        let error = super::held_back_error(&[report]).unwrap().to_string();
+        assert!(error.contains("sync incomplete") && error.contains("portable"));
+    }
 
     #[test]
     fn parse_sync_args_status() {
