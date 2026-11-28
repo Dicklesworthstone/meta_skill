@@ -394,6 +394,79 @@ Content for reinstall testing.
     fixture.assert_success(&output, "bundle list");
     println!("[BUNDLE] List output: {:?}", output.stdout);
 
+    let bundle = bundle_path.to_str().unwrap();
+    let installed = fixture.run_ms(&["--robot", "bundle", "install", bundle]);
+    fixture.assert_success(&installed, "initial install before force reinstall");
+    let canonical = fixture
+        .ms_root
+        .join("archive/skills/by-id/reinstall-skill/SKILL.md");
+    let before = std::fs::read(&canonical)?;
+    let registry = fixture
+        .ms_root
+        .join("archive/bundles/installed_bundles.json");
+    let before_registry = std::fs::read(&registry)?;
+    let installed_source = fixture.ms_root.join("archive/reinstall-skill");
+    let before_source = std::fs::read(installed_source.join("SKILL.md"))?;
+    let original_bundle = std::fs::read(&bundle_path)?;
+    let mut corrupted = original_bundle.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    std::fs::write(&bundle_path, corrupted)?;
+    let rejected = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--force"]);
+    assert!(
+        !rejected.success,
+        "an invalid forced replacement must fail verification"
+    );
+    assert_eq!(std::fs::read(&canonical)?, before);
+    assert_eq!(std::fs::read(&registry)?, before_registry);
+    assert!(
+        fixture
+            .ms_root
+            .join("archive/reinstall-skill/SKILL.md")
+            .exists()
+    );
+
+    // Transport checksums alone do not establish that the replacement is a
+    // valid skill. Reject a well-framed package with a broken canonical sidecar
+    // before touching either its installed source or published generation.
+    let mut manifest = ms::bundler::package::BundlePackage::from_bytes(&original_bundle)?.manifest;
+    manifest.checksum = None;
+    for skill in &mut manifest.skills {
+        skill.hash = None;
+    }
+    let invalid = ms::bundler::package::BundlePackage::build_from_files(
+        manifest,
+        &std::collections::HashMap::from([(
+            "reinstall-skill".to_string(),
+            vec![
+                ("SKILL.md".into(), before_source.clone()),
+                (
+                    "skill.spec.json".into(),
+                    b"{ broken canonical spec".to_vec(),
+                ),
+            ],
+        )]),
+    )?;
+    invalid.verify()?;
+    std::fs::write(&bundle_path, invalid.to_bytes()?)?;
+    let rejected = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--force"]);
+    assert!(
+        !rejected.success,
+        "an invalid canonical replacement must fail"
+    );
+    assert_eq!(std::fs::read(&canonical)?, before);
+    assert_eq!(std::fs::read(&registry)?, before_registry);
+    assert_eq!(
+        std::fs::read(installed_source.join("SKILL.md"))?,
+        before_source
+    );
+    assert!(!installed_source.join("skill.spec.json").exists());
+
+    std::fs::write(&bundle_path, original_bundle)?;
+    let reinstalled = fixture.run_ms(&["--robot", "bundle", "install", bundle, "--force"]);
+    fixture.assert_success(&reinstalled, "force reinstall a source-directory bundle");
+    let loaded = fixture.run_ms(&["--robot", "load", "reinstall-skill", "--complete"]);
+    fixture.assert_success(&loaded, "load reinstalled canonical package");
+
     fixture.generate_report();
     Ok(())
 }
@@ -443,5 +516,261 @@ fn test_bundle_install_refuses_an_unknown_layer() -> Result<()> {
     assert!(installed.exists(), "the real layer must still install");
 
     fixture.generate_report();
+    Ok(())
+}
+
+#[test]
+fn test_archive_bundle_preserves_companions_evidence_and_publishes_updates() -> Result<()> {
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use sha2::{Digest, Sha256};
+
+    let mut producer = E2EFixture::new("bundle_complete_producer");
+    let initialized = producer.init();
+    producer.assert_success(&initialized, "initialize bundle producer");
+    let mut spec = SkillSpec::new("portable-procedure", "Portable Procedure");
+    spec.metadata.description = "A complete skill package with retained provenance".into();
+    spec.sections.push(SkillSection {
+        id: "rules".into(),
+        title: "Rules".into(),
+        blocks: vec![SkillBlock {
+            id: "stable-source-rule".into(),
+            block_type: BlockType::Rule,
+            content: "cobaltbaseline: verify the deployment prerequisites.".into(),
+        }],
+    });
+    producer.create_skill(
+        &spec.metadata.id,
+        &ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    let package = producer.skills_dirs["project"].join(&spec.metadata.id);
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_vec_pretty(&spec)?,
+    )?;
+    let excerpt = "Verify the deployment prerequisites.";
+    let evidence = SkillEvidenceIndex {
+        rules: std::collections::BTreeMap::from([(
+            "stable-source-rule".into(),
+            vec![EvidenceRef {
+                session_id: "original-session".into(),
+                message_range: (2, 4),
+                snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                level: EvidenceLevel::Excerpt,
+                excerpt: Some(excerpt.into()),
+                confidence: 0.9,
+            }],
+        )]),
+        coverage: EvidenceCoverage {
+            total_rules: 1,
+            rules_with_evidence: 1,
+            avg_confidence: 0.9,
+        },
+    };
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_vec_pretty(&evidence)?,
+    )?;
+    for directory in ["scripts/nested", "references", "assets"] {
+        std::fs::create_dir_all(package.join(directory))?;
+    }
+    let first_script = "#!/bin/sh\necho FIRST_SCRIPT_PAYLOAD\n";
+    std::fs::write(package.join("scripts/nested/verify.sh"), first_script)?;
+    std::fs::write(
+        package.join("references/retired.md"),
+        "Reference that will be retired",
+    )?;
+    std::fs::write(package.join("assets/data.bin"), [0u8, 255, 128, 10])?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            package.join("scripts/nested/verify.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+    }
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index canonical package with companions");
+    let original = producer.run_ms(&[
+        "--robot",
+        "load",
+        "portable-procedure",
+        "--complete",
+        "--no-track",
+    ]);
+    producer.assert_success(&original, "load original complete package");
+    let original = original.json();
+
+    let source_away = producer.root.join("source-away");
+    std::fs::rename(&package, &source_away)?;
+    let producer_archive = producer
+        .ms_root
+        .join("archive/skills/by-id/portable-procedure");
+    std::fs::write(producer_archive.join("SKILL.md"), "UNCOMMITTED WRONG BODY")?;
+    std::fs::write(producer_archive.join("skill.spec.json"), "[]")?;
+    std::fs::write(
+        producer_archive.join("assets.json"),
+        "broken working snapshot",
+    )?;
+    let bundle_path = producer.root.join("portable.msb");
+    let bundled = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "portable-bundle",
+        "--skills",
+        "portable-procedure",
+        "--bundle-version",
+        "1.0.0",
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]);
+    producer.assert_success(
+        &bundled,
+        "export committed package without source or clean worktree",
+    );
+
+    let mut consumer = E2EFixture::new("bundle_complete_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize bundle consumer");
+    let installed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        bundle_path.to_str().unwrap(),
+        "--layer",
+        "user",
+    ]);
+    consumer.assert_success(&installed, "install complete archived package");
+    let imported = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "portable-procedure",
+        "--complete",
+        "--no-track",
+    ]);
+    consumer.assert_success(&imported, "load complete imported package");
+    let imported = imported.json();
+    assert_eq!(imported["data"]["assets"], original["data"]["assets"]);
+    assert!(
+        imported["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cobaltbaseline")
+    );
+    let consumer_archive = consumer
+        .ms_root
+        .join("archive/skills/by-id/portable-procedure");
+    assert_eq!(
+        std::fs::read_to_string(consumer_archive.join("scripts/nested/verify.sh"))?,
+        first_script
+    );
+    assert_eq!(
+        std::fs::read(consumer_archive.join("assets/data.bin"))?,
+        [0u8, 255, 128, 10]
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(consumer_archive.join("scripts/nested/verify.sh"))?
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+    let imported_spec: SkillSpec =
+        serde_json::from_slice(&std::fs::read(consumer_archive.join("skill.spec.json"))?)?;
+    assert_eq!(imported_spec.sections[0].blocks[0].id, "stable-source-rule");
+    let imported_evidence: SkillEvidenceIndex =
+        serde_json::from_slice(&std::fs::read(consumer_archive.join("evidence.json"))?)?;
+    assert_eq!(
+        imported_evidence.rules["stable-source-rule"][0].session_id,
+        "original-session"
+    );
+
+    // Publish a new generation at the same bundle source. Update must refresh
+    // both canonical loads and search, while an omitted companion stays retired.
+    std::fs::rename(&source_away, &package)?;
+    spec.metadata.version = "2.0.0".into();
+    spec.sections[0].blocks[0].content =
+        "ultravioletprotocol: verify the new deployment protocol.".into();
+    std::fs::write(
+        package.join("SKILL.md"),
+        ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_vec_pretty(&spec)?,
+    )?;
+    std::fs::write(
+        package.join("scripts/nested/verify.sh"),
+        "#!/bin/sh\necho SECOND_SCRIPT_PAYLOAD\n",
+    )?;
+    std::fs::rename(
+        package.join("references/retired.md"),
+        producer.root.join("retired-reference.md"),
+    )?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index replacement package");
+    std::fs::rename(&bundle_path, producer.root.join("portable-v1.msb"))?;
+    let bundled = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "portable-bundle",
+        "--skills",
+        "portable-procedure",
+        "--bundle-version",
+        "2.0.0",
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]);
+    producer.assert_success(&bundled, "publish replacement bundle");
+    let updated = consumer.run_ms(&["--robot", "bundle", "update", "portable-bundle"]);
+    consumer.assert_success(&updated, "apply bundle update");
+    assert_eq!(
+        updated.json()["updates"][0]["applied"],
+        true,
+        "{}",
+        updated.stdout
+    );
+    let loaded = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "portable-procedure",
+        "--complete",
+        "--no-track",
+    ]);
+    consumer.assert_success(&loaded, "load updated package without separate indexing");
+    let loaded = loaded.json();
+    assert_eq!(loaded["data"]["frontmatter"]["version"], "2.0.0");
+    assert!(
+        loaded["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ultravioletprotocol")
+    );
+    let assets = loaded["data"]["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2);
+    assert!(
+        assets
+            .iter()
+            .all(|asset| asset["path"] != "references/retired.md")
+    );
+    assert!(assets.iter().any(|asset| {
+        asset["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("SECOND_SCRIPT_PAYLOAD"))
+    }));
+    let searched = consumer.run_ms(&["--robot", "search", "ultravioletprotocol"]);
+    consumer.assert_success(&searched, "search updated bundle instructions");
+    assert!(searched.stdout.contains("portable-procedure"));
+    let shown = consumer.run_ms(&["--robot", "show", "portable-procedure"]);
+    consumer.assert_success(&shown, "inspect retained installation layer");
+    assert_eq!(shown.json()["skill"]["layer"], "user");
     Ok(())
 }

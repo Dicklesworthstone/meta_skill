@@ -1120,17 +1120,40 @@ fn validate_canonical_identities(spec: &crate::core::SkillSpec) -> std::result::
 }
 
 /// Canonical specs must compile to the supplied markdown; never silently reparse a stale sidecar.
-fn read_skill_package(
+pub(crate) fn read_skill_package(
     skill_path: &std::path::Path,
     markdown: &str,
 ) -> Result<(
     crate::core::SkillSpec,
     Option<crate::core::SkillEvidenceIndex>,
 )> {
+    let spec_json = read_package_sidecar(skill_path, "skill.spec.json")?;
+    let evidence_json = read_package_sidecar(skill_path, "evidence.json")?;
+    parse_skill_package(
+        skill_path,
+        markdown,
+        spec_json.as_deref(),
+        evidence_json.as_deref(),
+    )
+}
+
+/// Validate a complete package before callers publish any of its files.
+pub(crate) fn parse_skill_package(
+    skill_path: &std::path::Path,
+    markdown: &str,
+    spec_json: Option<&str>,
+    evidence_json: Option<&str>,
+) -> Result<(
+    crate::core::SkillSpec,
+    Option<crate::core::SkillEvidenceIndex>,
+)> {
     let invalid =
         |reason: String| MsError::InvalidSkill(format!("{}: {reason}", skill_path.display()));
-    let spec = if let Some(raw) = read_package_sidecar(skill_path, "skill.spec.json")? {
-        let spec: crate::core::SkillSpec = serde_json::from_str(&raw)
+    if let Some(error) = crate::core::spec_lens::frontmatter_error(markdown) {
+        return Err(invalid(format!("invalid YAML frontmatter: {error}")));
+    }
+    let spec = if let Some(raw) = spec_json {
+        let spec: crate::core::SkillSpec = serde_json::from_str(raw)
             .map_err(|err| invalid(format!("invalid skill.spec.json: {err}")))?;
         if spec.format_version != crate::core::SkillSpec::FORMAT_VERSION {
             return Err(invalid(format!(
@@ -1149,10 +1172,10 @@ fn read_skill_package(
     } else {
         parse_markdown(markdown).map_err(|err| invalid(err.to_string()))?
     };
-    let Some(raw) = read_package_sidecar(skill_path, "evidence.json")? else {
+    let Some(raw) = evidence_json else {
         return Ok((spec, None));
     };
-    let evidence: crate::core::SkillEvidenceIndex = serde_json::from_str(&raw)
+    let evidence: crate::core::SkillEvidenceIndex = serde_json::from_str(raw)
         .map_err(|err| invalid(format!("invalid evidence.json: {err}")))?;
     validate_package_evidence(&spec, &evidence)
         .map_err(|err| invalid(format!("invalid evidence.json: {err}")))?;

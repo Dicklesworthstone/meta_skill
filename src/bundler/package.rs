@@ -1,13 +1,14 @@
 //! Bundle packaging
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::bundler::blob::BlobStore;
-use crate::bundler::manifest::{BundleManifest, SignatureVerifier};
+use crate::bundler::manifest::{BundleManifest, BundledSkill, SignatureVerifier};
 use crate::error::{MsError, Result};
 
 /// Maximum size for bundle manifest in bytes (1 MB).
@@ -61,12 +62,40 @@ pub struct BundleBlob {
 }
 
 impl BundlePackage {
-    pub fn build(mut manifest: BundleManifest, root: &Path) -> Result<Self> {
-        let mut blobs = Vec::new();
-        for skill in &mut manifest.skills {
+    pub fn build(manifest: BundleManifest, root: &Path) -> Result<Self> {
+        Self::build_with_loader(manifest, |skill| {
             let skill_path = root.join(&skill.path);
             crate::security::path_policy::deny_symlink_escape(&skill_path, root)?;
-            let bytes = build_blob_bytes(&skill_path)?;
+            build_blob_bytes(&skill_path)
+        })
+    }
+
+    /// Package immutable file sets, keyed by manifest skill name. Archive export
+    /// uses this to publish HEAD contents without reading a mutable worktree.
+    pub fn build_from_files(
+        manifest: BundleManifest,
+        files: &HashMap<String, Vec<(PathBuf, Vec<u8>)>>,
+    ) -> Result<Self> {
+        if files.len() != manifest.skills.len() {
+            return Err(MsError::ValidationFailed(
+                "bundle file sets must match the manifest skills exactly".to_string(),
+            ));
+        }
+        Self::build_with_loader(manifest, |skill| {
+            let entries = files.get(&skill.name).ok_or_else(|| {
+                MsError::ValidationFailed(format!("missing file set for skill {}", skill.name))
+            })?;
+            encode_file_entries(entries)
+        })
+    }
+
+    fn build_with_loader(
+        mut manifest: BundleManifest,
+        mut load: impl FnMut(&BundledSkill) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let mut blobs = Vec::new();
+        for skill in &mut manifest.skills {
+            let bytes = load(skill)?;
             if let Ok(text) = std::str::from_utf8(&bytes) {
                 if crate::security::secret_scanner::contains_secrets(text) {
                     tracing::warn!(
@@ -270,10 +299,8 @@ pub fn missing_blobs(manifest: &BundleManifest, store: &BlobStore) -> Vec<String
 
 fn build_blob_bytes(path: &Path) -> Result<Vec<u8>> {
     if path.is_file() {
-        return std::fs::read(path)
-            .map_err(|err| MsError::Config(format!("read {}: {err}", path.display())));
+        return read_bounded_bundle_file(path);
     }
-
     if !path.is_dir() {
         return Err(MsError::ValidationFailed(format!(
             "bundle path missing: {}",
@@ -281,19 +308,140 @@ fn build_blob_bytes(path: &Path) -> Result<Vec<u8>> {
         )));
     }
 
+    // Capture companions once, including contained links that the general
+    // file collector deliberately skips. These captured bytes also carry
+    // executable metadata through the existing MSBUNDLE1 transport.
+    let markdown = path.join("SKILL.md");
+    let snapshot = if markdown.is_file() {
+        Some(crate::core::assets::discover(&markdown)?)
+    } else {
+        None
+    };
     let mut entries = Vec::new();
     super::blob::collect_files_for_bundle(path, path, &mut entries)?;
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut files = BTreeMap::new();
+    let mut total_bytes = 0usize;
+    for (relative, absolute) in entries {
+        crate::security::path_policy::deny_symlink_escape(&absolute, path)?;
+        let bytes = read_bounded_bundle_file(&absolute)?;
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .ok_or_else(|| MsError::ValidationFailed("bundle file size overflow".to_string()))?;
+        if total_bytes > MAX_BLOB_SIZE {
+            return Err(MsError::ValidationFailed(
+                "bundle skill exceeds the blob size limit".to_string(),
+            ));
+        }
+        files.insert(relative, bytes);
+    }
+    if let Some(snapshot) = snapshot {
+        // Known canonical sidecars can themselves be contained symlinks.
+        for name in ["SKILL.md", "skill.spec.json", "evidence.json"] {
+            let source = path.join(name);
+            if source.exists() {
+                crate::security::path_policy::deny_symlink_escape(&source, path)?;
+                files.insert(PathBuf::from(name), read_bounded_bundle_file(&source)?);
+            }
+        }
+        for (relative, bytes) in snapshot.decoded_files()? {
+            files.insert(relative, bytes);
+        }
+        files.insert(PathBuf::from("assets.json"), serde_json::to_vec(&snapshot)?);
+    }
+    encode_file_entries(&files.into_iter().collect::<Vec<_>>())
+}
 
+fn read_bounded_bundle_file(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)
+        .map_err(|err| MsError::Config(format!("read {}: {err}", path.display())))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_BLOB_SIZE as u64 {
+        return Err(MsError::ValidationFailed(format!(
+            "bundle file is not a bounded regular file: {}",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BLOB_SIZE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BLOB_SIZE {
+        return Err(MsError::ValidationFailed(format!(
+            "bundle file exceeds the blob size limit: {}",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn encode_file_entries(entries: &[(PathBuf, Vec<u8>)]) -> Result<Vec<u8>> {
+    use std::path::Component;
+
+    let mut portable = Vec::with_capacity(entries.len());
+    for (path, bytes) in entries {
+        let mut parts = Vec::new();
+        for component in path.components() {
+            let Component::Normal(part) = component else {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle entry path must be relative and normalized: {}",
+                    path.display()
+                )));
+            };
+            let part = part.to_str().ok_or_else(|| {
+                MsError::ValidationFailed("bundle entry path is not UTF-8".to_string())
+            })?;
+            if part.contains('\\') || part.contains(':') || part.chars().any(char::is_control) {
+                return Err(MsError::ValidationFailed(format!(
+                    "unsafe bundle entry path: {}",
+                    path.display()
+                )));
+            }
+            parts.push(part);
+        }
+        if parts.is_empty() {
+            return Err(MsError::ValidationFailed(
+                "bundle entry has an empty path".to_string(),
+            ));
+        }
+        portable.push((parts.join("/"), bytes));
+    }
+    portable.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (rel, abs) in entries {
-        let rel_str = rel.to_string_lossy();
-        write_u64(&mut out, rel_str.len() as u64);
-        out.extend_from_slice(rel_str.as_bytes());
-        let data = std::fs::read(&abs)
-            .map_err(|err| MsError::Config(format!("read {}: {err}", abs.display())))?;
-        write_u64(&mut out, data.len() as u64);
-        out.extend_from_slice(&data);
+    for (path, bytes) in portable {
+        if !seen.insert(path.clone()) {
+            return Err(MsError::ValidationFailed(format!(
+                "duplicate bundle entry path: {path}"
+            )));
+        }
+        let mut prefix = String::new();
+        let parts: Vec<_> = path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            if seen.contains(&prefix) {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle file/directory collision: {path}"
+                )));
+            }
+        }
+        let required = out
+            .len()
+            .checked_add(16)
+            .and_then(|length| length.checked_add(path.len()))
+            .and_then(|length| length.checked_add(bytes.len()))
+            .ok_or_else(|| MsError::ValidationFailed("bundle file size overflow".to_string()))?;
+        if required > MAX_BLOB_SIZE {
+            return Err(MsError::ValidationFailed(
+                "bundle skill exceeds the blob size limit".to_string(),
+            ));
+        }
+        write_u64(&mut out, path.len() as u64);
+        out.extend_from_slice(path.as_bytes());
+        write_u64(&mut out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
     }
     Ok(out)
 }
@@ -363,6 +511,93 @@ mod tests {
     use crate::bundler::BlobStore;
     use crate::bundler::manifest::{BundleDependency, BundleInfo, BundledSkill};
     use tempfile::tempdir;
+
+    fn in_memory_manifest() -> BundleManifest {
+        BundleManifest {
+            bundle: BundleInfo {
+                id: "memory-bundle".to_string(),
+                name: "Memory Bundle".to_string(),
+                version: "1.0.0".to_string(),
+                description: None,
+                authors: vec![],
+                license: None,
+                repository: None,
+                keywords: vec![],
+                ms_version: None,
+            },
+            skills: vec![BundledSkill {
+                name: "memory-skill".to_string(),
+                path: PathBuf::from("skills/by-id/memory-skill"),
+                version: None,
+                hash: None,
+                optional: false,
+            }],
+            dependencies: vec![],
+            checksum: None,
+            signatures: vec![],
+        }
+    }
+
+    #[test]
+    fn in_memory_packages_are_deterministic_and_verify() {
+        let entries = vec![
+            (
+                PathBuf::from("scripts/nested/run.sh"),
+                b"echo exact\n".to_vec(),
+            ),
+            (PathBuf::from("SKILL.md"), b"# Memory Skill\n".to_vec()),
+            (PathBuf::from("assets/data.bin"), vec![0, 255, 128, 10]),
+        ];
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let first = BundlePackage::build_from_files(
+            in_memory_manifest(),
+            &HashMap::from([("memory-skill".to_string(), entries)]),
+        )
+        .unwrap();
+        let second = BundlePackage::build_from_files(
+            in_memory_manifest(),
+            &HashMap::from([("memory-skill".to_string(), reversed)]),
+        )
+        .unwrap();
+        assert_eq!(first.to_bytes().unwrap(), second.to_bytes().unwrap());
+        first.verify().unwrap();
+        BundlePackage::from_bytes(&first.to_bytes().unwrap())
+            .unwrap()
+            .verify()
+            .unwrap();
+        assert!(BundlePackage::build_from_files(in_memory_manifest(), &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn in_memory_entry_framing_rejects_traversal_duplicates_and_collisions() {
+        for path in [
+            "../escape",
+            "/absolute",
+            "scripts/../../escape",
+            "scripts/a\nb",
+            "C:escape",
+        ] {
+            assert!(
+                encode_file_entries(&[(PathBuf::from(path), vec![1])]).is_err(),
+                "{path}"
+            );
+        }
+        assert!(
+            encode_file_entries(&[
+                (PathBuf::from("SKILL.md"), vec![1]),
+                (PathBuf::from("SKILL.md"), vec![2]),
+            ])
+            .is_err()
+        );
+        assert!(
+            encode_file_entries(&[
+                (PathBuf::from("scripts"), vec![1]),
+                (PathBuf::from("scripts/run.sh"), vec![2]),
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn package_bytes_are_deterministic() {

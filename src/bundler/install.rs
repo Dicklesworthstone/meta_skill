@@ -368,6 +368,7 @@ fn unpack_blob(target: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(file_bytes)
             .map_err(|err| MsError::Config(format!("write content {}: {err}", path.display())))?;
     }
+    crate::core::assets::restore_packaged_permissions(target)?;
     Ok(())
 }
 
@@ -413,6 +414,19 @@ mod tests {
         let skill_dir = dir.path().join("skills/by-id/demo");
         std::fs::create_dir_all(&skill_dir).unwrap();
         std::fs::write(skill_dir.join("SKILL.md"), "content").unwrap();
+        std::fs::create_dir_all(skill_dir.join("scripts/nested")).unwrap();
+        std::fs::create_dir_all(skill_dir.join("assets")).unwrap();
+        std::fs::write(skill_dir.join("scripts/nested/run.sh"), "echo installed\n").unwrap();
+        std::fs::write(skill_dir.join("assets/data.bin"), [0, 255, 128, 10]).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                skill_dir.join("scripts/nested/run.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
 
         let manifest = BundleManifest {
             bundle: BundleInfo {
@@ -446,6 +460,58 @@ mod tests {
         assert_eq!(report.installed, vec!["demo".to_string()]);
         let installed_path = install_root.path().join("skills/by-id/demo/SKILL.md");
         assert!(installed_path.exists());
+        let installed_dir = installed_path.parent().unwrap();
+        assert_eq!(
+            std::fs::read(installed_dir.join("assets/data.bin")).unwrap(),
+            [0, 255, 128, 10]
+        );
+        assert_eq!(
+            std::fs::read_to_string(installed_dir.join("scripts/nested/run.sh")).unwrap(),
+            "echo installed\n"
+        );
+        let snapshot = crate::core::assets::restore_packaged_permissions(installed_dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.files.len(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                std::fs::metadata(installed_dir.join("scripts/nested/run.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o111,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn unpack_rejects_a_snapshot_that_disagrees_with_materialized_files() {
+        let source = tempdir().unwrap();
+        std::fs::create_dir(source.path().join("scripts")).unwrap();
+        std::fs::write(source.path().join("SKILL.md"), "# Source\n").unwrap();
+        std::fs::write(source.path().join("scripts/run.sh"), "echo expected\n").unwrap();
+        let snapshot = crate::core::assets::discover(&source.path().join("SKILL.md")).unwrap();
+        let mut bytes = Vec::new();
+        for (path, content) in [
+            ("SKILL.md", b"# Source\n".to_vec()),
+            ("assets.json", serde_json::to_vec(&snapshot).unwrap()),
+            ("scripts/run.sh", b"echo tampered\n".to_vec()),
+        ] {
+            bytes.extend_from_slice(&(path.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(path.as_bytes());
+            bytes.extend_from_slice(&(content.len() as u64).to_be_bytes());
+            bytes.extend_from_slice(&content);
+        }
+        let parent = tempdir().unwrap();
+        let target = parent.path().join("rejected-skill");
+        assert!(perform_install(&target, &bytes).is_err());
+        assert!(
+            !target.exists(),
+            "invalid captured bytes must never be published"
+        );
     }
 
     #[test]

@@ -296,52 +296,33 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
     };
 
     let mut entries = Vec::new();
+    let mut captured_files = HashMap::new();
     for skill_id in skills {
-        // Resolve skill directory: check root first (handle --from-dir), then archive
-        let skill_dir = root.join(&skill_id);
-        let skill_dir = if skill_dir.exists() {
-            skill_dir
-        } else if let Some(path) = ctx.git.skill_path(&skill_id) {
-            if path.exists() {
-                path
-            } else {
-                return Err(MsError::SkillNotFound(format!(
-                    "skill not found in archive: {}",
-                    skill_id
+        ensure_safe_id(&skill_id)?;
+        let (path, version) = if args.from_dir.is_some() {
+            let skill_dir = root.join(&skill_id);
+            crate::security::path_policy::deny_symlink_escape(&skill_dir, &root)?;
+            let markdown_path = skill_dir.join("SKILL.md");
+            let markdown = std::fs::read_to_string(&markdown_path)?;
+            let (spec, _) = super::index::read_skill_package(&markdown_path, &markdown)?;
+            if spec.metadata.id != skill_id {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle skill {skill_id} declares a different canonical id: {}",
+                    spec.metadata.id
                 )));
             }
+            (PathBuf::from(&skill_id), Some(spec.metadata.version))
         } else {
-            return Err(MsError::SkillNotFound(format!(
-                "invalid skill id: {}",
-                skill_id
-            )));
+            let (spec, files) = committed_bundle_files(ctx, &skill_id)?;
+            captured_files.insert(skill_id.clone(), files);
+            (
+                PathBuf::from("skills/by-id").join(&skill_id),
+                Some(spec.metadata.version),
+            )
         };
-
-        if !skill_dir.exists() {
-            return Err(MsError::SkillNotFound(format!(
-                "skill directory not found: {}",
-                skill_dir.display()
-            )));
-        }
-
-        let skill_canon = skill_dir.canonicalize().unwrap_or(skill_dir.clone());
-        let rel = skill_canon
-            .strip_prefix(&root)
-            .unwrap_or(&skill_canon)
-            .to_path_buf();
-
-        // Read metadata if available, use defaults otherwise
-        let version = ctx.git.read_metadata(&skill_id).ok().and_then(|m| {
-            if m.version.trim().is_empty() {
-                None
-            } else {
-                Some(m.version)
-            }
-        });
-
         entries.push(BundledSkill {
             name: skill_id,
-            path: rel,
+            path,
             version,
             hash: None,
             optional: false,
@@ -390,8 +371,11 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
     }
     manifest.validate()?;
 
-    let bundle = Bundle::new(manifest, &root);
-    let mut package = bundle.package()?;
+    let mut package = if args.from_dir.is_some() {
+        Bundle::new(manifest, &root).package()?
+    } else {
+        BundlePackage::build_from_files(manifest, &captured_files)?
+    };
     package.verify()?;
 
     // Sign the bundle if requested
@@ -497,6 +481,67 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
     Ok(())
 }
 
+/// Export the indexed generation, including exact companion bytes, even when
+/// source directories have moved or archive working files contain an unfinished write.
+fn committed_bundle_files(
+    ctx: &AppContext,
+    skill_id: &str,
+) -> Result<(crate::core::SkillSpec, Vec<(PathBuf, Vec<u8>)>)> {
+    let spec = ctx.git.read_committed_skill(skill_id)?.ok_or_else(|| {
+        MsError::SkillNotFound(format!("skill not found in committed archive: {skill_id}"))
+    })?;
+    crate::core::validation::validate(&spec)?;
+    if spec.metadata.id != skill_id {
+        return Err(MsError::ValidationFailed(format!(
+            "committed skill identity does not match {skill_id}"
+        )));
+    }
+    let assets = if let Some(snapshot) = ctx.git.read_committed_assets(skill_id)? {
+        snapshot
+    } else {
+        if let Some(record) = ctx.db.get_skill(skill_id)? {
+            let metadata: crate::core::skill::SkillAssets =
+                serde_json::from_str(&record.assets_json)?;
+            if !metadata.scripts.is_empty()
+                || !metadata.references.is_empty()
+                || !metadata.tests.is_empty()
+                || !metadata.files.is_empty()
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "skill {skill_id} has uncaptured companions; re-index it before bundling"
+                )));
+            }
+        }
+        crate::core::assets::AssetSnapshot::default()
+    };
+    let mut files = vec![
+        (
+            PathBuf::from("SKILL.md"),
+            crate::core::spec_lens::compile_markdown(&spec).into_bytes(),
+        ),
+        (
+            PathBuf::from("skill.spec.json"),
+            serde_json::to_vec_pretty(&spec)?,
+        ),
+        (
+            PathBuf::from("metadata.yaml"),
+            serde_yaml::to_string(&spec.metadata)?.into_bytes(),
+        ),
+        (
+            PathBuf::from("assets.json"),
+            serde_json::to_vec_pretty(&assets)?,
+        ),
+    ];
+    if let Some(evidence) = ctx.git.read_committed_evidence(skill_id)? {
+        files.push((
+            PathBuf::from("evidence.json"),
+            serde_json::to_vec_pretty(&evidence)?,
+        ));
+    }
+    files.extend(assets.decoded_files()?);
+    Ok((spec, files))
+}
+
 fn parse_install_layer(layer: &str) -> Result<crate::core::SkillLayer> {
     match layer.to_ascii_lowercase().as_str() {
         "system" | "base" => Ok(crate::core::SkillLayer::Base),
@@ -551,9 +596,17 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
     };
 
     let package = crate::bundler::package::BundlePackage::from_bytes(&bytes)?;
+    package.verify()?;
     let bundle_id = package.manifest.bundle.id.clone();
     let bundle_version = package.manifest.bundle.version.clone();
     let checksum = package.manifest.checksum.clone();
+
+    let only = normalize_skill_list(&args.skills);
+    for skill in &package.manifest.skills {
+        if only.is_empty() || only.contains(&skill.name) {
+            bundle_skill_entries(&package, skill)?;
+        }
+    }
 
     // Check if already installed
     let mut registry = BundleRegistry::open(ctx.git.root())?;
@@ -563,22 +616,58 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
                 "bundle {bundle_id} is already installed; use --force to reinstall or ms bundle remove first"
             )));
         }
-        // --force: remove existing skill directories before reinstalling
-        if let Some(existing) = registry.get(&bundle_id) {
-            for skill_id in &existing.skills {
-                if let Some(skill_path) = ctx.git.skill_path(skill_id) {
-                    if skill_path.exists() {
-                        std::fs::remove_dir_all(&skill_path).map_err(|err| {
-                            MsError::Config(format!(
-                                "failed to remove existing skill {skill_id}: {err}"
-                            ))
-                        })?;
-                    }
-                }
-            }
+        // Reinstall through the validated update path so a rejected replacement
+        // cannot first erase the installed package or its registry entry.
+        let existing = registry.get(&bundle_id).cloned().ok_or_else(|| {
+            MsError::NotFound(format!("bundle {bundle_id} disappeared from registry"))
+        })?;
+        let update_args = BundleUpdateArgs {
+            bundle_id: Some(bundle_id.clone()),
+            check: false,
+            all: false,
+            dry_run: false,
+            force: true,
+            token: args.token.clone(),
+            no_verify: args.no_verify,
+        };
+        verify_bundle(ctx, &update_args, &package)?;
+        let only = normalize_skill_list(&args.skills);
+        let installed_ids: Vec<_> = package
+            .manifest
+            .skills
+            .iter()
+            .filter(|skill| only.is_empty() || only.contains(&skill.name))
+            .map(|skill| skill.name.clone())
+            .collect();
+        let skipped = package
+            .manifest
+            .skills
+            .iter()
+            .filter(|skill| !installed_ids.contains(&skill.name))
+            .map(|skill| skill.name.clone())
+            .collect();
+        let signature_verified = !args.no_verify && !package.manifest.signatures.is_empty();
+        let candidate = UpdateCandidate { package, source };
+        apply_bundle_update(
+            ctx,
+            &update_args,
+            &existing,
+            &candidate,
+            Some(target_layer),
+            &only,
+        )?;
+        let report = InstallReport {
+            bundle_id,
+            installed: installed_ids,
+            skipped,
+            blobs_written: 0,
+            signature_verified,
+        };
+        if ctx.output_format != OutputFormat::Human {
+            return emit_json(&report);
         }
-        // Unregister old entry before re-registering
-        registry.unregister(&bundle_id)?;
+        print_install_report(&report);
+        return Ok(());
     }
 
     let only = normalize_skill_list(&args.skills);
@@ -623,63 +712,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
         crate::bundler::install_with_options(&package, ctx.git.root(), &only, &options)?
     };
 
-    // Persist installed skills into SQLite, GitArchive, and Tantivy search index.
-    // `--from-dir` bundles extract to `<archive>/<relative_path>/SKILL.md` rather than
-    // `<archive>/skills/by-id/<id>/skill.spec.json`, so fall back to parsing that installed
-    // directory when `git.read_skill` does not find a pre-existing archive spec (meta_skill-cjjp).
-    if !report.installed.is_empty() {
-        let tx_mgr =
-            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
-        let _ = tx_mgr.recover();
-        let mut indexed_any = false;
-        for skill_id in &report.installed {
-            let loaded_spec = match ctx.git.read_skill(skill_id) {
-                Ok(spec) => Ok(spec),
-                Err(archive_err) => {
-                    let rel_path = package
-                        .manifest
-                        .skills
-                        .iter()
-                        .find(|s| s.name == *skill_id)
-                        .map(|s| s.path.clone())
-                        .filter(|p| !p.as_os_str().is_empty());
-                    if let Some(rel) = rel_path {
-                        let installed_dir = ctx.git.root().join(&rel);
-                        let spec_json = installed_dir.join("skill.spec.json");
-                        let skill_md = installed_dir.join("SKILL.md");
-                        if spec_json.is_file() {
-                            std::fs::read_to_string(&spec_json)
-                                .map_err(MsError::from)
-                                .and_then(|s| serde_json::from_str(&s).map_err(MsError::from))
-                        } else if skill_md.is_file() {
-                            std::fs::read_to_string(&skill_md)
-                                .map_err(MsError::from)
-                                .and_then(|s| crate::core::spec_lens::parse_markdown(&s))
-                                .map(|mut spec| {
-                                    if spec.metadata.id.is_empty() {
-                                        spec.metadata.id = skill_id.clone();
-                                    }
-                                    spec
-                                })
-                        } else {
-                            Err(archive_err)
-                        }
-                    } else {
-                        Err(archive_err)
-                    }
-                }
-            };
-            let skill_spec = loaded_spec?;
-            tx_mgr.write_skill_with_layer(&skill_spec, target_layer)?;
-            if let Some(record) = ctx.db.get_skill(&skill_spec.metadata.id)? {
-                ctx.search.index_skill(&record)?;
-                indexed_any = true;
-            }
-        }
-        if indexed_any {
-            ctx.search.commit()?;
-        }
-    }
+    persist_bundle_skills(ctx, &package, &report.installed, Some(target_layer))?;
 
     // Register the installation
     let installed = InstalledBundle {
@@ -697,6 +730,87 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
     }
 
     print_install_report(&report);
+    Ok(())
+}
+
+/// Import the validated incoming bytes, preserving canonical block IDs, evidence,
+/// companion bytes, and existing layer assignments across bundle updates.
+fn persist_bundle_skills(
+    ctx: &AppContext,
+    package: &BundlePackage,
+    skill_ids: &[String],
+    target_layer: Option<crate::core::SkillLayer>,
+) -> Result<()> {
+    if skill_ids.is_empty() {
+        return Ok(());
+    }
+    let tx_mgr =
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+    tx_mgr.recover()?;
+    let mut default_layer = target_layer.unwrap_or(crate::core::SkillLayer::Project);
+    if target_layer.is_none() {
+        for skill_id in skill_ids {
+            if let Some(record) = ctx.db.get_skill(skill_id)? {
+                default_layer = parse_install_layer(&record.source_layer)?;
+                break;
+            }
+        }
+    }
+    let mut packages = Vec::new();
+    for skill_id in skill_ids {
+        let bundled = package
+            .manifest
+            .skills
+            .iter()
+            .find(|skill| skill.name == *skill_id)
+            .ok_or_else(|| {
+                MsError::ValidationFailed(format!(
+                    "installed skill {skill_id} is absent from bundle manifest"
+                ))
+            })?;
+        let (incoming, _) = bundle_skill_entries(package, bundled)?;
+        let markdown = bundle_entry_text(&incoming, "SKILL.md")?.ok_or_else(|| {
+            MsError::ValidationFailed(format!("bundle skill {skill_id} has no SKILL.md"))
+        })?;
+        // An omitted sidecar in a replacement must not inherit a stale file
+        // from a previous install, nor observe an unrelated recovered write.
+        let (spec, evidence) = super::index::parse_skill_package(
+            &bundled.path.join("SKILL.md"),
+            markdown,
+            bundle_entry_text(&incoming, "skill.spec.json")?,
+            bundle_entry_text(&incoming, "evidence.json")?,
+        )?;
+        if spec.metadata.id != *skill_id {
+            return Err(MsError::ValidationFailed(format!(
+                "bundle entry {skill_id} declares a different canonical id: {}",
+                spec.metadata.id
+            )));
+        }
+        let assets = crate::core::assets::snapshot_packaged_entries(&incoming)?;
+        let layer = if let Some(layer) = target_layer {
+            layer
+        } else if let Some(record) = ctx.db.get_skill(skill_id)? {
+            parse_install_layer(&record.source_layer)?
+        } else {
+            default_layer
+        };
+        // A replacement without provenance explicitly clears the old bundle's
+        // evidence, instead of attaching it to unrelated new instructions.
+        packages.push((spec, layer, evidence.unwrap_or_default(), assets));
+    }
+    let entries: Vec<_> = packages
+        .iter()
+        .map(|(spec, layer, evidence, assets)| (spec, *layer, Some(evidence), Some(assets)))
+        .collect();
+    tx_mgr.write_skill_packages(&entries)?;
+    for (spec, _, _, _) in &packages {
+        let record = ctx
+            .db
+            .get_skill(&spec.metadata.id)?
+            .ok_or_else(|| MsError::SkillNotFound(spec.metadata.id.clone()))?;
+        ctx.search.index_skill(&record)?;
+    }
+    ctx.search.commit()?;
     Ok(())
 }
 
@@ -1000,7 +1114,7 @@ fn build_update_item(
         return Ok(item);
     }
 
-    let apply_result = apply_bundle_update(ctx, args, installed, &candidate)?;
+    let apply_result = apply_bundle_update(ctx, args, installed, &candidate, None, &[])?;
     item.applied = apply_result.applied;
     item.conflicts = apply_result.conflicts;
     item.skipped_reason = apply_result.skipped_reason;
@@ -1018,14 +1132,34 @@ fn apply_bundle_update(
     args: &BundleUpdateArgs,
     installed: &InstalledBundle,
     candidate: &UpdateCandidate,
+    target_layer: Option<crate::core::SkillLayer>,
+    only_skills: &[String],
 ) -> Result<ApplyResult> {
     let mut conflicts = Vec::new();
     let backup_root = backup_root(ctx, &installed.id);
     let mut pending = Vec::new();
 
+    for requested in only_skills {
+        if !candidate
+            .package
+            .manifest
+            .skills
+            .iter()
+            .any(|skill| skill.name == *requested)
+        {
+            return Err(MsError::SkillNotFound(format!(
+                "skill {requested} is absent from the replacement bundle"
+            )));
+        }
+    }
+
     for skill in &candidate.package.manifest.skills {
+        if !only_skills.is_empty() && !only_skills.contains(&skill.name) {
+            continue;
+        }
         let (entries, new_hashes) = bundle_skill_entries(&candidate.package, skill)?;
         let target = resolve_bundle_target(ctx.git.root(), &skill.path, &skill.name)?;
+        crate::security::path_policy::deny_symlink_escape(&target, ctx.git.root())?;
 
         let report = if target.exists() {
             if let Some(existing_hashes) = load_bundle_meta(&target)? {
@@ -1122,6 +1256,12 @@ fn apply_bundle_update(
         let _complete = res_result.is_complete();
 
         if let Err(err) = write_bundle_files(&target, &entries)
+            .and_then(|()| {
+                if bundle_entry_text(&entries, "assets.json")?.is_some() {
+                    crate::core::assets::restore_packaged_permissions(&target)?;
+                }
+                Ok(())
+            })
             .and_then(|()| write_bundle_meta(&target, &expected_hashes))
         {
             for backup in &res_result.backed_up {
@@ -1131,18 +1271,27 @@ fn apply_bundle_update(
         }
     }
 
+    let mut skill_ids: Vec<_> = candidate
+        .package
+        .manifest
+        .skills
+        .iter()
+        .filter(|skill| only_skills.is_empty() || only_skills.contains(&skill.name))
+        .map(|skill| skill.name.clone())
+        .collect();
+    persist_bundle_skills(ctx, &candidate.package, &skill_ids, target_layer)?;
+    if !only_skills.is_empty() {
+        skill_ids.extend(installed.skills.iter().cloned());
+        skill_ids.sort();
+        skill_ids.dedup();
+    }
+
     let installed = InstalledBundle {
         id: candidate.package.manifest.bundle.id.clone(),
         version: candidate.package.manifest.bundle.version.clone(),
         source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
-        skills: candidate
-            .package
-            .manifest
-            .skills
-            .iter()
-            .map(|s| s.name.clone())
-            .collect(),
+        skills: skill_ids,
         checksum: candidate.package.manifest.checksum.clone(),
     };
     BundleRegistry::open(ctx.git.root())?.register(installed)?;
@@ -1179,6 +1328,7 @@ fn bundle_skill_entries(
         })?;
 
     let entries = decode_blob_entries(&blob.bytes)?;
+    validate_bundle_skill_entries(skill, &entries)?;
     let mut expected_hashes = HashMap::new();
     for (path, bytes) in &entries {
         expected_hashes.insert(path.clone(), hash_bytes(bytes));
@@ -1186,11 +1336,58 @@ fn bundle_skill_entries(
     Ok((entries, expected_hashes))
 }
 
+fn validate_bundle_skill_entries(
+    skill: &BundledSkill,
+    entries: &[(PathBuf, Vec<u8>)],
+) -> Result<()> {
+    ensure_safe_id(&skill.name)?;
+    let mut paths = HashSet::new();
+    for (path, _) in entries {
+        ensure_relative(path)?;
+        if path.as_os_str().is_empty() || !paths.insert(path) {
+            return Err(MsError::ValidationFailed(
+                "bundle has empty or duplicate file paths".into(),
+            ));
+        }
+    }
+    let markdown = bundle_entry_text(entries, "SKILL.md")?.ok_or_else(|| {
+        MsError::ValidationFailed(format!("bundle skill {} has no SKILL.md", skill.name))
+    })?;
+    let (spec, _) = super::index::parse_skill_package(
+        &skill.path.join("SKILL.md"),
+        markdown,
+        bundle_entry_text(entries, "skill.spec.json")?,
+        bundle_entry_text(entries, "evidence.json")?,
+    )?;
+    if spec.metadata.id != skill.name {
+        return Err(MsError::ValidationFailed(format!(
+            "bundle entry {} declares a different canonical id: {}",
+            skill.name, spec.metadata.id
+        )));
+    }
+    crate::core::assets::validate_packaged_entries(entries)?;
+    Ok(())
+}
+
+fn bundle_entry_text<'a>(entries: &'a [(PathBuf, Vec<u8>)], name: &str) -> Result<Option<&'a str>> {
+    entries
+        .iter()
+        .find(|(path, _)| path == Path::new(name))
+        .map(|(_, bytes)| {
+            std::str::from_utf8(bytes).map_err(|err| {
+                MsError::ValidationFailed(format!("bundle {name} is not UTF-8: {err}"))
+            })
+        })
+        .transpose()
+}
+
 fn decode_blob_entries(input: &[u8]) -> Result<Vec<(PathBuf, Vec<u8>)>> {
     let mut cursor = 0usize;
     let mut entries = Vec::new();
     while cursor < input.len() {
-        let name_len = read_u64(input, &mut cursor)? as usize;
+        let name_len = usize::try_from(read_u64(input, &mut cursor)?).map_err(|_| {
+            MsError::ValidationFailed("bundle entry path length is too large".to_string())
+        })?;
         if name_len == 0 {
             return Err(MsError::ValidationFailed(
                 "bundle entry has empty path".to_string(),
@@ -1200,23 +1397,49 @@ fn decode_blob_entries(input: &[u8]) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let name = std::str::from_utf8(name_bytes).map_err(|_| {
             MsError::ValidationFailed("bundle entry path is invalid UTF-8".to_string())
         })?;
-        let file_len = read_u64(input, &mut cursor)? as usize;
+        let path = Path::new(name);
+        ensure_relative(path)?;
+        // Normalize aliases before canonical-sidecar preflight and installation
+        // so ./skill.spec.json cannot evade validation and overwrite that file.
+        let path: PathBuf = path
+            .components()
+            .filter(|component| !matches!(component, std::path::Component::CurDir))
+            .collect();
+        if path.as_os_str().is_empty() {
+            return Err(MsError::ValidationFailed(
+                "bundle entry has empty path".to_string(),
+            ));
+        }
+        let file_len = usize::try_from(read_u64(input, &mut cursor)?).map_err(|_| {
+            MsError::ValidationFailed("bundle entry file length is too large".to_string())
+        })?;
         let file_bytes = read_slice(input, &mut cursor, file_len)?.to_vec();
-        entries.push((PathBuf::from(name), file_bytes));
+        entries.push((path, file_bytes));
     }
     Ok(entries)
 }
 
 fn write_bundle_files(target: &Path, entries: &[(PathBuf, Vec<u8>)]) -> Result<()> {
-    for (rel, bytes) in entries {
+    std::fs::create_dir_all(target)?;
+    // Validate every destination before writing the first entry. Existing
+    // local symlinks must not redirect a bundle update outside this package.
+    let mut paths = HashSet::new();
+    for (rel, _) in entries {
         ensure_relative(rel)?;
+        if rel.as_os_str().is_empty() || !paths.insert(rel) {
+            return Err(MsError::ValidationFailed(
+                "bundle has empty or duplicate file paths".into(),
+            ));
+        }
+        crate::security::path_policy::deny_symlink_escape(&target.join(rel), target)?;
+    }
+    for (rel, bytes) in entries {
         let path = target.join(rel);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| MsError::Config(format!("create {}: {err}", parent.display())))?;
         }
-        std::fs::write(&path, bytes)
-            .map_err(|err| MsError::Config(format!("write {}: {err}", path.display())))?;
+        crate::core::recovery::atomic_write(&path, bytes)?;
     }
     Ok(())
 }
@@ -1237,8 +1460,7 @@ fn write_bundle_meta(target: &Path, expected_hashes: &HashMap<PathBuf, String>) 
     let meta_path = target.join(".bundle_meta.json");
     let content = serde_json::to_string_pretty(expected_hashes)
         .map_err(|err| MsError::Config(format!("serialize bundle meta: {err}")))?;
-    std::fs::write(&meta_path, content)
-        .map_err(|err| MsError::Config(format!("write {}: {err}", meta_path.display())))
+    crate::core::recovery::atomic_write(&meta_path, content.as_bytes())
 }
 
 fn resolve_bundle_target(root: &Path, path: &Path, fallback_id: &str) -> Result<PathBuf> {
@@ -1251,12 +1473,17 @@ fn resolve_bundle_target(root: &Path, path: &Path, fallback_id: &str) -> Result<
 }
 
 fn ensure_safe_id(id: &str) -> Result<()> {
-    if id.is_empty() {
+    if id.trim().is_empty() {
         return Err(MsError::ValidationFailed(
             "skill id must not be empty".to_string(),
         ));
     }
-    if id.contains("..") || id.contains('/') || id.contains('\\') {
+    if id == "."
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    {
         return Err(MsError::ValidationFailed(format!(
             "skill id contains invalid characters: {id}"
         )));
@@ -1288,25 +1515,19 @@ fn ensure_relative(path: &Path) -> Result<()> {
 }
 
 fn read_u64(input: &[u8], cursor: &mut usize) -> Result<u64> {
-    if *cursor + 8 > input.len() {
-        return Err(MsError::ValidationFailed(
-            "bundle data truncated".to_string(),
-        ));
-    }
     let mut buf = [0u8; 8];
-    buf.copy_from_slice(&input[*cursor..*cursor + 8]);
-    *cursor += 8;
+    buf.copy_from_slice(read_slice(input, cursor, 8)?);
     Ok(u64::from_be_bytes(buf))
 }
 
 fn read_slice<'a>(input: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a [u8]> {
-    if *cursor + len > input.len() {
-        return Err(MsError::ValidationFailed(
-            "bundle data truncated".to_string(),
-        ));
-    }
-    let slice = &input[*cursor..*cursor + len];
-    *cursor += len;
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| MsError::ValidationFailed("bundle entry length overflow".to_string()))?;
+    let slice = input
+        .get(*cursor..end)
+        .ok_or_else(|| MsError::ValidationFailed("bundle data truncated".to_string()))?;
+    *cursor = end;
     Ok(slice)
 }
 
@@ -2082,6 +2303,34 @@ mod tests {
     use tempfile::TempDir;
 
     // ==================== Helper Function Tests ====================
+
+    #[test]
+    fn bundle_entry_decoder_normalizes_aliases_and_rejects_invalid_lengths() {
+        let name = b"./skill.spec.json";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(name.len() as u64).to_be_bytes());
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(&2u64.to_be_bytes());
+        bytes.extend_from_slice(b"{}");
+        let entries = decode_blob_entries(&bytes).unwrap();
+        assert_eq!(entries[0].0, Path::new("skill.spec.json"));
+        assert_eq!(
+            bundle_entry_text(&entries, "skill.spec.json").unwrap(),
+            Some("{}")
+        );
+
+        assert!(decode_blob_entries(&u64::MAX.to_be_bytes()).is_err());
+        bytes.truncate(8 + name.len());
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(decode_blob_entries(&bytes).is_err());
+        let mut cursor = usize::MAX;
+        assert!(read_slice(&[], &mut cursor, 1).is_err());
+        assert!(read_u64(&[], &mut cursor).is_err());
+        assert!(ensure_relative(Path::new("../skill.spec.json")).is_err());
+        assert!(ensure_safe_id("Bad name").is_err());
+        assert!(ensure_safe_id(".").is_err());
+        assert!(ensure_safe_id("portable-procedure").is_ok());
+    }
 
     #[test]
     fn test_normalize_skill_list_simple() {
