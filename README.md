@@ -424,16 +424,29 @@ ms feedback list --skill rust-error-handling
 ms outcome rust-error-handling --success
 ms outcome rust-error-handling --failure
 
-# Experiments
-ms experiment create rust-error-handling --variant control --variant concise
+# Experiments (index both source skills first)
+ms experiment create rust-error-handling --variant control --variant concise \
+  --variant-skill concise=rust-error-handling-concise
 ms experiment list
 ms experiment status <experiment-id> --metric task_success
 ms experiment assign <experiment-id> --context ./context.json
 ms experiment load <experiment-id> --context ./context.json --pack 800 --contract debug
+ms experiment load <experiment-id> --variant concise --complete
 ms experiment record <experiment-id> control --metric task_success=true
-ms experiment conclude <experiment-id> --winner control
 ms load rust-error-handling --experiment-id <experiment-id> --variant-id control
+ms experiment conclude <experiment-id> --winner control
 ```
+
+`--variant-skill variant=skill` binds a variant to a canonical indexed skill ID
+(aliases are resolved when the experiment is created). Unmapped variants use the
+base skill, so labels alone do not create different content. Newly created
+experiments pin each variant's resolved spec, including inheritance and includes,
+and its captured companion files. Changed or missing content is rejected before
+recording a load or assignment; create a new experiment to compare a revision.
+Runtime overlays and prerequisite loading retain the normal `ms load` behavior.
+`--variant` selects a specific variant for reproducible loading; omitting it uses
+the allocation strategy. Paused or concluded experiments cannot assign or load
+variants. Skill substitution currently requires `--scope skill`.
 
 Metrics and outcomes:
 - Use `--metric key=value` pairs on `ms experiment record`. Values can be booleans, numbers, or strings.
@@ -445,6 +458,8 @@ Metrics and outcomes:
 Robot payloads:
 - `ms experiment load --robot` returns the usual `ms load` JSON plus an `experiment` block:
   - `experiment.id`, `experiment.metric`, `experiment.variant`, and the assignment `event`.
+  - Variants include `skill_id` and `content_hash`; usage records attribute the
+    actual loaded skill to the selected experiment and variant.
 
 # Bandit state
 ```bash

@@ -339,3 +339,237 @@ Some content.
     assert!(json["experiment"]["variant"]["id"].as_str().is_some());
     assert_eq!(json["data"]["skill_id"], "test-skill");
 }
+
+fn write_experiment_skill(root: &std::path::Path, id: &str, content: &str) {
+    use ms::core::SkillLayer;
+    use ms::storage::{GitArchive, TxManager};
+    use std::sync::Arc;
+
+    let db = Arc::new(Database::open(root.join("ms.db")).unwrap());
+    let git = Arc::new(GitArchive::open(root.join("archive")).unwrap());
+    let tx = TxManager::new(db, git, root.to_path_buf()).unwrap();
+    let spec = ms::core::spec_lens::parse_markdown(&format!(
+        "---\nid: {id}\nname: {id}\ndescription: A pinned experiment variant\n---\n\n# {id}\n\n## Rules\n\n{content}\n"
+    )).unwrap();
+    let source = root.join("fixtures").join(id);
+    std::fs::create_dir_all(source.join("references")).unwrap();
+    std::fs::write(source.join("SKILL.md"), "# Fixture\n").unwrap();
+    std::fs::write(
+        source.join("references/example.md"),
+        format!("Companion for {id}: {content}"),
+    )
+    .unwrap();
+    let assets = ms::core::assets::discover(&source.join("SKILL.md")).unwrap();
+    tx.write_skill_packages(&[(&spec, SkillLayer::Project, None, Some(&assets))])
+        .unwrap();
+}
+
+fn experiment_cli(root: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("ms")
+        .unwrap()
+        .env("MS_ROOT", root)
+        .env("MS_CONFIG", root.join("config.toml"))
+        .arg("--robot")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn experiment_json(output: &std::process::Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn test_experiment_load_delivers_pinned_variant_content_and_records_exact_attribution() {
+    use fsqlite::compat::RowExt;
+    use ms::storage::ConnectionExt;
+
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_experiment_skill(root, "base", "CONTROL_UNIQUE rules-first instructions.");
+    write_experiment_skill(
+        root,
+        "alternate",
+        "TREATMENT_UNIQUE worked-example instructions.",
+    );
+    let create = experiment_json(&experiment_cli(
+        root,
+        &[
+            "experiment",
+            "create",
+            "base",
+            "--variant",
+            "control",
+            "--variant",
+            "treatment",
+            "--variant-skill",
+            "treatment=alternate",
+        ],
+    ));
+    let id = create["experiment"]["id"].as_str().unwrap();
+
+    for (variant, skill, expected, absent) in [
+        ("control", "base", "CONTROL_UNIQUE", "TREATMENT_UNIQUE"),
+        (
+            "treatment",
+            "alternate",
+            "TREATMENT_UNIQUE",
+            "CONTROL_UNIQUE",
+        ),
+    ] {
+        let loaded = experiment_json(&experiment_cli(
+            root,
+            &[
+                "experiment",
+                "load",
+                id,
+                "--variant",
+                variant,
+                "--complete",
+                "--session",
+                "trial-1",
+            ],
+        ));
+        assert_eq!(loaded["data"]["skill_id"], skill);
+        assert_eq!(loaded["experiment"]["variant"]["id"], variant);
+        assert_eq!(loaded["experiment"]["variant"]["skill_id"], skill);
+        assert!(
+            loaded["experiment"]["variant"]["content_hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("experiment-content-v1:")
+        );
+        let body = loaded["data"]["content"].as_str().unwrap();
+        assert!(body.contains(expected));
+        assert!(!body.contains(absent));
+        let assets = loaded["data"]["assets"].to_string();
+        assert!(assets.contains(&format!("Companion for {skill}")));
+        assert!(assets.contains(expected));
+        assert!(!assets.contains(absent));
+    }
+
+    let status = experiment_json(&experiment_cli(root, &["experiment", "status", id]));
+    let variants = status["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 2);
+    assert_eq!(variants[0]["skill_id"], "base");
+    assert_eq!(variants[1]["skill_id"], "alternate");
+    assert!(variants.iter().all(|variant| variant["assignments"] == 1));
+
+    let db = Database::open(root.join("ms.db")).unwrap();
+    let usage: Vec<(String, String, String)> = db
+        .conn()
+        .query_map_collect(
+            "SELECT skill_id, experiment_id, variant_id FROM skill_usage ORDER BY id",
+            &[],
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        usage,
+        vec![
+            ("base".to_string(), id.to_string(), "control".to_string()),
+            (
+                "alternate".to_string(),
+                id.to_string(),
+                "treatment".to_string()
+            ),
+        ]
+    );
+    let events = db.list_skill_experiment_events(id).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(
+        |event| event.event_type == "assign" && event.session_id.as_deref() == Some("trial-1")
+    ));
+}
+
+#[test]
+fn test_experiment_rejects_wrong_content_drift_and_inactive_loads_without_usage() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    write_experiment_skill(root, "base", "Baseline remains stable.");
+    write_experiment_skill(root, "alternate", "Treatment before revision.");
+    let create = experiment_json(&experiment_cli(
+        root,
+        &[
+            "experiment",
+            "create",
+            "base",
+            "--variant",
+            "control",
+            "--variant",
+            "treatment",
+            "--variant-skill",
+            "treatment=alternate",
+        ],
+    ));
+    let id = create["experiment"]["id"].as_str().unwrap();
+    let wrong = experiment_cli(
+        root,
+        &[
+            "load",
+            "base",
+            "--experiment-id",
+            id,
+            "--variant-id",
+            "treatment",
+        ],
+    );
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8_lossy(&wrong.stdout).contains("uses skill 'alternate'"));
+    let unknown = experiment_cli(root, &["experiment", "load", id, "--variant", "missing"]);
+    assert!(!unknown.status.success());
+
+    write_experiment_skill(
+        root,
+        "alternate",
+        "Changed treatment is not the enrolled variant.",
+    );
+    let changed = experiment_cli(root, &["experiment", "load", id, "--variant", "treatment"]);
+    assert!(!changed.status.success());
+    assert!(String::from_utf8_lossy(&changed.stdout).contains("changed since creation"));
+
+    experiment_json(&experiment_cli(
+        root,
+        &["experiment", "conclude", id, "--winner", "control"],
+    ));
+    let inactive = experiment_cli(root, &["experiment", "load", id, "--variant", "control"]);
+    assert!(!inactive.status.success());
+    assert!(String::from_utf8_lossy(&inactive.stdout).contains("only running experiments"));
+
+    let invalid_scope = experiment_cli(
+        root,
+        &[
+            "experiment",
+            "create",
+            "base",
+            "--scope",
+            "slice",
+            "--scope-id",
+            "rules",
+            "--variant",
+            "control",
+            "--variant",
+            "treatment",
+            "--variant-skill",
+            "treatment=alternate",
+        ],
+    );
+    assert!(!invalid_scope.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid_scope.stdout)
+            .contains("--variant-skill requires --scope skill")
+    );
+
+    let db = Database::open(root.join("ms.db")).unwrap();
+    assert_eq!(db.count_skill_usage("base").unwrap(), 0);
+    assert_eq!(db.count_skill_usage("alternate").unwrap(), 0);
+    let events = db.list_skill_experiment_events(id).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "conclude");
+    assert_eq!(db.list_skill_experiments(None, 100, 0).unwrap().len(), 1);
+}

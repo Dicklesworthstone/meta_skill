@@ -5,7 +5,6 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
-use serde::Deserialize;
 use tracing::debug;
 
 use crate::app::AppContext;
@@ -1440,11 +1439,6 @@ fn resolve_contract(ctx: &AppContext, args: &LoadArgs) -> Result<Option<PackCont
     Ok(None)
 }
 
-#[derive(Deserialize)]
-struct ExperimentVariantRef {
-    id: String,
-}
-
 fn validate_experiment_usage(
     ctx: &AppContext,
     skill_id: &str,
@@ -1485,21 +1479,7 @@ fn validate_experiment_usage(
         .get_skill_experiment(experiment_id)?
         .ok_or_else(|| MsError::NotFound(format!("experiment not found: {experiment_id}")))?;
 
-    if record.skill_id != skill_id {
-        return Err(MsError::ValidationFailed(format!(
-            "experiment {} belongs to skill {}, not {}",
-            experiment_id, record.skill_id, skill_id
-        )));
-    }
-
-    let variants: Vec<ExperimentVariantRef> = serde_json::from_str(&record.variants_json)
-        .map_err(|err| MsError::Serialization(format!("experiment variants parse: {err}")))?;
-
-    if !variants.iter().any(|variant| variant.id == variant_id) {
-        return Err(MsError::ValidationFailed(format!(
-            "unknown variant id for experiment {experiment_id}: {variant_id}"
-        )));
-    }
+    crate::cli::commands::experiment::validate_variant_usage(ctx, &record, variant_id, skill_id)?;
 
     Ok((
         Some(experiment_id.to_string()),
