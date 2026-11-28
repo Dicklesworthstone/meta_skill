@@ -38,27 +38,41 @@ impl<'a> GitSkillRepository<'a> {
 
 impl<'a> SkillRepository for GitSkillRepository<'a> {
     fn get(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
-        if !self.git.skill_exists(skill_id) {
-            return Ok(None);
-        }
-        match self.git.read_skill(skill_id) {
-            Ok(spec) => Ok(Some(spec)),
-            Err(e) => Err(e),
-        }
+        self.git.read_committed_skill(skill_id)
     }
 }
 
 /// A `SkillRepository` backed by the SQLite database.
 ///
-/// Loads skills from the database and parses their markdown bodies.
+/// Resolves indexed skills from committed canonical specs when available.
+/// Database-only records fall back to their markdown bodies and stored metadata.
 pub struct DbSkillRepository<'a> {
     db: &'a crate::storage::Database,
+    archive: Option<&'a crate::storage::GitArchive>,
 }
 
 impl<'a> DbSkillRepository<'a> {
     /// Create a new repository backed by the database.
     pub const fn new(db: &'a crate::storage::Database) -> Self {
-        Self { db }
+        Self { db, archive: None }
+    }
+
+    /// Resolve indexed skills from the archive's committed canonical payload.
+    pub const fn with_archive(
+        db: &'a crate::storage::Database,
+        archive: &'a crate::storage::GitArchive,
+    ) -> Self {
+        Self {
+            db,
+            archive: Some(archive),
+        }
+    }
+
+    /// Cache identity includes canonical block types even for legacy indexed rows.
+    pub fn content_hash(&self, skill_id: &str) -> Result<Option<String>> {
+        self.get(skill_id)?
+            .map(|spec| crate::storage::tx::compute_content_hash(&spec))
+            .transpose()
     }
 }
 
@@ -67,8 +81,50 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
         let Some(record) = self.db.get_skill(skill_id)? else {
             return Ok(None);
         };
-        // Parse the body to get the spec
-        let spec = crate::core::spec_lens::parse_markdown(&record.body)?;
+        if record.content_hash == "pending" || record.source_path == "pending" {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{skill_id}' has not finished indexing; run ms index before loading it"
+            )));
+        }
+        if let Some(archive) = self.archive {
+            if let Some(spec) = archive.read_committed_skill(skill_id)? {
+                if spec.metadata.id != skill_id || spec.format_version != SkillSpec::FORMAT_VERSION {
+                    return Err(MsError::ValidationFailed(format!(
+                        "invalid committed canonical spec for '{skill_id}'; run ms index to repair it"
+                    )));
+                }
+                if !crate::storage::tx::committed_hash_matches(&spec, &record.content_hash)? {
+                    return Err(MsError::ValidationFailed(format!(
+                        "committed canonical spec for '{skill_id}' does not match the index; run ms index to reconcile it"
+                    )));
+                }
+                let indexed_metadata: crate::core::SkillMetadata =
+                    serde_json::from_str(&record.metadata_json)?;
+                if serde_json::to_value(&indexed_metadata)? != serde_json::to_value(&spec.metadata)? {
+                    return Err(MsError::ValidationFailed(format!(
+                        "indexed metadata for '{skill_id}' does not match its committed spec; run ms index to reconcile it"
+                    )));
+                }
+                return Ok(Some(spec));
+            }
+            if archive.skill_exists(skill_id) {
+                return Err(MsError::ValidationFailed(format!(
+                    "canonical spec for '{skill_id}' has not been committed; run ms index before loading it"
+                )));
+            }
+        }
+        let mut spec = crate::core::spec_lens::parse_markdown(&record.body)?;
+        // Preserve database-only integrations without overlaying pending database
+        // metadata on the archive's committed payload.
+        let mut metadata =
+            serde_json::from_str::<crate::core::SkillMetadata>(&record.metadata_json)
+                .unwrap_or_else(|_| spec.metadata.clone());
+        metadata.id = record.id;
+        metadata.name = record.name;
+        metadata.description = record.description;
+        metadata.version = record.version.unwrap_or_else(|| spec.metadata.version.clone());
+        metadata.author = record.author.or_else(|| spec.metadata.author.clone());
+        spec.metadata = metadata;
         Ok(Some(spec))
     }
 }

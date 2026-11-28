@@ -93,7 +93,15 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
         "id": "deploy-session",
         "messages": [
             {"role": "user", "content": "Please deploy and verify this service."},
-            {"role": "assistant", "content": format!("Run the deployment checks:\n```bash\ncargo test --workspace\n```\n\n```python\n{code}```")},
+            {
+                "role": "assistant",
+                "content": format!("Run the deployment checks:\n```bash\ncargo test --workspace\n```\n\n```python\n{code}```"),
+                "tool_calls": [{
+                    "id": "deploy-check",
+                    "name": "Bash",
+                    "arguments": {"command": "cargo test --workspace"},
+                }],
+            },
         ]
     });
     let cass = stand_in_cass(&fixture, &session)?;

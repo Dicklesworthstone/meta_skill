@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use git2::{Commit, ErrorCode, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
 
-use crate::core::{SkillMetadata, SkillSpec};
+use crate::core::{SkillMetadata, SkillSpec, spec_lens::compile_markdown};
 use crate::error::{MsError, Result};
 
 /// Git archive for skill versioning and audit trail
@@ -126,6 +126,62 @@ impl GitArchive {
             Err(e) if e.code() == ErrorCode::NotFound => Ok(false),
             Err(e) => Err(MsError::Git(e)),
         }
+    }
+
+    /// Read an archived artifact from HEAD, never from a partial working-tree write.
+    fn read_committed_file(&self, skill_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
+        let skill_dir = self.skill_path(skill_id).ok_or_else(|| {
+            MsError::ValidationFailed("invalid skill archive ID".to_string())
+        })?;
+        let head = match self.repo.head() {
+            Ok(head) => head,
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let tree = head.peel_to_commit()?.tree()?;
+        let relative = skill_dir.strip_prefix(&self.root).map_err(|err| {
+            MsError::ValidationFailed(format!("invalid skill archive path: {err}"))
+        })?;
+        let entry = match tree.get_path(&relative.join(name)) {
+            Ok(entry) => entry,
+            Err(err) if err.code() == ErrorCode::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let blob = self.repo.find_blob(entry.id())?;
+        Ok(Some(blob.content().to_vec()))
+    }
+
+    pub fn read_committed_skill(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
+        self.read_committed_file(skill_id, "skill.spec.json")?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn read_committed_evidence(&self, skill_id: &str) -> Result<Option<crate::core::SkillEvidenceIndex>> {
+        self.read_committed_file(skill_id, "evidence.json")?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
+            .transpose()
+    }
+
+    /// Verify the transaction's actual payload, not an older version with the same ID.
+    pub fn skill_payload_committed(
+        &self,
+        spec: &SkillSpec,
+        evidence: Option<&crate::core::SkillEvidenceIndex>,
+    ) -> Result<bool> {
+        let Some(committed) = self.read_committed_skill(&spec.metadata.id)? else {
+            return Ok(false);
+        };
+        if serde_json::to_value(&committed)? != serde_json::to_value(spec)? {
+            return Ok(false);
+        }
+        if let Some(expected) = evidence {
+            let Some(committed) = self.read_committed_evidence(&spec.metadata.id)? else {
+                return Ok(false);
+            };
+            return Ok(serde_json::to_value(committed)? == serde_json::to_value(expected)?);
+        }
+        Ok(true)
     }
 
     pub fn list_skill_ids(&self) -> Result<Vec<String>> {
@@ -281,7 +337,7 @@ impl GitArchive {
         let slices_path = skill_dir.join("slices.json");
         let usage_log_path = skill_dir.join("usage-log.jsonl");
 
-        let compiled_markdown = render_skill_markdown(spec);
+        let compiled_markdown = compile_markdown(spec);
         let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
         let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
         let evidence_index = build_default_evidence_index(spec, &evidence_path);
@@ -320,13 +376,22 @@ impl GitArchive {
 
     /// Write multiple skill specs + compiled markdown into the archive in a single commit.
     pub fn write_skills_batch(&self, specs: &[&SkillSpec]) -> Result<SkillCommit> {
-        if specs.is_empty() {
+        let items: Vec<_> = specs.iter().map(|spec| (*spec, None)).collect();
+        self.write_skills_batch_with_evidence(&items)
+    }
+
+    /// Commit canonical skills and their provenance as one archive update.
+    pub fn write_skills_batch_with_evidence(
+        &self,
+        skills: &[(&SkillSpec, Option<&crate::core::SkillEvidenceIndex>)],
+    ) -> Result<SkillCommit> {
+        if skills.is_empty() {
             return Err(MsError::ValidationFailed(
                 "cannot commit an empty skill batch".to_string(),
             ));
         }
 
-        for spec in specs {
+        for (spec, _) in skills {
             let skill_id = spec.metadata.id.trim();
             if skill_id.is_empty() {
                 return Err(MsError::ValidationFailed(
@@ -341,7 +406,7 @@ impl GitArchive {
         }
 
         let mut index = self.repo.index()?;
-        for spec in specs {
+        for (spec, evidence) in skills {
             let skill_id = spec.metadata.id.trim();
             let skill_dir = self.root.join("skills/by-id").join(skill_id);
             fs::create_dir_all(&skill_dir)?;
@@ -356,10 +421,10 @@ impl GitArchive {
             let slices_path = skill_dir.join("slices.json");
             let usage_log_path = skill_dir.join("usage-log.jsonl");
 
-            let compiled_markdown = render_skill_markdown(spec);
+            let compiled_markdown = compile_markdown(spec);
             let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
             let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
-            let evidence_index = build_default_evidence_index(spec, &evidence_path);
+            let evidence_index = evidence.cloned().unwrap_or_else(|| build_default_evidence_index(spec, &evidence_path));
 
             write_string(&metadata_path, &serde_yaml::to_string(&spec.metadata)?)?;
             write_string(&spec_path, &serde_json::to_string_pretty(spec)?)?;
@@ -384,10 +449,10 @@ impl GitArchive {
         index.write()?;
         let tree_id = index.write_tree()?;
         let tree = self.repo.find_tree(tree_id)?;
-        let message = if specs.len() == 1 {
-            format!("Update skill {}", specs[0].metadata.id.trim())
+        let message = if skills.len() == 1 {
+            format!("Update skill {}", skills[0].0.metadata.id.trim())
         } else {
-            format!("Update {} skills", specs.len())
+            format!("Update {} skills", skills.len())
         };
         let oid = commit_with_parents(&self.repo, &self.signature, &tree, &message)?;
 
@@ -474,40 +539,6 @@ fn tombstone_skill_dir(root: &Path, skill_dir: &Path) -> Result<PathBuf> {
     let tombstone = tombstones.join(format!("{}_{}", name.to_string_lossy(), stamp));
     fs::rename(skill_dir, &tombstone)?;
     Ok(tombstone)
-}
-
-fn render_skill_markdown(spec: &SkillSpec) -> String {
-    let mut out = String::new();
-    out.push_str("# ");
-    out.push_str(&spec.metadata.name);
-    out.push_str("\n\n");
-    if !spec.metadata.description.is_empty() {
-        out.push_str(&spec.metadata.description);
-        out.push_str("\n\n");
-    }
-
-    for section in &spec.sections {
-        out.push_str("## ");
-        out.push_str(&section.title);
-        out.push_str("\n\n");
-        for block in &section.blocks {
-            if block.block_type == crate::core::BlockType::Code {
-                let content = block.content.trim_end();
-                if content.trim_start().starts_with("```") {
-                    out.push_str(content);
-                    out.push_str("\n\n");
-                } else {
-                    out.push_str("```\n");
-                    out.push_str(content);
-                    out.push_str("\n```\n\n");
-                }
-            } else {
-                out.push_str(&block.content);
-                out.push_str("\n\n");
-            }
-        }
-    }
-    out
 }
 
 fn build_spec_lens_mapping(

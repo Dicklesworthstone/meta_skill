@@ -467,6 +467,8 @@ pub struct LockHolder {
 struct BatchSkillEntry {
     skill: SkillSpec,
     layer: SkillLayer,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence: Option<crate::core::SkillEvidenceIndex>,
 }
 
 /// Two-Phase Commit transaction manager for dual persistence
@@ -565,18 +567,29 @@ impl TxManager {
         &self,
         skills: &[(&SkillSpec, SkillLayer)],
     ) -> Result<()> {
+        let items: Vec<_> = skills.iter().map(|(spec, layer)| (*spec, *layer, None)).collect();
+        self.write_skills_batch_with_evidence(&items)
+    }
+
+    /// Publish specs and optional provenance through the same recoverable journal.
+    /// Caller must already hold the global lock when coordinating concurrent writers.
+    pub fn write_skills_batch_with_evidence(
+        &self,
+        skills: &[(&SkillSpec, SkillLayer, Option<&crate::core::SkillEvidenceIndex>)],
+    ) -> Result<()> {
         if skills.is_empty() {
             return Ok(());
         }
-        if skills.len() == 1 {
+        if skills.len() == 1 && skills[0].2.is_none() {
             return self.write_skill_with_layer(skills[0].0, skills[0].1);
         }
 
         let entries: Vec<BatchSkillEntry> = skills
             .iter()
-            .map(|(spec, layer)| BatchSkillEntry {
+            .map(|(spec, layer, evidence)| BatchSkillEntry {
                 skill: (*spec).clone(),
                 layer: *layer,
+                evidence: evidence.cloned(),
             })
             .collect();
         let tx = TxRecord::prepare("skill_batch", &format!("batch:{}", entries.len()), &entries)?;
@@ -901,8 +914,8 @@ impl TxManager {
             entries.len()
         );
 
-        let spec_refs: Vec<&SkillSpec> = entries.iter().map(|e| &e.skill).collect();
-        self.git.write_skills_batch(&spec_refs)?;
+        let items: Vec<_> = entries.iter().map(|entry| (&entry.skill, entry.evidence.as_ref())).collect();
+        self.git.write_skills_batch_with_evidence(&items)?;
 
         let mut tx = tx.clone();
         tx.phase = TxPhase::Committed;
@@ -985,10 +998,9 @@ impl TxManager {
                 MsError::TransactionFailed(format!("write pack for {}: {err}", skill.metadata.id))
             })?;
 
-            let evidence_path = git_path.join("evidence.json");
-            let evidence = fs::read_to_string(&evidence_path)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<crate::core::SkillEvidenceIndex>(&raw).ok());
+            let evidence = Some(self.git.read_committed_evidence(&skill.metadata.id)?.ok_or_else(|| {
+                MsError::TransactionFailed(format!("missing committed evidence for {}", skill.metadata.id))
+            })?);
 
             prepared.push(FinalizedItem {
                 skill_id: skill.metadata.id.clone(),
@@ -1029,9 +1041,9 @@ impl TxManager {
                     &item.predicate_index_hash,
                 )?;
                 if let Some(ref ev_index) = item.evidence {
+                    db.delete_skill_evidence(&item.skill_id)?;
                     for (rule_id, refs) in &ev_index.rules {
-                        let _ =
-                            db.upsert_evidence(&item.skill_id, rule_id, refs, &ev_index.coverage);
+                        db.upsert_evidence(&item.skill_id, rule_id, refs, &ev_index.coverage)?;
                     }
                 }
             }
@@ -1131,12 +1143,13 @@ impl TxManager {
                 report.rolled_back += 1;
             }
             TxPhase::Pending => {
-                let all_committed = !entries.is_empty()
-                    && entries.iter().all(|e| {
-                        self.git
-                            .skill_committed(&e.skill.metadata.id)
-                            .unwrap_or(false)
-                    });
+                let mut all_committed = !entries.is_empty();
+                for entry in &entries {
+                    if !self.git.skill_payload_committed(&entry.skill, entry.evidence.as_ref())? {
+                        all_committed = false;
+                        break;
+                    }
+                }
                 if all_committed {
                     info!(
                         "Completing pending batch tx with committed Git data: {}",
@@ -1184,7 +1197,8 @@ impl TxManager {
                 // We must check if the COMMIT actually happened.
                 // Checking self.git.skill_exists() only checks the filesystem, which
                 // might have files even if commit failed.
-                if self.git.skill_committed(&tx.entity_id)? {
+                let skill: SkillSpec = serde_json::from_str(&tx.payload_json)?;
+                if self.git.skill_payload_committed(&skill, None)? {
                     info!("Completing pending tx with committed Git data: {}", tx.id);
                     let tx = self.db_mark_committed(tx)?;
                     self.cleanup_tx(&tx)?;
@@ -1325,9 +1339,20 @@ impl RecoveryReport {
 // HELPERS
 // =============================================================================
 
-/// Compute content hash for a skill spec (normalized by markdown content so
-/// semantic block classification refinements do not alter content hashes).
+/// Hash the complete canonical representation, including block classifications.
+/// Versioning distinguishes this identity from older markdown-normalized hashes.
 pub(crate) fn compute_content_hash(skill: &SkillSpec) -> Result<String> {
+    let json = serde_json::to_string(skill)
+        .map_err(|e| MsError::TransactionFailed(format!("serialize skill for hash: {e}")))?;
+    use sha2::{Digest, Sha256};
+    Ok(format!("v2:{}", hex::encode(Sha256::digest(json.as_bytes()))))
+}
+
+/// Legacy hashes are accepted only when verifying an already committed archive.
+pub(crate) fn committed_hash_matches(skill: &SkillSpec, stored: &str) -> Result<bool> {
+    if stored.starts_with("v2:") {
+        return Ok(compute_content_hash(skill)? == stored);
+    }
     use sha2::{Digest, Sha256};
 
     let mut normalized = skill.clone();
@@ -1348,7 +1373,7 @@ pub(crate) fn compute_content_hash(skill: &SkillSpec) -> Result<String> {
     hasher.update(json.as_bytes());
     let result = hasher.finalize();
 
-    Ok(hex::encode(result))
+    Ok(hex::encode(result) == stored)
 }
 
 fn tombstone_file(ms_root: &Path, path: &Path, bucket: &str) -> Result<()> {
@@ -1398,6 +1423,146 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_2pc_recovers_canonical_spec_and_evidence_together() {
+        use crate::core::{
+            BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        };
+        use sha2::{Digest, Sha256};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let mut skill = sample_skill("recovered-evidence");
+        let excerpt = "cargo test --workspace";
+        skill.sections[0].blocks.push(SkillBlock {
+            id: "mined-command".to_string(),
+            block_type: BlockType::Command,
+            content: excerpt.to_string(),
+        });
+        let evidence = SkillEvidenceIndex {
+            rules: std::collections::BTreeMap::from([(
+                "mined-command".to_string(),
+                vec![EvidenceRef {
+                    session_id: "cass-session".to_string(),
+                    message_range: (4, 6),
+                    snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                    excerpt: Some(excerpt.to_string()),
+                    level: EvidenceLevel::Excerpt,
+                    confidence: 0.9,
+                }],
+            )]),
+            coverage: EvidenceCoverage {
+                total_rules: 1,
+                rules_with_evidence: 1,
+                avg_confidence: 0.9,
+            },
+        };
+        let entries = vec![BatchSkillEntry {
+            skill: skill.clone(),
+            layer: SkillLayer::Project,
+            evidence: Some(evidence.clone()),
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        manager.db_write_pending_batch(&tx, &entries).unwrap();
+        // Stop between the Git commit and the transaction phase marker.
+        git.write_skills_batch_with_evidence(&[(&skill, Some(&evidence))])
+            .unwrap();
+        assert!(
+            db.get_rule_evidence("recovered-evidence", "mined-command")
+                .unwrap()
+                .is_empty()
+        );
+        drop(manager);
+
+        let recovered = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let report = recovered.recover().unwrap();
+        assert_eq!(report.completed, 1);
+        assert_eq!(
+            serde_json::to_value(
+                db.get_rule_evidence("recovered-evidence", "mined-command")
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(&evidence.rules["mined-command"]).unwrap(),
+        );
+        assert!(
+            git.skill_payload_committed(&skill, Some(&evidence))
+                .unwrap()
+        );
+        let mut changed_evidence = evidence;
+        changed_evidence.rules.get_mut("mined-command").unwrap()[0].session_id =
+            "another-session".to_string();
+        assert!(
+            !git.skill_payload_committed(&skill, Some(&changed_evidence))
+                .unwrap(),
+            "an older evidence payload cannot complete a new transaction"
+        );
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_canonical_repository_reads_committed_matching_payloads() {
+        use crate::core::resolution::{DbSkillRepository, SkillRepository};
+        use sha2::{Digest, Sha256};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let mut skill = sample_skill("canonical-source");
+        skill.sections[0].blocks.push(crate::core::SkillBlock {
+            id: "source-block-42".to_string(),
+            block_type: crate::core::BlockType::Text,
+            content: "Validate the deployment destination.".to_string(),
+        });
+        manager.write_skill(&skill).unwrap();
+        let repository = DbSkillRepository::with_archive(&db, &git);
+        let mut changed = skill.clone();
+        changed.sections[0].blocks[0].block_type = crate::core::BlockType::Rule;
+        assert_ne!(
+            compute_content_hash(&skill).unwrap(),
+            compute_content_hash(&changed).unwrap()
+        );
+
+        // Text blocks are already in the old hash's normalized form.
+        let legacy_hash = hex::encode(Sha256::digest(
+            serde_json::to_string(&skill).unwrap().as_bytes(),
+        ));
+        assert!(committed_hash_matches(&skill, &legacy_hash).unwrap());
+        assert!(compute_content_hash(&skill).unwrap().starts_with("v2:"));
+
+        let path = git
+            .skill_path("canonical-source")
+            .unwrap()
+            .join("skill.spec.json");
+        fs::write(&path, serde_json::to_string(&changed).unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(repository.get("canonical-source").unwrap().unwrap()).unwrap(),
+            serde_json::to_value(&skill).unwrap(),
+            "uncommitted working-tree changes must not become loadable instructions",
+        );
+
+        git.write_skill(&changed).unwrap();
+        assert!(
+            repository.get("canonical-source").is_err(),
+            "new HEAD without matching SQLite finalization must fail closed"
+        );
+        manager.write_skill(&changed).unwrap();
+        assert_eq!(
+            repository
+                .get("canonical-source")
+                .unwrap()
+                .unwrap()
+                .sections[0]
+                .blocks[0]
+                .block_type,
+            crate::core::BlockType::Rule
+        );
     }
 
     #[test]
@@ -1610,8 +1775,8 @@ mod tests {
         // Same skill should have same hash
         assert_eq!(hash1, hash1_copy);
 
-        // Hash should be hex string of SHA256 (64 chars)
-        assert_eq!(hash1.len(), 64);
+        // The version prefix precedes the 64-character canonical SHA256 digest.
+        assert_eq!(hash1.strip_prefix("v2:").unwrap().len(), 64);
     }
 
     #[test]

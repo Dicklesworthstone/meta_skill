@@ -177,11 +177,15 @@ fn snapshot_skill_mtimes(
 ) -> std::collections::BTreeMap<PathBuf, std::time::SystemTime> {
     discover_skill_files(roots)
         .into_iter()
-        .map(|entry| {
-            let mtime = std::fs::metadata(&entry.path)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            (entry.path, mtime)
+        .flat_map(|entry| {
+            let parent = entry.path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let paths = [entry.path.clone(), parent.join("skill.spec.json"), parent.join("evidence.json")];
+            paths.into_iter().map(|path| {
+                let mtime = std::fs::metadata(&path)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                (path, mtime)
+            })
         })
         .collect()
 }
@@ -631,6 +635,7 @@ struct IndexPassSummary {
 struct PreparedSkill<'a> {
     skill: &'a DiscoveredSkill,
     spec: crate::core::SkillSpec,
+    evidence: Option<crate::core::SkillEvidenceIndex>,
     new_hash: String,
     was_deprecated: bool,
 }
@@ -722,18 +727,18 @@ fn run_index_pass(
     }
 
     if !prepared.is_empty() {
-        let batch_refs: Vec<(&crate::core::SkillSpec, SkillLayer)> = prepared
+        let batch_refs: Vec<_> = prepared
             .iter()
-            .map(|item| (&item.spec, item.skill.layer))
+            .map(|item| (&item.spec, item.skill.layer, item.evidence.as_ref()))
             .collect();
 
         let written: Vec<PreparedSkill<'_>> =
-            match tx_mgr.write_skills_batch_with_layers(&batch_refs) {
+            match tx_mgr.write_skills_batch_with_evidence(&batch_refs) {
                 Ok(()) => prepared,
                 Err(_) => {
                     let mut ok_items = Vec::with_capacity(prepared.len());
                     for item in prepared {
-                        match tx_mgr.write_skill_with_layer(&item.spec, item.skill.layer) {
+                        match tx_mgr.write_skills_batch_with_evidence(&[(&item.spec, item.skill.layer, item.evidence.as_ref())]) {
                             Ok(()) => ok_items.push(item),
                             Err(e) => {
                                 if let Some(pb) = pb {
@@ -1072,6 +1077,105 @@ fn reconcile_superseded_origin_skills(
     Ok(retired)
 }
 
+/// Read sidecars within the package boundary, distinguishing missing files from invalid ones.
+fn read_package_sidecar(skill_path: &std::path::Path, name: &str) -> Result<Option<String>> {
+    let Some(parent) = skill_path.parent() else { return Ok(None); };
+    let path = parent.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    crate::security::path_policy::deny_symlink_escape(&path, parent)?;
+    Ok(Some(std::fs::read_to_string(path)?))
+}
+
+fn validate_canonical_identities(spec: &crate::core::SkillSpec) -> std::result::Result<(), String> {
+    let mut block_ids = std::collections::HashSet::new();
+    for section in &spec.sections {
+        for block in &section.blocks {
+            if block.id.trim().is_empty() || !block_ids.insert(block.id.as_str()) {
+                return Err(format!("empty or duplicate spec block ID: {}", block.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Canonical specs must compile to the supplied markdown; never silently reparse a stale sidecar.
+fn read_skill_package(
+    skill_path: &std::path::Path,
+    markdown: &str,
+) -> Result<(crate::core::SkillSpec, Option<crate::core::SkillEvidenceIndex>)> {
+    let invalid = |reason: String| MsError::InvalidSkill(format!("{}: {reason}", skill_path.display()));
+    let spec = if let Some(raw) = read_package_sidecar(skill_path, "skill.spec.json")? {
+        let spec: crate::core::SkillSpec = serde_json::from_str(&raw)
+            .map_err(|err| invalid(format!("invalid skill.spec.json: {err}")))?;
+        if spec.format_version != crate::core::SkillSpec::FORMAT_VERSION {
+            return Err(invalid(format!("unsupported skill.spec.json format version {}", spec.format_version)));
+        }
+        crate::core::validation::validate(&spec)?;
+        validate_canonical_identities(&spec).map_err(invalid)?;
+        if crate::core::spec_lens::compile_markdown(&spec).trim_end() != markdown.replace("\r\n", "\n").trim_end() {
+            return Err(invalid("skill.spec.json does not compile to SKILL.md; reconcile the spec and markdown before indexing".to_string()));
+        }
+        spec
+    } else {
+        parse_markdown(markdown).map_err(|err| invalid(err.to_string()))?
+    };
+    let Some(raw) = read_package_sidecar(skill_path, "evidence.json")? else { return Ok((spec, None)); };
+    let evidence: crate::core::SkillEvidenceIndex = serde_json::from_str(&raw)
+        .map_err(|err| invalid(format!("invalid evidence.json: {err}")))?;
+    validate_package_evidence(&spec, &evidence)
+        .map_err(|err| invalid(format!("invalid evidence.json: {err}")))?;
+    Ok((spec, Some(evidence)))
+}
+
+fn validate_package_evidence(
+    spec: &crate::core::SkillSpec,
+    evidence: &crate::core::SkillEvidenceIndex,
+) -> std::result::Result<(), String> {
+    use sha2::{Digest, Sha256};
+    validate_canonical_identities(spec)?;
+    let block_ids: std::collections::HashSet<_> = spec.sections.iter().flat_map(|section| &section.blocks).map(|block| block.id.as_str()).collect();
+    let mut confidence_sum = 0.0_f32;
+    let mut ref_count = 0usize;
+    for (rule_id, refs) in &evidence.rules {
+        if !block_ids.contains(rule_id.as_str()) {
+            return Err(format!("evidence refers to missing spec block {rule_id}"));
+        }
+        for reference in refs {
+            if reference.session_id.trim().is_empty()
+                || reference.message_range.0 > reference.message_range.1
+                || !reference.confidence.is_finite()
+                || !(0.0..=1.0).contains(&reference.confidence)
+            {
+                return Err(format!("invalid source reference for block {rule_id}"));
+            }
+            if let Some(excerpt) = &reference.excerpt {
+                if !hex::encode(Sha256::digest(excerpt.as_bytes())).eq_ignore_ascii_case(&reference.snippet_hash) {
+                    return Err(format!("excerpt hash mismatch for block {rule_id}"));
+                }
+            } else if reference.level != crate::core::EvidenceLevel::Pointer {
+                return Err(format!("missing excerpt for block {rule_id}"));
+            }
+            confidence_sum += reference.confidence;
+            ref_count += 1;
+        }
+    }
+    let supported = evidence.rules.values().filter(|refs| !refs.is_empty()).count();
+    let average = if ref_count == 0 { 0.0 } else { confidence_sum / ref_count as f32 };
+    if evidence.coverage.total_rules < evidence.rules.len()
+        || evidence.coverage.total_rules > block_ids.len()
+        || evidence.coverage.rules_with_evidence != supported
+        || !evidence.coverage.avg_confidence.is_finite()
+        || (evidence.coverage.avg_confidence - average).abs() > 0.000_01
+    {
+        return Err("coverage statistics do not match source references".to_string());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_skill_file<'a>(
     ctx: &AppContext,
@@ -1106,14 +1210,16 @@ fn prepare_skill_file<'a>(
         )));
     }
 
-    let spec = parse_markdown(&content)
-        .map_err(|e| MsError::InvalidSkill(format!("{}: {}", skill.path.display(), e)))?;
+    let (spec, evidence) = read_skill_package(&skill.path, &content)?;
 
     if spec.metadata.id.trim().is_empty() {
         return Err(MsError::InvalidSkill(format!(
             "{}: missing skill id",
             skill.path.display()
         )));
+    }
+    if ctx.git.skill_path(&spec.metadata.id).is_none() {
+        return Err(MsError::InvalidSkill(format!("{}: skill id is not a valid archive path component", skill.path.display())));
     }
 
     if args.from_ru && !args.force {
@@ -1144,7 +1250,12 @@ fn prepare_skill_file<'a>(
     if !args.force {
         if let Some(existing) = existing {
             let same_layer = existing.source_layer == skill.layer.as_str();
-            if existing.content_hash == new_hash && same_layer {
+            let same_evidence = match &evidence {
+                Some(index) => ctx.git.read_committed_evidence(&spec.metadata.id)?
+                    .map(serde_json::to_value).transpose()? == Some(serde_json::to_value(index)?),
+                None => true,
+            };
+            if existing.content_hash == new_hash && same_layer && same_evidence {
                 let mut mutated_db = false;
                 let mut mutated_search = false;
 
@@ -1235,6 +1346,7 @@ fn prepare_skill_file<'a>(
     Ok(PrepareOutcome::Write(PreparedSkill {
         skill,
         spec,
+        evidence,
         new_hash,
         was_deprecated,
     }))
@@ -1928,12 +2040,60 @@ mod tests {
 
         let spec = SkillSpec::new("test-skill", "Test");
         let hash = compute_spec_hash(&spec).unwrap();
+        let hash = hash.strip_prefix("v2:").expect("canonical hash version");
 
         // SHA256 produces 64 hex characters
         assert_eq!(hash.len(), 64);
 
         // Should only contain hex characters
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn test_canonical_types_and_identities_are_not_lost() {
+        use crate::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+        let mut spec = SkillSpec::new("typed", "Typed");
+        spec.sections.push(SkillSection {
+            id: "notes".to_string(),
+            title: "Notes".to_string(),
+            blocks: vec![SkillBlock {
+                id: "source-id".to_string(),
+                block_type: BlockType::Text,
+                content: "Keep the source identity.".to_string(),
+            }],
+        });
+        let old_hash = compute_spec_hash(&spec).unwrap();
+        let old_markdown = crate::core::spec_lens::compile_markdown(&spec);
+        spec.sections[0].blocks[0].block_type = BlockType::Rule;
+        assert_eq!(old_markdown, crate::core::spec_lens::compile_markdown(&spec));
+        assert_ne!(old_hash, compute_spec_hash(&spec).unwrap());
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("SKILL.md");
+        let duplicate = spec.sections[0].blocks[0].clone();
+        spec.sections[0].blocks.push(duplicate);
+        fs::write(
+            dir.path().join("skill.spec.json"),
+            serde_json::to_string(&spec).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_skill_package(&path, &crate::core::spec_lens::compile_markdown(&spec)).is_err(),
+            "duplicate canonical IDs must fail even without evidence.json"
+        );
+
+        spec.sections[0].blocks.pop();
+        spec.sections[0].blocks[0].id.clear();
+        fs::write(
+            dir.path().join("skill.spec.json"),
+            serde_json::to_string(&spec).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read_skill_package(&path, &crate::core::spec_lens::compile_markdown(&spec)).is_err(),
+            "empty canonical IDs must fail even without evidence.json"
+        );
     }
 
     // ==================== SkillRoot Tests ====================
