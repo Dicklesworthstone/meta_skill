@@ -843,3 +843,324 @@ fn test_index_reports_a_pack_it_cannot_write() -> Result<()> {
     fixture.generate_report();
     Ok(())
 }
+
+fn canonical_package(
+    fixture: &E2EFixture,
+) -> Result<(
+    std::path::PathBuf,
+    ms::core::SkillSpec,
+    ms::core::SkillEvidenceIndex,
+)> {
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use sha2::{Digest, Sha256};
+
+    let mut spec = SkillSpec::new("mined-tests", "Mined Tests");
+    spec.metadata.version = "0.1.0".to_string();
+    spec.metadata.description = "Test commands learned from a session".to_string();
+    spec.metadata.tags = vec!["tests".to_string()];
+    spec.sections.push(SkillSection {
+        id: "commands".to_string(),
+        title: "Commands".to_string(),
+        blocks: vec![SkillBlock {
+            id: "source-pattern-42".to_string(),
+            block_type: BlockType::Command,
+            content: "cargo test --workspace".to_string(),
+        }],
+    });
+    let excerpt = "cargo test --workspace";
+    let evidence = SkillEvidenceIndex {
+        rules: std::collections::BTreeMap::from([(
+            "source-pattern-42".to_string(),
+            vec![EvidenceRef {
+                session_id: "/sessions/rust-tests.jsonl".to_string(),
+                message_range: (3, 3),
+                snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                excerpt: Some(excerpt.to_string()),
+                level: EvidenceLevel::Excerpt,
+                confidence: 0.8,
+            }],
+        )]),
+        coverage: EvidenceCoverage {
+            total_rules: 1,
+            rules_with_evidence: 1,
+            avg_confidence: 0.8,
+        },
+    };
+    let package = fixture.root.join("canonical-package");
+    std::fs::create_dir_all(&package)?;
+    std::fs::write(
+        package.join("SKILL.md"),
+        ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_string_pretty(&evidence)?,
+    )?;
+    Ok((package, spec, evidence))
+}
+
+#[test]
+fn test_index_preserves_canonical_blocks_and_refreshes_evidence() -> Result<()> {
+    let mut fixture = E2EFixture::new("index_canonical_evidence");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let (package, mut spec, mut evidence) = canonical_package(&fixture)?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    fixture.assert_success(&output, "index canonical package");
+    assert_eq!(output.json()["status"], "ok");
+    let archived = fixture.ms_root.join("archive/skills/by-id/mined-tests");
+    let stored: ms::core::SkillSpec =
+        serde_json::from_str(&std::fs::read_to_string(archived.join("skill.spec.json"))?)?;
+    assert_eq!(serde_json::to_value(&stored)?, serde_json::to_value(&spec)?);
+    assert_eq!(
+        std::fs::read_to_string(archived.join("SKILL.md"))?,
+        ms::core::spec_lens::compile_markdown(&spec),
+    );
+    let output = fixture.run_ms(&["--robot", "evidence", "show", "mined-tests"]);
+    fixture.assert_success(&output, "show imported evidence");
+    assert_eq!(
+        output.json()["rules"],
+        serde_json::to_value(&evidence.rules)?
+    );
+
+    // Reclassification changes canonical behavior even when Markdown is identical.
+    let markdown = ms::core::spec_lens::compile_markdown(&spec);
+    spec.sections[0].blocks[0].block_type = ms::core::BlockType::Code;
+    assert_eq!(markdown, ms::core::spec_lens::compile_markdown(&spec));
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    assert_eq!(output.json()["status"], "ok");
+    let stored: ms::core::SkillSpec =
+        serde_json::from_str(&std::fs::read_to_string(archived.join("skill.spec.json"))?)?;
+    assert_eq!(
+        stored.sections[0].blocks[0].block_type,
+        ms::core::BlockType::Code
+    );
+
+    let contract = ms::core::skill::PackContract {
+        id: "source-pattern".to_string(),
+        description: "Require the mined source command".to_string(),
+        required_groups: vec![],
+        mandatory_slices: vec!["source-pattern-42".to_string()],
+        max_per_group: None,
+        group_weights: None,
+        tag_weights: None,
+    };
+    ms::core::pack_contracts::save_custom_contracts(
+        &ms::core::pack_contracts::custom_contracts_path(&fixture.ms_root),
+        &[contract],
+    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "mined-tests",
+        "--deps",
+        "off",
+        "--pack",
+        "500",
+        "--contract-id",
+        "source-pattern",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load original block by mandatory slice ID");
+    assert!(
+        output.json()["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cargo test --workspace")
+    );
+
+    // Explicit meta-skill references also address original source block IDs.
+    let meta_dir = fixture.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&meta_dir)?;
+    std::fs::write(
+        meta_dir.join("mined-meta.toml"),
+        r#"
+[meta_skill]
+id = "mined-meta"
+name = "Mined Command Meta"
+description = "A required command selected by its original identity"
+recommended_context_tokens = 500
+
+[[slices]]
+skill_id = "mined-tests"
+slice_ids = ["source-pattern-42"]
+required = true
+"#,
+    )?;
+    let output = fixture.run_ms(&["--robot", "load", "mined-meta", "--pack", "500"]);
+    fixture.assert_success(&output, "load original block in meta-skill");
+    assert!(
+        output.json()["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cargo test --workspace")
+    );
+    assert_eq!(output.json()["data"]["slices_loaded"], 1);
+
+    let mut child = ms::core::SkillSpec::new("derived-tests", "Derived Tests");
+    child.metadata.description = "Inherited test commands".to_string();
+    child.extends = Some("mined-tests".to_string());
+    let child_package = fixture.root.join("derived-package");
+    std::fs::create_dir_all(&child_package)?;
+    std::fs::write(
+        child_package.join("SKILL.md"),
+        ms::core::spec_lens::compile_markdown(&child),
+    )?;
+    std::fs::write(
+        child_package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&child)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index", child_package.to_str().unwrap()]);
+    fixture.assert_success(&output, "index canonical child");
+    assert_eq!(output.json()["status"], "ok");
+    for _ in 0..2 {
+        // The second load exercises the persistent resolution cache.
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "derived-tests",
+            "--deps",
+            "off",
+            "--pack",
+            "500",
+            "--contract-id",
+            "source-pattern",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "load inherited source block");
+        assert!(
+            output.json()["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("cargo test --workspace")
+        );
+    }
+
+    // An evidence-only change must not be skipped by the spec-hash fast path.
+    evidence.rules.get_mut("source-pattern-42").unwrap()[0].session_id =
+        "/sessions/confirmed-tests.jsonl".to_string();
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_string_pretty(&evidence)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    assert_eq!(output.json()["status"], "ok");
+    let output = fixture.run_ms(&["--robot", "evidence", "show", "mined-tests"]);
+    assert_eq!(
+        output.json()["rules"],
+        serde_json::to_value(&evidence.rules)?
+    );
+    let stored_evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_str(&std::fs::read_to_string(archived.join("evidence.json"))?)?;
+    assert_eq!(
+        serde_json::to_value(stored_evidence)?,
+        serde_json::to_value(&evidence)?
+    );
+
+    evidence.rules.clear();
+    evidence.coverage.rules_with_evidence = 0;
+    evidence.coverage.avg_confidence = 0.0;
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_string_pretty(&evidence)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    assert_eq!(output.json()["status"], "ok");
+    let output = fixture.run_ms(&["--robot", "evidence", "show", "mined-tests"]);
+    assert_eq!(output.json()["rules"], serde_json::json!({}));
+
+    // A partial write in the archive working tree cannot replace committed instructions.
+    std::fs::write(archived.join("skill.spec.json"), "[]")?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "mined-tests",
+        "--deps",
+        "off",
+        "--pack",
+        "500",
+        "--contract-id",
+        "source-pattern",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "ignore uncommitted archive corruption");
+    assert!(
+        output.json()["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cargo test --workspace")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_index_rejects_malformed_or_mismatched_sidecars() -> Result<()> {
+    let mut fixture = E2EFixture::new("index_invalid_sidecars");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let (package, spec, mut evidence) = canonical_package(&fixture)?;
+    let run = |fixture: &mut E2EFixture| {
+        let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+        let result = output.json();
+        assert_eq!(result["status"], "partial", "{result}");
+        assert_eq!(result["indexed"], 0, "{result}");
+        assert!(
+            !fixture
+                .ms_root
+                .join("archive/skills/by-id/mined-tests/skill.spec.json")
+                .exists(),
+            "invalid artifacts must not enter the archive"
+        );
+        result
+    };
+
+    std::fs::write(package.join("skill.spec.json"), "[]")?;
+    assert!(run(&mut fixture).to_string().contains("skill.spec.json"));
+
+    let mut stale = spec.clone();
+    stale.sections[0].blocks[0].content = "a different command".to_string();
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&stale)?,
+    )?;
+    assert!(
+        run(&mut fixture)
+            .to_string()
+            .contains("does not compile to SKILL.md")
+    );
+
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    evidence.rules.get_mut("source-pattern-42").unwrap()[0].snippet_hash = "tampered".to_string();
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_string_pretty(&evidence)?,
+    )?;
+    assert!(
+        run(&mut fixture)
+            .to_string()
+            .contains("excerpt hash mismatch")
+    );
+
+    let refs = evidence.rules.remove("source-pattern-42").unwrap();
+    evidence.rules.insert("missing-block".to_string(), refs);
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_string_pretty(&evidence)?,
+    )?;
+    assert!(run(&mut fixture).to_string().contains("missing spec block"));
+    Ok(())
+}

@@ -567,7 +567,10 @@ impl TxManager {
         &self,
         skills: &[(&SkillSpec, SkillLayer)],
     ) -> Result<()> {
-        let items: Vec<_> = skills.iter().map(|(spec, layer)| (*spec, *layer, None)).collect();
+        let items: Vec<_> = skills
+            .iter()
+            .map(|(spec, layer)| (*spec, *layer, None))
+            .collect();
         self.write_skills_batch_with_evidence(&items)
     }
 
@@ -575,7 +578,11 @@ impl TxManager {
     /// Caller must already hold the global lock when coordinating concurrent writers.
     pub fn write_skills_batch_with_evidence(
         &self,
-        skills: &[(&SkillSpec, SkillLayer, Option<&crate::core::SkillEvidenceIndex>)],
+        skills: &[(
+            &SkillSpec,
+            SkillLayer,
+            Option<&crate::core::SkillEvidenceIndex>,
+        )],
     ) -> Result<()> {
         if skills.is_empty() {
             return Ok(());
@@ -914,7 +921,10 @@ impl TxManager {
             entries.len()
         );
 
-        let items: Vec<_> = entries.iter().map(|entry| (&entry.skill, entry.evidence.as_ref())).collect();
+        let items: Vec<_> = entries
+            .iter()
+            .map(|entry| (&entry.skill, entry.evidence.as_ref()))
+            .collect();
         self.git.write_skills_batch_with_evidence(&items)?;
 
         let mut tx = tx.clone();
@@ -998,9 +1008,16 @@ impl TxManager {
                 MsError::TransactionFailed(format!("write pack for {}: {err}", skill.metadata.id))
             })?;
 
-            let evidence = Some(self.git.read_committed_evidence(&skill.metadata.id)?.ok_or_else(|| {
-                MsError::TransactionFailed(format!("missing committed evidence for {}", skill.metadata.id))
-            })?);
+            let evidence = Some(
+                self.git
+                    .read_committed_evidence(&skill.metadata.id)?
+                    .ok_or_else(|| {
+                        MsError::TransactionFailed(format!(
+                            "missing committed evidence for {}",
+                            skill.metadata.id
+                        ))
+                    })?,
+            );
 
             prepared.push(FinalizedItem {
                 skill_id: skill.metadata.id.clone(),
@@ -1145,7 +1162,10 @@ impl TxManager {
             TxPhase::Pending => {
                 let mut all_committed = !entries.is_empty();
                 for entry in &entries {
-                    if !self.git.skill_payload_committed(&entry.skill, entry.evidence.as_ref())? {
+                    if !self
+                        .git
+                        .skill_payload_committed(&entry.skill, entry.evidence.as_ref())?
+                    {
                         all_committed = false;
                         break;
                     }
@@ -1345,7 +1365,10 @@ pub(crate) fn compute_content_hash(skill: &SkillSpec) -> Result<String> {
     let json = serde_json::to_string(skill)
         .map_err(|e| MsError::TransactionFailed(format!("serialize skill for hash: {e}")))?;
     use sha2::{Digest, Sha256};
-    Ok(format!("v2:{}", hex::encode(Sha256::digest(json.as_bytes()))))
+    Ok(format!(
+        "v2:{}",
+        hex::encode(Sha256::digest(json.as_bytes()))
+    ))
 }
 
 /// Legacy hashes are accepted only when verifying an already committed archive.

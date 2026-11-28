@@ -443,6 +443,12 @@ fn define_tools() -> Vec<Tool> {
                         "type": "integer",
                         "description": "Token budget for constrained slice packing"
                     },
+                    "deps": {
+                        "type": "string",
+                        "enum": ["auto", "full", "off"],
+                        "description": "Load prerequisite content at overview or full level, or disable dependencies",
+                        "default": "auto"
+                    },
                     "for_ntm": {
                         "type": "boolean",
                         "description": "Optimize packing for NTM multi-agent swarm sessions",
@@ -1225,6 +1231,17 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         .get("for_ntm")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let deps = match args.get("deps") {
+        None => super::load::DepsMode::Auto,
+        Some(Value::String(value)) if value == "auto" => super::load::DepsMode::Auto,
+        Some(Value::String(value)) if value == "full" => super::load::DepsMode::Full,
+        Some(Value::String(value)) if value == "off" => super::load::DepsMode::Off,
+        Some(_) => {
+            return Err(MsError::ValidationFailed(
+                "deps must be one of: auto, full, off".to_string(),
+            ));
+        }
+    };
 
     // Look up skill (supporting aliases)
     let skill = if let Some(s) = ctx.db.get_skill(skill_id)? {
@@ -1237,41 +1254,46 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         return Err(MsError::SkillNotFound(skill_id.to_string()));
     };
 
-    let output = if full || level.is_some() || pack.is_some() || for_ntm {
-        let load_args = super::load::LoadArgs {
-            skill: Some(skill.id.clone()),
-            auto: false,
-            no_track: false,
-            threshold: 0.3,
-            confirm: false,
-            dry_run: false,
-            level: level.clone(),
-            pack,
-            mode: super::load::CliPackMode::Balanced,
-            contract: None,
-            contract_id: None,
-            max_per_group: 2,
-            full: full && level.is_none() && pack.is_none(),
-            complete: false,
-            deps: super::load::DepsMode::Auto,
-            experiment_id: None,
-            variant_id: None,
-            for_ntm,
-        };
-        if let Ok(loaded) = super::load::load_skill(ctx, &load_args, &skill.id) {
+    let output =
+        if full || level.is_some() || pack.is_some() || for_ntm || args.get("deps").is_some() {
+            let load_args = super::load::LoadArgs {
+                skill: Some(skill.id.clone()),
+                auto: false,
+                no_track: false,
+                threshold: 0.3,
+                confirm: false,
+                dry_run: false,
+                level: level.clone(),
+                pack,
+                mode: super::load::CliPackMode::Balanced,
+                contract: None,
+                contract_id: None,
+                max_per_group: 2,
+                full: full && level.is_none() && pack.is_none(),
+                complete: false,
+                deps,
+                experiment_id: None,
+                variant_id: None,
+                for_ntm,
+            };
+            let loaded = super::load::load_skill(ctx, &load_args, &skill.id)?;
+            let token_estimate = loaded.total_token_count();
+            let dependencies = loaded.dependency_payloads();
             serde_json::json!({
                 "skill_id": loaded.skill_id,
                 "name": loaded.name,
                 "description": skill.description,
-                "content": loaded.disclosed.body.unwrap_or_else(|| skill.body.clone()),
+                "content": loaded.disclosed.body.unwrap_or_default(),
                 "layer": skill.source_layer,
                 "quality_score": skill.quality_score,
                 "level": format!("{:?}", loaded.disclosed.level).to_lowercase(),
-                "token_estimate": loaded.disclosed.token_estimate,
+                "token_estimate": token_estimate,
+                "root_token_estimate": loaded.disclosed.token_estimate,
                 "slices_included": loaded.slices_included,
                 "inheritance_chain": loaded.inheritance_chain,
                 "included_from": loaded.included_from,
                 "dependencies_loaded": loaded.dependencies_loaded,
+                "dependencies": dependencies,
                 "warnings": loaded.warnings,
             })
         } else {
@@ -1279,19 +1301,9 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
                 "skill_id": skill.id,
                 "name": skill.name,
                 "description": skill.description,
-                "content": skill.body,
                 "layer": skill.source_layer,
-                "quality_score": skill.quality_score,
             })
-        }
-    } else {
-        serde_json::json!({
-            "skill_id": skill.id,
-            "name": skill.name,
-            "description": skill.description,
-            "layer": skill.source_layer,
-        })
-    };
+        };
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
@@ -2478,6 +2490,10 @@ mod tests {
         let load_props = load_tool.input_schema.get("properties").unwrap();
         assert!(load_props.get("level").is_some());
         assert!(load_props.get("pack").is_some());
+        assert_eq!(
+            load_props["deps"]["enum"],
+            serde_json::json!(["auto", "full", "off"])
+        );
         assert!(load_props.get("for_ntm").is_some());
     }
 }

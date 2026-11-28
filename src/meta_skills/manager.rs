@@ -4,16 +4,13 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::app::AppContext;
+use crate::core::resolution::{DbSkillRepository, SkillRepository};
 use crate::core::skill::{SkillSlice, SkillSpec};
 use crate::core::slicing::SkillSlicer;
-use crate::core::spec_lens::parse_markdown;
 use crate::error::{MsError, Result};
 use crate::storage::sqlite::SkillRecord;
 
 use super::types::{MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, SliceCondition};
-
-/// Overhead for each slice (newlines, titles, separators).
-const TOKEN_OVERHEAD_PER_SLICE: usize = 4;
 
 /// Result of loading a meta-skill.
 #[derive(Debug)]
@@ -47,6 +44,12 @@ pub struct SkippedSlice {
     pub skill_id: String,
     pub slice_id: Option<String>,
     pub reason: SkipReason,
+}
+
+/// A conditional relationship established while resolving slice references.
+struct SliceDependency {
+    dependent: (String, String),
+    prerequisite: (String, String),
 }
 
 /// Reason a slice was skipped.
@@ -132,8 +135,9 @@ impl<'a> MetaSkillManager<'a> {
     ) -> Result<MetaSkillLoadResult> {
         let mut resolved_slices = Vec::new();
         let mut skipped = Vec::new();
-        let mut loaded_slice_keys: HashSet<(String, String)> = HashSet::new();
+        let mut loaded_slice_keys: HashSet<(String, String)> = condition_ctx.loaded_slices.clone();
         let mut parsed_skills_cache: HashMap<String, SkillSpec> = HashMap::new();
+        let mut slice_dependencies = Vec::new();
 
         // First pass: resolve all slice references
         for slice_ref in &meta_skill.slices {
@@ -148,11 +152,26 @@ impl<'a> MetaSkillManager<'a> {
             match resolution {
                 SliceResolution::Resolved(slices) => {
                     for slice in slices {
+                        for condition in &slice_ref.conditions {
+                            if let SliceCondition::DependsOn { skill_id, slice_id } = condition {
+                                slice_dependencies.push(SliceDependency {
+                                    dependent: (slice.skill_id.clone(), slice.slice_id.clone()),
+                                    prerequisite: (skill_id.clone(), slice_id.clone()),
+                                });
+                            }
+                        }
                         loaded_slice_keys.insert((slice.skill_id.clone(), slice.slice_id.clone()));
                         resolved_slices.push(slice);
                     }
                 }
                 SliceResolution::Skipped(skip) => {
+                    if slice_ref.required && !matches!(skip.reason, SkipReason::ConditionNotMet(_))
+                    {
+                        return Err(MsError::ValidationFailed(format!(
+                            "required source '{}' could not be loaded: {:?}",
+                            slice_ref.skill_id, skip.reason
+                        )));
+                    }
                     skipped.push(skip);
                 }
             }
@@ -165,25 +184,20 @@ impl<'a> MetaSkillManager<'a> {
                 .then_with(|| b.priority.cmp(&a.priority))
         });
 
-        // Check that required slices fit in budget
-        let required_tokens: usize = resolved_slices
-            .iter()
-            .filter(|s| s.required)
-            .map(|s| s.token_estimate)
-            .sum();
-
-        if required_tokens > token_budget {
-            return Err(MsError::ValidationFailed(format!(
-                "required slices need {required_tokens} tokens but budget is {token_budget}"
-            )));
-        }
-
         // Pack slices within budget
         let (packed_slices, tokens_used) =
-            self.pack_within_budget(resolved_slices, token_budget, &mut skipped);
+            Self::pack_within_budget(meta_skill, resolved_slices, token_budget, &mut skipped)?;
+
+        // Resolving a prerequisite does not guarantee that the budget retained
+        // it. Validate conditions against the content that will actually ship.
+        Self::validate_packed_dependencies(
+            &packed_slices,
+            &slice_dependencies,
+            condition_ctx.loaded_slices,
+        )?;
 
         // Generate packed content
-        let packed_content = self.render_packed_content(&packed_slices, meta_skill);
+        let packed_content = Self::render_packed_content(&packed_slices, meta_skill);
 
         Ok(MetaSkillLoadResult {
             meta_skill_id: meta_skill.id.clone(),
@@ -257,9 +271,17 @@ impl<'a> MetaSkillManager<'a> {
                 }
             }
 
-            // Parse and slice the skill
-            let spec = match parse_markdown(&skill_record.body) {
-                Ok(s) => s,
+            // Preserve canonical source block IDs for explicit slice references.
+            let repository = DbSkillRepository::with_archive(&self.ctx.db, &self.ctx.git);
+            let spec = match repository.get(&skill_record.id) {
+                Ok(Some(spec)) => spec,
+                Ok(None) => {
+                    return SliceResolution::Skipped(SkippedSlice {
+                        skill_id: slice_ref.skill_id.clone(),
+                        slice_id: None,
+                        reason: SkipReason::SkillNotFound,
+                    });
+                }
                 Err(e) => {
                     return SliceResolution::Skipped(SkippedSlice {
                         skill_id: slice_ref.skill_id.clone(),
@@ -276,6 +298,20 @@ impl<'a> MetaSkillManager<'a> {
 
         let slice_index = SkillSlicer::slice(spec);
         let all_slices = slice_index.slices;
+
+        if slice_ref.required {
+            if let Some(missing) = slice_ref
+                .slice_ids
+                .iter()
+                .find(|id| !all_slices.iter().any(|slice| &slice.id == *id))
+            {
+                return SliceResolution::Skipped(SkippedSlice {
+                    skill_id: slice_ref.skill_id.clone(),
+                    slice_id: Some(missing.clone()),
+                    reason: SkipReason::SliceNotFound,
+                });
+            }
+        }
 
         // Filter to requested slices or use level-based selection
         let selected_slices = if slice_ref.slice_ids.is_empty() {
@@ -355,25 +391,53 @@ impl<'a> MetaSkillManager<'a> {
     }
 
     fn pack_within_budget(
-        &self,
+        meta_skill: &MetaSkill,
         slices: Vec<ResolvedSlice>,
         budget: usize,
         skipped: &mut Vec<SkippedSlice>,
-    ) -> (Vec<ResolvedSlice>, usize) {
+    ) -> Result<(Vec<ResolvedSlice>, usize)> {
+        let header_bytes = Self::render_header(meta_skill).len();
+        let mut required_bytes = header_bytes;
+        let mut required_sources = HashSet::new();
+        for slice in slices.iter().filter(|slice| slice.required) {
+            if required_sources.insert(slice.skill_id.clone()) {
+                required_bytes =
+                    required_bytes.saturating_add(Self::source_heading(&slice.skill_id).len());
+            }
+            required_bytes = required_bytes
+                .saturating_add(slice.content.len())
+                .saturating_add(2);
+        }
+        let required_tokens = required_bytes.div_ceil(4);
+        if required_tokens > budget {
+            return Err(MsError::ValidationFailed(format!(
+                "required meta-skill content and rendering need {required_tokens} tokens but budget is {budget}"
+            )));
+        }
+
         let mut packed = Vec::new();
-        let mut used = 0usize;
+        let mut used_bytes = header_bytes;
+        let mut included_sources = HashSet::new();
 
         for slice in slices {
-            let slice_cost = slice.token_estimate + TOKEN_OVERHEAD_PER_SLICE;
-
-            if slice.required {
-                // Required slices always included (we already verified they fit total budget,
-                // though individual packing might slightly exceed if we didn't account for overhead before)
-                used += slice_cost;
+            let heading_bytes = if included_sources.contains(&slice.skill_id) {
+                0
+            } else {
+                Self::source_heading(&slice.skill_id).len()
+            };
+            let candidate_bytes = used_bytes
+                .saturating_add(heading_bytes)
+                .saturating_add(slice.content.len())
+                .saturating_add(2);
+            if candidate_bytes.div_ceil(4) <= budget {
+                used_bytes = candidate_bytes;
+                included_sources.insert(slice.skill_id.clone());
                 packed.push(slice);
-            } else if used + slice_cost <= budget {
-                used += slice_cost;
-                packed.push(slice);
+            } else if slice.required {
+                return Err(MsError::ValidationFailed(format!(
+                    "required slice '{}' exceeds meta-skill token budget {budget}",
+                    slice.slice_id
+                )));
             } else {
                 skipped.push(SkippedSlice {
                     skill_id: slice.skill_id,
@@ -383,16 +447,48 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
-        (packed, used)
+        Ok((packed, used_bytes.div_ceil(4)))
     }
 
-    fn render_packed_content(&self, slices: &[ResolvedSlice], meta_skill: &MetaSkill) -> String {
-        let mut output = String::new();
+    fn validate_packed_dependencies(
+        slices: &[ResolvedSlice],
+        dependencies: &[SliceDependency],
+        previously_loaded: &HashSet<(String, String)>,
+    ) -> Result<()> {
+        let included: HashSet<_> = slices
+            .iter()
+            .map(|slice| (slice.skill_id.clone(), slice.slice_id.clone()))
+            .collect();
+        for dependency in dependencies {
+            if included.contains(&dependency.dependent)
+                && !included.contains(&dependency.prerequisite)
+                && !previously_loaded.contains(&dependency.prerequisite)
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "packed slice '{}:{}' requires '{}:{}', but the token budget omitted that prerequisite",
+                    dependency.dependent.0,
+                    dependency.dependent.1,
+                    dependency.prerequisite.0,
+                    dependency.prerequisite.1,
+                )));
+            }
+        }
+        Ok(())
+    }
 
-        // Header
-        output.push_str(&format!("# Meta-Skill: {}\n\n", meta_skill.name));
-        output.push_str(&format!("{}\n\n", meta_skill.description));
-        output.push_str("---\n\n");
+    fn render_header(meta_skill: &MetaSkill) -> String {
+        format!(
+            "# Meta-Skill: {}\n\n{}\n\n---\n\n",
+            meta_skill.name, meta_skill.description
+        )
+    }
+
+    fn source_heading(skill_id: &str) -> String {
+        format!("## From: {skill_id}\n\n")
+    }
+
+    fn render_packed_content(slices: &[ResolvedSlice], meta_skill: &MetaSkill) -> String {
+        let mut output = Self::render_header(meta_skill);
 
         // Group slices by skill for better readability
         let mut by_skill: std::collections::HashMap<&str, Vec<&ResolvedSlice>> =
@@ -407,7 +503,7 @@ impl<'a> MetaSkillManager<'a> {
 
         for skill_id in skill_ids {
             let skill_slices = &by_skill[skill_id];
-            output.push_str(&format!("## From: {skill_id}\n\n"));
+            output.push_str(&Self::source_heading(skill_id));
             for slice in skill_slices {
                 output.push_str(&slice.content);
                 output.push_str("\n\n");
@@ -427,6 +523,122 @@ enum SliceResolution {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    fn budget_meta_skill() -> MetaSkill {
+        MetaSkill {
+            id: "budget-meta".into(),
+            name: "Budget Meta".into(),
+            description: "Keep required content".into(),
+            slices: vec![],
+            pin_strategy: Default::default(),
+            metadata: Default::default(),
+            min_context_tokens: 0,
+            recommended_context_tokens: 1000,
+        }
+    }
+
+    fn budget_slice(skill: &str, id: &str, content: &str, required: bool) -> ResolvedSlice {
+        ResolvedSlice {
+            skill_id: skill.into(),
+            slice_id: id.into(),
+            content: content.into(),
+            token_estimate: 1, // Deliberately stale: packing must count rendered content.
+            priority: 10,
+            required,
+        }
+    }
+
+    #[test]
+    fn meta_pack_reserves_required_content_and_all_rendering_overhead() {
+        let meta = budget_meta_skill();
+        let slices = vec![
+            budget_slice("first-source", "a", "REQUIRED_A", true),
+            budget_slice("second-source", "b", "REQUIRED_B", true),
+        ];
+        let expected = "# Meta-Skill: Budget Meta\n\nKeep required content\n\n---\n\n## From: first-source\n\nREQUIRED_A\n\n## From: second-source\n\nREQUIRED_B\n\n";
+        let required = expected.len().div_ceil(4);
+        for budget in [0, 1, required - 1] {
+            assert!(
+                MetaSkillManager::pack_within_budget(&meta, slices.clone(), budget, &mut vec![])
+                    .is_err()
+            );
+        }
+        let (packed, used) =
+            MetaSkillManager::pack_within_budget(&meta, slices, required, &mut vec![]).unwrap();
+        assert_eq!(packed.len(), 2);
+        assert_eq!(used, required);
+        assert_eq!(
+            MetaSkillManager::render_packed_content(&packed, &meta),
+            expected
+        );
+    }
+
+    #[test]
+    fn meta_pack_optional_slices_never_exceed_the_rendered_budget() {
+        let meta = budget_meta_skill();
+        let slices = vec![
+            budget_slice("source", "required", "CRITICAL", true),
+            budget_slice(
+                "source",
+                "optional-a",
+                &"Optional detail. ".repeat(12),
+                false,
+            ),
+            budget_slice(
+                "another-source",
+                "optional-b",
+                &"More detail. ".repeat(15),
+                false,
+            ),
+        ];
+        for budget in 50..150 {
+            let mut skipped = Vec::new();
+            let (packed, used) =
+                MetaSkillManager::pack_within_budget(&meta, slices.clone(), budget, &mut skipped)
+                    .unwrap();
+            assert!(packed.iter().any(|slice| slice.slice_id == "required"));
+            let rendered = MetaSkillManager::render_packed_content(&packed, &meta);
+            assert_eq!(used, rendered.len().div_ceil(4));
+            assert!(used <= budget);
+            assert_eq!(packed.len() + skipped.len(), slices.len());
+        }
+    }
+
+    #[test]
+    fn meta_pack_rejects_dependents_after_optional_prerequisite_is_dropped() {
+        let meta = budget_meta_skill();
+        let dependent = budget_slice("source", "dependent", "REQUIRED_STEP", true);
+        let prerequisite = budget_slice(
+            "source",
+            "prerequisite",
+            &"Prerequisite detail. ".repeat(40),
+            false,
+        );
+        let required_only =
+            MetaSkillManager::render_packed_content(std::slice::from_ref(&dependent), &meta);
+        let budget = required_only.len().div_ceil(4);
+        let dependencies = vec![SliceDependency {
+            dependent: ("source".into(), "dependent".into()),
+            prerequisite: ("source".into(), "prerequisite".into()),
+        }];
+        let slices = vec![dependent, prerequisite];
+        let (packed, _) =
+            MetaSkillManager::pack_within_budget(&meta, slices.clone(), budget, &mut vec![])
+                .unwrap();
+        assert_eq!(packed.len(), 1);
+        let error =
+            MetaSkillManager::validate_packed_dependencies(&packed, &dependencies, &HashSet::new())
+                .unwrap_err();
+        assert!(error.to_string().contains("omitted that prerequisite"));
+
+        let (packed, _) =
+            MetaSkillManager::pack_within_budget(&meta, slices, 1000, &mut vec![]).unwrap();
+        assert_eq!(packed.len(), 2);
+        assert!(
+            MetaSkillManager::validate_packed_dependencies(&packed, &dependencies, &HashSet::new())
+                .is_ok()
+        );
+    }
 
     #[test]
     fn condition_evaluates_tech_stack() {

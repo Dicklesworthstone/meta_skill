@@ -5,7 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::packing::{ConstrainedPacker, MandatoryPredicate, MandatorySlice, PackConstraints};
+use super::packing::{
+    ConstrainedPacker, MandatoryPredicate, MandatorySlice, PackConstraints, PackError,
+};
 use super::skill::{
     ReferenceFile, ScriptFile, SkillAssets, SkillMetadata, SkillSection, SkillSpec,
 };
@@ -286,10 +288,13 @@ pub enum RequestType {
 // =============================================================================
 
 /// Generate content at a specified disclosure plan
-#[must_use]
-pub fn disclose(spec: &SkillSpec, assets: &SkillAssets, plan: &DisclosurePlan) -> DisclosedContent {
+pub fn disclose(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    plan: &DisclosurePlan,
+) -> Result<DisclosedContent, PackError> {
     match plan {
-        DisclosurePlan::Level(level) => disclose_level(spec, assets, *level),
+        DisclosurePlan::Level(level) => Ok(disclose_level(spec, assets, *level)),
         DisclosurePlan::Pack(budget) => disclose_packed(spec, assets, budget),
     }
 }
@@ -388,24 +393,17 @@ fn disclose_packed(
     spec: &SkillSpec,
     _assets: &SkillAssets,
     budget: &TokenBudget,
-) -> DisclosedContent {
+) -> Result<DisclosedContent, PackError> {
     // Start with frontmatter (always included)
     let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
     let frontmatter_tokens = estimate_tokens_frontmatter(&spec.metadata, false);
-
-    let slice_budget = budget.tokens.saturating_sub(frontmatter_tokens);
-    if slice_budget < 50 {
-        // Not enough for body, return minimal
-        return DisclosedContent {
-            frontmatter,
-            body: None,
-            scripts: vec![],
-            references: vec![],
-            token_estimate: frontmatter_tokens,
-            level: DisclosureLevel::Minimal,
-            slices_included: Some(0),
-        };
+    if frontmatter_tokens > budget.tokens {
+        return Err(PackError::InsufficientBudget {
+            required: frontmatter_tokens,
+            available: budget.tokens,
+        });
     }
+    let slice_budget = budget.tokens - frontmatter_tokens;
 
     let slice_index = SkillSlicer::slice(spec);
     let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
@@ -418,6 +416,16 @@ fn disclose_packed(
                 .as_ref()
                 .is_none_or(|pred| pred.evaluate(&working_dir))
         })
+        .map(|mut slice| {
+            // Reserve each slice's heading and separator independently. This
+            // upper bound also holds when the packer changes selection order.
+            let overhead = slice
+                .section_title
+                .as_ref()
+                .map_or(2, |title| title.len() + 7);
+            slice.token_estimate = (slice.content.trim_end().len() + overhead).div_ceil(4);
+            slice
+        })
         .collect();
     let mut constraints = PackConstraints::new(slice_budget, budget.max_per_group);
     constraints.contract = budget.contract.clone();
@@ -425,20 +433,7 @@ fn disclose_packed(
         .mandatory_slices
         .push(MandatorySlice::ByPredicate(MandatoryPredicate::Always));
     let packer = ConstrainedPacker;
-    let packed = match packer.pack(&eligible_slices, &constraints, budget.mode) {
-        Ok(result) => result,
-        Err(_) => {
-            return DisclosedContent {
-                frontmatter,
-                body: None,
-                scripts: vec![],
-                references: vec![],
-                token_estimate: frontmatter_tokens,
-                level: DisclosureLevel::Minimal,
-                slices_included: Some(0),
-            };
-        }
-    };
+    let packed = packer.pack(&eligible_slices, &constraints, budget.mode)?;
 
     let body_tokens = packed
         .slices
@@ -451,7 +446,6 @@ fn disclose_packed(
         Some(render_packed_body(&packed.slices))
     };
 
-    // Determine effective level based on content included
     let level = if body_tokens < 100 {
         DisclosureLevel::Minimal
     } else if body_tokens < 500 {
@@ -463,7 +457,7 @@ fn disclose_packed(
     };
 
     let slice_count = packed.slices.len();
-    DisclosedContent {
+    Ok(DisclosedContent {
         frontmatter,
         body,
         scripts: vec![],
@@ -471,7 +465,7 @@ fn disclose_packed(
         token_estimate: frontmatter_tokens + body_tokens,
         level,
         slices_included: Some(slice_count),
-    }
+    })
 }
 
 fn render_packed_body(slices: &[crate::core::skill::SkillSlice]) -> String {
@@ -692,6 +686,118 @@ fn estimate_tokens_assets(assets: &SkillAssets) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::skill::{BlockType, PackContract, SkillBlock};
+
+    fn policy_spec() -> SkillSpec {
+        let mut spec = SkillSpec::new("safe", "Safe");
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![SkillBlock {
+                id: "policy-secrets".into(),
+                block_type: BlockType::Rule,
+                content: "Never leak secrets.".into(),
+            }],
+        });
+        spec
+    }
+
+    #[test]
+    fn test_pack_rejects_insufficient_frontmatter_budget() {
+        let spec = policy_spec();
+        let required = estimate_tokens_frontmatter(&spec.metadata, false);
+        let result = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(TokenBudget::new(required - 1)),
+        );
+        assert!(matches!(result, Err(PackError::InsufficientBudget { .. })));
+    }
+
+    #[test]
+    fn test_pack_small_budget_keeps_required_policy() {
+        let spec = policy_spec();
+        let frontmatter = estimate_tokens_frontmatter(&spec.metadata, false);
+        let budget = frontmatter + 20;
+        let disclosed = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(TokenBudget::new(budget)),
+        )
+        .unwrap();
+        assert!(disclosed.body.unwrap().contains("Never leak secrets."));
+        assert_eq!(disclosed.slices_included, Some(1));
+        assert!(disclosed.token_estimate <= budget);
+        assert!(
+            disclose(
+                &spec,
+                &SkillAssets::default(),
+                &DisclosurePlan::Pack(TokenBudget::new(frontmatter)),
+            )
+            .is_err(),
+            "a mandatory policy cannot silently disappear"
+        );
+    }
+
+    #[test]
+    fn test_pack_propagates_missing_contract_slice() {
+        let spec = policy_spec();
+        let mut budget = TokenBudget::new(1000);
+        budget.contract = Some(PackContract {
+            id: "require-missing".into(),
+            description: "Must include an unavailable prerequisite".into(),
+            required_groups: vec![],
+            mandatory_slices: vec!["missing".into()],
+            max_per_group: None,
+            group_weights: None,
+            tag_weights: None,
+        });
+        let result = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(budget),
+        );
+        assert!(matches!(
+            result,
+            Err(PackError::MissingMandatorySlice { .. })
+        ));
+    }
+
+    #[test]
+    fn test_pack_accounts_for_heading_when_first_block_is_omitted() {
+        let mut spec = policy_spec();
+        spec.sections[0].title = "A long mandatory policy heading ".repeat(8);
+        spec.sections[0].blocks.insert(
+            0,
+            SkillBlock {
+                id: "large-introduction".into(),
+                block_type: BlockType::Text,
+                content: "Optional introduction. ".repeat(200),
+            },
+        );
+        let frontmatter = estimate_tokens_frontmatter(&spec.metadata, false);
+        assert!(
+            disclose(
+                &spec,
+                &SkillAssets::default(),
+                &DisclosurePlan::Pack(TokenBudget::new(frontmatter + 20)),
+            )
+            .is_err(),
+            "the policy's heading must fit even when an earlier block does not"
+        );
+        let budget = frontmatter + 100;
+        let disclosed = disclose(
+            &spec,
+            &SkillAssets::default(),
+            &DisclosurePlan::Pack(TokenBudget::new(budget)),
+        )
+        .unwrap();
+        let body = disclosed.body.unwrap();
+        assert!(body.contains("Never leak secrets."));
+        assert!(!body.contains("Optional introduction."));
+        assert!(frontmatter + body.len().div_ceil(4) <= budget);
+        assert!(disclosed.token_estimate <= budget);
+    }
 
     #[test]
     fn test_disclosure_level_from_str() {

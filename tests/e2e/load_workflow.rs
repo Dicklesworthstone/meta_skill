@@ -883,3 +883,440 @@ fn test_load_human_output() -> Result<()> {
     fixture.generate_report();
     Ok(())
 }
+
+fn setup_dependency_content_fixture(scenario: &str) -> Result<E2EFixture> {
+    let mut fixture = E2EFixture::new(scenario);
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for (id, name, requires, provides, payload) in [
+        (
+            "foundation",
+            "Foundation",
+            "",
+            "safe-validation",
+            "FOUNDATION_PAYLOAD",
+        ),
+        (
+            "procedure",
+            "Procedure",
+            "foundation",
+            "procedure-capability",
+            "PROCEDURE_PAYLOAD",
+        ),
+        (
+            "deployment",
+            "Deployment",
+            "procedure, foundation",
+            "deployment-capability",
+            "DEPLOYMENT_PAYLOAD",
+        ),
+    ] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {name}\nversion: 1.0.0\ndescription: Instructions for {name}\ntags: [dependencies]\nrequires: [{requires}]\nprovides: [{provides}]\n---\n\n# {name}\n\n## Rules\n\n{payload}: perform and verify this step.\n"
+            ),
+        )?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index dependency fixture");
+    Ok(fixture)
+}
+
+#[test]
+fn test_dependency_content_respects_modes_and_topological_order() -> Result<()> {
+    let mut fixture = setup_dependency_content_fixture("dependency_content_modes")?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "deployment",
+        "--full",
+        "--deps",
+        "auto",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load prerequisite overview content");
+    let auto = output.json();
+    assert_eq!(
+        auto["data"]["dependencies_loaded"],
+        serde_json::json!(["foundation", "procedure"])
+    );
+    let dependencies = auto["data"]["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 2);
+    for dependency in dependencies {
+        assert_eq!(dependency["disclosure_level"], "overview");
+        let content = dependency["content"].as_str().unwrap();
+        assert!(content.contains("Rules"));
+        assert!(!content.contains("_PAYLOAD"));
+    }
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "deployment",
+        "--full",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load complete prerequisite bodies");
+    let full = output.json();
+    let dependencies = full["data"]["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies[0]["skill_id"], "foundation");
+    assert_eq!(dependencies[1]["skill_id"], "procedure");
+    assert!(
+        dependencies[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("FOUNDATION_PAYLOAD")
+    );
+    assert!(
+        dependencies[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("PROCEDURE_PAYLOAD")
+    );
+    assert!(
+        dependencies
+            .iter()
+            .all(|dependency| dependency["disclosure_level"] == "full")
+    );
+    let total = full["data"]["root_token_count"].as_u64().unwrap()
+        + dependencies
+            .iter()
+            .map(|dependency| dependency["token_count"].as_u64().unwrap())
+            .sum::<u64>();
+    assert_eq!(full["data"]["token_count"].as_u64().unwrap(), total);
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "deployment",
+        "--full",
+        "--deps",
+        "off",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "disable prerequisites");
+    let off = output.json();
+    assert_eq!(off["data"]["dependencies_loaded"], serde_json::json!([]));
+    assert_eq!(off["data"]["dependencies"], serde_json::json!([]));
+    assert_eq!(off["data"]["token_count"], off["data"]["root_token_count"]);
+
+    let output = fixture.run_ms(&[
+        "load",
+        "deployment",
+        "--full",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "render prerequisite bodies for humans");
+    let foundation = output.stdout.find("FOUNDATION_PAYLOAD").unwrap();
+    let procedure = output.stdout.find("PROCEDURE_PAYLOAD").unwrap();
+    let deployment = output.stdout.find("DEPLOYMENT_PAYLOAD").unwrap();
+    assert!(foundation < procedure && procedure < deployment);
+    Ok(())
+}
+
+#[test]
+fn test_dependency_content_obeys_shared_budget_without_false_usage() -> Result<()> {
+    let mut fixture = setup_dependency_content_fixture("dependency_content_budget")?;
+    let db_path = fixture.ms_root.join("ms.db");
+    let usage_count = || -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM skill_usage", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = usage_count();
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "deployment",
+        "--deps",
+        "full",
+        "--pack",
+        "1",
+    ]);
+    assert!(!output.success, "an impossible shared budget must fail");
+    assert_eq!(
+        usage_count(),
+        before,
+        "a failed load must not record prerequisite usage"
+    );
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "deployment",
+        "--deps",
+        "full",
+        "--pack",
+        "500",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "pack root and prerequisites within one budget");
+    let result = output.json();
+    let dependencies = result["data"]["dependencies"].as_array().unwrap();
+    let total = result["data"]["root_token_count"].as_u64().unwrap()
+        + dependencies
+            .iter()
+            .map(|dependency| dependency["token_count"].as_u64().unwrap())
+            .sum::<u64>();
+    assert_eq!(result["data"]["token_count"].as_u64().unwrap(), total);
+    assert!(total <= 500);
+    assert_eq!(dependencies.len(), 2);
+    assert_eq!(
+        usage_count(),
+        before,
+        "--no-track applies to the entire load"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dependency_content_surfaces_missing_and_cycle_diagnostics() -> Result<()> {
+    let mut fixture = E2EFixture::new("dependency_content_cycles");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for (id, requires) in [("alpha", "beta, absent-capability"), ("beta", "alpha")] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {id}\ndescription: Cycle diagnostics\nrequires: [{requires}]\nprovides: [declared-{id}]\n---\n\n# {id}\n\n## Rules\n\n{id}_PAYLOAD\n",
+                id = id
+            ),
+        )?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index cycle");
+    let output = fixture.run_ms(&["--robot", "load", "alpha", "--deps", "full", "--no-track"]);
+    fixture.assert_success(&output, "load cycle with diagnostics");
+    let result = output.json();
+    assert_eq!(
+        result["data"]["dependencies_loaded"],
+        serde_json::json!(["beta"])
+    );
+    assert_eq!(result["data"]["dependencies"].as_array().unwrap().len(), 1);
+    let warnings = result["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("absent-capability"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.as_str().unwrap().contains("cycles"))
+    );
+    Ok(())
+}
+
+#[test]
+fn test_dependency_content_preserves_inherited_requirements_transitively() -> Result<()> {
+    let mut fixture = setup_dependency_content_fixture("dependency_content_inheritance")?;
+    fixture.create_skill(
+        "inherited",
+        "---\nid: inherited\nname: Inherited\ndescription: Inherits prerequisites\nextends: procedure\n---\n\n# Inherited\n",
+    )?;
+    fixture.create_skill(
+        "consumer",
+        "---\nid: consumer\nname: Consumer\ndescription: Loads a derived procedure\nrequires: [inherited]\n---\n\n# Consumer\n\n## Rules\n\nCONSUMER_PAYLOAD\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index derived procedure");
+    for _ in 0..2 {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "inherited",
+            "--deps",
+            "full",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "load inherited prerequisite directly");
+        let result = output.json();
+        assert_eq!(
+            result["data"]["frontmatter"]["requires"],
+            serde_json::json!(["foundation"])
+        );
+        assert_eq!(
+            result["data"]["dependencies_loaded"],
+            serde_json::json!(["foundation"])
+        );
+    }
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load inherited prerequisite transitively");
+    let result = output.json();
+    assert_eq!(
+        result["data"]["dependencies_loaded"],
+        serde_json::json!(["foundation", "inherited"])
+    );
+    assert!(
+        result["data"]["dependencies"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("FOUNDATION_PAYLOAD")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Result<()> {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    let mut fixture = E2EFixture::new("meta_pack_budget");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let mut spec = SkillSpec::new("meta-source", "Meta Source");
+    spec.metadata.description = "Canonical source for a required meta slice".into();
+    spec.sections.push(SkillSection {
+        id: "rules".into(),
+        title: "Rules".into(),
+        blocks: vec![
+            SkillBlock {
+                id: "preserved-meta-rule".into(),
+                block_type: BlockType::Rule,
+                content: "REQUIRED_META_PAYLOAD: verify the complete deployment.".into(),
+            },
+            SkillBlock {
+                id: "optional-meta-rule".into(),
+                block_type: BlockType::Rule,
+                content: "OPTIONAL_PREREQUISITE_PAYLOAD ".repeat(20),
+            },
+        ],
+    });
+    let package = fixture.root.join("meta-source-package");
+    std::fs::create_dir_all(&package)?;
+    std::fs::write(
+        package.join("SKILL.md"),
+        ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    fixture.assert_success(&output, "index canonical meta source");
+    assert_eq!(output.json()["status"], "ok");
+
+    let meta_dir = fixture.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&meta_dir)?;
+    let meta_path = meta_dir.join("required-meta.toml");
+    let definition = "[meta_skill]\nid = \"required-meta\"\nname = \"Required Meta\"\ndescription = \"Complete required source content\"\nrecommended_context_tokens = 500\n\n[[slices]]\nskill_id = \"meta-source\"\nslice_ids = [\"preserved-meta-rule\"]\nrequired = true\n";
+    std::fs::write(&meta_path, definition)?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "required-meta",
+        "--pack",
+        "500",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load canonical meta slice ID");
+    let result = output.json();
+    let content = result["data"]["content"].as_str().unwrap();
+    assert!(content.contains("REQUIRED_META_PAYLOAD"));
+    let used = result["data"]["tokens_used"].as_u64().unwrap() as usize;
+    assert_eq!(
+        used,
+        content.len().div_ceil(4),
+        "count complete rendered content"
+    );
+    for budget in [0, used - 1] {
+        let budget = budget.to_string();
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "required-meta",
+            "--pack",
+            &budget,
+            "--no-track",
+        ]);
+        assert!(
+            !output.success,
+            "required content must not exceed the budget"
+        );
+        assert!(!output.stdout.contains("REQUIRED_META_PAYLOAD"));
+    }
+    for contract_arg in ["--contract", "--contract-id"] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "required-meta",
+            "--pack",
+            "500",
+            contract_arg,
+            "complete",
+            "--no-track",
+        ]);
+        assert!(!output.success);
+        fixture.assert_output_contains(&output, "pack contracts are not supported for meta-skills");
+    }
+
+    std::fs::write(
+        &meta_path,
+        definition.replace(
+            "slice_ids = [\"preserved-meta-rule\"]",
+            "slice_ids = [\"preserved-meta-rule\", \"absent-rule\"]",
+        ),
+    )?;
+    let output = fixture.run_ms(&["--robot", "load", "required-meta", "--pack", "500"]);
+    assert!(
+        !output.success,
+        "partially missing required slices must fail"
+    );
+    fixture.assert_output_contains(&output, "SliceNotFound");
+
+    std::fs::write(
+        &meta_path,
+        definition.replace("meta-source", "missing-source"),
+    )?;
+    let output = fixture.run_ms(&["--robot", "load", "required-meta", "--pack", "500"]);
+    assert!(!output.success, "missing required sources must fail");
+    fixture.assert_output_contains(&output, "SkillNotFound");
+
+    // Resolution sees the optional prerequisite first, but packing sorts the
+    // required dependent first. A tight budget must not emit it on its own.
+    let header = definition.split("[[slices]]").next().unwrap();
+    let conditional = format!(
+        "{header}[[slices]]\nskill_id = \"meta-source\"\nslice_ids = [\"optional-meta-rule\"]\npriority = 1\n\n[[slices]]\nskill_id = \"meta-source\"\nslice_ids = [\"preserved-meta-rule\"]\nrequired = true\npriority = 10\n\n[[slices.conditions]]\ntype = \"depends_on\"\nskill_id = \"meta-source\"\nslice_id = \"optional-meta-rule\"\n"
+    );
+    std::fs::write(&meta_path, conditional)?;
+    let tight_budget = used.to_string();
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "required-meta",
+        "--pack",
+        &tight_budget,
+        "--no-track",
+    ]);
+    assert!(
+        !output.success,
+        "a loaded dependent must keep its prerequisite"
+    );
+    fixture.assert_output_contains(&output, "omitted that prerequisite");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "required-meta",
+        "--pack",
+        "500",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load both conditional slices with enough budget");
+    let result = output.json();
+    let content = result["data"]["content"].as_str().unwrap();
+    assert!(content.contains("REQUIRED_META_PAYLOAD"));
+    assert!(content.contains("OPTIONAL_PREREQUISITE_PAYLOAD"));
+    Ok(())
+}

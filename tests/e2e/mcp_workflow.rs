@@ -595,6 +595,85 @@ fn test_mcp_load_tool() -> Result<()> {
 }
 
 #[test]
+fn test_mcp_load_respects_packing_failure_and_minimal_disclosure() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_load_budget_and_minimal")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    let rejected = client.call_tool("load", json!({"skill": "rust-error-handling", "pack": 1}))?;
+    assert!(rejected.tool_is_error(), "an impossible pack must fail");
+    assert!(
+        !rejected
+            .tool_text()
+            .unwrap_or_default()
+            .contains("fn read_file"),
+        "a packing failure must not return the unrestricted skill body"
+    );
+
+    let minimal = client.call_tool(
+        "load",
+        json!({"skill": "rust-error-handling", "level": "minimal"}),
+    )?;
+    assert!(!minimal.tool_is_error());
+    let payload: Value = serde_json::from_str(minimal.tool_text().unwrap())?;
+    assert_eq!(payload["content"], "");
+    assert_eq!(payload["level"], "minimal");
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_returns_dependency_content_and_shared_token_count() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_dependency_content")?;
+    fixture.create_skill_in_layer(
+        "dependency-leaf",
+        "---\nid: dependency-leaf\nname: Dependency Leaf\ndescription: Required preparation\nprovides: [preparation-capability]\n---\n\n## Preparation\n\nPREREQUISITE CONTENT: inspect the environment.\n",
+        "project",
+    )?;
+    fixture.create_skill_in_layer(
+        "dependency-root",
+        "---\nid: dependency-root\nname: Dependency Root\ndescription: The requested operation\nrequires: [dependency-leaf]\n---\n\n## Operation\n\nROOT CONTENT: execute the prepared operation.\n",
+        "project",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index dependency skills");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "dependency-root", "full": true, "deps": "full"}),
+    )?;
+    assert!(!response.tool_is_error());
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["dependencies_loaded"], json!(["dependency-leaf"]));
+    let dependencies = payload["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 1);
+    assert!(
+        dependencies[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREREQUISITE CONTENT")
+    );
+    assert_eq!(
+        payload["token_estimate"].as_u64().unwrap(),
+        payload["root_token_estimate"].as_u64().unwrap()
+            + dependencies[0]["token_count"].as_u64().unwrap()
+    );
+
+    let off = client.call_tool(
+        "load",
+        json!({"skill": "dependency-root", "full": true, "deps": "off"}),
+    )?;
+    assert!(!off.tool_is_error());
+    let payload: Value = serde_json::from_str(off.tool_text().unwrap())?;
+    assert_eq!(payload["dependencies"], json!([]));
+    assert_eq!(payload["dependencies_loaded"], json!([]));
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_list_show_tools() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_list_show_tools")?;
 

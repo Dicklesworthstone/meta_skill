@@ -88,7 +88,8 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
         }
         if let Some(archive) = self.archive {
             if let Some(spec) = archive.read_committed_skill(skill_id)? {
-                if spec.metadata.id != skill_id || spec.format_version != SkillSpec::FORMAT_VERSION {
+                if spec.metadata.id != skill_id || spec.format_version != SkillSpec::FORMAT_VERSION
+                {
                     return Err(MsError::ValidationFailed(format!(
                         "invalid committed canonical spec for '{skill_id}'; run ms index to repair it"
                     )));
@@ -100,7 +101,8 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
                 }
                 let indexed_metadata: crate::core::SkillMetadata =
                     serde_json::from_str(&record.metadata_json)?;
-                if serde_json::to_value(&indexed_metadata)? != serde_json::to_value(&spec.metadata)? {
+                if serde_json::to_value(&indexed_metadata)? != serde_json::to_value(&spec.metadata)?
+                {
                     return Err(MsError::ValidationFailed(format!(
                         "indexed metadata for '{skill_id}' does not match its committed spec; run ms index to reconcile it"
                     )));
@@ -122,7 +124,9 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
         metadata.id = record.id;
         metadata.name = record.name;
         metadata.description = record.description;
-        metadata.version = record.version.unwrap_or_else(|| spec.metadata.version.clone());
+        metadata.version = record
+            .version
+            .unwrap_or_else(|| spec.metadata.version.clone());
         metadata.author = record.author.or_else(|| spec.metadata.author.clone());
         spec.metadata = metadata;
         Ok(Some(spec))

@@ -17,7 +17,8 @@ fn test_disclosure_minimal() {
         &spec,
         &SkillAssets::default(),
         &DisclosurePlan::Level(DisclosureLevel::Minimal),
-    );
+    )
+    .expect("minimal disclosure");
     assert_yaml_snapshot!("disclosure_minimal", disclosed);
 }
 
@@ -28,7 +29,8 @@ fn test_disclosure_overview() {
         &spec,
         &SkillAssets::default(),
         &DisclosurePlan::Level(DisclosureLevel::Overview),
-    );
+    )
+    .expect("overview disclosure");
     assert_yaml_snapshot!("disclosure_overview", disclosed);
 }
 
@@ -39,7 +41,8 @@ fn test_disclosure_standard() {
         &spec,
         &SkillAssets::default(),
         &DisclosurePlan::Level(DisclosureLevel::Standard),
-    );
+    )
+    .expect("standard disclosure");
     assert_yaml_snapshot!("disclosure_standard", disclosed);
 }
 
@@ -50,7 +53,8 @@ fn test_disclosure_full() {
         &spec,
         &SkillAssets::default(),
         &DisclosurePlan::Level(DisclosureLevel::Full),
-    );
+    )
+    .expect("full disclosure");
     assert_yaml_snapshot!("disclosure_full", disclosed);
 }
 
@@ -61,6 +65,7 @@ fn test_disclosure_complete() {
         &spec,
         &SkillAssets::default(),
         &DisclosurePlan::Level(DisclosureLevel::Complete),
-    );
+    )
+    .expect("complete disclosure");
     assert_yaml_snapshot!("disclosure_complete", disclosed);
 }

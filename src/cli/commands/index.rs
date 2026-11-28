@@ -178,8 +178,15 @@ fn snapshot_skill_mtimes(
     discover_skill_files(roots)
         .into_iter()
         .flat_map(|entry| {
-            let parent = entry.path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let paths = [entry.path.clone(), parent.join("skill.spec.json"), parent.join("evidence.json")];
+            let parent = entry
+                .path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let paths = [
+                entry.path.clone(),
+                parent.join("skill.spec.json"),
+                parent.join("evidence.json"),
+            ];
             paths.into_iter().map(|path| {
                 let mtime = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
@@ -738,7 +745,11 @@ fn run_index_pass(
                 Err(_) => {
                     let mut ok_items = Vec::with_capacity(prepared.len());
                     for item in prepared {
-                        match tx_mgr.write_skills_batch_with_evidence(&[(&item.spec, item.skill.layer, item.evidence.as_ref())]) {
+                        match tx_mgr.write_skills_batch_with_evidence(&[(
+                            &item.spec,
+                            item.skill.layer,
+                            item.evidence.as_ref(),
+                        )]) {
                             Ok(()) => ok_items.push(item),
                             Err(e) => {
                                 if let Some(pb) = pb {
@@ -1079,7 +1090,9 @@ fn reconcile_superseded_origin_skills(
 
 /// Read sidecars within the package boundary, distinguishing missing files from invalid ones.
 fn read_package_sidecar(skill_path: &std::path::Path, name: &str) -> Result<Option<String>> {
-    let Some(parent) = skill_path.parent() else { return Ok(None); };
+    let Some(parent) = skill_path.parent() else {
+        return Ok(None);
+    };
     let path = parent.join(name);
     match std::fs::symlink_metadata(&path) {
         Ok(_) => {}
@@ -1106,24 +1119,35 @@ fn validate_canonical_identities(spec: &crate::core::SkillSpec) -> std::result::
 fn read_skill_package(
     skill_path: &std::path::Path,
     markdown: &str,
-) -> Result<(crate::core::SkillSpec, Option<crate::core::SkillEvidenceIndex>)> {
-    let invalid = |reason: String| MsError::InvalidSkill(format!("{}: {reason}", skill_path.display()));
+) -> Result<(
+    crate::core::SkillSpec,
+    Option<crate::core::SkillEvidenceIndex>,
+)> {
+    let invalid =
+        |reason: String| MsError::InvalidSkill(format!("{}: {reason}", skill_path.display()));
     let spec = if let Some(raw) = read_package_sidecar(skill_path, "skill.spec.json")? {
         let spec: crate::core::SkillSpec = serde_json::from_str(&raw)
             .map_err(|err| invalid(format!("invalid skill.spec.json: {err}")))?;
         if spec.format_version != crate::core::SkillSpec::FORMAT_VERSION {
-            return Err(invalid(format!("unsupported skill.spec.json format version {}", spec.format_version)));
+            return Err(invalid(format!(
+                "unsupported skill.spec.json format version {}",
+                spec.format_version
+            )));
         }
         crate::core::validation::validate(&spec)?;
         validate_canonical_identities(&spec).map_err(invalid)?;
-        if crate::core::spec_lens::compile_markdown(&spec).trim_end() != markdown.replace("\r\n", "\n").trim_end() {
+        if crate::core::spec_lens::compile_markdown(&spec).trim_end()
+            != markdown.replace("\r\n", "\n").trim_end()
+        {
             return Err(invalid("skill.spec.json does not compile to SKILL.md; reconcile the spec and markdown before indexing".to_string()));
         }
         spec
     } else {
         parse_markdown(markdown).map_err(|err| invalid(err.to_string()))?
     };
-    let Some(raw) = read_package_sidecar(skill_path, "evidence.json")? else { return Ok((spec, None)); };
+    let Some(raw) = read_package_sidecar(skill_path, "evidence.json")? else {
+        return Ok((spec, None));
+    };
     let evidence: crate::core::SkillEvidenceIndex = serde_json::from_str(&raw)
         .map_err(|err| invalid(format!("invalid evidence.json: {err}")))?;
     validate_package_evidence(&spec, &evidence)
@@ -1137,7 +1161,12 @@ fn validate_package_evidence(
 ) -> std::result::Result<(), String> {
     use sha2::{Digest, Sha256};
     validate_canonical_identities(spec)?;
-    let block_ids: std::collections::HashSet<_> = spec.sections.iter().flat_map(|section| &section.blocks).map(|block| block.id.as_str()).collect();
+    let block_ids: std::collections::HashSet<_> = spec
+        .sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .map(|block| block.id.as_str())
+        .collect();
     let mut confidence_sum = 0.0_f32;
     let mut ref_count = 0usize;
     for (rule_id, refs) in &evidence.rules {
@@ -1153,7 +1182,9 @@ fn validate_package_evidence(
                 return Err(format!("invalid source reference for block {rule_id}"));
             }
             if let Some(excerpt) = &reference.excerpt {
-                if !hex::encode(Sha256::digest(excerpt.as_bytes())).eq_ignore_ascii_case(&reference.snippet_hash) {
+                if !hex::encode(Sha256::digest(excerpt.as_bytes()))
+                    .eq_ignore_ascii_case(&reference.snippet_hash)
+                {
                     return Err(format!("excerpt hash mismatch for block {rule_id}"));
                 }
             } else if reference.level != crate::core::EvidenceLevel::Pointer {
@@ -1163,8 +1194,16 @@ fn validate_package_evidence(
             ref_count += 1;
         }
     }
-    let supported = evidence.rules.values().filter(|refs| !refs.is_empty()).count();
-    let average = if ref_count == 0 { 0.0 } else { confidence_sum / ref_count as f32 };
+    let supported = evidence
+        .rules
+        .values()
+        .filter(|refs| !refs.is_empty())
+        .count();
+    let average = if ref_count == 0 {
+        0.0
+    } else {
+        confidence_sum / ref_count as f32
+    };
     if evidence.coverage.total_rules < evidence.rules.len()
         || evidence.coverage.total_rules > block_ids.len()
         || evidence.coverage.rules_with_evidence != supported
@@ -1219,7 +1258,10 @@ fn prepare_skill_file<'a>(
         )));
     }
     if ctx.git.skill_path(&spec.metadata.id).is_none() {
-        return Err(MsError::InvalidSkill(format!("{}: skill id is not a valid archive path component", skill.path.display())));
+        return Err(MsError::InvalidSkill(format!(
+            "{}: skill id is not a valid archive path component",
+            skill.path.display()
+        )));
     }
 
     if args.from_ru && !args.force {
@@ -1251,8 +1293,13 @@ fn prepare_skill_file<'a>(
         if let Some(existing) = existing {
             let same_layer = existing.source_layer == skill.layer.as_str();
             let same_evidence = match &evidence {
-                Some(index) => ctx.git.read_committed_evidence(&spec.metadata.id)?
-                    .map(serde_json::to_value).transpose()? == Some(serde_json::to_value(index)?),
+                Some(index) => {
+                    ctx.git
+                        .read_committed_evidence(&spec.metadata.id)?
+                        .map(serde_json::to_value)
+                        .transpose()?
+                        == Some(serde_json::to_value(index)?)
+                }
                 None => true,
             };
             if existing.content_hash == new_hash && same_layer && same_evidence {
@@ -2066,7 +2113,10 @@ mod tests {
         let old_hash = compute_spec_hash(&spec).unwrap();
         let old_markdown = crate::core::spec_lens::compile_markdown(&spec);
         spec.sections[0].blocks[0].block_type = BlockType::Rule;
-        assert_eq!(old_markdown, crate::core::spec_lens::compile_markdown(&spec));
+        assert_eq!(
+            old_markdown,
+            crate::core::spec_lens::compile_markdown(&spec)
+        );
         assert_ne!(old_hash, compute_spec_hash(&spec).unwrap());
 
         let dir = TempDir::new().unwrap();

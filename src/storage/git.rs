@@ -130,12 +130,14 @@ impl GitArchive {
 
     /// Read an archived artifact from HEAD, never from a partial working-tree write.
     fn read_committed_file(&self, skill_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
-        let skill_dir = self.skill_path(skill_id).ok_or_else(|| {
-            MsError::ValidationFailed("invalid skill archive ID".to_string())
-        })?;
+        let skill_dir = self
+            .skill_path(skill_id)
+            .ok_or_else(|| MsError::ValidationFailed("invalid skill archive ID".to_string()))?;
         let head = match self.repo.head() {
             Ok(head) => head,
-            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => return Ok(None),
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                return Ok(None);
+            }
             Err(err) => return Err(err.into()),
         };
         let tree = head.peel_to_commit()?.tree()?;
@@ -157,7 +159,10 @@ impl GitArchive {
             .transpose()
     }
 
-    pub fn read_committed_evidence(&self, skill_id: &str) -> Result<Option<crate::core::SkillEvidenceIndex>> {
+    pub fn read_committed_evidence(
+        &self,
+        skill_id: &str,
+    ) -> Result<Option<crate::core::SkillEvidenceIndex>> {
         self.read_committed_file(skill_id, "evidence.json")?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
             .transpose()
@@ -424,7 +429,9 @@ impl GitArchive {
             let compiled_markdown = compile_markdown(spec);
             let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
             let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
-            let evidence_index = evidence.cloned().unwrap_or_else(|| build_default_evidence_index(spec, &evidence_path));
+            let evidence_index = evidence
+                .cloned()
+                .unwrap_or_else(|| build_default_evidence_index(spec, &evidence_path));
 
             write_string(&metadata_path, &serde_yaml::to_string(&spec.metadata)?)?;
             write_string(&spec_path, &serde_json::to_string_pretty(spec)?)?;
