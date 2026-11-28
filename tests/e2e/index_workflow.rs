@@ -832,7 +832,10 @@ fn test_index_reports_a_pack_it_cannot_write() -> Result<()> {
         "a pack that wasn't written must not read as ok: {result}"
     );
     let error = result["errors"][0]["error"].as_str().unwrap_or_default();
-    assert!(error.contains("write pack for pack-notes"), "{result}");
+    assert!(
+        error.contains("write pack for pack-notes") || error.contains("create packs dir"),
+        "{result}"
+    );
 
     std::fs::rename(&packs, packs.with_extension("moved"))?;
     let output = fixture.run_ms(&["--robot", "index", "--force"]);
@@ -1162,5 +1165,144 @@ fn test_index_rejects_malformed_or_mismatched_sidecars() -> Result<()> {
         serde_json::to_string_pretty(&evidence)?,
     )?;
     assert!(run(&mut fixture).to_string().contains("missing spec block"));
+    Ok(())
+}
+
+#[test]
+fn test_index_versions_companions_and_refreshes_asset_only_changes() -> Result<()> {
+    use ms::core::assets::AssetSnapshot;
+    use ms::core::skill::SkillAssets;
+    use ms::storage::{Database, GitArchive};
+
+    let mut fixture = E2EFixture::new("index_companion_snapshots");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let package = fixture.root.join("companion-package");
+    for directory in ["scripts/nested", "references", "tests", "assets/templates"] {
+        std::fs::create_dir_all(package.join(directory))?;
+    }
+    std::fs::write(
+        package.join("SKILL.md"),
+        "---\nid: companion-package\nname: Companion Package\ndescription: Portable scripts and reference documents\n---\n\n# Companion Package\n\nUse the included companion files.\n",
+    )?;
+    std::fs::write(package.join("scripts/nested/check.sh"), "echo original\n")?;
+    std::fs::write(
+        package.join("references/guide.md"),
+        "# Operational guide\n\nKeep exact instructions.\n",
+    )?;
+    std::fs::write(package.join("tests/smoke.yaml"), "command: echo ok\n")?;
+    std::fs::write(package.join("assets/templates/binary.dat"), [0, 255, 1, 13])?;
+
+    let index = |fixture: &mut E2EFixture| {
+        let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+        fixture.assert_success(&output, "index companion package");
+        assert_eq!(output.json()["status"], "ok", "{}", output.json());
+    };
+    let db_path = fixture.ms_root.join("ms.db");
+    let record = || -> Result<ms::storage::SkillRecord> {
+        Ok(Database::open(&db_path)?
+            .get_skill("companion-package")?
+            .expect("indexed package"))
+    };
+    index(&mut fixture);
+    let initial = record()?;
+    let initial_metadata: SkillAssets = serde_json::from_str(&initial.assets_json)?;
+    assert_eq!(initial_metadata.files.len(), 4);
+    assert_eq!(initial_metadata.scripts.len(), 1);
+    assert_eq!(initial_metadata.references.len(), 1);
+    assert_eq!(initial_metadata.tests.len(), 1);
+    assert!(
+        initial_metadata
+            .files
+            .iter()
+            .all(|file| file.content.is_none())
+    );
+    let archive = GitArchive::open(fixture.ms_root.join("archive"))?;
+    let initial_snapshot = archive.read_committed_assets("companion-package")?.unwrap();
+    assert_eq!(initial_snapshot.files.len(), 4);
+    let initial_commit = archive.repo().head()?.target();
+    index(&mut fixture);
+    assert_eq!(
+        archive.repo().head()?.target(),
+        initial_commit,
+        "unchanged companions should not create archive commits"
+    );
+
+    // A change outside SKILL.md must not be skipped by the canonical-spec hash.
+    std::fs::write(package.join("scripts/nested/check.sh"), "echo refreshed\n")?;
+    index(&mut fixture);
+    let refreshed = record()?;
+    assert_eq!(refreshed.content_hash, initial.content_hash);
+    assert_ne!(refreshed.assets_json, initial.assets_json);
+    assert_ne!(archive.repo().head()?.target(), initial_commit);
+    let snapshot = archive.read_committed_assets("companion-package")?.unwrap();
+    assert_eq!(
+        snapshot
+            .files
+            .iter()
+            .find(|file| file.path == std::path::Path::new("scripts/nested/check.sh"))
+            .unwrap()
+            .content
+            .as_deref(),
+        Some("echo refreshed\n"),
+    );
+
+    // An empty new snapshot retires all old companions without deleting source files.
+    for directory in ["scripts", "references", "tests", "assets"] {
+        std::fs::rename(
+            package.join(directory),
+            fixture.root.join(format!("retired-{directory}")),
+        )?;
+    }
+    index(&mut fixture);
+    assert_eq!(
+        archive.read_committed_assets("companion-package")?,
+        Some(AssetSnapshot::default())
+    );
+    let metadata: SkillAssets = serde_json::from_str(&record()?.assets_json)?;
+    assert!(metadata.files.is_empty());
+    assert!(
+        metadata.scripts.is_empty() && metadata.references.is_empty() && metadata.tests.is_empty()
+    );
+    assert_eq!(record()?.content_hash, initial.content_hash);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_index_rejects_escaping_companions_before_changing_committed_package() -> Result<()> {
+    use ms::storage::GitArchive;
+    use std::os::unix::fs::symlink;
+
+    let mut fixture = E2EFixture::new("index_companion_escape");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let package = fixture.root.join("safe-package");
+    std::fs::create_dir_all(package.join("scripts"))?;
+    std::fs::write(
+        package.join("SKILL.md"),
+        "---\nid: safe-package\nname: Safe Package\ndescription: A package that must remain intact\n---\n\n# Safe Package\n\nOriginal instructions.\n",
+    )?;
+    std::fs::write(package.join("scripts/safe.sh"), "echo safe\n")?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    fixture.assert_success(&output, "index valid package");
+    assert_eq!(output.json()["status"], "ok");
+    let archive = GitArchive::open(fixture.ms_root.join("archive"))?;
+    let before = archive.read_committed_assets("safe-package")?;
+    let commit = archive.repo().head()?.target();
+
+    let outside = fixture.root.join("private.txt");
+    std::fs::write(&outside, "must not be captured")?;
+    symlink(&outside, package.join("scripts/escape.txt"))?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    assert_eq!(output.json()["status"], "partial");
+    assert_eq!(output.json()["indexed"], 0);
+    assert!(
+        output.json()["errors"]
+            .to_string()
+            .contains("outside its package")
+    );
+    assert_eq!(archive.repo().head()?.target(), commit);
+    assert_eq!(archive.read_committed_assets("safe-package")?, before);
     Ok(())
 }

@@ -5,11 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::assets::render_companion;
 use super::packing::{
     ConstrainedPacker, MandatoryPredicate, MandatorySlice, PackConstraints, PackError,
 };
 use super::skill::{
-    ReferenceFile, ScriptFile, SkillAssets, SkillMetadata, SkillSection, SkillSpec,
+    CompanionFile, ReferenceFile, ScriptFile, SkillAssets, SkillMetadata, SkillSection, SkillSpec,
 };
 use super::slicing::SkillSlicer;
 
@@ -196,6 +197,9 @@ pub struct DisclosedContent {
     /// References (only at Complete level)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<ReferenceFile>,
+    /// Captured companion file contents (only at Complete level).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assets: Vec<CompanionFile>,
     /// Actual token count of this disclosure
     pub token_estimate: usize,
     /// The disclosure level used
@@ -314,6 +318,7 @@ pub fn disclose_level(
                 body: None,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate: estimate_tokens_frontmatter(&spec.metadata, true),
                 level,
                 slices_included: None,
@@ -329,6 +334,7 @@ pub fn disclose_level(
                 body,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate,
                 level,
                 slices_included: None,
@@ -345,6 +351,7 @@ pub fn disclose_level(
                 body,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate,
                 level,
                 slices_included: None,
@@ -360,6 +367,7 @@ pub fn disclose_level(
                 body,
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate,
                 level,
                 slices_included: None,
@@ -376,6 +384,7 @@ pub fn disclose_level(
                 body,
                 scripts: assets.scripts.clone(),
                 references: assets.references.clone(),
+                assets: assets.files.clone(),
                 token_estimate,
                 level,
                 slices_included: None,
@@ -462,6 +471,7 @@ fn disclose_packed(
         body,
         scripts: vec![],
         references: vec![],
+        assets: vec![],
         token_estimate: frontmatter_tokens + body_tokens,
         level,
         slices_included: Some(slice_count),
@@ -676,7 +686,18 @@ fn estimate_tokens_assets(assets: &SkillAssets) -> usize {
         .iter()
         .map(|r| r.path.to_string_lossy().len() + r.file_type.len() + 10)
         .sum::<usize>();
-    (scripts + refs) / 4
+    let payload_bytes = if assets.files.is_empty() {
+        0
+    } else {
+        let json_bytes = serde_json::json!(&assets.files).to_string().len();
+        let human_bytes = assets
+            .files
+            .iter()
+            .map(|file| render_companion(file).len())
+            .sum::<usize>();
+        json_bytes.max(human_bytes)
+    };
+    (scripts + refs + payload_bytes).div_ceil(4)
 }
 
 // =============================================================================
@@ -700,6 +721,60 @@ mod tests {
             }],
         });
         spec
+    }
+
+    #[test]
+    fn complete_disclosure_carries_payloads_and_counts_encoded_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("SKILL.md"), "# Package\n").unwrap();
+        std::fs::create_dir(dir.path().join("scripts")).unwrap();
+        std::fs::create_dir(dir.path().join("assets")).unwrap();
+        let script = "echo \"quotes and \\\\ backslashes\"\n".repeat(100);
+        std::fs::write(dir.path().join("scripts/check.sh"), &script).unwrap();
+        std::fs::write(dir.path().join("assets/data.bin"), [0, 255, 10, 128]).unwrap();
+        let snapshot = super::super::assets::discover(&dir.path().join("SKILL.md")).unwrap();
+        let assets = snapshot.with_contents();
+        let spec = policy_spec();
+        let complete = disclose_level(&spec, &assets, DisclosureLevel::Complete);
+        assert_eq!(complete.assets, snapshot.files);
+        assert_eq!(complete.scripts.len(), 1);
+        let full = disclose_level(&spec, &assets, DisclosureLevel::Full);
+        let encoded_bytes = serde_json::json!(&complete.assets).to_string().len();
+        let rendered_bytes = complete
+            .assets
+            .iter()
+            .map(|file| render_companion(file).len())
+            .sum::<usize>();
+        assert!(
+            complete.token_estimate
+                >= full.token_estimate + encoded_bytes.max(rendered_bytes).div_ceil(4)
+        );
+        assert!(
+            complete
+                .assets
+                .iter()
+                .any(|file| file.content.as_deref() == Some(script.as_str()))
+        );
+
+        for level in [
+            DisclosureLevel::Minimal,
+            DisclosureLevel::Overview,
+            DisclosureLevel::Standard,
+            DisclosureLevel::Full,
+        ] {
+            let disclosed = disclose_level(&spec, &assets, level);
+            assert!(disclosed.assets.is_empty());
+            assert!(disclosed.scripts.is_empty());
+            assert!(disclosed.references.is_empty());
+        }
+        let packed = disclose(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(TokenBudget::new(1000)),
+        )
+        .unwrap();
+        assert!(packed.assets.is_empty());
+        assert!(packed.token_estimate <= 1000);
     }
 
     #[test]

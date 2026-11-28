@@ -1294,6 +1294,9 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
                 "included_from": loaded.included_from,
                 "dependencies_loaded": loaded.dependencies_loaded,
                 "dependencies": dependencies,
+                "scripts": loaded.disclosed.scripts,
+                "references": loaded.disclosed.references,
+                "assets": loaded.disclosed.assets,
                 "warnings": loaded.warnings,
             })
         } else {

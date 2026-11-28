@@ -51,7 +51,7 @@ impl std::fmt::Debug for Database {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SkillRecord {
     pub id: String,
     pub name: String,

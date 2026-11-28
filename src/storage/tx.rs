@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::core::assets::AssetSnapshot;
 use crate::core::{SkillLayer, SkillSlicer, SkillSpec, spec_lens::compile_markdown};
 use crate::error::{MsError, Result};
 
@@ -469,6 +470,12 @@ struct BatchSkillEntry {
     layer: SkillLayer,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evidence: Option<crate::core::SkillEvidenceIndex>,
+    /// Captured bytes, never source paths. None preserves a legacy/existing snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assets: Option<AssetSnapshot>,
+    /// Preserve preexisting indexing metadata if a package update never commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<super::sqlite::SkillRecord>,
 }
 
 /// Two-Phase Commit transaction manager for dual persistence
@@ -584,21 +591,49 @@ impl TxManager {
             Option<&crate::core::SkillEvidenceIndex>,
         )],
     ) -> Result<()> {
+        let packages: Vec<_> = skills
+            .iter()
+            .map(|(spec, layer, evidence)| (*spec, *layer, *evidence, None))
+            .collect();
+        self.write_skill_packages(&packages)
+    }
+
+    /// Journal and commit complete packages, including captured companion bytes.
+    /// None preserves existing companions; Some(empty) explicitly retires them.
+    /// Caller must hold the global lock when coordinating concurrent writers.
+    pub fn write_skill_packages(
+        &self,
+        skills: &[(
+            &SkillSpec,
+            SkillLayer,
+            Option<&crate::core::SkillEvidenceIndex>,
+            Option<&AssetSnapshot>,
+        )],
+    ) -> Result<()> {
         if skills.is_empty() {
             return Ok(());
         }
-        if skills.len() == 1 && skills[0].2.is_none() {
+        if skills.len() == 1 && skills[0].2.is_none() && skills[0].3.is_none() {
             return self.write_skill_with_layer(skills[0].0, skills[0].1);
+        }
+        for (_, _, _, snapshot) in skills {
+            if let Some(snapshot) = snapshot {
+                snapshot.validate()?;
+            }
         }
 
         let entries: Vec<BatchSkillEntry> = skills
             .iter()
-            .map(|(spec, layer, evidence)| BatchSkillEntry {
-                skill: (*spec).clone(),
-                layer: *layer,
-                evidence: evidence.cloned(),
+            .map(|(spec, layer, evidence, assets)| {
+                Ok(BatchSkillEntry {
+                    skill: (*spec).clone(),
+                    layer: *layer,
+                    evidence: evidence.cloned(),
+                    assets: assets.cloned(),
+                    previous: self.db.get_skill(&spec.metadata.id)?,
+                })
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let tx = TxRecord::prepare("skill_batch", &format!("batch:{}", entries.len()), &entries)?;
         debug!(
             "Starting batch 2PC transaction {} for {} skills",
@@ -923,9 +958,9 @@ impl TxManager {
 
         let items: Vec<_> = entries
             .iter()
-            .map(|entry| (&entry.skill, entry.evidence.as_ref()))
+            .map(|entry| (&entry.skill, entry.evidence.as_ref(), entry.assets.as_ref()))
             .collect();
-        self.git.write_skills_batch_with_evidence(&items)?;
+        self.git.write_skill_packages(&items)?;
 
         let mut tx = tx.clone();
         tx.phase = TxPhase::Committed;
@@ -966,11 +1001,24 @@ impl TxManager {
             embedding_hash: String,
             predicate_index_hash: String,
             evidence: Option<crate::core::SkillEvidenceIndex>,
+            assets: Option<crate::core::skill::SkillAssets>,
         }
 
         let mut prepared = Vec::with_capacity(entries.len());
         for entry in entries {
             let skill = &entry.skill;
+            let committed_assets = self.git.read_committed_assets(&skill.metadata.id)?;
+            if entry
+                .assets
+                .as_ref()
+                .is_some_and(|expected| committed_assets.as_ref() != Some(expected))
+            {
+                return Err(MsError::TransactionFailed(format!(
+                    "committed companions do not match the journal for {}",
+                    skill.metadata.id
+                )));
+            }
+            let assets = committed_assets.as_ref().map(AssetSnapshot::metadata);
             let git_path = self
                 .git
                 .root()
@@ -1029,6 +1077,7 @@ impl TxManager {
                 embedding_hash,
                 predicate_index_hash,
                 evidence,
+                assets,
             });
         }
 
@@ -1057,6 +1106,9 @@ impl TxManager {
                     &item.embedding_hash,
                     &item.predicate_index_hash,
                 )?;
+                if let Some(ref assets) = item.assets {
+                    db.update_skill_assets(&item.skill_id, assets)?;
+                }
                 if let Some(ref ev_index) = item.evidence {
                     db.delete_skill_evidence(&item.skill_id)?;
                     for (rule_id, refs) in &ev_index.rules {
@@ -1162,10 +1214,11 @@ impl TxManager {
             TxPhase::Pending => {
                 let mut all_committed = !entries.is_empty();
                 for entry in &entries {
-                    if !self
-                        .git
-                        .skill_payload_committed(&entry.skill, entry.evidence.as_ref())?
-                    {
+                    if !self.git.skill_package_committed(
+                        &entry.skill,
+                        entry.evidence.as_ref(),
+                        entry.assets.as_ref(),
+                    )? {
                         all_committed = false;
                         break;
                     }
@@ -1180,10 +1233,7 @@ impl TxManager {
                     report.completed += 1;
                 } else {
                     info!("Rolling back pending batch tx (not committed): {}", tx.id);
-                    for entry in &entries {
-                        self.db.delete_pending_skill(&entry.skill.metadata.id)?;
-                    }
-                    self.db.delete_tx_record(&tx.id)?;
+                    self.restore_pending_batch(tx, &entries)?;
                     let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
                     let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
                     report.rolled_back += 1;
@@ -1201,6 +1251,76 @@ impl TxManager {
             }
         }
         Ok(())
+    }
+
+    /// Restore a failed package update from HEAD without leaving pending metadata
+    /// over the last committed body. Later committed updates take precedence over
+    /// the journal's old record, so recovery cannot roll back successful retries.
+    fn restore_pending_batch(&self, tx: &TxRecord, entries: &[BatchSkillEntry]) -> Result<()> {
+        let mut restored = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let id = &entry.skill.metadata.id;
+            let Some(committed) = self.git.read_committed_skill(id)? else {
+                restored.push((id.clone(), None));
+                continue;
+            };
+            if committed.metadata.id != *id {
+                return Err(MsError::TransactionFailed(format!(
+                    "committed skill identity does not match rollback target {id}"
+                )));
+            }
+            crate::core::validation::validate(&committed)?;
+            let committed_assets_json = self
+                .git
+                .read_committed_assets(id)?
+                .map(|assets| serde_json::to_string(&assets.metadata()))
+                .transpose()?;
+            let previous = match &entry.previous {
+                Some(record)
+                    if committed_hash_matches(&committed, &record.content_hash)?
+                        && committed_assets_json
+                            .as_ref()
+                            .is_none_or(|assets| *assets == record.assets_json) =>
+                {
+                    Some(record.clone())
+                }
+                _ => None,
+            };
+            let mut record = previous.or(self.db.get_skill(id)?).ok_or_else(|| {
+                MsError::TransactionFailed(format!(
+                    "missing indexed record during rollback of {id}"
+                ))
+            })?;
+            record.name = committed.metadata.name.clone();
+            record.description = committed.metadata.description.clone();
+            record.version = Some(committed.metadata.version.clone());
+            record.author = committed.metadata.author.clone();
+            record.source_path = self
+                .git
+                .skill_path(id)
+                .ok_or_else(|| MsError::ValidationFailed("invalid rollback skill ID".to_string()))?
+                .to_string_lossy()
+                .into_owned();
+            record.content_hash = compute_content_hash(&committed)?;
+            record.body = compile_markdown(&committed);
+            record.metadata_json = serde_json::to_string(&committed.metadata)?;
+            record.token_count = SkillSlicer::estimate_total_tokens(&committed) as i64;
+            if let Some(assets_json) = committed_assets_json {
+                record.assets_json = assets_json;
+            }
+            restored.push((id.clone(), Some(record)));
+        }
+        self.db.with_transaction(|db| {
+            for (id, record) in &restored {
+                if let Some(record) = record {
+                    db.upsert_skill(record)?;
+                } else {
+                    db.delete_pending_skill(id)?;
+                }
+            }
+            db.delete_tx_record(&tx.id)?;
+            Ok(())
+        })
     }
 
     /// Recover a write transaction (`entity_type` = "skill")
@@ -1448,6 +1568,227 @@ mod tests {
         }
     }
 
+    fn captured_assets(source: &Path, content: &str) -> AssetSnapshot {
+        fs::create_dir_all(source.join("scripts/nested")).unwrap();
+        fs::write(source.join("SKILL.md"), "# Source\n").unwrap();
+        fs::write(source.join("scripts/nested/check.sh"), content).unwrap();
+        crate::core::assets::discover(&source.join("SKILL.md")).unwrap()
+    }
+
+    #[test]
+    fn test_package_single_write_persists_and_retires_companions_atomically() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("package-assets");
+        let assets = captured_assets(&dir.path().join("source"), "echo first\n");
+        manager
+            .write_skill_packages(&[(&skill, SkillLayer::Project, None, Some(&assets))])
+            .unwrap();
+        assert_eq!(
+            git.read_committed_assets(&skill.metadata.id).unwrap(),
+            Some(assets.clone())
+        );
+        let record = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let metadata: crate::core::skill::SkillAssets =
+            serde_json::from_str(&record.assets_json).unwrap();
+        assert_eq!(metadata.files.len(), 1);
+        assert!(metadata.files[0].content.is_none());
+        assert_eq!(metadata.files[0].sha256, assets.files[0].sha256);
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+
+        let empty = AssetSnapshot::default();
+        manager
+            .write_skill_packages(&[(&skill, SkillLayer::Project, None, Some(&empty))])
+            .unwrap();
+        let record = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let metadata: crate::core::skill::SkillAssets =
+            serde_json::from_str(&record.assets_json).unwrap();
+        assert!(metadata.files.is_empty() && metadata.scripts.is_empty());
+        assert_eq!(
+            git.read_committed_assets(&skill.metadata.id).unwrap(),
+            Some(empty)
+        );
+    }
+
+    #[test]
+    fn test_pending_package_recovery_uses_captured_committed_bytes() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("recovered-assets");
+        let source = dir.path().join("source");
+        let assets = captured_assets(&source, "echo committed\n");
+        let entries = vec![BatchSkillEntry {
+            skill: skill.clone(),
+            layer: SkillLayer::Project,
+            evidence: None,
+            assets: Some(assets.clone()),
+            previous: None,
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        manager.db_write_pending_batch(&tx, &entries).unwrap();
+        git.write_skill_packages(&[(&skill, None, Some(&assets))])
+            .unwrap();
+        // Recovery cannot depend on the source still existing or being unchanged.
+        fs::rename(&source, dir.path().join("moved-source")).unwrap();
+        let report = manager.recover().unwrap();
+        assert_eq!(report.completed, 1);
+        let record = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let metadata: crate::core::skill::SkillAssets =
+            serde_json::from_str(&record.assets_json).unwrap();
+        assert_eq!(metadata.files[0].sha256, assets.files[0].sha256);
+        assert!(metadata.files[0].content.is_none());
+        assert_eq!(
+            git.read_committed_assets(&skill.metadata.id).unwrap(),
+            Some(assets)
+        );
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_pending_asset_only_update_cannot_match_older_snapshot_or_corrupt_prior_record() {
+        use crate::core::resolution::{DbSkillRepository, SkillRepository};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("rollback-assets");
+        let source = dir.path().join("source");
+        let old_assets = captured_assets(&source, "echo previous\n");
+        manager
+            .write_skill_packages(&[(&skill, SkillLayer::Project, None, Some(&old_assets))])
+            .unwrap();
+        let previous = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let new_assets = captured_assets(&source, "echo pending\n");
+        let entries = vec![BatchSkillEntry {
+            skill: skill.clone(),
+            layer: SkillLayer::User,
+            evidence: None,
+            assets: Some(new_assets),
+            previous: Some(previous.clone()),
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        manager.db_write_pending_batch(&tx, &entries).unwrap();
+        // Same canonical spec is already committed, but these companions are not.
+        let report = manager.recover().unwrap();
+        assert_eq!(report.completed, 0);
+        assert_eq!(report.rolled_back, 1);
+        let restored = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        assert_eq!(restored.source_layer, previous.source_layer);
+        assert_eq!(restored.metadata_json, previous.metadata_json);
+        assert_eq!(restored.assets_json, previous.assets_json);
+        assert_eq!(restored.content_hash, previous.content_hash);
+        assert_eq!(restored.body, previous.body);
+        assert!(
+            DbSkillRepository::with_archive(&db, &git)
+                .get(&skill.metadata.id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            git.read_committed_assets(&skill.metadata.id).unwrap(),
+            Some(old_assets)
+        );
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_older_failed_transaction_preserves_later_asset_update_metadata() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("newer-assets");
+        let source = dir.path().join("source");
+        let original = captured_assets(&source, "echo original\n");
+        manager
+            .write_skill_packages(&[(&skill, SkillLayer::Project, None, Some(&original))])
+            .unwrap();
+        let previous = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let abandoned = captured_assets(&source, "echo abandoned\n");
+        let entries = vec![BatchSkillEntry {
+            skill: skill.clone(),
+            layer: SkillLayer::Project,
+            evidence: None,
+            assets: Some(abandoned),
+            previous: Some(previous),
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        manager.db_write_pending_batch(&tx, &entries).unwrap();
+
+        // A retry succeeds with newer companions and catalog metadata before the
+        // old pending journal is recovered. The canonical spec hash is unchanged.
+        let newer = captured_assets(&source, "echo newer committed\n");
+        manager
+            .write_skill_packages(&[(&skill, SkillLayer::User, None, Some(&newer))])
+            .unwrap();
+        db.update_skill_quality(&skill.metadata.id, 0.91).unwrap();
+        let latest = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let report = manager.recover().unwrap();
+        assert_eq!(report.rolled_back, 1);
+        let recovered = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        assert_eq!(recovered.source_layer, latest.source_layer);
+        assert_eq!(recovered.quality_score, latest.quality_score);
+        assert_eq!(recovered.assets_json, latest.assets_json);
+        assert_eq!(
+            git.read_committed_assets(&skill.metadata.id).unwrap(),
+            Some(newer)
+        );
+    }
+
+    #[test]
+    fn test_pending_failed_spec_update_restores_committed_metadata() {
+        use crate::core::resolution::{DbSkillRepository, SkillRepository};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("rollback-spec");
+        let empty = AssetSnapshot::default();
+        manager
+            .write_skill_packages(&[(&skill, SkillLayer::Project, None, Some(&empty))])
+            .unwrap();
+        let previous = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        let mut changed = skill.clone();
+        changed.metadata.description = "A pending description that never committed".to_string();
+        let entries = vec![BatchSkillEntry {
+            skill: changed,
+            layer: SkillLayer::User,
+            evidence: None,
+            assets: Some(empty),
+            previous: Some(previous.clone()),
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        manager.db_write_pending_batch(&tx, &entries).unwrap();
+        assert_ne!(
+            db.get_skill(&skill.metadata.id)
+                .unwrap()
+                .unwrap()
+                .metadata_json,
+            previous.metadata_json
+        );
+        let report = manager.recover().unwrap();
+        assert_eq!(report.rolled_back, 1);
+        let restored = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        assert_eq!(restored.description, previous.description);
+        assert_eq!(restored.metadata_json, previous.metadata_json);
+        assert_eq!(restored.source_layer, previous.source_layer);
+        let canonical = DbSkillRepository::with_archive(&db, &git)
+            .get(&skill.metadata.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(canonical.metadata.description, skill.metadata.description);
+    }
+
     #[test]
     fn test_2pc_recovers_canonical_spec_and_evidence_together() {
         use crate::core::{
@@ -1488,6 +1829,8 @@ mod tests {
             skill: skill.clone(),
             layer: SkillLayer::Project,
             evidence: Some(evidence.clone()),
+            assets: None,
+            previous: None,
         }];
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();

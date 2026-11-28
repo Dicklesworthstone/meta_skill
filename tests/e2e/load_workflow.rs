@@ -620,6 +620,132 @@ fn test_load_complete_disclosure() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_complete_load_delivers_committed_companions_after_source_moves() -> Result<()> {
+    use base64::Engine as _;
+
+    let mut fixture = setup_load_fixture("load_complete_companion_snapshot")?;
+    let package = fixture.skills_dirs["project"].join("rust-error-handling");
+    for directory in ["scripts/nested", "references", "tests", "assets"] {
+        std::fs::create_dir_all(package.join(directory))?;
+    }
+    let script = "#!/bin/sh\necho COMPANION_SCRIPT_PAYLOAD\n";
+    let reference = "Reference café 🦀\n\n```rust\nlet answer = 42;\n```\n";
+    let binary = [0u8, 255, 128, 10];
+    std::fs::write(package.join("scripts/nested/check.sh"), script)?;
+    std::fs::write(package.join("references/guide.md"), reference)?;
+    std::fs::write(package.join("tests/example.txt"), "COMPANION_TEST_PAYLOAD")?;
+    std::fs::write(package.join("assets/data.bin"), binary)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            package.join("scripts/nested/check.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index companion package");
+
+    // A load must not depend on mutable source files or the archive worktree.
+    std::fs::rename(&package, fixture.root.join("moved-skill-source"))?;
+    std::fs::write(
+        fixture
+            .ms_root
+            .join("archive/skills/by-id/rust-error-handling/assets.json"),
+        "not committed JSON",
+    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--complete",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load committed companion snapshot");
+    let complete = output.json();
+    let assets = complete["data"]["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 4);
+    let script_file = assets
+        .iter()
+        .find(|file| file["path"] == "scripts/nested/check.sh")
+        .unwrap();
+    assert_eq!(script_file["content"], script);
+    assert_eq!(script_file["kind"], "script");
+    assert_eq!(script_file["encoding"], "utf8");
+    assert_eq!(script_file["size_bytes"], script.len());
+    #[cfg(unix)]
+    assert_eq!(script_file["executable"], true);
+    assert_eq!(
+        assets
+            .iter()
+            .find(|file| file["path"] == "references/guide.md")
+            .unwrap()["content"],
+        reference
+    );
+    assert!(assets.iter().any(|file| file["kind"] == "test"));
+    let binary_file = assets
+        .iter()
+        .find(|file| file["path"] == "assets/data.bin")
+        .unwrap();
+    assert_eq!(binary_file["encoding"], "base64");
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(binary_file["content"].as_str().unwrap())
+            .unwrap(),
+        binary
+    );
+    assert!(
+        assets
+            .iter()
+            .all(|file| file["sha256"].as_str().is_some_and(|hash| hash.len() == 64))
+    );
+
+    let full = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&full, "load full body without companions");
+    let full = full.json();
+    assert_eq!(full["data"]["assets"], serde_json::json!([]));
+    assert!(
+        complete["data"]["token_count"].as_u64().unwrap()
+            > full["data"]["token_count"].as_u64().unwrap()
+    );
+    let automatic = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "--auto",
+        "--complete",
+        "--threshold",
+        "0",
+        "--no-track",
+    ]);
+    fixture.assert_success(&automatic, "auto-load complete companions");
+    let automatic = automatic.json();
+    let automatically_loaded = automatic["data"]["loaded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["skill_id"] == "rust-error-handling")
+        .unwrap();
+    assert_eq!(automatically_loaded["assets"], complete["data"]["assets"]);
+    assert_eq!(automatically_loaded["scripts"], complete["data"]["scripts"]);
+    assert_eq!(
+        automatically_loaded["references"],
+        complete["data"]["references"]
+    );
+
+    let human = fixture.run_ms(&["load", "rust-error-handling", "--complete", "--no-track"]);
+    fixture.assert_success(&human, "render complete companion contents");
+    assert!(human.stdout.contains("COMPANION_SCRIPT_PAYLOAD"));
+    assert!(human.stdout.contains("Reference café 🦀"));
+    Ok(())
+}
+
 /// Test loading with a token budget via --pack.
 #[test]
 fn test_load_with_pack_budget() -> Result<()> {
@@ -914,7 +1040,7 @@ fn setup_dependency_content_fixture(scenario: &str) -> Result<E2EFixture> {
         fixture.create_skill(
             id,
             &format!(
-                "---\nid: {id}\nname: {name}\nversion: 1.0.0\ndescription: Instructions for {name}\ntags: [dependencies]\nrequires: [{requires}]\nprovides: [{provides}]\n---\n\n# {name}\n\n## Rules\n\n{payload}: perform and verify this step.\n"
+                "---\nid: {id}\nname: {name}\nversion: 1.0.0\ndescription: Instructions for {name}\ntags: [dependencies]\nrequires: [{requires}]\nprovides: [{provides}]\n---\n\n# {name}\n\n## Rules\n\nFollow the preparation and verification procedure.\n\n{payload}: perform and verify this step.\n"
             ),
         )?;
     }

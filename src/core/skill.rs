@@ -357,6 +357,41 @@ pub struct SkillAssets {
     /// Test files in tests/ directory
     #[serde(default)]
     pub tests: Vec<TestFile>,
+    /// Versioned companion metadata. Complete disclosure includes the payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<CompanionFile>,
+}
+
+/// The role of a file within a skill package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionKind {
+    Script,
+    Reference,
+    Test,
+    Asset,
+}
+
+/// Encoding used to transport the exact bytes of a companion file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetEncoding {
+    Utf8,
+    Base64,
+}
+
+/// A captured package file. SQLite retains metadata; archive snapshots also
+/// contain the payload. Paths are always relative to the skill package.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionFile {
+    pub path: std::path::PathBuf,
+    pub kind: CompanionKind,
+    pub encoding: AssetEncoding,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 /// A script file associated with a skill

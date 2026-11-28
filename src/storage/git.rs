@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use git2::{Commit, ErrorCode, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
 
+use crate::core::assets::{AssetSnapshot, MAX_ASSET_SNAPSHOT_BYTES};
 use crate::core::{SkillMetadata, SkillSpec, spec_lens::compile_markdown};
 use crate::error::{MsError, Result};
 
@@ -128,8 +129,28 @@ impl GitArchive {
         }
     }
 
+    /// Start each archive publication from committed state. A failed transaction
+    /// may leave a different companion snapshot staged; preserving an artifact
+    /// means preserving HEAD, never inheriting that abandoned index entry.
+    fn publication_index(&self) -> Result<git2::Index> {
+        let mut index = self.repo.index()?;
+        match self.repo.head() {
+            Ok(head) => index.read_tree(&head.peel_to_commit()?.tree()?)?,
+            Err(err) if matches!(err.code(), ErrorCode::UnbornBranch | ErrorCode::NotFound) => {
+                index.clear()?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        Ok(index)
+    }
+
     /// Read an archived artifact from HEAD, never from a partial working-tree write.
-    fn read_committed_file(&self, skill_id: &str, name: &str) -> Result<Option<Vec<u8>>> {
+    fn read_committed_file(
+        &self,
+        skill_id: &str,
+        name: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Option<Vec<u8>>> {
         let skill_dir = self
             .skill_path(skill_id)
             .ok_or_else(|| MsError::ValidationFailed("invalid skill archive ID".to_string()))?;
@@ -150,11 +171,16 @@ impl GitArchive {
             Err(err) => return Err(err.into()),
         };
         let blob = self.repo.find_blob(entry.id())?;
+        if max_bytes.is_some_and(|limit| blob.size() > limit) {
+            return Err(MsError::ValidationFailed(format!(
+                "committed artifact {skill_id}/{name} exceeds the size limit"
+            )));
+        }
         Ok(Some(blob.content().to_vec()))
     }
 
     pub fn read_committed_skill(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
-        self.read_committed_file(skill_id, "skill.spec.json")?
+        self.read_committed_file(skill_id, "skill.spec.json", None)?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
             .transpose()
     }
@@ -163,9 +189,39 @@ impl GitArchive {
         &self,
         skill_id: &str,
     ) -> Result<Option<crate::core::SkillEvidenceIndex>> {
-        self.read_committed_file(skill_id, "evidence.json")?
+        self.read_committed_file(skill_id, "evidence.json", None)?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(Into::into))
             .transpose()
+    }
+
+    /// Read and validate the exact companion snapshot from HEAD.
+    /// Absence means a legacy package; an empty snapshot explicitly retires all companions.
+    pub fn read_committed_assets(&self, skill_id: &str) -> Result<Option<AssetSnapshot>> {
+        let Some(bytes) =
+            self.read_committed_file(skill_id, "assets.json", Some(MAX_ASSET_SNAPSHOT_BYTES))?
+        else {
+            return Ok(None);
+        };
+        let snapshot: AssetSnapshot = serde_json::from_slice(&bytes)?;
+        snapshot.validate()?;
+        Ok(Some(snapshot))
+    }
+
+    /// Recovery must match the companion payload even when the skill spec is unchanged.
+    pub fn skill_package_committed(
+        &self,
+        spec: &SkillSpec,
+        evidence: Option<&crate::core::SkillEvidenceIndex>,
+        assets: Option<&AssetSnapshot>,
+    ) -> Result<bool> {
+        if !self.skill_payload_committed(spec, evidence)? {
+            return Ok(false);
+        }
+        if let Some(expected) = assets {
+            expected.validate()?;
+            return Ok(self.read_committed_assets(&spec.metadata.id)?.as_ref() == Some(expected));
+        }
+        Ok(true)
     }
 
     /// Verify the transaction's actual payload, not an older version with the same ID.
@@ -345,7 +401,9 @@ impl GitArchive {
         let compiled_markdown = compile_markdown(spec);
         let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
         let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
-        let evidence_index = build_default_evidence_index(spec, &evidence_path);
+        let evidence_index = self
+            .read_committed_evidence(skill_id)?
+            .unwrap_or_else(|| build_default_evidence_index(spec));
 
         write_string(&metadata_path, &serde_yaml::to_string(&spec.metadata)?)?;
         write_string(&spec_path, &serde_json::to_string_pretty(spec)?)?;
@@ -358,7 +416,7 @@ impl GitArchive {
         write_string(&slices_path, &serde_json::to_string_pretty(&slice_index)?)?;
         ensure_file(&usage_log_path)?;
 
-        let mut index = self.repo.index()?;
+        let mut index = self.publication_index()?;
         add_path(&mut index, &self.root, &metadata_path)?;
         add_path(&mut index, &self.root, &spec_path)?;
         add_path(&mut index, &self.root, &lens_path)?;
@@ -385,10 +443,27 @@ impl GitArchive {
         self.write_skills_batch_with_evidence(&items)
     }
 
-    /// Commit canonical skills and their provenance as one archive update.
+    /// Commit canonical skills and their provenance, preserving existing companion snapshots.
     pub fn write_skills_batch_with_evidence(
         &self,
         skills: &[(&SkillSpec, Option<&crate::core::SkillEvidenceIndex>)],
+    ) -> Result<SkillCommit> {
+        let packages: Vec<_> = skills
+            .iter()
+            .map(|(spec, evidence)| (*spec, *evidence, None))
+            .collect();
+        self.write_skill_packages(&packages)
+    }
+
+    /// Atomically version canonical skills, provenance, and captured companions.
+    /// None preserves an existing snapshot; Some(empty) records an empty package.
+    pub fn write_skill_packages(
+        &self,
+        skills: &[(
+            &SkillSpec,
+            Option<&crate::core::SkillEvidenceIndex>,
+            Option<&AssetSnapshot>,
+        )],
     ) -> Result<SkillCommit> {
         if skills.is_empty() {
             return Err(MsError::ValidationFailed(
@@ -396,7 +471,10 @@ impl GitArchive {
             ));
         }
 
-        for (spec, _) in skills {
+        for (spec, _, assets) in skills {
+            if let Some(snapshot) = assets {
+                snapshot.validate()?;
+            }
             let skill_id = spec.metadata.id.trim();
             if skill_id.is_empty() {
                 return Err(MsError::ValidationFailed(
@@ -410,8 +488,8 @@ impl GitArchive {
             }
         }
 
-        let mut index = self.repo.index()?;
-        for (spec, evidence) in skills {
+        let mut index = self.publication_index()?;
+        for (spec, evidence, assets) in skills {
             let skill_id = spec.metadata.id.trim();
             let skill_dir = self.root.join("skills/by-id").join(skill_id);
             fs::create_dir_all(&skill_dir)?;
@@ -423,15 +501,19 @@ impl GitArchive {
             let lens_path = skill_dir.join("spec.lens.json");
             let markdown_path = skill_dir.join("SKILL.md");
             let evidence_path = skill_dir.join("evidence.json");
+            let assets_path = skill_dir.join("assets.json");
             let slices_path = skill_dir.join("slices.json");
             let usage_log_path = skill_dir.join("usage-log.jsonl");
 
             let compiled_markdown = compile_markdown(spec);
             let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
             let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
-            let evidence_index = evidence
-                .cloned()
-                .unwrap_or_else(|| build_default_evidence_index(spec, &evidence_path));
+            let evidence_index = match evidence.cloned() {
+                Some(evidence) => evidence,
+                None => self
+                    .read_committed_evidence(skill_id)?
+                    .unwrap_or_else(|| build_default_evidence_index(spec)),
+            };
 
             write_string(&metadata_path, &serde_yaml::to_string(&spec.metadata)?)?;
             write_string(&spec_path, &serde_json::to_string_pretty(spec)?)?;
@@ -442,6 +524,9 @@ impl GitArchive {
                 &serde_json::to_string_pretty(&evidence_index)?,
             )?;
             write_string(&slices_path, &serde_json::to_string_pretty(&slice_index)?)?;
+            if let Some(snapshot) = assets {
+                write_string(&assets_path, &serde_json::to_string_pretty(snapshot)?)?;
+            }
             ensure_file(&usage_log_path)?;
 
             add_path(&mut index, &self.root, &metadata_path)?;
@@ -449,6 +534,9 @@ impl GitArchive {
             add_path(&mut index, &self.root, &lens_path)?;
             add_path(&mut index, &self.root, &markdown_path)?;
             add_path(&mut index, &self.root, &evidence_path)?;
+            if assets.is_some() {
+                add_path(&mut index, &self.root, &assets_path)?;
+            }
             add_path(&mut index, &self.root, &slices_path)?;
             add_path(&mut index, &self.root, &usage_log_path)?;
         }
@@ -501,7 +589,7 @@ impl GitArchive {
         }
         let tombstone_dir = tombstone_skill_dir(&self.root, &skill_dir)?;
 
-        let mut index = self.repo.index()?;
+        let mut index = self.publication_index()?;
         let rel = skill_dir.strip_prefix(&self.root).map_err(|_| {
             MsError::ValidationFailed("skill path not under archive root".to_string())
         })?;
@@ -587,19 +675,7 @@ fn build_spec_lens_mapping(
     }
 }
 
-fn build_default_evidence_index(
-    spec: &SkillSpec,
-    evidence_path: &Path,
-) -> crate::core::skill::SkillEvidenceIndex {
-    if let Ok(existing) = fs::read_to_string(evidence_path) {
-        if let Ok(parsed) =
-            serde_json::from_str::<crate::core::skill::SkillEvidenceIndex>(&existing)
-        {
-            if !parsed.rules.is_empty() || parsed.coverage.total_rules > 0 {
-                return parsed;
-            }
-        }
-    }
+fn build_default_evidence_index(spec: &SkillSpec) -> crate::core::skill::SkillEvidenceIndex {
     let total_rules = spec
         .sections
         .iter()
@@ -706,6 +782,172 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_committed_companions_survive_source_moves_and_ignore_partial_writes() {
+        let dir = tempdir().unwrap();
+        let archive = GitArchive::open(dir.path().join("archive")).unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("references")).unwrap();
+        fs::write(source.join("SKILL.md"), "# Source\n").unwrap();
+        fs::write(
+            source.join("references/guide.md"),
+            "Archived instructions.\n",
+        )
+        .unwrap();
+        let assets = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        let spec = sample_spec("companions");
+        archive
+            .write_skill_packages(&[(&spec, None, Some(&assets))])
+            .unwrap();
+        fs::rename(&source, dir.path().join("moved-source")).unwrap();
+        let snapshot_path = archive
+            .skill_path("companions")
+            .unwrap()
+            .join("assets.json");
+        fs::write(&snapshot_path, "a partial uncommitted write").unwrap();
+        assert_eq!(
+            archive.read_committed_assets("companions").unwrap(),
+            Some(assets.clone())
+        );
+        assert!(
+            archive
+                .skill_package_committed(&spec, None, Some(&assets))
+                .unwrap()
+        );
+
+        // Existing callers that only write a spec/evidence do not erase companions.
+        archive
+            .write_skills_batch_with_evidence(&[(&spec, None)])
+            .unwrap();
+        assert_eq!(
+            archive.read_committed_assets("companions").unwrap(),
+            Some(assets.clone())
+        );
+        let empty = AssetSnapshot::default();
+        assert!(
+            !archive
+                .skill_package_committed(&spec, None, Some(&empty))
+                .unwrap()
+        );
+        archive
+            .write_skill_packages(&[(&spec, None, Some(&empty))])
+            .unwrap();
+        assert_eq!(
+            archive.read_committed_assets("companions").unwrap(),
+            Some(empty)
+        );
+        assert!(
+            !archive
+                .skill_package_committed(&spec, None, Some(&assets))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_preserved_companions_ignore_abandoned_staged_snapshots() {
+        let dir = tempdir().unwrap();
+        let archive = GitArchive::open(dir.path().join("archive")).unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("scripts")).unwrap();
+        fs::write(source.join("SKILL.md"), "# Source\n").unwrap();
+        fs::write(source.join("scripts/run.sh"), "echo original\n").unwrap();
+        let original = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        let spec = sample_spec("staged-companions");
+        archive
+            .write_skill_packages(&[(&spec, None, Some(&original))])
+            .unwrap();
+        fs::write(source.join("scripts/run.sh"), "echo abandoned\n").unwrap();
+        let abandoned = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        let assets_path = archive
+            .skill_path(&spec.metadata.id)
+            .unwrap()
+            .join("assets.json");
+        let evidence_path = archive
+            .skill_path(&spec.metadata.id)
+            .unwrap()
+            .join("evidence.json");
+        let original_evidence = archive
+            .read_committed_evidence(&spec.metadata.id)
+            .unwrap()
+            .unwrap();
+        let mut abandoned_evidence = original_evidence.clone();
+        abandoned_evidence.coverage.total_rules = 19;
+        for single_write in [false, true] {
+            write_string(&assets_path, &serde_json::to_string(&abandoned).unwrap()).unwrap();
+            write_string(
+                &evidence_path,
+                &serde_json::to_string(&abandoned_evidence).unwrap(),
+            )
+            .unwrap();
+            let mut staged = archive.repo.index().unwrap();
+            add_path(&mut staged, &archive.root, &assets_path).unwrap();
+            add_path(&mut staged, &archive.root, &evidence_path).unwrap();
+            staged.write().unwrap();
+            drop(staged);
+            if single_write {
+                archive.write_skill(&spec).unwrap();
+            } else {
+                archive
+                    .write_skill_packages(&[(&spec, None, None)])
+                    .unwrap();
+            }
+            assert_eq!(
+                archive.read_committed_assets(&spec.metadata.id).unwrap(),
+                Some(original.clone())
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    archive
+                        .read_committed_evidence(&spec.metadata.id)
+                        .unwrap()
+                        .unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(&original_evidence).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_committed_companion_reader_rejects_tampered_payloads() {
+        let dir = tempdir().unwrap();
+        let archive = GitArchive::open(dir.path()).unwrap();
+        let spec = sample_spec("tampered-companions");
+        archive
+            .write_skill_packages(&[(&spec, None, Some(&AssetSnapshot::default()))])
+            .unwrap();
+        let assets_path = archive
+            .skill_path(&spec.metadata.id)
+            .unwrap()
+            .join("assets.json");
+        let tampered = serde_json::json!({
+            "format_version": 1,
+            "files": [{
+                "path": "scripts/run.sh",
+                "kind": "script",
+                "encoding": "utf8",
+                "size_bytes": 8,
+                "sha256": "incorrect",
+                "executable": false,
+                "content": "echo ok\n"
+            }]
+        });
+        write_string(&assets_path, &serde_json::to_string(&tampered).unwrap()).unwrap();
+        let mut index = archive.repo.index().unwrap();
+        add_path(&mut index, &archive.root, &assets_path).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = archive.repo.find_tree(tree_id).unwrap();
+        commit_with_parents(
+            &archive.repo,
+            &archive.signature,
+            &tree,
+            "Corrupt snapshot fixture",
+        )
+        .unwrap();
+        assert!(archive.read_committed_assets(&spec.metadata.id).is_err());
     }
 
     #[test]

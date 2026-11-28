@@ -12,6 +12,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
 use crate::context::scoring::{RankedSkill, RelevanceScorer, WorkingContext};
+use crate::core::assets::render_companion;
 use crate::core::dependencies::{
     DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel as DepDisclosure,
 };
@@ -216,6 +217,7 @@ impl LoadResult {
                     "included_from": dependency.included_from,
                     "scripts": dependency.disclosed.scripts,
                     "references": dependency.disclosed.references,
+                    "assets": dependency.disclosed.assets,
                     "warnings": dependency.warnings,
                 })
             })
@@ -923,6 +925,9 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
                     "token_count": l.total_token_count(),
                     "root_token_count": l.disclosed.token_estimate,
                     "content": l.disclosed.body,
+                    "scripts": l.disclosed.scripts,
+                    "references": l.disclosed.references,
+                    "assets": l.disclosed.assets,
                     "dependencies_loaded": l.dependencies_loaded,
                     "dependencies": l.dependency_payloads(),
                     "warnings": l.warnings,
@@ -1002,8 +1007,31 @@ pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> 
         &overlay_ctx,
     );
 
-    // Load assets from database
-    let assets: SkillAssets = serde_json::from_str(&skill.assets_json).unwrap_or_default();
+    // Complete disclosure uses the same committed snapshot as the indexed
+    // skill, even if its source files move or change after indexing.
+    let mut assets: SkillAssets = serde_json::from_str(&skill.assets_json).map_err(|err| {
+        MsError::ValidationFailed(format!(
+            "invalid companion metadata for '{}': {err}; re-index the skill",
+            skill.id
+        ))
+    })?;
+    if matches!(
+        disclosure_plan,
+        DisclosurePlan::Level(DisclosureLevel::Complete)
+    ) {
+        if let Some(snapshot) = ctx.git.read_committed_assets(&skill.id)? {
+            assets = snapshot.with_contents();
+        } else if !assets.scripts.is_empty()
+            || !assets.references.is_empty()
+            || !assets.tests.is_empty()
+            || !assets.files.is_empty()
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{}' has companion files without a committed snapshot; re-index the skill before complete disclosure",
+                skill.id
+            )));
+        }
+    }
 
     // Materialize the dependency plan before packing the root. Merely reporting
     // IDs as loaded leaves agents without the prerequisite instructions.
@@ -1874,6 +1902,13 @@ fn output_human_skill(result: &LoadResult) -> Result<()> {
         }
     }
 
+    if !disclosed.assets.is_empty() {
+        println!("\n## Companion files\n");
+        for file in &disclosed.assets {
+            print!("{}", render_companion(file));
+        }
+    }
+
     // Footer with stats
     let sep_width = if should_use_rich_for_load() {
         terminal_width().clamp(40, 100)
@@ -1974,6 +2009,7 @@ pub(crate) fn build_robot_payload(result: &LoadResult, args: &LoadArgs) -> serde
                     "file_type": r.file_type,
                 })
             }).collect::<Vec<_>>(),
+            "assets": disclosed.assets,
         },
         "warnings": result.warnings
     })
@@ -2029,6 +2065,7 @@ mod tests {
                 body: Some("Body content".to_string()),
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate: 100,
                 slices_included: None,
             },
@@ -2084,6 +2121,7 @@ mod tests {
                 body: Some(format!("Body content for {name}")),
                 scripts: vec![],
                 references: vec![],
+                assets: vec![],
                 token_estimate: tokens,
                 slices_included: None,
             },

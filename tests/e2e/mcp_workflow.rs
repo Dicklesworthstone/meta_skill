@@ -595,6 +595,49 @@ fn test_mcp_load_tool() -> Result<()> {
 }
 
 #[test]
+fn test_mcp_complete_load_returns_archived_companion_contents() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_complete_companions")?;
+    let package = fixture.skills_dirs["project"].join("rust-error-handling");
+    std::fs::create_dir_all(package.join("scripts/nested"))?;
+    std::fs::write(
+        package.join("scripts/nested/verify.sh"),
+        "echo MCP_COMPANION_PAYLOAD\n",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index MCP companion package");
+    std::fs::rename(&package, fixture.root.join("moved-mcp-source"))?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "rust-error-handling", "level": "complete"}),
+    )?;
+    assert!(!response.tool_is_error());
+    let complete: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(complete["level"], "complete");
+    assert_eq!(complete["assets"][0]["path"], "scripts/nested/verify.sh");
+    assert_eq!(
+        complete["assets"][0]["content"],
+        "echo MCP_COMPANION_PAYLOAD\n"
+    );
+    assert_eq!(complete["scripts"][0]["language"], "bash");
+
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "rust-error-handling", "level": "full"}),
+    )?;
+    assert!(!response.tool_is_error());
+    let full: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(full["assets"], json!([]));
+    assert!(
+        complete["token_estimate"].as_u64().unwrap() > full["token_estimate"].as_u64().unwrap()
+    );
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_load_respects_packing_failure_and_minimal_disclosure() -> Result<()> {
     let fixture = setup_mcp_fixture("mcp_load_budget_and_minimal")?;
     let mut client = McpClient::spawn(&fixture, false)?;

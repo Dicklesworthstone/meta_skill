@@ -57,10 +57,9 @@ struct DiscoveredSkill {
     root: PathBuf,
     /// Count of companion files (non-`SKILL.md`, non-junk) found alongside this
     /// skill in the same package directory tree. Surfaced via the indexing
-    /// summary so operators can spot skills with significant resource bundles
-    /// (scripts, references, fixtures) without indexing the bytes themselves.
-    /// First incremental step toward the package-aware indexing tracked in
-    /// PR #80; the resource files themselves are not stored or searched yet.
+    /// summary so operators can spot skills with significant resource bundles.
+    /// Supported companion directories are captured separately into the archive
+    /// for Complete disclosure; this count also covers other package files.
     companion_count: usize,
 }
 
@@ -182,11 +181,12 @@ fn snapshot_skill_mtimes(
                 .path
                 .parent()
                 .unwrap_or_else(|| std::path::Path::new("."));
-            let paths = [
+            let mut paths = vec![
                 entry.path.clone(),
                 parent.join("skill.spec.json"),
                 parent.join("evidence.json"),
             ];
+            paths.extend(crate::core::assets::watch_paths(&entry.path));
             paths.into_iter().map(|path| {
                 let mtime = std::fs::metadata(&path)
                     .and_then(|m| m.modified())
@@ -643,6 +643,7 @@ struct PreparedSkill<'a> {
     skill: &'a DiscoveredSkill,
     spec: crate::core::SkillSpec,
     evidence: Option<crate::core::SkillEvidenceIndex>,
+    assets: crate::core::assets::AssetSnapshot,
     new_hash: String,
     was_deprecated: bool,
 }
@@ -736,38 +737,45 @@ fn run_index_pass(
     if !prepared.is_empty() {
         let batch_refs: Vec<_> = prepared
             .iter()
-            .map(|item| (&item.spec, item.skill.layer, item.evidence.as_ref()))
+            .map(|item| {
+                (
+                    &item.spec,
+                    item.skill.layer,
+                    item.evidence.as_ref(),
+                    Some(&item.assets),
+                )
+            })
             .collect();
 
-        let written: Vec<PreparedSkill<'_>> =
-            match tx_mgr.write_skills_batch_with_evidence(&batch_refs) {
-                Ok(()) => prepared,
-                Err(_) => {
-                    let mut ok_items = Vec::with_capacity(prepared.len());
-                    for item in prepared {
-                        match tx_mgr.write_skills_batch_with_evidence(&[(
-                            &item.spec,
-                            item.skill.layer,
-                            item.evidence.as_ref(),
-                        )]) {
-                            Ok(()) => ok_items.push(item),
-                            Err(e) => {
-                                if let Some(pb) = pb {
-                                    pb.println(format!(
-                                        "{} {} - {}",
-                                        "✗".red(),
-                                        item.skill.path.display(),
-                                        e
-                                    ));
-                                    pb.inc(1);
-                                }
-                                errors.push((item.skill.path.display().to_string(), e.to_string()));
+        let written: Vec<PreparedSkill<'_>> = match tx_mgr.write_skill_packages(&batch_refs) {
+            Ok(()) => prepared,
+            Err(_) => {
+                let mut ok_items = Vec::with_capacity(prepared.len());
+                for item in prepared {
+                    match tx_mgr.write_skill_packages(&[(
+                        &item.spec,
+                        item.skill.layer,
+                        item.evidence.as_ref(),
+                        Some(&item.assets),
+                    )]) {
+                        Ok(()) => ok_items.push(item),
+                        Err(e) => {
+                            if let Some(pb) = pb {
+                                pb.println(format!(
+                                    "{} {} - {}",
+                                    "✗".red(),
+                                    item.skill.path.display(),
+                                    e
+                                ));
+                                pb.inc(1);
                             }
+                            errors.push((item.skill.path.display().to_string(), e.to_string()));
                         }
                     }
-                    ok_items
                 }
-            };
+                ok_items
+            }
+        };
 
         if !written.is_empty() {
             mutated_db = true;
@@ -794,10 +802,6 @@ fn run_index_pass(
                             .update_skill_deprecation(&item.spec.metadata.id, false, None)?;
                     }
                     record_skill_origin(ctx, &item.spec.metadata.id, item.skill, &item.new_hash)?;
-                    let assets = discover_skill_assets(&item.skill.path);
-                    ctx.db
-                        .update_skill_assets(&item.spec.metadata.id, &assets)?;
-
                     let quality =
                         scorer.score_spec(&item.spec, &crate::quality::QualityContext::default());
                     let quality_f64 = if quality.overall.to_bits() == 0.365_f32.to_bits() {
@@ -1250,6 +1254,8 @@ fn prepare_skill_file<'a>(
     }
 
     let (spec, evidence) = read_skill_package(&skill.path, &content)?;
+    // Capture once before the journal/commit. No later stage rereads live companions.
+    let assets = crate::core::assets::discover(&skill.path)?;
 
     if spec.metadata.id.trim().is_empty() {
         return Err(MsError::InvalidSkill(format!(
@@ -1302,7 +1308,10 @@ fn prepare_skill_file<'a>(
                 }
                 None => true,
             };
-            if existing.content_hash == new_hash && same_layer && same_evidence {
+            let same_assets = ctx.git.read_committed_assets(&spec.metadata.id)?.as_ref()
+                == Some(&assets)
+                && existing.assets_json == serde_json::to_string(&assets.metadata())?;
+            if existing.content_hash == new_hash && same_layer && same_evidence && same_assets {
                 let mut mutated_db = false;
                 let mut mutated_search = false;
 
@@ -1335,13 +1344,6 @@ fn prepare_skill_file<'a>(
                             ctx.search.index_skill(&record)?;
                         }
                     }
-                }
-
-                let assets = discover_skill_assets(&skill.path);
-                let assets_json = serde_json::to_string(&assets).ok();
-                if assets_json.as_deref() != Some(existing.assets_json.as_str()) {
-                    let _ = ctx.db.update_skill_assets(&spec.metadata.id, &assets);
-                    mutated_db = true;
                 }
 
                 let mut did_embed = false;
@@ -1394,6 +1396,7 @@ fn prepare_skill_file<'a>(
         skill,
         spec,
         evidence,
+        assets,
         new_hash,
         was_deprecated,
     }))
@@ -1439,11 +1442,15 @@ fn search_record_for(
         compute_hash,
     )?;
 
-    // Build a SkillRecord from the resolved spec for search indexing
+    // Reuse the committed metadata, never a second snapshot of live files.
+    let Some(stored) = ctx.db.get_skill(&spec.metadata.id)? else {
+        return Ok(None);
+    };
     Ok(Some(build_skill_record_from_resolved(
         &resolved.spec,
         skill,
         content_hash,
+        stored.assets_json,
     )))
 }
 
@@ -1482,99 +1489,12 @@ fn record_skill_origin(
     )
 }
 
-/// Discover `scripts/`, `references/`, and `tests/` subdirectories adjacent to a skill's `SKILL.md`.
-fn discover_skill_assets(skill_md: &std::path::Path) -> crate::core::skill::SkillAssets {
-    let mut assets = crate::core::skill::SkillAssets::default();
-    let Some(skill_dir) = skill_md.parent() else {
-        return assets;
-    };
-
-    let scripts_dir = skill_dir.join("scripts");
-    if scripts_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&scripts_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(std::result::Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-            for path in paths {
-                let rel_path = path.strip_prefix(skill_dir).unwrap_or(&path).to_path_buf();
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("sh");
-                let language = match ext {
-                    "py" => "python",
-                    "rb" => "ruby",
-                    "js" | "mjs" => "javascript",
-                    "ts" => "typescript",
-                    "rs" => "rust",
-                    "sh" | "bash" | "zsh" => "bash",
-                    other => other,
-                }
-                .to_string();
-                assets.scripts.push(crate::core::skill::ScriptFile {
-                    path: rel_path,
-                    language,
-                    description: None,
-                });
-            }
-        }
-    }
-
-    let refs_dir = skill_dir.join("references");
-    if refs_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&refs_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(std::result::Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-            for path in paths {
-                let rel_path = path.strip_prefix(skill_dir).unwrap_or(&path).to_path_buf();
-                let file_type = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("text")
-                    .to_string();
-                assets.references.push(crate::core::skill::ReferenceFile {
-                    path: rel_path,
-                    file_type,
-                });
-            }
-        }
-    }
-
-    let tests_dir = skill_dir.join("tests");
-    if tests_dir.is_dir() {
-        if let Ok(entries) = std::fs::read_dir(&tests_dir) {
-            let mut paths: Vec<PathBuf> = entries
-                .filter_map(std::result::Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-            for path in paths {
-                let rel_path = path.strip_prefix(skill_dir).unwrap_or(&path).to_path_buf();
-                let framework = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(std::string::ToString::to_string);
-                assets.tests.push(crate::core::skill::TestFile {
-                    path: rel_path,
-                    framework,
-                });
-            }
-        }
-    }
-
-    assets
-}
-
 /// Build a SkillRecord from a resolved SkillSpec for search indexing
 fn build_skill_record_from_resolved(
     spec: &crate::core::SkillSpec,
     discovered: &DiscoveredSkill,
     content_hash: &str,
+    assets_json: String,
 ) -> SkillRecord {
     // Concatenate all section content for the body field
     let body = spec
@@ -1587,8 +1507,6 @@ fn build_skill_record_from_resolved(
 
     // Serialize metadata for the JSON field
     let metadata_json = serde_json::to_string(&spec.metadata).unwrap_or_default();
-    let assets = discover_skill_assets(&discovered.path);
-    let assets_json = serde_json::to_string(&assets).unwrap_or_else(|_| "{}".to_string());
 
     // Version may be empty string, convert to Option
     let version = if spec.metadata.version.is_empty() {
@@ -2463,7 +2381,7 @@ mod tests {
         fs::create_dir(&tests).unwrap();
         fs::write(tests.join("smoke.yaml"), "name: smoke").unwrap();
 
-        let assets = discover_skill_assets(&skill_md);
+        let assets = crate::core::assets::discover(&skill_md).unwrap().metadata();
         assert_eq!(assets.scripts.len(), 1);
         assert_eq!(assets.scripts[0].language, "python");
         assert_eq!(assets.references.len(), 1);
