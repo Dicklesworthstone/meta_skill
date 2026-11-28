@@ -23,6 +23,10 @@ use super::quality::{QualityScorer, SessionQuality};
 use super::transformation::{GeneralizationValidation, SpecificToGeneralTransformer};
 use super::uncertainty::UncertaintyQueue;
 
+#[path = "brenner_checkpoint.rs"]
+mod checkpoint_store;
+pub use checkpoint_store::PersistedWizard;
+
 // =============================================================================
 // Skill Tags (Operator Algebra)
 // =============================================================================
@@ -364,10 +368,14 @@ pub struct BrennerWizard {
     transformer: Option<SpecificToGeneralTransformer>,
     /// Uncertainty queue for low-confidence items
     uncertainty_queue: Option<UncertaintyQueue>,
+    checkpoint_store: Option<checkpoint_store::CheckpointStore>,
+    redact: bool,
+    filter_injections: bool,
+    initial_name: Option<String>,
 }
 
 /// Configuration for the Brenner wizard
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrennerConfig {
     /// Minimum session quality score
     pub min_quality: f32,
@@ -407,6 +415,10 @@ impl BrennerWizard {
             config,
             transformer: None,
             uncertainty_queue: Some(UncertaintyQueue::with_defaults()),
+            checkpoint_store: None,
+            redact: true,
+            filter_injections: true,
+            initial_name: None,
         }
     }
 
@@ -419,10 +431,116 @@ impl BrennerWizard {
             config,
             transformer: None,
             uncertainty_queue: Some(UncertaintyQueue::with_defaults()),
+            checkpoint_store: None,
+            redact: true,
+            filter_injections: true,
+            initial_name: None,
         }
     }
 
-    /// Attach a `SpecificToGeneralTransformer` to this wizard
+    /// Restore both the working state and the options that governed it.
+    pub fn resume_saved(saved: PersistedWizard, ms_root: PathBuf) -> Result<Self> {
+        saved.validate()?;
+        let mut wizard = Self::resume(saved.checkpoint, saved.config);
+        wizard.redact = saved.redact;
+        wizard.filter_injections = saved.filter_injections;
+        wizard.initial_name = saved.initial_name;
+        if let Some(queue) = &wizard.uncertainty_queue {
+            for item in saved.uncertainties {
+                let _ = queue.enqueue(item);
+            }
+        }
+        wizard.checkpoint_store = Some(checkpoint_store::CheckpointStore {
+            ms_root,
+            context: saved.context,
+        });
+        Ok(wizard)
+    }
+
+    #[must_use]
+    pub fn with_safety_options(mut self, redact: bool, filter_injections: bool) -> Self {
+        self.redact = redact;
+        self.filter_injections = filter_injections;
+        self
+    }
+
+    #[must_use]
+    pub fn with_initial_name(mut self, name: Option<String>) -> Self {
+        self.initial_name = name.map(|name| {
+            if self.redact {
+                crate::security::secret_scanner::redact_secrets(&name)
+            } else {
+                name
+            }
+        });
+        self
+    }
+
+    /// Attach durable storage before showing an ID or accepting human decisions.
+    pub fn with_checkpoint_store(
+        mut self,
+        ms_root: PathBuf,
+        context: serde_json::Value,
+    ) -> Result<Self> {
+        self.checkpoint_store = Some(checkpoint_store::CheckpointStore { ms_root, context });
+        self.save_checkpoint()?;
+        Ok(self)
+    }
+
+    /// Save the current state; false means this standalone wizard has no store.
+    pub fn save_checkpoint(&self) -> Result<bool> {
+        let Some(store) = &self.checkpoint_store else {
+            return Ok(false);
+        };
+        PersistedWizard {
+            format_version: PersistedWizard::FORMAT_VERSION,
+            algorithm_version: PersistedWizard::ALGORITHM_VERSION.to_string(),
+            checkpoint: self.checkpoint.clone(),
+            config: self.config.clone(),
+            redact: self.redact,
+            filter_injections: self.filter_injections,
+            initial_name: self.initial_name.clone(),
+            uncertainties: self
+                .uncertainty_queue
+                .as_ref()
+                .map(|queue| queue.list(None))
+                .unwrap_or_default(),
+            context: store.context.clone(),
+        }
+        .save(&store.ms_root)?;
+        Ok(true)
+    }
+
+    /// Pausing retains the current state instead of replacing it with Cancelled.
+    pub fn pause(&self, reason: &str) -> Result<WizardOutput> {
+        let saved = self.save_checkpoint()?;
+        Ok(WizardOutput::Cancelled {
+            reason: reason.to_string(),
+            checkpoint_id: saved.then(|| self.checkpoint.id.clone()),
+        })
+    }
+
+    #[must_use]
+    pub fn output_dir(&self) -> &std::path::Path {
+        &self.config.output_dir
+    }
+
+    #[must_use]
+    pub const fn search_limit(&self) -> usize {
+        self.config.max_sessions
+    }
+
+    #[must_use]
+    pub fn phase_name(&self) -> &'static str {
+        checkpoint_store::phase_name(&self.state)
+    }
+
+    /// Both frontends publish to the configured directory, never the search query.
+    pub fn complete_configured(&mut self) -> Result<WizardOutput> {
+        self.complete(self.config.output_dir.clone())
+    }
+
+    /// Attach a SpecificToGeneralTransformer to this wizard
     #[must_use]
     pub fn with_transformer(mut self, transformer: SpecificToGeneralTransformer) -> Self {
         self.transformer = Some(transformer);
@@ -471,7 +589,15 @@ impl BrennerWizard {
     // =========================================================================
 
     /// Set session search results
-    pub fn set_session_results(&mut self, new_results: Vec<SessionMatch>) {
+    pub fn set_session_results(&mut self, mut new_results: Vec<SessionMatch>) {
+        if self.redact {
+            for result in &mut new_results {
+                result.snippet = result
+                    .snippet
+                    .as_deref()
+                    .map(crate::security::secret_scanner::redact_secrets);
+            }
+        }
         if let WizardState::SessionSelection {
             ref mut results, ..
         } = self.state
@@ -484,9 +610,14 @@ impl BrennerWizard {
     /// Toggle session selection
     pub fn toggle_session(&mut self, index: usize) {
         if let WizardState::SessionSelection {
-            ref mut selected, ..
+            ref results,
+            ref mut selected,
+            ..
         } = self.state
         {
+            if index >= results.len() {
+                return;
+            }
             if selected.contains(&index) {
                 selected.remove(&index);
             } else {
@@ -499,11 +630,23 @@ impl BrennerWizard {
     /// Confirm session selection and move to extraction
     ///
     /// The caller is responsible for fetching full sessions and scoring them.
-    pub fn confirm_sessions(&mut self, sessions: Vec<SelectedSession>) -> Result<()> {
+    pub fn confirm_sessions(&mut self, mut sessions: Vec<SelectedSession>) -> Result<()> {
         if sessions.is_empty() {
             return Err(MsError::Config("No sessions selected".into()));
         }
 
+        for selected in &mut sessions {
+            selected.session =
+                super::mining::without_tainted_messages(&selected.session, !self.filter_injections);
+            if self.redact {
+                selected.session = super::mining::with_secrets_redacted(&selected.session);
+                selected.match_data.snippet = selected
+                    .match_data
+                    .snippet
+                    .as_deref()
+                    .map(crate::security::secret_scanner::redact_secrets);
+            }
+        }
         self.state = WizardState::MoveExtraction {
             sessions,
             moves: Vec::new(),
@@ -514,7 +657,17 @@ impl BrennerWizard {
     }
 
     /// Add an extracted cognitive move
-    pub fn add_move(&mut self, mov: CognitiveMove) {
+    pub fn add_move(&mut self, mut mov: CognitiveMove) {
+        if self.redact {
+            mov.description = crate::security::secret_scanner::redact_secrets(&mov.description);
+            mov.evidence.excerpt =
+                crate::security::secret_scanner::redact_secrets(&mov.evidence.excerpt);
+            mov.evidence.notes = mov
+                .evidence
+                .notes
+                .as_deref()
+                .map(crate::security::secret_scanner::redact_secrets);
+        }
         if let WizardState::MoveExtraction { ref mut moves, .. } = self.state {
             moves.push(mov);
             self.checkpoint.update(self.state.clone());
@@ -579,7 +732,12 @@ impl BrennerWizard {
     }
 
     /// Review a move in the guard phase
-    pub fn review_move(&mut self, decision: MoveDecision) -> Result<()> {
+    pub fn review_move(&mut self, mut decision: MoveDecision) -> Result<()> {
+        if self.redact {
+            if let MoveDecision::Flagged { reason } = &mut decision {
+                *reason = crate::security::secret_scanner::redact_secrets(reason);
+            }
+        }
         if let WizardState::ThirdAlternativeGuard {
             ref mut moves,
             ref flagged_indices,
@@ -723,7 +881,10 @@ impl BrennerWizard {
             .collect();
 
         BrennerSkillDraft {
-            name: self.checkpoint.query.clone(),
+            name: self
+                .initial_name
+                .clone()
+                .unwrap_or_else(|| self.checkpoint.query.clone()),
             description: format!(
                 "Skill extracted using Brenner method from query: {}",
                 self.checkpoint.query
@@ -737,7 +898,10 @@ impl BrennerWizard {
     }
 
     /// Update the skill draft
-    pub fn update_draft(&mut self, draft: BrennerSkillDraft) {
+    pub fn update_draft(&mut self, mut draft: BrennerSkillDraft) {
+        if self.redact {
+            redact_draft(&mut draft);
+        }
         if let WizardState::SkillFormalization {
             draft: ref mut d, ..
         } = self.state
@@ -776,12 +940,20 @@ impl BrennerWizard {
 
     /// Complete the wizard
     pub fn complete(&mut self, output_dir: PathBuf) -> Result<WizardOutput> {
-        let draft = match &self.state {
+        if self.checkpoint_store.is_some() && output_dir != self.config.output_dir {
+            return Err(MsError::Config(
+                "Wizard output directory differs from its saved configuration".into(),
+            ));
+        }
+        let mut draft = match &self.state {
             WizardState::MaterializationTest { draft, .. } => draft.clone(),
             WizardState::SkillFormalization { draft, .. } => draft.clone(),
             _ => return Err(MsError::Config("Not ready to complete".into())),
         };
 
+        if self.redact {
+            redact_draft(&mut draft);
+        }
         let skill_path = output_dir.join("SKILL.md");
         let manifest_path = output_dir.join("mining-manifest.json");
         let calibration_path = output_dir.join("calibration.md");
@@ -794,7 +966,8 @@ impl BrennerWizard {
         };
         self.checkpoint.update(self.state.clone());
 
-        // Generate manifest JSON
+        // Persist the complete draft before the caller attempts any output writes.
+        self.save_checkpoint()?;
         let manifest_json = self.generate_manifest()?;
 
         Ok(WizardOutput::Success {
@@ -815,7 +988,10 @@ impl BrennerWizard {
     }
 
     /// Return to formalization from materialization test
-    pub fn return_to_formalization(&mut self, draft: BrennerSkillDraft) {
+    pub fn return_to_formalization(&mut self, mut draft: BrennerSkillDraft) {
+        if self.redact {
+            redact_draft(&mut draft);
+        }
         self.state = WizardState::SkillFormalization {
             moves: Vec::new(),
             draft,
@@ -844,6 +1020,28 @@ impl BrennerWizard {
         });
         Ok(serde_json::to_string_pretty(&manifest)?)
     }
+}
+
+fn redact_draft(draft: &mut BrennerSkillDraft) {
+    use crate::security::secret_scanner::redact_secrets;
+    draft.name = redact_secrets(&draft.name);
+    draft.description = redact_secrets(&draft.description);
+    for rule in &mut draft.rules {
+        rule.description = redact_secrets(&rule.description);
+        rule.evidence
+            .iter_mut()
+            .for_each(|text| *text = redact_secrets(text));
+    }
+    for example in &mut draft.examples {
+        example.title = redact_secrets(&example.title);
+        example.context = redact_secrets(&example.context);
+        example.content = redact_secrets(&example.content);
+    }
+    draft
+        .avoid_when
+        .iter_mut()
+        .chain(draft.calibration.iter_mut())
+        .for_each(|text| *text = redact_secrets(text));
 }
 
 // =============================================================================
@@ -877,6 +1075,7 @@ pub fn run_interactive(
             searched_once = true;
         }
 
+        wizard.save_checkpoint()?;
         match wizard.state() {
             WizardState::SessionSelection {
                 query,
@@ -911,13 +1110,14 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input {
                     "q" => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     "c" => {
                         // Build Vec<SelectedSession> from selected indices
@@ -1018,13 +1218,14 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input.split_whitespace().next() {
                     Some("q") => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     Some("n") => {
                         if !wizard.next_session() {
@@ -1116,13 +1317,14 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input.split_whitespace().next() {
                     Some("q") => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     Some("y") => {
                         wizard.review_move(MoveDecision::Accept)?;
@@ -1186,19 +1388,20 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input {
                     "q" => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     "t" => {
                         wizard.start_test()?;
                     }
                     "c" => {
-                        let output = wizard.complete(wizard.config.output_dir.clone())?;
+                        let output = wizard.complete_configured()?;
                         return Ok(output);
                     }
                     cmd if cmd.starts_with("n ") => {
@@ -1266,6 +1469,7 @@ pub fn run_interactive(
                     issues,
                 };
                 wizard.set_test_results(results.clone());
+                wizard.save_checkpoint()?;
 
                 println!("\nResults:");
                 println!(
@@ -1289,16 +1493,17 @@ pub fn run_interactive(
                 stdout.flush()?;
 
                 let mut input = String::new();
-                stdin.lock().read_line(&mut input)?;
+                if stdin.lock().read_line(&mut input)? == 0 {
+                    return wizard.pause("Input closed");
+                }
                 let input = input.trim();
 
                 match input {
                     "q" => {
-                        wizard.cancel("User cancelled");
-                        break;
+                        return wizard.pause("User paused");
                     }
                     "c" => {
-                        let output = wizard.complete(wizard.config.output_dir.clone())?;
+                        let output = wizard.complete_configured()?;
                         return Ok(output);
                     }
                     "r" => {
@@ -1338,11 +1543,6 @@ pub fn run_interactive(
             }
         }
     }
-
-    Ok(WizardOutput::Cancelled {
-        reason: "Wizard loop exited".to_string(),
-        checkpoint_id: Some(wizard.checkpoint.id.clone()),
-    })
 }
 
 #[cfg(test)]

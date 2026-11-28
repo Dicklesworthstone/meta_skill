@@ -25,7 +25,7 @@ use crate::app::AppContext;
 use crate::beads::{BeadsClient, IssueStatus, UpdateIssueRequest};
 use crate::cass::{
     CassClient, QualityScorer,
-    brenner::{BrennerConfig, BrennerWizard, WizardOutput, generate_skill_md, run_interactive},
+    brenner::{BrennerConfig, BrennerWizard, WizardOutput, run_interactive},
 };
 use crate::cli::output::OutputFormat;
 use crate::cm::CmClient;
@@ -34,7 +34,7 @@ use crate::core::recovery::{Checkpoint, atomic_write};
 #[path = "build_checkpoint.rs"]
 mod checkpoint;
 use crate::error::{MsError, Result};
-use crate::tui::build_tui::run_build_tui;
+use crate::tui::build_tui::run_build_tui_with_wizard;
 use checkpoint::{AutoBuildCheckpoint, BuildCandidate, PreparedBuild, QualifiedSource};
 
 // =============================================================================
@@ -1084,6 +1084,71 @@ fn run_redaction_report(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
 }
 
 /// Run guided build using Brenner Method wizard
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuidedBuildSettings {
+    options: BuildArgs,
+    cass_config: crate::config::CassConfig,
+    cass_data_dir: Option<PathBuf>,
+    since_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl GuidedBuildSettings {
+    fn client(&self, ctx: &AppContext) -> Result<CassClient> {
+        let binary = self
+            .cass_config
+            .cass_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if binary.is_none() && !self.cass_config.auto_detect {
+            return Err(MsError::CassUnavailable(
+                "CASS is disabled in this guided build's saved settings".into(),
+            ));
+        }
+        let mut client = CassClient::with_binary(binary.unwrap_or("cass"))
+            .with_session_pattern(&self.cass_config.session_pattern)
+            .with_since(self.since_cutoff);
+        if let Some(path) = &self.cass_data_dir {
+            client = client.with_data_dir(path);
+        }
+        let gate = crate::security::SafetyGate::from_context(ctx);
+        if ctx.config.safety.dcg_bin != std::path::Path::new("dcg")
+            || gate.status().dcg_version.is_some()
+        {
+            client = client.with_safety(gate);
+        }
+        Ok(client)
+    }
+
+    fn from_saved(saved: &crate::cass::brenner::PersistedWizard) -> Result<Self> {
+        let settings: Self = serde_json::from_value(saved.context.clone())?;
+        let args = &settings.options;
+        if !args.guided
+            || args.auto
+            || args.resume.is_some()
+            || args.redaction_report
+            || args.resolve_uncertainties
+            || args.output.as_ref() != Some(&saved.config.output_dir)
+            || args
+                .output_spec
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+            || args.sessions != saved.config.max_sessions
+            || args.min_session_quality != saved.config.min_quality
+            || args.min_confidence != saved.config.min_confidence
+            || args.no_redact == saved.redact
+            || args.no_injection_filter == saved.filter_injections
+            || args.from_cass.as_deref() != Some(saved.checkpoint.query.as_str())
+        {
+            return Err(MsError::ValidationFailed(
+                "Guided checkpoint settings do not match its saved state".into(),
+            ));
+        }
+        Ok(settings)
+    }
+}
+
 fn run_guided(
     ctx: &AppContext,
     args: &BuildArgs,
@@ -1094,67 +1159,152 @@ fn run_guided(
         .from_cass
         .clone()
         .unwrap_or_else(|| "skill patterns".to_string());
-
-    let output_dir = args.output.clone().unwrap_or_else(|| {
+    let output_dir = checkpoint::absolute_path(&args.output.clone().unwrap_or_else(|| {
         ctx.ms_root.join("builds").join(
             query
                 .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .filter(|character| {
+                    character.is_alphanumeric() || *character == '-' || *character == '_'
+                })
                 .collect::<String>(),
         )
-    });
-
-    // Ensure output directory exists
+    }))?;
     fs::create_dir_all(&output_dir)?;
-
+    let mut options = args.clone();
+    options.from_cass = Some(query.clone());
+    options.output = Some(output_dir.clone());
+    options.output_spec = args
+        .output_spec
+        .as_deref()
+        .map(checkpoint::absolute_path)
+        .transpose()?;
+    options.guided = true;
+    options.auto = false;
+    options.resume = None;
+    let mut cass_config = ctx.config.cass.clone();
+    if let Some(path) = cass_config.cass_path.as_deref() {
+        if std::path::Path::new(path).is_relative() && (path.contains('/') || path.contains('\\')) {
+            cass_config.cass_path = Some(
+                checkpoint::absolute_path(std::path::Path::new(path))?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    let settings = GuidedBuildSettings {
+        options,
+        cass_config,
+        cass_data_dir: std::env::var_os("CASS_DATA_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .map(|path| checkpoint::absolute_path(&path))
+            .transpose()?,
+        since_cutoff: args.since.as_deref().map(parse_since_cutoff).transpose()?,
+    };
     let config = BrennerConfig {
         min_quality: args.min_session_quality,
         min_confidence: args.min_confidence,
         max_sessions: args.sessions,
-        output_dir: output_dir.clone(),
+        output_dir,
     };
-
-    let transformer_client = build_cass_client(ctx, args)?;
-    let transformer = build_transformer(transformer_client, args)?;
-    let mut wizard = BrennerWizard::new(&query, config.clone()).with_transformer(transformer);
-
-    // Show CM suggestions if available
-    if let Some(cm_ctx) = cm_context {
-        if !cm_ctx.suggested_queries.is_empty() && ctx.output_format == OutputFormat::Human {
-            eprintln!("\n{} CM suggested CASS queries:", "Tip:");
-            for q in &cm_ctx.suggested_queries {
-                eprintln!("   - {q}");
+    let wizard = BrennerWizard::new(&query, config)
+        .with_safety_options(!args.no_redact, !args.no_injection_filter)
+        .with_initial_name(args.name.clone())
+        .with_checkpoint_store(ctx.ms_root.clone(), serde_json::to_value(&settings)?)?;
+    if ctx.output_format == OutputFormat::Human {
+        if let Some(context) = cm_context {
+            if !context.suggested_queries.is_empty() {
+                eprintln!(
+                    "CM suggested queries: {}",
+                    context.suggested_queries.join(", ")
+                );
             }
-            eprintln!();
         }
     }
+    run_guided_wizard(ctx, settings, wizard, tracker, false)
+}
 
-    // Create CASS client and quality scorer
-    let client = build_cass_client(ctx, args)?;
-    let quality_scorer = QualityScorer::with_defaults();
+fn run_guided_resume(ctx: &AppContext, args: &BuildArgs, envelope: Checkpoint) -> Result<()> {
+    if args.auto {
+        return Err(MsError::Config(
+            "This is a guided checkpoint; resume without --auto".into(),
+        ));
+    }
+    if args.duration.is_some() || args.checkpoint_interval.is_some() {
+        return Err(MsError::Config(
+            "Guided builds save each decision; duration and interval overrides apply to autonomous builds".into(),
+        ));
+    }
+    let saved = crate::cass::brenner::PersistedWizard::load(&envelope)?;
+    let mut settings = GuidedBuildSettings::from_saved(&saved)?;
+    settings.options.tui |= args.tui;
+    let mut saved = saved;
+    saved.context = serde_json::to_value(&settings)?;
+    let wizard = BrennerWizard::resume_saved(saved, ctx.ms_root.clone())?;
+    let tracker = settings
+        .options
+        .bead_id
+        .as_ref()
+        .and_then(|id| BeadsTracker::new(id.clone(), settings.options.close_bead_on_success));
+    if !wizard.is_complete() {
+        if let Some(tracker) = &tracker {
+            tracker.on_start()?;
+        }
+    }
+    run_guided_wizard(ctx, settings, wizard, tracker, true)
+}
 
-    if ctx.output_format != OutputFormat::Human {
-        // Robot mode: output checkpoint ID and wait for commands
-        let output = json!({
-            "status": "wizard_started",
-            "checkpoint_id": wizard.checkpoint().id,
-            "query": query,
-            "since": args.since,
-            "generalize": args.generalize,
-            "llm_critique": args.llm_critique,
-            "output_dir": output_dir.display().to_string(),
-        });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+fn run_guided_wizard(
+    ctx: &AppContext,
+    settings: GuidedBuildSettings,
+    mut wizard: BrennerWizard,
+    tracker: Option<BeadsTracker>,
+    resumed: bool,
+) -> Result<()> {
+    use crate::cass::WizardState;
+
+    let id = wizard.checkpoint().id.clone();
+    wizard.save_checkpoint()?;
+    if ctx.output_format != OutputFormat::Human && !wizard.is_complete() {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": if resumed { "wizard_ready" } else { "wizard_started" },
+                "checkpoint_id": id,
+                "query": wizard.checkpoint().query,
+                "phase": wizard.phase_name(),
+                "output_dir": wizard.output_dir(),
+                "checkpoint_saved": true,
+                "resume_command": format!("ms build --resume {id}"),
+            }))?
+        );
         return Ok(());
     }
-
-    // Run interactive wizard - TUI or text mode
-    let result = if args.tui {
-        run_build_tui(&query, config, &client, &quality_scorer)?
+    let result = if let WizardState::Complete {
+        skill_path,
+        manifest_path,
+        draft,
+        ..
+    } = wizard.state()
+    {
+        WizardOutput::Success {
+            skill_path: skill_path.clone(),
+            manifest_path: manifest_path.clone(),
+            calibration_path: wizard.output_dir().join("calibration.md"),
+            draft: draft.clone(),
+            manifest_json: wizard.generate_manifest()?,
+        }
     } else {
-        run_interactive(&mut wizard, &client, &quality_scorer)?
+        let client = settings.client(ctx)?;
+        let transformer = build_transformer(settings.client(ctx)?, &settings.options)?;
+        wizard = wizard.with_transformer(transformer);
+        let scorer = QualityScorer::with_defaults();
+        if settings.options.tui {
+            run_build_tui_with_wizard(wizard, &client, &scorer)?
+        } else {
+            run_interactive(&mut wizard, &client, &scorer)?
+        }
     };
-
     match result {
         WizardOutput::Success {
             skill_path,
@@ -1163,49 +1313,169 @@ fn run_guided(
             draft,
             manifest_json,
         } => {
-            // Write outputs using draft from WizardOutput
-            let skill_md = generate_skill_md(&draft);
-            fs::write(&skill_path, &skill_md)?;
-
-            // Use the pre-generated manifest_json from WizardOutput
-            fs::write(&manifest_path, &manifest_json)?;
-
-            // Write calibration notes
+            let spec = guided_build_spec(&draft);
+            crate::core::validation::validate(&spec)?;
+            let spec_json = serde_json::to_string_pretty(&spec)?;
+            let output_dir = settings
+                .options
+                .output
+                .as_ref()
+                .expect("saved wizard output");
+            fs::create_dir_all(output_dir)?;
+            archive_prior_manifest(&manifest_path, &manifest_json)?;
+            let spec_path = output_dir.join("skill.spec.json");
+            atomic_write(&spec_path, spec_json.as_bytes())?;
+            if let Some(path) = &settings.options.output_spec {
+                atomic_write(path, spec_json.as_bytes())?;
+            }
+            atomic_write(
+                &skill_path,
+                crate::core::spec_lens::compile_markdown(&spec).as_bytes(),
+            )?;
             let calibration = if draft.calibration.is_empty() {
                 "# Calibration Notes\n\nNo calibration notes recorded.\n".to_string()
             } else {
-                let mut cal = "# Calibration Notes\n\n".to_string();
-                for note in &draft.calibration {
-                    cal.push_str(&format!("- {note}\n"));
-                }
-                cal
+                format!(
+                    "# Calibration Notes\n\n{}\n",
+                    draft
+                        .calibration
+                        .iter()
+                        .map(|note| format!("- {note}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
             };
-            fs::write(&calibration_path, calibration)?;
-
-            println!("\n{} Build complete!", "Success:");
-            println!("  Skill: {}", skill_path.display());
-            println!("  Manifest: {}", manifest_path.display());
-            println!("  Calibration: {}", calibration_path.display());
-
-            if let Some(t) = tracker {
-                t.on_success(&draft.name)?;
+            atomic_write(&calibration_path, calibration.as_bytes())?;
+            atomic_write(&manifest_path, manifest_json.as_bytes())?;
+            if let Some(tracker) = tracker {
+                tracker.on_success(&draft.name)?;
+            }
+            Checkpoint::remove(&ctx.ms_root, &id)?;
+            if ctx.output_format != OutputFormat::Human {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status":"complete", "checkpoint_id":id, "skill_path":skill_path,
+                        "spec_path":spec_path, "manifest_path":manifest_path,
+                        "calibration_path":calibration_path,
+                    }))?
+                );
+            } else {
+                println!("\nSuccess: Build complete!");
+                println!("  Skill: {}", skill_path.display());
+                println!("  Spec: {}", spec_path.display());
+                println!("  Manifest: {}", manifest_path.display());
+                println!("  Calibration: {}", calibration_path.display());
             }
         }
         WizardOutput::Cancelled {
             reason,
             checkpoint_id,
         } => {
-            println!("\n{} Build cancelled: {}", "Info:", reason);
+            println!("\nBuild paused: {reason}");
             if let Some(id) = checkpoint_id {
                 println!("  Resume with: ms build --resume {id}");
             }
-            if let Some(t) = tracker {
-                t.on_failure(&format!("Cancelled: {reason}"))?;
-            }
         }
     }
-
     Ok(())
+}
+
+/// Preserve reviewed rule IDs when publishing a guided draft.
+fn guided_build_spec(draft: &crate::cass::BrennerSkillDraft) -> crate::core::SkillSpec {
+    use crate::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    let id = draft
+        .name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    let mut spec = SkillSpec::new(
+        if id.is_empty() { "guided-skill" } else { &id },
+        &draft.name,
+    );
+    spec.metadata.version = "0.1.0".into();
+    spec.metadata.description = draft.description.clone();
+    spec.metadata.tags = vec!["brenner-mined".into()];
+    let mut rules = SkillSection {
+        id: "rules".into(),
+        title: "Rules".into(),
+        blocks: Vec::new(),
+    };
+    for rule in &draft.rules {
+        let mut content = format!(
+            "{}\n\nConfidence: {:.0}%",
+            rule.description,
+            rule.confidence * 100.0
+        );
+        if !rule.evidence.is_empty() {
+            content.push_str("\n\nEvidence:\n");
+            for excerpt in &rule.evidence {
+                content.push_str(&format!("- {excerpt}\n"));
+            }
+        }
+        rules.blocks.push(SkillBlock {
+            id: rule.id.clone(),
+            block_type: BlockType::Rule,
+            content,
+        });
+    }
+    if !rules.blocks.is_empty() {
+        spec.sections.push(rules);
+    }
+    if !draft.examples.is_empty() {
+        spec.sections.push(SkillSection {
+            id: "examples".into(),
+            title: "Examples".into(),
+            blocks: draft
+                .examples
+                .iter()
+                .enumerate()
+                .map(|(index, example)| SkillBlock {
+                    id: format!("guided-example-{index}"),
+                    block_type: BlockType::Code,
+                    content: format!(
+                        "{}\n\nContext: {}\n\n{}",
+                        example.title, example.context, example.content
+                    ),
+                })
+                .collect(),
+        });
+    }
+    for (id, title, items, block_type) in [
+        ("avoid", "Avoid When", &draft.avoid_when, BlockType::Pitfall),
+        (
+            "calibration",
+            "Calibration",
+            &draft.calibration,
+            BlockType::Text,
+        ),
+    ] {
+        if !items.is_empty() {
+            spec.sections.push(SkillSection {
+                id: id.into(),
+                title: title.into(),
+                blocks: items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, text)| SkillBlock {
+                        id: format!("guided-{id}-{index}"),
+                        block_type: block_type.clone(),
+                        content: text.clone(),
+                    })
+                    .collect(),
+            });
+        }
+    }
+    spec
 }
 
 /// Preserve pattern identities and typed blocks in the canonical build output.
@@ -2048,6 +2318,29 @@ fn prepare_auto_build(
     })
 }
 
+/// Retain the previous completion record without leaving it over a partial replacement.
+fn archive_prior_manifest(path: &std::path::Path, expected: &str) -> Result<()> {
+    if let Some(previous) = crate::utils::fs::read_optional(path)? {
+        if previous != expected {
+            let parent = path
+                .parent()
+                .ok_or_else(|| MsError::Config("Manifest has no parent directory".into()))?;
+            let stem = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .unwrap_or("manifest");
+            let archived = parent.join(format!(
+                "{stem}-before-{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            fs::rename(path, archived)?;
+            #[cfg(unix)]
+            fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
 fn publish_auto_build(saved: &AutoBuildCheckpoint) -> Result<()> {
     let prepared = saved.prepared.as_ref().ok_or_else(|| {
         MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
@@ -2061,19 +2354,7 @@ fn publish_auto_build(saved: &AutoBuildCheckpoint) -> Result<()> {
     }
     fs::create_dir_all(&saved.output_dir)?;
     let manifest_path = saved.output_dir.join("build-manifest.json");
-    if let Some(previous) = crate::utils::fs::read_optional(&manifest_path)? {
-        if previous != prepared.manifest_json {
-            // Keep the previous completion record, but do not leave it claiming that
-            // an interrupted replacement package is still the completed generation.
-            let archived = saved.output_dir.join(format!(
-                "build-manifest-before-{}.json",
-                uuid::Uuid::new_v4().simple(),
-            ));
-            fs::rename(&manifest_path, archived)?;
-            #[cfg(unix)]
-            fs::File::open(&saved.output_dir)?.sync_all()?;
-        }
-    }
+    archive_prior_manifest(&manifest_path, &prepared.manifest_json)?;
     atomic_write(
         &saved.output_dir.join("patterns.json"),
         prepared.patterns_json.as_bytes(),
@@ -2328,6 +2609,9 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
     let checkpoint = Checkpoint::load(&ctx.ms_root, session_id)?.ok_or_else(|| {
         MsError::ValidationFailed(format!("No checkpoint found for build {session_id}"))
     })?;
+    if checkpoint.operation_type == "wizard" {
+        return run_guided_resume(ctx, args, checkpoint);
+    }
     if checkpoint.operation_type != "build" {
         return Err(MsError::ValidationFailed(format!(
             "Cannot resume {} checkpoint {session_id} with the autonomous builder",

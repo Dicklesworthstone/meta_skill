@@ -504,6 +504,192 @@ fn test_auto_resume_rejects_missing_legacy_and_conflicting_options() -> Result<(
     Ok(())
 }
 
+#[cfg(unix)]
+fn run_guided_with_input(
+    fixture: &E2EFixture,
+    args: &[&str],
+    environment: &[(&str, &str)],
+    input: &str,
+) -> Result<std::process::Output> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ms"));
+    command
+        .args(args)
+        .env("HOME", &fixture.root)
+        .env("MS_ROOT", &fixture.ms_root)
+        .env("MS_CONFIG", &fixture.config_path)
+        .current_dir(&fixture.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    let mut child = command.spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(input.as_bytes())?;
+    Ok(child.wait_with_output()?)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_guided_eof_pause_resumes_reviewed_draft_offline() -> Result<()> {
+    let mut fixture = E2EFixture::new("guided_resume_reviewed_draft");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let source = serde_json::json!([
+        {"role":"user","content":"The password is ghp_abcdefghijklmnopqrstuvwxyz0123456789."},
+        {"role":"assistant","content":"Validate the entire workspace before committing."},
+    ]);
+    let cass = stand_in_cass(&fixture, &source)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let output_dir = fixture.root.join("saved-guided-output");
+    let exported_spec = fixture.root.join("guided-export.spec.json");
+    let first = run_guided_with_input(
+        &fixture,
+        &[
+            "build",
+            "--guided",
+            "--from-cass",
+            "query that is not an output directory",
+            "--min-session-quality",
+            "0",
+            "--name",
+            "Initial saved name",
+            "--output",
+            output_dir.to_str().unwrap(),
+            "--output-spec",
+            exported_spec.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+        "0\nc\na 8 Validate all writes before publishing.\nf\ny\nn Reviewed: \"checkpoint\" #1\nk Recheck the environment before deployment.\n",
+    )?;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(String::from_utf8_lossy(&first.stdout).contains("Build paused"));
+    let checkpoint_path = fs::read_dir(fixture.ms_root.join("checkpoints"))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .expect("EOF must persist a real guided checkpoint");
+    let raw = fs::read_to_string(&checkpoint_path)?;
+    assert!(!raw.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+    let envelope: ms::core::recovery::Checkpoint = serde_json::from_str(&raw)?;
+    let saved = ms::cass::brenner::PersistedWizard::load(&envelope)?;
+    let rule_id = match &saved.checkpoint.state {
+        ms::cass::WizardState::SkillFormalization { draft, .. } => {
+            assert_eq!(draft.name, "Reviewed: \"checkpoint\" #1");
+            assert_eq!(
+                draft.calibration,
+                vec!["Recheck the environment before deployment."]
+            );
+            draft.rules[0].id.clone()
+        }
+        state => panic!("Expected reviewed draft, got {state:?}"),
+    };
+    let unexpected_call = fixture.root.join("unexpected-guided-cass-call");
+    fs::write(
+        &cass,
+        format!(
+            "#!/bin/sh\necho invoked >> '{}'\nexit 9\n",
+            unexpected_call.display()
+        ),
+    )?;
+    let resumed = run_guided_with_input(
+        &fixture,
+        &["build", "--resume", &envelope.operation_id],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+        "c\n",
+    )?;
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    assert!(
+        !unexpected_call.exists(),
+        "A reviewed draft must resume without querying CASS"
+    );
+    assert!(!checkpoint_path.exists());
+    let spec_json = fs::read_to_string(output_dir.join("skill.spec.json"))?;
+    assert_eq!(spec_json, fs::read_to_string(exported_spec)?);
+    let spec: ms::core::SkillSpec = serde_json::from_str(&spec_json)?;
+    ms::core::validation::validate(&spec)?;
+    assert_eq!(spec.metadata.name, "Reviewed: \"checkpoint\" #1");
+    assert!(
+        spec.sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .any(|block| block.id == rule_id)
+    );
+    assert_eq!(
+        fs::read_to_string(output_dir.join("SKILL.md"))?,
+        ms::core::spec_lens::compile_markdown(&spec)
+    );
+    assert!(
+        fs::read_to_string(output_dir.join("calibration.md"))?.contains("Recheck the environment")
+    );
+    let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+        output_dir.join("mining-manifest.json"),
+    )?)?;
+    assert_eq!(manifest["checkpoint_id"], envelope.operation_id);
+    Ok(())
+}
+
+#[test]
+fn test_robot_guided_start_creates_resumable_checkpoint_and_rejects_corruption() -> Result<()> {
+    let mut fixture = E2EFixture::new("guided_robot_checkpoint");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "build",
+        "--guided",
+        "--from-cass",
+        "robot guided",
+    ]);
+    fixture.assert_success(&output, "create guided checkpoint");
+    let started: serde_json::Value = serde_json::from_str(&output.stdout)?;
+    assert_eq!(started["checkpoint_saved"], true);
+    let id = started["checkpoint_id"].as_str().unwrap();
+    let original = ms::core::recovery::Checkpoint::load(&fixture.ms_root, id)?.unwrap();
+    assert_eq!(original.operation_type, "wizard");
+    let saved = ms::cass::brenner::PersistedWizard::load(&original)?;
+    assert!(matches!(
+        saved.checkpoint.state,
+        ms::cass::WizardState::SessionSelection { .. }
+    ));
+    let resumed = fixture.run_ms(&["--robot", "build", "--resume", id]);
+    fixture.assert_success(&resumed, "inspect saved guided state");
+    let ready: serde_json::Value = serde_json::from_str(&resumed.stdout)?;
+    assert_eq!(ready["status"], "wizard_ready");
+    assert_eq!(ready["checkpoint_id"], id);
+    let mut corrupt = original;
+    corrupt.set_state("wizard_snapshot", "{}");
+    corrupt.save(&fixture.ms_root)?;
+    let rejected = fixture.run_ms(&["--robot", "build", "--resume", id]);
+    assert!(!rejected.success);
+    assert!(format!("{}{}", rejected.stdout, rejected.stderr).contains("checksum"));
+    Ok(())
+}
+
 /// `ms build` puts mined anti-patterns into a SKILL.md that agents read as instructions, and the
 /// miner reads session text directly. These run the real binary on sessions holding injected
 /// and sensitive text, next to a clean correction that has to survive.

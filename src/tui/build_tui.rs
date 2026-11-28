@@ -118,6 +118,7 @@ impl BuildTui {
         client: &CassClient,
         quality_scorer: &QualityScorer,
     ) -> Result<WizardOutput> {
+        self.wizard.save_checkpoint()?;
         loop {
             // Draw UI
             terminal.draw(|f| self.draw(f))?;
@@ -125,21 +126,26 @@ impl BuildTui {
             // Handle events
             if event::poll(Duration::from_millis(100))? {
                 if let Event::Key(key) = event::read()? {
+                    let before = self.wizard.checkpoint().updated_at;
                     self.handle_key(key.code, key.modifiers, client, quality_scorer)?;
+                    if self.wizard.checkpoint().updated_at != before
+                        && self.wizard.save_checkpoint()?
+                    {
+                        self.last_checkpoint =
+                            Some(chrono::Utc::now().format("%H:%M:%S").to_string());
+                    }
                 }
             }
 
             // Check exit conditions
             if self.should_quit {
-                return Ok(WizardOutput::Cancelled {
-                    reason: "User quit".to_string(),
-                    checkpoint_id: Some(self.wizard.checkpoint().id.clone()),
-                });
+                return self.wizard.pause("User paused");
             }
 
             // Check if wizard completed
             match self.wizard.state() {
                 WizardState::Complete {
+                    output_dir,
                     skill_path,
                     manifest_path,
                     draft,
@@ -149,7 +155,7 @@ impl BuildTui {
                     return Ok(WizardOutput::Success {
                         skill_path: skill_path.clone(),
                         manifest_path: manifest_path.clone(),
-                        calibration_path: self.wizard.checkpoint().query.clone().into(),
+                        calibration_path: output_dir.join("calibration.md"),
                         draft: draft.clone(),
                         manifest_json,
                     });
@@ -423,9 +429,12 @@ impl BuildTui {
                 return Ok(());
             }
             KeyCode::Char('c') => {
-                // Manual checkpoint
-                self.last_checkpoint = Some(chrono::Utc::now().format("%H:%M:%S").to_string());
-                self.status_message = Some("Checkpoint saved".to_string());
+                if self.wizard.save_checkpoint()? {
+                    self.last_checkpoint = Some(chrono::Utc::now().format("%H:%M:%S").to_string());
+                    self.status_message = Some("Checkpoint saved".to_string());
+                } else {
+                    self.status_message = Some("No checkpoint storage configured".to_string());
+                }
                 return Ok(());
             }
             _ => {}
@@ -616,7 +625,7 @@ impl BuildTui {
                             .filter(|content| !content.is_empty())
                             .unwrap_or_else(|| "Extracted pattern evidence".to_string());
                         let mov = crate::cass::CognitiveMove {
-                            id: format!("move-{move_num}"),
+                            id: uuid::Uuid::new_v4().to_string(),
                             tag: crate::cass::CognitiveMoveTag::InnerTruth,
                             description: format!(
                                 "Extracted rule #{move_num} from {}",
@@ -715,8 +724,7 @@ impl BuildTui {
             }
             KeyCode::Char('s') | KeyCode::Enter => {
                 // Save/complete
-                let output_dir = self.wizard.checkpoint().query.clone();
-                self.wizard.complete(output_dir.into())?;
+                self.wizard.complete_configured()?;
             }
             _ => {}
         }
@@ -727,8 +735,7 @@ impl BuildTui {
         match key {
             KeyCode::Char('s') | KeyCode::Enter => {
                 // Complete
-                let output_dir = self.wizard.checkpoint().query.clone();
-                self.wizard.complete(output_dir.into())?;
+                self.wizard.complete_configured()?;
             }
             KeyCode::Char('r') => {
                 // Return to formalization
@@ -992,9 +999,23 @@ pub fn run_build_tui(
     client: &CassClient,
     quality_scorer: &QualityScorer,
 ) -> Result<WizardOutput> {
-    let wizard = BrennerWizard::new(query, config);
-    let tui = BuildTui::new(wizard);
-    tui.run(client, quality_scorer)
+    run_build_tui_with_wizard(BrennerWizard::new(query, config), client, quality_scorer)
+}
+
+/// Run the configured or resumed wizard without replacing its state or transformer.
+pub fn run_build_tui_with_wizard(
+    mut wizard: BrennerWizard,
+    client: &CassClient,
+    quality_scorer: &QualityScorer,
+) -> Result<WizardOutput> {
+    if let WizardState::SessionSelection { query, results, .. } = wizard.state() {
+        if results.is_empty() {
+            if let Ok(found) = client.search(query, wizard.search_limit()) {
+                wizard.set_session_results(found);
+            }
+        }
+    }
+    BuildTui::new(wizard).run(client, quality_scorer)
 }
 
 #[cfg(test)]
@@ -1377,5 +1398,58 @@ mod tests {
             tui.wizard.state(),
             WizardState::ThirdAlternativeGuard { .. } | WizardState::SkillFormalization { .. }
         ));
+    }
+    #[test]
+    fn test_manual_checkpoint_is_durable_and_completion_uses_configured_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = BrennerConfig {
+            output_dir: root.path().join("configured-output"),
+            ..BrennerConfig::default()
+        };
+        let mut wizard = BrennerWizard::new("this query is not a directory", config)
+            .with_checkpoint_store(root.path().to_path_buf(), serde_json::json!({}))
+            .unwrap();
+        wizard
+            .confirm_sessions(vec![make_selected_session("persisted-source")])
+            .unwrap();
+        wizard.add_move(make_move(
+            "durable-move",
+            CognitiveMoveTag::InnerTruth,
+            0.95,
+        ));
+        wizard.finish_extraction().unwrap();
+        wizard.review_move(MoveDecision::Accept).unwrap();
+        wizard.finish_guard().unwrap();
+        let id = wizard.checkpoint().id.clone();
+        let mut tui = BuildTui::new(wizard);
+        tui.handle_key(
+            KeyCode::Char('c'),
+            KeyModifiers::empty(),
+            &CassClient::new(),
+            &QualityScorer::with_defaults(),
+        )
+        .unwrap();
+        assert!(tui.last_checkpoint.is_some());
+        let envelope = crate::core::recovery::Checkpoint::load(root.path(), &id)
+            .unwrap()
+            .unwrap();
+        let saved = crate::cass::brenner::PersistedWizard::load(&envelope).unwrap();
+        assert!(matches!(
+            saved.checkpoint.state,
+            WizardState::SkillFormalization { .. }
+        ));
+        tui.handle_formalization_key(KeyCode::Enter, &QualityScorer::with_defaults())
+            .unwrap();
+        match tui.wizard.state() {
+            WizardState::Complete {
+                output_dir,
+                skill_path,
+                ..
+            } => {
+                assert_eq!(output_dir, &root.path().join("configured-output"));
+                assert_eq!(skill_path, &root.path().join("configured-output/SKILL.md"));
+            }
+            other => panic!("expected completed wizard: {other:?}"),
+        }
     }
 }
