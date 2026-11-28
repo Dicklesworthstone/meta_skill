@@ -82,6 +82,93 @@ echo '{"decision":"allow","reason":"stand-in test guard"}'
     Ok(dcg)
 }
 
+#[cfg(unix)]
+#[test]
+fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
+    let mut fixture = E2EFixture::new("auto_build_canonical_spec");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let code = "# Preserve this comment inside the executable code example\ndef deploy_service(environment):\n    print(f'Deploying to {environment}')\n    return environment\n";
+    let session = serde_json::json!({
+        "id": "deploy-session",
+        "messages": [
+            {"role": "user", "content": "Please deploy and verify this service."},
+            {"role": "assistant", "content": format!("Run the deployment checks:\n```bash\ncargo test --workspace\n```\n\n```python\n{code}```")},
+        ]
+    });
+    let cass = stand_in_cass(&fixture, &session)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let built = fixture.root.join("canonical-build");
+    let external_spec = fixture.root.join("output.spec.json");
+    let title = "Deploy: \"staging\" #1 [safe]";
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "deploy",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--no-antipatterns",
+            "--name",
+            title,
+            "--output",
+            built.to_str().unwrap(),
+            "--output-spec",
+            external_spec.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(&output, "build canonical skill");
+    let summary: serde_json::Value = serde_json::from_str(&output.stdout)?;
+    assert_eq!(summary["status"], "complete");
+    let canonical = fs::read_to_string(built.join("skill.spec.json"))?;
+    assert_eq!(canonical, fs::read_to_string(&external_spec)?);
+    let spec: ms::core::SkillSpec = serde_json::from_str(&canonical)?;
+    ms::core::validation::validate(&spec)?;
+    assert_eq!(spec.metadata.name, title);
+    let markdown = fs::read_to_string(built.join("SKILL.md"))?;
+    assert_eq!(markdown, ms::core::spec_lens::compile_markdown(&spec));
+    assert!(ms::core::spec_lens::frontmatter_error(&markdown).is_none());
+    let reparsed = ms::core::spec_lens::parse_markdown(&markdown)?;
+    assert_eq!(reparsed.metadata.name, title);
+    assert!(markdown.contains(code.trim_end()));
+    assert!(
+        spec.sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .any(|block| {
+                block.block_type == ms::core::BlockType::Command
+                    && block.content.contains("cargo test --workspace")
+            })
+    );
+    let evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_str(&fs::read_to_string(built.join("evidence.json"))?)?;
+    for rule in evidence.rules.keys() {
+        assert!(
+            spec.sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .any(|block| &block.id == rule)
+        );
+    }
+    assert_eq!(
+        summary["spec_path"],
+        built.join("skill.spec.json").to_string_lossy().as_ref()
+    );
+    Ok(())
+}
+
 /// `ms build` puts mined anti-patterns into a SKILL.md that agents read as instructions, and the
 /// miner reads session text directly. These run the real binary on sessions holding injected
 /// and sensitive text, next to a clean correction that has to survive.
@@ -389,6 +476,9 @@ mod mined_anti_patterns {
         let built = fixture.root.join("built");
         let patterns = fs::read_to_string(built.join("patterns.json"))?;
         let evidence = fs::read_to_string(built.join("evidence.json"))?;
+        let canonical = fs::read_to_string(built.join("skill.spec.json"))?;
+        let spec: ms::core::SkillSpec = serde_json::from_str(&canonical)?;
+        ms::core::validation::validate(&spec)?;
 
         assert!(skill.contains("deploy-early"), "the step stays: {skill}");
         assert!(
@@ -399,10 +489,10 @@ mod mined_anti_patterns {
             evidence.contains("deploy-late"),
             "the snippet stays: {evidence}"
         );
-        let kept = [&skill, &patterns, &evidence].map(|file| kept_token_chars(file));
+        let kept = [&skill, &patterns, &evidence, &canonical].map(|file| kept_token_chars(file));
         assert!(
             kept.iter().all(|chars| *chars < 8),
-            "token chars kept in SKILL.md, patterns.json, evidence.json: {kept:?}"
+            "token chars kept in SKILL.md, patterns.json, evidence.json, skill.spec.json: {kept:?}"
         );
         Ok(())
     }

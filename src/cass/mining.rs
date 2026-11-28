@@ -739,7 +739,7 @@ fn extract_labelled(session: &Session, original: &Session) -> Result<Vec<Extract
 
     // Normalize and deduplicate patterns
     let patterns = normalize_patterns(patterns);
-    let patterns = deduplicate_patterns(patterns);
+    let patterns = deduplicate_patterns(patterns)?;
 
     Ok(patterns)
 }
@@ -1727,113 +1727,177 @@ fn generate_pattern_description(pattern_type: &PatternType) -> String {
     }
 }
 
-/// Deduplicate patterns based on similarity
-fn deduplicate_patterns(patterns: Vec<ExtractedPattern>) -> Vec<ExtractedPattern> {
-    if patterns.len() <= 1 {
-        return patterns;
+/// Merge identical observations within a source session without treating
+/// repetition as independent corroboration. Keep the same semantic identity
+/// and evidence/taint rules used by cross-session aggregation.
+fn deduplicate_patterns(patterns: Vec<ExtractedPattern>) -> Result<Vec<ExtractedPattern>> {
+    merge_pattern_observations(patterns, false)
+}
+
+/// Corroborate identical practices across sessions before applying acceptance
+/// thresholds. Observation metadata is excluded from identity, but executable
+/// text, command order, and alternative resolutions remain distinct.
+///
+/// Confidence receives the existing 0.1 corroboration increment for each
+/// additional distinct source session, capped at 0.95. Repeated evidence from
+/// one session cannot supply that independent support. This is a ranking
+/// heuristic, not a calibrated probability of correctness.
+///
+/// Input must be raw per-session extraction results. The build pipeline calls
+/// this once, before confidence filtering; already corroborated results must
+/// not be passed back through this function.
+pub(crate) fn aggregate_patterns(patterns: Vec<ExtractedPattern>) -> Result<Vec<ExtractedPattern>> {
+    merge_pattern_observations(patterns, true)
+}
+
+fn semantic_pattern_key(pattern_type: &PatternType) -> Result<String> {
+    let mut identity = pattern_type.clone();
+    match &mut identity {
+        PatternType::CommandPattern {
+            frequency,
+            contexts,
+            ..
+        } => {
+            *frequency = 0;
+            contexts.clear();
+        }
+        PatternType::CodePattern { frequency, .. } => *frequency = 0,
+        PatternType::ToolPattern { use_cases, .. } => use_cases.clear(),
+        _ => {}
     }
+    Ok(serde_json::to_string(&identity)?)
+}
 
-    let mut unique: Vec<ExtractedPattern> = Vec::new();
+fn merge_pattern_observations(
+    patterns: Vec<ExtractedPattern>,
+    corroborate_sessions: bool,
+) -> Result<Vec<ExtractedPattern>> {
+    use sha2::{Digest, Sha256};
+    use std::collections::{BTreeMap, BTreeSet};
 
+    let mut groups: BTreeMap<String, Vec<ExtractedPattern>> = BTreeMap::new();
     for pattern in patterns {
-        // Check if a similar pattern already exists
-        let is_duplicate = unique
+        let key = semantic_pattern_key(&pattern.pattern_type)?;
+        groups.entry(key).or_default().push(pattern);
+    }
+
+    let mut merged = Vec::with_capacity(groups.len());
+    for (key, mut observations) in groups {
+        observations.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut pattern = observations[0].clone();
+        pattern.id = format!("pattern_{}", hex::encode(Sha256::digest(key.as_bytes())));
+        // Source IDs can collide (for example, when session prefixes match).
+        // Choose descriptive metadata independently of input order as well.
+        pattern.description = observations
             .iter()
-            .any(|existing| patterns_are_similar(existing, &pattern));
-
-        if is_duplicate {
-            // Merge with existing similar pattern - increase frequency
-            if let Some(existing) = unique
-                .iter_mut()
-                .find(|e| patterns_are_similar(e, &pattern))
-            {
-                existing.frequency += pattern.frequency;
-                existing.evidence.extend(pattern.evidence);
-                // Boost confidence when pattern is seen multiple times
-                existing.confidence = (existing.confidence + 0.1).min(0.95);
-            }
+            .filter_map(|observation| observation.description.as_ref())
+            .min()
+            .cloned();
+        let base_confidence = observations
+            .iter()
+            .map(|observation| observation.confidence)
+            .filter(|confidence| confidence.is_finite())
+            .fold(0.0_f32, f32::max)
+            .clamp(0.0, 1.0);
+        let mut evidence: Vec<_> = observations
+            .iter()
+            .flat_map(|observation| observation.evidence.clone())
+            .collect();
+        for reference in &mut evidence {
+            reference.message_indices.sort_unstable();
+            reference.message_indices.dedup();
+        }
+        evidence.sort_by(|a, b| {
+            a.session_id
+                .cmp(&b.session_id)
+                .then_with(|| a.message_indices.cmp(&b.message_indices))
+                .then_with(|| a.snippet.cmp(&b.snippet))
+                .then_with(|| b.relevance.total_cmp(&a.relevance))
+        });
+        evidence.dedup_by(|a, b| {
+            a.session_id == b.session_id
+                && a.message_indices == b.message_indices
+                && a.snippet == b.snippet
+        });
+        let sessions: BTreeSet<_> = evidence
+            .iter()
+            .filter(|reference| !reference.session_id.is_empty())
+            .map(|reference| reference.session_id.as_str())
+            .collect();
+        let corroboration = if corroborate_sessions {
+            sessions.len().saturating_sub(1) as f32 * 0.1
         } else {
-            unique.push(pattern);
-        }
-    }
-
-    unique
-}
-
-/// Check if two patterns are similar enough to be deduplicated
-fn patterns_are_similar(a: &ExtractedPattern, b: &ExtractedPattern) -> bool {
-    // Must be same pattern type category
-    match (&a.pattern_type, &b.pattern_type) {
-        (
-            PatternType::CommandPattern { commands: ca, .. },
-            PatternType::CommandPattern { commands: cb, .. },
-        ) => {
-            // Similar if >70% command overlap
-            let overlap = ca.iter().filter(|c| cb.contains(c)).count();
-            let total = ca.len().max(cb.len());
-            total > 0 && overlap as f32 / total as f32 > 0.7
-        }
-        (
-            PatternType::CodePattern {
-                language: la,
-                code: ca,
+            0.0
+        };
+        pattern.confidence = base_confidence.max((base_confidence + corroboration).min(0.95));
+        // Count verifiable source observations, not an ungrounded sum of
+        // extractor counters. With no evidence, frequency remains zero.
+        pattern.frequency = evidence
+            .iter()
+            .flat_map(|reference| {
+                reference
+                    .message_indices
+                    .iter()
+                    .map(move |index| (reference.session_id.as_str(), *index))
+            })
+            .collect::<BTreeSet<_>>()
+            .len()
+            .max(sessions.len());
+        pattern.evidence = evidence;
+        pattern.tags = observations
+            .iter()
+            .flat_map(|observation| observation.tags.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // A clean observation must never erase another source's review status.
+        pattern.taint_label = observations
+            .iter()
+            .filter_map(|observation| observation.taint_label.clone())
+            .max_by_key(|label| match label {
+                TaintLabel::Redacted => 1,
+                TaintLabel::Sensitive => 2,
+                TaintLabel::RequiresReview => 3,
+            });
+        match &mut pattern.pattern_type {
+            PatternType::CommandPattern {
+                frequency,
+                contexts,
                 ..
-            },
-            PatternType::CodePattern {
-                language: lb,
-                code: cb,
-                ..
-            },
-        ) => {
-            // Must be same language
-            if la != lb {
-                return false;
+            } => {
+                *frequency = pattern.frequency;
+                *contexts = observations
+                    .iter()
+                    .flat_map(|observation| match &observation.pattern_type {
+                        PatternType::CommandPattern { contexts, .. } => contexts.clone(),
+                        _ => vec![],
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
             }
-
-            if la == "python" || la == "py" || la == "yaml" || la == "yml" {
-                // Indentation-sensitive comparison
-                let norm_a = normalize_indentation_sensitive(ca);
-                let norm_b = normalize_indentation_sensitive(cb);
-                norm_a == norm_b
-            } else {
-                // Whitespace-insensitive comparison (normalize to single space)
-                let norm_a: String = ca.split_whitespace().collect::<Vec<_>>().join(" ");
-                let norm_b: String = cb.split_whitespace().collect::<Vec<_>>().join(" ");
-                norm_a == norm_b
+            PatternType::CodePattern { frequency, .. } => *frequency = pattern.frequency,
+            PatternType::ToolPattern { use_cases, .. } => {
+                *use_cases = observations
+                    .iter()
+                    .flat_map(|observation| match &observation.pattern_type {
+                        PatternType::ToolPattern { use_cases, .. } => use_cases.clone(),
+                        _ => vec![],
+                    })
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
             }
+            _ => {}
         }
-        (
-            PatternType::ErrorPattern {
-                error_type: ta,
-                symptoms: sa,
-                ..
-            },
-            PatternType::ErrorPattern {
-                error_type: tb,
-                symptoms: sb,
-                ..
-            },
-        ) => {
-            // Similar if same error type and overlapping symptoms
-            ta == tb && sa.iter().any(|s| sb.contains(s))
-        }
-        (
-            PatternType::WorkflowPattern { steps: sa, .. },
-            PatternType::WorkflowPattern { steps: sb, .. },
-        ) => {
-            // Similar if same number of steps with matching phases
-            sa.len() == sb.len() && sa.iter().zip(sb.iter()).all(|(a, b)| a.action == b.action)
-        }
-        _ => false,
+        merged.push(pattern);
     }
-}
-
-fn normalize_indentation_sensitive(code: &str) -> String {
-    code.lines()
-        .map(str::trim_end) // Keep leading whitespace, trim trailing
-        .filter(|line| !line.is_empty()) // Remove empty lines
-        .collect::<Vec<_>>()
-        .join("\n")
+    merged.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(merged)
 }
 
 fn code_passes_ubs(client: &UbsClient, language: &str, code: &str) -> bool {
@@ -2402,7 +2466,7 @@ And more text.
     }
 
     #[test]
-    fn test_patterns_are_similar_commands() {
+    fn test_semantic_identity_commands() {
         let p1 = ExtractedPattern {
             id: "1".to_string(),
             pattern_type: PatternType::CommandPattern {
@@ -2433,7 +2497,10 @@ And more text.
             taint_label: None,
         };
 
-        assert!(patterns_are_similar(&p1, &p2));
+        assert_eq!(
+            semantic_pattern_key(&p1.pattern_type).unwrap(),
+            semantic_pattern_key(&p2.pattern_type).unwrap()
+        );
 
         // Different commands - not similar
         let p3 = ExtractedPattern {
@@ -2451,11 +2518,14 @@ And more text.
             taint_label: None,
         };
 
-        assert!(!patterns_are_similar(&p1, &p3));
+        assert_ne!(
+            semantic_pattern_key(&p1.pattern_type).unwrap(),
+            semantic_pattern_key(&p3.pattern_type).unwrap()
+        );
     }
 
     #[test]
-    fn test_patterns_are_similar_errors() {
+    fn test_semantic_identity_errors_preserves_alternative_resolutions() {
         let p1 = ExtractedPattern {
             id: "1".to_string(),
             pattern_type: PatternType::ErrorPattern {
@@ -2488,7 +2558,11 @@ And more text.
             taint_label: None,
         };
 
-        assert!(patterns_are_similar(&p1, &p2));
+        assert_ne!(
+            semantic_pattern_key(&p1.pattern_type).unwrap(),
+            semantic_pattern_key(&p2.pattern_type).unwrap(),
+            "overlapping symptoms do not make different remedies equivalent"
+        );
 
         // Different error type - not similar
         let p3 = ExtractedPattern {
@@ -2507,11 +2581,14 @@ And more text.
             taint_label: None,
         };
 
-        assert!(!patterns_are_similar(&p1, &p3));
+        assert_ne!(
+            semantic_pattern_key(&p1.pattern_type).unwrap(),
+            semantic_pattern_key(&p3.pattern_type).unwrap()
+        );
     }
 
     #[test]
-    fn test_patterns_are_similar_false_positive_fixed() {
+    fn test_semantic_identity_preserves_different_code_with_shared_imports() {
         // Two very different Python scripts with same imports
         let code_a = "import os\nimport sys\n\nprint('Hello World')";
         let code_b = "import os\nimport sys\n\nos.remove('/')"; // Dangerous different code
@@ -2521,7 +2598,7 @@ And more text.
             pattern_type: PatternType::CodePattern {
                 language: "python".to_string(),
                 code: code_a.to_string(),
-                purpose: "a".to_string(),
+                purpose: "file operations".to_string(),
                 frequency: 1,
             },
             evidence: vec![],
@@ -2537,7 +2614,7 @@ And more text.
             pattern_type: PatternType::CodePattern {
                 language: "python".to_string(),
                 code: code_b.to_string(),
-                purpose: "b".to_string(),
+                purpose: "file operations".to_string(),
                 frequency: 1,
             },
             evidence: vec![],
@@ -2548,8 +2625,10 @@ And more text.
             taint_label: None,
         };
 
-        // Fixed behavior: returns false because content (normalized) is different
-        assert!(!patterns_are_similar(&p1, &p2));
+        assert_ne!(
+            semantic_pattern_key(&p1.pattern_type).unwrap(),
+            semantic_pattern_key(&p2.pattern_type).unwrap()
+        );
     }
 
     #[test]
@@ -2571,41 +2650,254 @@ And more text.
 
     #[test]
     fn test_deduplicate_patterns() {
-        let patterns = vec![
-            ExtractedPattern {
-                id: "1".to_string(),
-                pattern_type: PatternType::CommandPattern {
-                    commands: vec!["cargo build".to_string()],
-                    frequency: 1,
-                    contexts: vec![],
-                },
-                evidence: vec![],
-                confidence: 0.6,
-                frequency: 1,
-                tags: vec![],
-                description: None,
-                taint_label: None,
-            },
-            ExtractedPattern {
-                id: "2".to_string(),
-                pattern_type: PatternType::CommandPattern {
-                    commands: vec!["cargo build".to_string()],
-                    frequency: 1,
-                    contexts: vec![],
-                },
-                evidence: vec![],
-                confidence: 0.6,
-                frequency: 1,
-                tags: vec![],
-                description: None,
-                taint_label: None,
-            },
-        ];
-
-        let deduped = deduplicate_patterns(patterns);
+        let first = observed_command("one-session", &["cargo build"]);
+        let mut second = first.clone();
+        second.id = "different-extractor-id".into();
+        second.evidence[0].message_indices = vec![2];
+        let deduped = deduplicate_patterns(vec![first.clone(), first, second]).unwrap();
         assert_eq!(deduped.len(), 1);
-        assert_eq!(deduped[0].frequency, 2); // Merged
-        assert!(deduped[0].confidence > 0.6); // Boosted
+        assert_eq!(deduped[0].frequency, 2);
+        assert_eq!(deduped[0].evidence.len(), 2);
+        assert_eq!(deduped[0].confidence, 0.6);
+        let aggregated = aggregate_patterns(deduped).unwrap();
+        assert_eq!(aggregated[0].confidence, 0.6);
+        assert!(aggregated[0].confidence < 0.8);
+    }
+
+    #[test]
+    fn test_deduplicate_patterns_without_evidence_does_not_invent_observations() {
+        let mut first = observed_command("unknown", &["cargo test"]);
+        first.evidence.clear();
+        first.frequency = 10;
+        let mut second = first.clone();
+        second.frequency = 200;
+        let deduped = deduplicate_patterns(vec![first, second]).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].frequency, 0);
+        assert_eq!(deduped[0].confidence, 0.6);
+        let aggregated = aggregate_patterns(deduped).unwrap();
+        assert_eq!(aggregated[0].frequency, 0);
+        assert_eq!(aggregated[0].confidence, 0.6);
+    }
+
+    #[test]
+    fn test_deduplicate_patterns_preserves_code_literal_whitespace_and_indentation() {
+        for (language, code_a, code_b) in [
+            (
+                "rust",
+                r#"println!("hello  world");"#,
+                r#"println!("hello world");"#,
+            ),
+            (
+                "javascript",
+                "const value = `first\n\nsecond`;",
+                "const value = `first\nsecond`;",
+            ),
+            (
+                "python",
+                "value = \"\"\"first\n\nsecond\"\"\"\nprint(value)",
+                "value = \"\"\"first\nsecond\"\"\"\nprint(value)",
+            ),
+            (
+                "python",
+                "if ready:\n    update()\n    save()",
+                "if ready:\n    update()\nsave()",
+            ),
+        ] {
+            let mut first = observed_command("same-session", &[]);
+            first.pattern_type = PatternType::CodePattern {
+                language: language.into(),
+                code: code_a.into(),
+                purpose: "same purpose".into(),
+                frequency: 1,
+            };
+            first.evidence[0].snippet = Some(code_a.into());
+            let mut repeated = first.clone();
+            repeated.evidence[0].message_indices = vec![3];
+            let mut second = first.clone();
+            second.evidence[0].message_indices = vec![2];
+            second.evidence[0].snippet = Some(code_b.into());
+            if let PatternType::CodePattern { code, .. } = &mut second.pattern_type {
+                *code = code_b.into();
+            }
+
+            let deduped = deduplicate_patterns(vec![first, repeated, second]).unwrap();
+            assert_eq!(deduped.len(), 2, "{language}: executable text must survive");
+            assert!(deduped.iter().all(|pattern| pattern.confidence == 0.6));
+            let aggregated = aggregate_patterns(deduped).unwrap();
+            assert_eq!(aggregated.len(), 2);
+            assert!(aggregated.iter().all(|pattern| pattern.confidence == 0.6));
+        }
+    }
+
+    #[test]
+    fn test_deduplicate_patterns_preserves_workflow_conditions() {
+        let mut required = observed_command("same-session", &[]);
+        required.pattern_type = PatternType::WorkflowPattern {
+            steps: vec![WorkflowStep {
+                order: 1,
+                action: "deploy".into(),
+                description: "Deploy validated changes".into(),
+                optional: false,
+                conditions: vec!["tests pass".into()],
+            }],
+            triggers: vec![],
+            outcomes: vec![],
+        };
+        let mut unconditional = required.clone();
+        if let PatternType::WorkflowPattern { steps, .. } = &mut unconditional.pattern_type {
+            steps[0].conditions.clear();
+        }
+        let mut optional = required.clone();
+        if let PatternType::WorkflowPattern { steps, .. } = &mut optional.pattern_type {
+            steps[0].optional = true;
+        }
+        let deduped = deduplicate_patterns(vec![required, unconditional, optional]).unwrap();
+        assert_eq!(deduped.len(), 3);
+    }
+
+    #[test]
+    fn test_deduplicate_patterns_cannot_launder_same_session_taint() {
+        let safe = observed_command("same-session", &["cargo test"]);
+        let mut observations = vec![safe.clone()];
+        for (index, label) in [
+            TaintLabel::Redacted,
+            TaintLabel::Sensitive,
+            TaintLabel::RequiresReview,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut observation = safe.clone();
+            observation.evidence[0].message_indices = vec![index + 2];
+            observation.taint_label = Some(label);
+            observations.push(observation);
+        }
+        let deduped = deduplicate_patterns(observations.clone()).unwrap();
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].taint_label, Some(TaintLabel::RequiresReview));
+        assert_eq!(deduped[0].evidence.len(), 4);
+        assert_eq!(deduped[0].confidence, 0.6);
+        observations.reverse();
+        assert_eq!(
+            serde_json::to_value(&deduped).unwrap(),
+            serde_json::to_value(deduplicate_patterns(observations).unwrap()).unwrap()
+        );
+        let aggregated = aggregate_patterns(deduped).unwrap();
+        assert_eq!(aggregated[0].taint_label, Some(TaintLabel::RequiresReview));
+        assert_eq!(aggregated[0].confidence, 0.6);
+    }
+
+    fn observed_command(session: &str, commands: &[&str]) -> ExtractedPattern {
+        ExtractedPattern {
+            id: format!("command_{session}"),
+            pattern_type: PatternType::CommandPattern {
+                commands: commands
+                    .iter()
+                    .map(|command| (*command).to_string())
+                    .collect(),
+                frequency: 1,
+                contexts: vec![session.to_string()],
+            },
+            evidence: vec![EvidenceRef {
+                session_id: session.to_string(),
+                message_indices: vec![1],
+                relevance: 0.6,
+                snippet: Some(commands.join("; ")),
+            }],
+            confidence: 0.6,
+            frequency: 1,
+            tags: vec!["commands".into()],
+            description: None,
+            taint_label: None,
+        }
+    }
+
+    #[test]
+    fn test_aggregate_patterns_corroborates_distinct_sessions_deterministically() {
+        let mut observations: Vec<_> = ["session-c", "session-a", "session-b"]
+            .into_iter()
+            .map(|session| observed_command(session, &["cargo test --workspace"]))
+            .collect();
+        // Extractor IDs use session prefixes and can collide. Descriptions must
+        // still be chosen deterministically when callers reorder observations.
+        for observation in &mut observations {
+            observation.id = "same-source-prefix".into();
+        }
+        observations[0].description = Some("Zulu description".into());
+        observations[1].description = Some("Alpha description".into());
+        let packed = aggregate_patterns(observations.clone()).unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].frequency, 3);
+        assert_eq!(packed[0].evidence.len(), 3);
+        assert!(
+            packed[0].confidence >= 0.8,
+            "three independent sessions meet the default acceptance gate"
+        );
+        assert!(packed[0].taint_label.is_none());
+        assert_eq!(packed[0].description.as_deref(), Some("Alpha description"));
+        let mut reversed = observations;
+        reversed.reverse();
+        let reversed = aggregate_patterns(reversed).unwrap();
+        assert_eq!(
+            serde_json::to_value(packed).unwrap(),
+            serde_json::to_value(reversed).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_aggregate_patterns_does_not_treat_repeated_session_as_corroboration() {
+        let first = observed_command("one-session", &["cargo test"]);
+        let mut second = first.clone();
+        second.id = "different-extractor-id".into();
+        second.evidence[0].message_indices = vec![2];
+        let patterns = aggregate_patterns(vec![first.clone(), first, second]).unwrap();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].frequency, 2);
+        assert_eq!(patterns[0].evidence.len(), 2);
+        assert_eq!(patterns[0].confidence, 0.6);
+    }
+
+    #[test]
+    fn test_aggregate_patterns_preserves_command_order_and_alternative_resolutions() {
+        let first = observed_command("same-session", &["cargo build", "cargo test"]);
+        let reversed = observed_command("same-session", &["cargo test", "cargo build"]);
+        let mut error = first.clone();
+        error.pattern_type = PatternType::ErrorPattern {
+            error_type: "permission".into(),
+            symptoms: vec!["access denied".into()],
+            resolution_steps: vec!["check ownership".into()],
+            prevention: None,
+        };
+        let mut other_error = error.clone();
+        if let PatternType::ErrorPattern {
+            resolution_steps, ..
+        } = &mut other_error.pattern_type
+        {
+            *resolution_steps = vec!["grant broad privileges".into()];
+        }
+        let deduped = deduplicate_patterns(vec![first, reversed, error, other_error]).unwrap();
+        assert_eq!(deduped.len(), 4);
+        let patterns = aggregate_patterns(deduped).unwrap();
+        assert_eq!(
+            patterns.len(),
+            4,
+            "different executable procedures must remain distinct"
+        );
+        let ids: std::collections::HashSet<_> =
+            patterns.iter().map(|pattern| &pattern.id).collect();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn test_aggregate_patterns_cannot_launder_tainted_evidence() {
+        let safe = observed_command("safe", &["cargo test"]);
+        let mut tainted = observed_command("review-needed", &["cargo test"]);
+        tainted.taint_label = Some(TaintLabel::RequiresReview);
+        let patterns = aggregate_patterns(vec![safe, tainted]).unwrap();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0].taint_label, Some(TaintLabel::RequiresReview));
+        assert_eq!(patterns[0].evidence.len(), 2);
     }
 
     #[test]

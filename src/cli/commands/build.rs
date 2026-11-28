@@ -1159,6 +1159,100 @@ fn run_guided(
     Ok(())
 }
 
+/// Preserve pattern identities and typed blocks in the canonical build output.
+fn synthesize_build_spec(
+    skill_id: &str,
+    name: &str,
+    description: &str,
+    tags: &[String],
+    patterns: &[crate::cass::mining::ExtractedPattern],
+    refinement_note: Option<&str>,
+) -> crate::core::SkillSpec {
+    use crate::cass::mining::PatternType;
+    use crate::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    let mut spec = SkillSpec::new(skill_id, name);
+    spec.metadata.version = "0.1.0".to_string();
+    spec.metadata.description = description.to_string();
+    spec.metadata.tags = tags.to_vec();
+    spec.metadata.tags.sort();
+    spec.metadata.tags.dedup();
+    let mut sections = std::collections::BTreeMap::<usize, SkillSection>::new();
+    let mut ordered: Vec<_> = patterns.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.confidence
+            .partial_cmp(&a.confidence)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    for pattern in ordered {
+        let (rank, section_id, title, block_type) = match &pattern.pattern_type {
+            PatternType::CommandPattern { .. } => (0, "commands", "Commands", BlockType::Command),
+            PatternType::CodePattern { .. } => (1, "examples", "Examples", BlockType::Code),
+            PatternType::WorkflowPattern { .. } => {
+                (2, "checklist", "Checklist", BlockType::Checklist)
+            }
+            PatternType::DecisionPattern { .. } => (3, "decisions", "Decisions", BlockType::Text),
+            PatternType::ErrorPattern { .. } => (4, "pitfalls", "Pitfalls", BlockType::Pitfall),
+            PatternType::RefactorPattern { .. } => {
+                (5, "refactoring", "Refactoring", BlockType::Text)
+            }
+            PatternType::ConfigPattern { .. } => {
+                (6, "configuration", "Configuration", BlockType::Rule)
+            }
+            PatternType::ToolPattern { .. } => (7, "tools", "Tools", BlockType::Command),
+        };
+        let content = match &pattern.pattern_type {
+            PatternType::CodePattern { language, code, .. } => {
+                format!("```{language}\n{code}\n```")
+            }
+            _ => crate::cass::Pattern::from_extracted(pattern).content,
+        };
+        sections
+            .entry(rank)
+            .or_insert_with(|| SkillSection {
+                id: section_id.to_string(),
+                title: title.to_string(),
+                blocks: Vec::new(),
+            })
+            .blocks
+            .push(SkillBlock {
+                id: pattern.id.clone(),
+                block_type,
+                content,
+            });
+    }
+    spec.sections = sections.into_values().collect();
+    if let Some(note) = refinement_note.filter(|note| !note.trim().is_empty()) {
+        spec.sections.push(SkillSection {
+            id: "refinement".to_string(),
+            title: "Refinement Notes".to_string(),
+            blocks: vec![SkillBlock {
+                id: "refinement-note".to_string(),
+                block_type: BlockType::Text,
+                content: note.to_string(),
+            }],
+        });
+    }
+    spec
+}
+
+fn redact_build_spec(spec: &mut crate::core::SkillSpec) {
+    use crate::security::secret_scanner::redact_secrets;
+    spec.metadata.id = redact_secrets(&spec.metadata.id);
+    spec.metadata.name = redact_secrets(&spec.metadata.name);
+    spec.metadata.description = redact_secrets(&spec.metadata.description);
+    for tag in &mut spec.metadata.tags {
+        *tag = redact_secrets(tag);
+    }
+    for section in &mut spec.sections {
+        section.title = redact_secrets(&section.title);
+        for block in &mut section.blocks {
+            block.content = redact_secrets(&block.content);
+        }
+    }
+}
+
 /// Run automatic build (no user interaction)
 fn run_auto(
     ctx: &AppContext,
@@ -1225,7 +1319,7 @@ fn run_auto(
             "output_dir": output_dir.display().to_string(),
             "cm_available": cm_context.is_some(),
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        eprintln!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         println!("{}", "Starting automatic build...");
         println!("  Session: {}", session.session_id);
@@ -1543,6 +1637,7 @@ fn run_auto(
         }
     }
 
+    all_patterns = crate::cass::mining::aggregate_patterns(all_patterns)?;
     session.phase_progress = 1.0;
     session.advance_phase(); // -> FilterPatterns
 
@@ -1685,6 +1780,7 @@ fn run_auto(
         .map(crate::cass::Pattern::from_extracted)
         .collect();
     let mut draft = crate::cass::synthesis::synthesize_skill(&simple_patterns)?;
+    let mut refinement_note = None;
     if let Some(top_pat) = simple_patterns.first() {
         let transformer = build_transformer(cass_client, args)?;
         let instance = crate::cass::SpecificInstance {
@@ -1709,7 +1805,7 @@ fn run_auto(
             is_counter_example: false,
         };
         if let Ok(generalized) = transformer.transform(&instance) {
-            let _ = crate::cass::refinement::refine_skill(&mut draft, &generalized.principle);
+            refinement_note = Some(generalized.principle);
         }
     }
     if let Some(name) = &args.name {
@@ -1748,9 +1844,13 @@ fn run_auto(
     } else {
         draft.description.clone()
     };
-    let mut skill_md = format!(
-        "---\nid: {skill_id}\nname: {skill_name}\ndescription: \"{skill_desc}\"\nversion: \"0.1.0\"\ntags: {:?}\n---\n\n# {skill_name}\n\n{skill_desc}\n\n{}\n",
-        draft.tags, draft.content
+    let mut skill_spec = synthesize_build_spec(
+        &skill_id,
+        &skill_name,
+        &skill_desc,
+        &draft.tags,
+        &filtered_patterns,
+        refinement_note.as_deref(),
     );
 
     let mut antipattern_error: Option<String> = None;
@@ -1780,8 +1880,9 @@ fn run_auto(
                 }
                 let section = crate::antipatterns::format_anti_patterns(&antipatterns);
                 if !section.is_empty() {
-                    skill_md.push('\n');
-                    skill_md.push_str(&section.to_markdown());
+                    let supplemental =
+                        crate::core::spec_lens::parse_markdown(&section.to_markdown())?;
+                    skill_spec.sections.extend(supplemental.sections);
                 }
             }
             Err(err) => {
@@ -1795,13 +1896,21 @@ fn run_auto(
     }
 
     if !args.no_redact {
-        skill_md = crate::security::secret_scanner::redact_secrets(&skill_md);
+        redact_build_spec(&mut skill_spec);
     }
 
+    crate::core::validation::validate(&skill_spec)?;
+    let spec_json = serde_json::to_string_pretty(&skill_spec)?;
+    let canonical_spec_path = output_dir.join("skill.spec.json");
+    fs::write(&canonical_spec_path, &spec_json)?;
+    if let Some(spec_path) = &args.output_spec {
+        fs::write(spec_path, &spec_json)?;
+    }
+    let skill_md = crate::core::spec_lens::compile_markdown(&skill_spec);
     let skill_md_path = output_dir.join("SKILL.md");
     fs::write(&skill_md_path, &skill_md)?;
 
-    // Build and persist SkillEvidenceIndex to evidence.json and SQLite provenance graph
+    // Provenance belongs to this unindexed package. Indexing imports it with the spec.
     {
         use sha2::{Digest, Sha256};
         let mut rules_map = std::collections::BTreeMap::new();
@@ -1810,52 +1919,36 @@ fn run_auto(
 
         for pat in &filtered_patterns {
             let mut core_refs = Vec::new();
-            if pat.evidence.is_empty() {
-                for (sess, q) in &quality_sessions {
-                    let hash = hex::encode(Sha256::digest(
-                        format!("{}:{}:{}", skill_id, pat.id, sess.id).as_bytes(),
-                    ));
-                    core_refs.push(crate::core::EvidenceRef {
-                        session_id: sess.id.clone(),
-                        message_range: (0, sess.messages.len().saturating_sub(1) as u32),
-                        snippet_hash: hash,
-                        excerpt: pat.description.clone(),
-                        level: crate::core::EvidenceLevel::Pointer,
-                        confidence: (pat.confidence * q.score).clamp(0.0, 1.0),
-                    });
-                }
-            } else {
-                for ev in &pat.evidence {
-                    let min_idx = ev.message_indices.iter().copied().min().unwrap_or(0) as u32;
-                    let max_idx = ev
-                        .message_indices
-                        .iter()
-                        .copied()
-                        .max()
-                        .unwrap_or(min_idx as usize) as u32;
-                    let excerpt = ev.snippet.as_ref().map(|s| {
-                        if args.no_redact {
-                            s.clone()
-                        } else {
-                            crate::security::secret_scanner::redact_secrets(s)
-                        }
-                    });
-                    let hash_source = excerpt.as_deref().unwrap_or(&pat.id);
-                    let hash = hex::encode(Sha256::digest(hash_source.as_bytes()));
-                    let level = if excerpt.is_some() {
-                        crate::core::EvidenceLevel::Excerpt
+            for ev in &pat.evidence {
+                let min_idx = ev.message_indices.iter().copied().min().unwrap_or(0) as u32;
+                let max_idx = ev
+                    .message_indices
+                    .iter()
+                    .copied()
+                    .max()
+                    .unwrap_or(min_idx as usize) as u32;
+                let excerpt = ev.snippet.as_ref().map(|s| {
+                    if args.no_redact {
+                        s.clone()
                     } else {
-                        crate::core::EvidenceLevel::Pointer
-                    };
-                    core_refs.push(crate::core::EvidenceRef {
-                        session_id: ev.session_id.clone(),
-                        message_range: (min_idx, max_idx),
-                        snippet_hash: hash,
-                        excerpt,
-                        level,
-                        confidence: (pat.confidence * ev.relevance.max(0.5)).clamp(0.0, 1.0),
-                    });
-                }
+                        crate::security::secret_scanner::redact_secrets(s)
+                    }
+                });
+                let hash_source = excerpt.as_deref().unwrap_or(&pat.id);
+                let hash = hex::encode(Sha256::digest(hash_source.as_bytes()));
+                let level = if excerpt.is_some() {
+                    crate::core::EvidenceLevel::Excerpt
+                } else {
+                    crate::core::EvidenceLevel::Pointer
+                };
+                core_refs.push(crate::core::EvidenceRef {
+                    session_id: ev.session_id.clone(),
+                    message_range: (min_idx, max_idx),
+                    snippet_hash: hash,
+                    excerpt,
+                    level,
+                    confidence: (pat.confidence * ev.relevance.max(0.5)).clamp(0.0, 1.0),
+                });
             }
 
             for r in &core_refs {
@@ -1880,14 +1973,10 @@ fn run_auto(
             },
         };
         let evidence_path = output_dir.join("evidence.json");
-        if let Ok(ev_json) = serde_json::to_string_pretty(&evidence_index) {
-            let _ = fs::write(&evidence_path, ev_json);
-        }
-        for (rule_id, refs) in &evidence_index.rules {
-            let _ = ctx
-                .db
-                .upsert_evidence(&skill_id, rule_id, refs, &evidence_index.coverage);
-        }
+        fs::write(
+            &evidence_path,
+            serde_json::to_string_pretty(&evidence_index)?,
+        )?;
     }
 
     session.phase_progress = 0.5;
@@ -1895,6 +1984,7 @@ fn run_auto(
     if ctx.output_format == OutputFormat::Human {
         println!("  Patterns: {}", patterns_path.display());
         println!("  Skill: {}", skill_md_path.display());
+        println!("  Spec: {}", canonical_spec_path.display());
     }
 
     // Write build manifest
@@ -1918,6 +2008,7 @@ fn run_auto(
         "patterns_extracted": filtered_patterns.len(),
         "pattern_ir_count": pattern_irs.len(),
         "skill_path": skill_md_path.display().to_string(),
+        "spec_path": canonical_spec_path.display().to_string(),
         "quality_gates": {
             "min_confidence": args.min_confidence,
             "min_session_quality": args.min_session_quality,
@@ -1942,14 +2033,6 @@ fn run_auto(
         println!("  Manifest: {}", manifest_path.display());
     }
 
-    // Output spec JSON if requested
-    if let Some(spec_path) = &args.output_spec {
-        fs::write(spec_path, &patterns_json)?;
-        if ctx.output_format == OutputFormat::Human {
-            println!("  Spec: {}", spec_path.display());
-        }
-    }
-
     // Final summary
     let build_warnings = usize::from(antipattern_error.is_some());
     debug!(
@@ -1971,6 +2054,7 @@ fn run_auto(
             "remaining_ms": session.remaining_time().map(|d| d.as_millis()),
             "output_dir": output_dir.display().to_string(),
             "skill_path": skill_md_path.display().to_string(),
+            "spec_path": canonical_spec_path.display().to_string(),
             "patterns_path": patterns_path.display().to_string(),
             "manifest_path": manifest_path.display().to_string(),
             "antipattern_error": antipattern_error,

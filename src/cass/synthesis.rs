@@ -8,6 +8,16 @@ use crate::Result;
 
 use super::mining::{Pattern, SimplePatternType};
 
+const PATTERN_TYPE_ORDER: [SimplePatternType; 7] = [
+    SimplePatternType::CommandRecipe,
+    SimplePatternType::DiagnosticTree,
+    SimplePatternType::Invariant,
+    SimplePatternType::Pitfall,
+    SimplePatternType::PromptMacro,
+    SimplePatternType::RefactorPlaybook,
+    SimplePatternType::Checklist,
+];
+
 /// Synthesize a skill from extracted patterns.
 ///
 /// Transforms a collection of patterns into a structured skill draft with:
@@ -30,10 +40,10 @@ pub fn synthesize_skill(patterns: &[Pattern]) -> Result<SkillDraft> {
     }
 
     // Find dominant pattern type (most patterns)
-    let dominant_type = by_type
-        .iter()
-        .max_by_key(|(_, pats)| pats.len())
-        .map(|(t, _)| *t);
+    let dominant_type = PATTERN_TYPE_ORDER
+        .into_iter()
+        .filter(|kind| by_type.contains_key(kind))
+        .max_by_key(|kind| by_type[kind].len());
 
     // Generate name based on dominant pattern type
     let name = generate_name(dominant_type, patterns.len());
@@ -45,7 +55,11 @@ pub fn synthesize_skill(patterns: &[Pattern]) -> Result<SkillDraft> {
     let content = generate_content(&by_type);
 
     // Extract tags from pattern types
-    let tags = by_type.keys().map(|t| pattern_type_tag(*t)).collect();
+    let tags = PATTERN_TYPE_ORDER
+        .into_iter()
+        .filter(|kind| by_type.contains_key(kind))
+        .map(pattern_type_tag)
+        .collect();
 
     Ok(SkillDraft {
         name,
@@ -79,7 +93,10 @@ fn generate_name(dominant: Option<SimplePatternType>, pattern_count: usize) -> S
 fn generate_description(by_type: &HashMap<SimplePatternType, Vec<&Pattern>>) -> String {
     let mut parts: Vec<String> = Vec::new();
 
-    for (pattern_type, patterns) in by_type {
+    for pattern_type in PATTERN_TYPE_ORDER {
+        let Some(patterns) = by_type.get(&pattern_type) else {
+            continue;
+        };
         let count = patterns.len();
         let avg_confidence: f32 = patterns.iter().map(|p| p.confidence).sum::<f32>() / count as f32;
 
@@ -107,17 +124,7 @@ fn generate_content(by_type: &HashMap<SimplePatternType, Vec<&Pattern>>) -> Stri
     let mut sections: Vec<String> = Vec::new();
 
     // Order pattern types for consistent output
-    let type_order = [
-        SimplePatternType::CommandRecipe,
-        SimplePatternType::DiagnosticTree,
-        SimplePatternType::Invariant,
-        SimplePatternType::Pitfall,
-        SimplePatternType::PromptMacro,
-        SimplePatternType::RefactorPlaybook,
-        SimplePatternType::Checklist,
-    ];
-
-    for pattern_type in type_order {
+    for pattern_type in PATTERN_TYPE_ORDER {
         if let Some(patterns) = by_type.get(&pattern_type) {
             let section_title = match pattern_type {
                 SimplePatternType::CommandRecipe => "## Command Recipes",
@@ -140,6 +147,7 @@ fn generate_content(by_type: &HashMap<SimplePatternType, Vec<&Pattern>>) -> Stri
                 b.confidence
                     .partial_cmp(&a.confidence)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.id.cmp(&b.id))
             });
 
             for pattern in sorted_patterns {
@@ -255,5 +263,22 @@ mod tests {
 
         assert!(high_pos < mid_pos, "High confidence should come first");
         assert!(mid_pos < low_pos, "Mid confidence should come before low");
+    }
+
+    #[test]
+    fn test_synthesis_is_deterministic_across_pattern_order() {
+        let patterns = vec![
+            sample_pattern("cmd-b", SimplePatternType::CommandRecipe, 0.8),
+            sample_pattern("pit-b", SimplePatternType::Pitfall, 0.8),
+            sample_pattern("cmd-a", SimplePatternType::CommandRecipe, 0.8),
+            sample_pattern("pit-a", SimplePatternType::Pitfall, 0.8),
+        ];
+        let first = synthesize_skill(&patterns).unwrap();
+        let reversed: Vec<_> = patterns.into_iter().rev().collect();
+        let second = synthesize_skill(&reversed).unwrap();
+        assert_eq!(first.name, second.name);
+        assert_eq!(first.description, second.description);
+        assert_eq!(first.content, second.content);
+        assert_eq!(first.tags, second.tags);
     }
 }
