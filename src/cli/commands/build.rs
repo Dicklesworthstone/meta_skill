@@ -29,9 +29,13 @@ use crate::cass::{
 };
 use crate::cli::output::OutputFormat;
 use crate::cm::CmClient;
-use crate::core::recovery::Checkpoint;
+use crate::core::recovery::{Checkpoint, atomic_write};
+
+#[path = "build_checkpoint.rs"]
+mod checkpoint;
 use crate::error::{MsError, Result};
 use crate::tui::build_tui::run_build_tui;
+use checkpoint::{AutoBuildCheckpoint, BuildCandidate, PreparedBuild, QualifiedSource};
 
 // =============================================================================
 // BuildSession State Machine
@@ -160,8 +164,10 @@ pub struct BuildSession {
     pub gates: QualityGates,
     /// Persistent state for resumption.
     pub state: BuildState,
-    /// When the session started.
+    /// When this execution attempt started.
     pub started_at: Instant,
+    /// Elapsed work from earlier attempts; downtime is excluded.
+    elapsed_before: Duration,
     /// Maximum duration for the build (if set).
     pub max_duration: Option<Duration>,
     /// Checkpoint interval for persistence.
@@ -176,7 +182,11 @@ impl BuildSession {
     /// Create a new build session.
     #[must_use]
     pub fn new(query: &str, gates: QualityGates) -> Self {
-        let session_id = format!("build-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let session_id = format!(
+            "build-{}-{}",
+            chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+            uuid::Uuid::new_v4().simple(),
+        );
         let now = Instant::now();
         let checkpoint = Checkpoint::new(&session_id, "build");
 
@@ -188,6 +198,7 @@ impl BuildSession {
             gates,
             state: BuildState::default(),
             started_at: now,
+            elapsed_before: Duration::ZERO,
             max_duration: None,
             checkpoint_interval: None,
             last_checkpoint: now,
@@ -207,6 +218,37 @@ impl BuildSession {
     pub const fn with_checkpoint_interval(mut self, interval: Duration) -> Self {
         self.checkpoint_interval = Some(interval);
         self
+    }
+
+    /// Total execution time across all attempts, excluding time while stopped.
+    fn elapsed(&self) -> Duration {
+        self.elapsed_before
+            .saturating_add(self.started_at.elapsed())
+    }
+
+    /// Save inputs and cursor together, then atomically replace the checkpoint envelope.
+    fn save_auto_checkpoint(
+        &mut self,
+        ms_root: &std::path::Path,
+        saved: &mut AutoBuildCheckpoint,
+    ) -> Result<()> {
+        saved.phase = self.phase;
+        saved.phase_progress = self.phase_progress;
+        saved.elapsed_ms = self.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.state.qualified_session_ids = saved
+            .sources
+            .iter()
+            .map(|source| source.candidate_id.clone())
+            .collect();
+        self.state.patterns_extracted = saved
+            .sources
+            .iter()
+            .take(saved.extraction_cursor)
+            .map(|source| source.patterns.len())
+            .sum();
+        self.state.patterns_filtered = saved.filtered_patterns.len();
+        saved.store(&mut self.checkpoint)?;
+        self.save_checkpoint(ms_root)
     }
 
     /// Calculate overall progress (0.0-1.0).
@@ -365,7 +407,8 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     Ok(Duration::from_secs(total_secs))
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BuildArgs {
     /// Build from CASS sessions matching this query
     #[arg(long)]
@@ -407,8 +450,14 @@ pub struct BuildArgs {
     #[arg(long)]
     pub checkpoint_interval: Option<String>,
 
-    /// Resume a previous build session
-    #[arg(long)]
+    /// Resume saved inputs/options; only duration and checkpoint interval may change
+    #[arg(long, conflicts_with_all = [
+        "from_cass", "since", "bead_id", "close_bead_on_success", "name", "sessions",
+        "with_cm", "min_session_quality", "redaction_report", "no_redact",
+        "no_antipatterns", "no_injection_filter", "generalize", "llm_critique",
+        "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
+        "resolve_uncertainties",
+    ])]
     pub resume: Option<String>,
 
     /// Seed build with CM (cass-memory) context and rules
@@ -842,6 +891,11 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
         ));
     }
 
+    // Resume before consulting current CM/settings or creating a new tracking session.
+    if let Some(ref session_id) = args.resume {
+        return run_resume(ctx, args, session_id);
+    }
+
     // Validate generalization method upfront
     let gen_method = args.generalize.trim().to_lowercase();
     if gen_method != "heuristic" && gen_method != "llm" {
@@ -941,11 +995,6 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
         tracker.on_start()?;
     }
 
-    // Handle resume
-    if let Some(ref session_id) = args.resume {
-        return run_resume(ctx, args, session_id, bead_tracker);
-    }
-
     // Handle resolve uncertainties
     if args.resolve_uncertainties {
         return run_resolve_uncertainties(ctx, args);
@@ -958,7 +1007,7 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
 
     // Auto mode
     if args.auto {
-        return run_auto(ctx, args, cm_context.as_ref(), bead_tracker, None);
+        return run_auto(ctx, args, cm_context.as_ref(), bead_tracker);
     }
 
     // Default: interactive but not guided
@@ -1253,25 +1302,18 @@ fn redact_build_spec(spec: &mut crate::core::SkillSpec) {
     }
 }
 
-/// Run automatic build (no user interaction)
+/// Run automatic build (no user interaction).
 fn run_auto(
     ctx: &AppContext,
     args: &BuildArgs,
     cm_context: Option<&CmBuildContext>,
     tracker: Option<BeadsTracker>,
-    query_override: Option<&str>,
 ) -> Result<()> {
-    use crate::cass::QualityConfig;
-    use crate::cass::mining::{
-        ExtractedPattern, extract_from_session, extract_from_session_unredacted,
-    };
-
-    // Use query_override (from checkpoint resume) or fall back to args.from_cass
-    let query = query_override
-        .map(std::string::ToString::to_string)
-        .or_else(|| args.from_cass.clone())
+    let query = args
+        .from_cass
+        .as_deref()
+        .filter(|query| !query.is_empty())
         .ok_or_else(|| MsError::Config("--from-cass is required for --auto builds".into()))?;
-
     let output_dir = args.output.clone().unwrap_or_else(|| {
         ctx.ms_root.join("builds").join(
             query
@@ -1280,546 +1322,559 @@ fn run_auto(
                 .collect::<String>(),
         )
     });
-
-    // Ensure output directory exists
+    let output_dir = checkpoint::absolute_path(&output_dir)?;
     fs::create_dir_all(&output_dir)?;
 
-    // Initialize BuildSession with quality gates
-    let gates = QualityGates {
+    let mut options = args.clone();
+    options.output = Some(output_dir.clone());
+    options.output_spec = args
+        .output_spec
+        .as_deref()
+        .map(checkpoint::absolute_path)
+        .transpose()?;
+    options.auto = true;
+    options.resume = None;
+    let mut cass_config = ctx.config.cass.clone();
+    if let Some(path) = cass_config.cass_path.as_deref() {
+        if std::path::Path::new(path).is_relative() && (path.contains('/') || path.contains('\\')) {
+            cass_config.cass_path = Some(
+                checkpoint::absolute_path(std::path::Path::new(path))?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    let mut session = BuildSession::new(query, gates_from_args(&options));
+    configure_auto_attempt(&mut session, &options)?;
+    let mut saved = AutoBuildCheckpoint::new(
+        session.session_id.clone(),
+        options,
+        output_dir,
+        cass_config,
+        cm_context.is_some(),
+    )?;
+    session.save_auto_checkpoint(&ctx.ms_root, &mut saved)?;
+
+    if ctx.output_format != OutputFormat::Human {
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "auto_build_started",
+                "session_id": session.session_id,
+                "query": query,
+                "sessions": args.sessions,
+                "min_confidence": args.min_confidence,
+                "output_dir": saved.output_dir,
+                "checkpoint_saved": true,
+            }))?
+        );
+    } else {
+        println!("Starting automatic build...");
+        println!("  Session: {}", session.session_id);
+        println!("  Query: {query}");
+        println!("  Output: {}", saved.output_dir.display());
+    }
+    run_auto_session(ctx, &mut session, &mut saved, tracker)
+}
+
+fn gates_from_args(args: &BuildArgs) -> QualityGates {
+    QualityGates {
         min_session_quality: args.min_session_quality,
         min_pattern_confidence: args.min_confidence,
         min_sessions: args.min_sessions.unwrap_or(3),
         min_patterns: args.min_patterns.unwrap_or(5),
-    };
-
-    let mut session = BuildSession::new(&query, gates);
-
-    // Configure duration limit if specified
-    if let Some(ref duration_str) = args.duration {
-        let duration = parse_duration(duration_str)?;
-        session = session.with_max_duration(duration);
     }
+}
 
-    // Configure checkpoint interval if specified
-    if let Some(ref interval_str) = args.checkpoint_interval {
-        let interval = parse_duration(interval_str)?;
-        session = session.with_checkpoint_interval(interval);
-    }
+fn configure_auto_attempt(session: &mut BuildSession, args: &BuildArgs) -> Result<()> {
+    session.max_duration = args.duration.as_deref().map(parse_duration).transpose()?;
+    // Phase boundaries are always durable; this limits lost work within a long phase.
+    session.checkpoint_interval = Some(
+        args.checkpoint_interval
+            .as_deref()
+            .map(parse_duration)
+            .transpose()?
+            .unwrap_or(Duration::from_secs(60)),
+    );
+    Ok(())
+}
 
-    if ctx.output_format != OutputFormat::Human {
-        let output = json!({
-            "status": "auto_build_started",
-            "session_id": session.session_id,
-            "query": query,
-            "sessions": args.sessions,
-            "min_confidence": args.min_confidence,
-            "min_sessions": session.gates.min_sessions,
-            "min_patterns": session.gates.min_patterns,
-            "duration": args.duration,
-            "output_dir": output_dir.display().to_string(),
-            "cm_available": cm_context.is_some(),
-        });
-        eprintln!("{}", serde_json::to_string_pretty(&output)?);
+fn save_auto_failure(
+    ctx: &AppContext,
+    session: &mut BuildSession,
+    saved: &mut AutoBuildCheckpoint,
+    reason: &str,
+) -> Result<()> {
+    session.fail();
+    saved.failure_reason = Some(reason.to_string());
+    session.save_auto_checkpoint(&ctx.ms_root, saved)
+}
+
+fn output_auto_timeout(
+    ctx: &AppContext,
+    session: &mut BuildSession,
+    saved: &mut AutoBuildCheckpoint,
+) -> Result<()> {
+    session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    output_timeout(ctx, session, &saved.output_dir)
+}
+
+fn source_phase_summary(source: &crate::cass::Session) -> serde_json::Value {
+    use crate::cass::mining::SessionPhase;
+    let segmented = crate::cass::mining::segment_session(source);
+    json!({
+        "session_id": source.id,
+        "dominant_phase": segmented.dominant_phase().map(|phase| format!("{phase:?}")),
+        "segments": segmented.segments.len(),
+        "phase_counts": {
+            "reconnaissance": segmented.segments_for_phase(SessionPhase::Reconnaissance).len(),
+            "change": segmented.segments_for_phase(SessionPhase::Change).len(),
+            "validation": segmented.segments_for_phase(SessionPhase::Validation).len(),
+            "wrap_up": segmented.segments_for_phase(SessionPhase::WrapUp).len(),
+        },
+    })
+}
+
+/// Continue only unfinished work. Sources and patterns always come from the saved snapshot
+/// once their cursor has advanced, even if CASS files or configuration have since changed.
+fn run_auto_session(
+    ctx: &AppContext,
+    session: &mut BuildSession,
+    saved: &mut AutoBuildCheckpoint,
+    tracker: Option<BeadsTracker>,
+) -> Result<()> {
+    use crate::cass::mining::{extract_from_session, extract_from_session_unredacted};
+
+    saved.validate()?;
+    let args = saved.options.clone();
+    let query = args
+        .from_cass
+        .as_deref()
+        .expect("validated checkpoint query");
+    let mut cass_client = if matches!(
+        session.phase,
+        BuildPhase::SearchSessions | BuildPhase::QualityFilter | BuildPhase::ExtractPatterns
+    ) {
+        let mut client = saved.cass_client()?;
+        // Replay keeps the saved CASS inputs, while still enforcing the current
+        // machine's configured command guard exactly as CassClient::from_context does.
+        let gate = crate::security::SafetyGate::from_context(ctx);
+        let custom_dcg = ctx.config.safety.dcg_bin != std::path::Path::new("dcg");
+        if custom_dcg || gate.status().dcg_version.is_some() {
+            client = client.with_safety(gate);
+        }
+        if let Ok(cache) =
+            crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))
+        {
+            client = client.with_fingerprint_cache(cache);
+        }
+        Some(client)
     } else {
-        println!("{}", "Starting automatic build...");
-        println!("  Session: {}", session.session_id);
-        println!("  Query: {query}");
-        println!("  Sessions: {}", args.sessions);
-        println!("  Min confidence: {:.0}%", args.min_confidence * 100.0);
-        println!("  Min sessions: {}", session.gates.min_sessions);
-        println!("  Min patterns: {}", session.gates.min_patterns);
-        if let Some(ref d) = args.duration {
-            println!("  Duration limit: {d}");
-        }
-        println!("  Output: {}", output_dir.display());
-        if let Some(cm_ctx) = cm_context {
-            println!("  CM rules: {}", cm_ctx.seed_rules.len());
-        }
-    }
-
-    // Create CASS client and quality scorer
-    let mut cass_client = build_cass_client(ctx, args)?;
-    if let Ok(fp_cache) =
-        crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))
-    {
-        cass_client = cass_client.with_fingerprint_cache(fp_cache);
-    }
-
-    let quality_config = QualityConfig {
-        min_score: args.min_session_quality,
-        ..Default::default()
-    };
-    let quality_scorer = QualityScorer::new(quality_config.clone());
-
-    // =========================================================================
-    // Phase 1: Search CASS for sessions
-    // =========================================================================
-    debug!(target: "build", stage = "search_sessions", "stage start");
-    if ctx.output_format == OutputFormat::Human {
-        println!("\n{} Searching CASS...", "Phase 1:");
-    }
-
-    // Check for timeout before starting phase
-    if session.is_timed_out() {
-        if let Some(t) = &tracker {
-            t.on_failure("Build timed out during session search")?;
-        }
-        return output_timeout(ctx, &mut session, &output_dir);
-    }
-
-    let search_limit = args.sessions * 3;
-    let session_matches = if query == "*" {
-        cass_client
-            .incremental_sessions(search_limit)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| cass_client.search(&query, search_limit), Ok)?
-    } else {
-        cass_client.search(&query, search_limit)?
+        None
     };
 
-    session.phase_progress = 1.0;
-    session.advance_phase(); // -> QualityFilter
-
-    if session_matches.is_empty() {
-        if let Some(t) = &tracker {
-            t.on_failure("No matching sessions found")?;
-        }
-        return output_no_sessions(ctx, &session, &query);
-    }
-
-    if ctx.output_format == OutputFormat::Human {
-        println!("  Found {} potential sessions", session_matches.len());
-    }
-
-    // Save checkpoint if interval elapsed
-    if session.should_checkpoint() {
-        session.save_checkpoint(&ctx.ms_root)?;
-        if ctx.output_format == OutputFormat::Human {
-            println!("  {} Checkpoint saved", "[checkpoint]");
-        }
-    }
-
-    // =========================================================================
-    // Phase 2: Quality filtering
-    // =========================================================================
-    debug!(target: "build", stage = "quality_filter", "stage start");
-    if ctx.output_format == OutputFormat::Human {
-        println!("\n{} Quality filtering...", "Phase 2:");
-    }
-
-    if session.is_timed_out() {
-        if let Some(t) = &tracker {
-            t.on_failure("Build timed out during quality filtering")?;
-        }
-        return output_timeout(ctx, &mut session, &output_dir);
-    }
-
-    let mut quality_sessions = Vec::new();
-    let mut skipped_sessions = Vec::new();
-    let total_to_process = session_matches.len().min(search_limit);
-
-    // cass search can return several hits for the same session; without this
-    // gate one session enters the build twice, double-weighting its patterns
-    // against --min-patterns and in the extracted set (issue #171).
-    let mut seen_session_ids = std::collections::HashSet::new();
-    let session_marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
-
-    for (i, session_match) in session_matches.into_iter().take(search_limit).enumerate() {
-        // Update phase progress
-        session.phase_progress = (i + 1) as f64 / total_to_process as f64;
-
-        if !seen_session_ids.insert(session_match.session_id.clone()) {
-            continue;
-        }
-
-        let mark = session_marks.iter().find(|m| {
-            [
-                session_match.session_id.as_str(),
-                session_match.path.as_str(),
-            ]
-            .contains(&m.session_id.as_str())
-        });
-        if mark.is_some_and(|m| m.mark_type == "anti_pattern") {
-            skipped_sessions.push((session_match.session_id, 0.0));
-            continue;
-        }
-        let is_exemplary = mark.is_some_and(|m| m.mark_type == "exemplary");
-
-        match cass_client.get_session(&session_match.path) {
-            Ok(mut cass_session) => {
-                if cass_session.metadata.message_count == 0 {
-                    if let Ok(meta) = cass_client.session_metadata(&session_match.path) {
-                        cass_session.metadata.message_count = meta.message_count;
-                    }
-                }
-                let mut quality = match ctx.db.get_session_quality(&cass_session.id) {
-                    Ok(Some(cached)) if cached.content_hash == cass_session.content_hash => {
-                        crate::cass::SessionQuality {
-                            score: cached.score,
-                            signals: cached.signals,
-                            missing: Vec::new(),
-                            computed_at: chrono::Utc::now(),
-                        }
-                    }
-                    _ => {
-                        let q = quality_scorer.score(&cass_session);
-                        let _ = ctx.db.upsert_session_quality(
-                            &crate::storage::sqlite::SessionQualityRecord {
-                                session_id: cass_session.id.clone(),
-                                content_hash: cass_session.content_hash.clone(),
-                                score: q.score,
-                                signals: q.signals.clone(),
-                                missing: q
-                                    .missing
-                                    .iter()
-                                    .map(|m| m.description().to_string())
-                                    .collect(),
-                                computed_at: q.computed_at.to_rfc3339(),
-                            },
-                        );
-                        q
-                    }
-                };
-                if is_exemplary {
-                    quality.score = (quality.score + 0.25).min(1.0);
-                }
-                if is_exemplary || quality.passes_threshold(&quality_config) {
-                    quality_sessions.push((cass_session, quality));
-                    session
-                        .state
-                        .qualified_session_ids
-                        .push(session_match.session_id.clone());
-                    if quality_sessions.len() >= args.sessions {
-                        break;
-                    }
-                } else {
-                    skipped_sessions.push((session_match.session_id, quality.score));
-                }
-            }
-            Err(e) => {
-                if ctx.output_format == OutputFormat::Human {
-                    eprintln!(
-                        "  Warning: Failed to fetch session {}: {}",
-                        session_match.session_id, e
-                    );
-                }
-            }
-        }
-
-        // Check timeout during processing
+    if session.phase == BuildPhase::SearchSessions {
         if session.is_timed_out() {
-            if let Some(t) = &tracker {
-                t.on_failure("Build timed out during quality filtering loop")?;
-            }
-            return output_timeout(ctx, &mut session, &output_dir);
+            return output_auto_timeout(ctx, session, saved);
         }
-    }
-
-    session.phase_progress = 1.0;
-    session.advance_phase(); // -> ExtractPatterns
-
-    if quality_sessions.is_empty() {
-        if let Some(t) = &tracker {
-            t.on_failure("No sessions passed quality threshold")?;
-        }
-        return output_no_quality(
-            ctx,
-            &session,
-            &query,
-            &skipped_sessions,
-            args.min_session_quality,
-        );
-    }
-
-    if ctx.output_format == OutputFormat::Human {
-        println!(
-            "  {} sessions passed quality threshold (min: {:.0}%)",
-            quality_sessions.len(),
-            args.min_session_quality * 100.0
-        );
-        for (s, q) in &quality_sessions {
-            println!("    - {} ({:.0}%)", s.id, q.score * 100.0);
-        }
-    }
-
-    // Save checkpoint if interval elapsed
-    if session.should_checkpoint() {
-        session.save_checkpoint(&ctx.ms_root)?;
+        debug!(target: "build", stage = "search_sessions", "stage start");
         if ctx.output_format == OutputFormat::Human {
-            println!("  {} Checkpoint saved", "[checkpoint]");
+            println!("\nPhase 1: Searching CASS...");
         }
-    }
-
-    // =========================================================================
-    // Phase 3: Extract patterns
-    // =========================================================================
-    debug!(target: "build", stage = "extract_patterns", "stage start");
-    if ctx.output_format == OutputFormat::Human {
-        println!("\n{} Extracting patterns...", "Phase 3:");
-    }
-
-    if session.is_timed_out() {
-        if let Some(t) = &tracker {
-            t.on_failure("Build timed out during pattern extraction")?;
-        }
-        return output_timeout(ctx, &mut session, &output_dir);
-    }
-
-    let mut all_patterns: Vec<ExtractedPattern> = Vec::new();
-    let mut session_phase_summaries = Vec::new();
-    let total_sessions = quality_sessions.len();
-
-    for (i, (cass_session, _quality)) in quality_sessions.iter().enumerate() {
-        session.phase_progress = (i + 1) as f64 / total_sessions as f64;
-
-        let segmented = crate::cass::mining::segment_session(cass_session);
-        let dominant_phase = segmented.dominant_phase().map(|p| format!("{p:?}"));
-        let recon_count = segmented
-            .segments_for_phase(crate::cass::mining::SessionPhase::Reconnaissance)
-            .len();
-        let change_count = segmented
-            .segments_for_phase(crate::cass::mining::SessionPhase::Change)
-            .len();
-        let validation_count = segmented
-            .segments_for_phase(crate::cass::mining::SessionPhase::Validation)
-            .len();
-        let wrapup_count = segmented
-            .segments_for_phase(crate::cass::mining::SessionPhase::WrapUp)
-            .len();
-        session_phase_summaries.push(json!({
-            "session_id": cass_session.id,
-            "dominant_phase": dominant_phase,
-            "segments": segmented.segments.len(),
-            "phase_counts": {
-                "reconnaissance": recon_count,
-                "change": change_count,
-                "validation": validation_count,
-                "wrap_up": wrapup_count,
-            }
-        }));
-
-        let extracted = if args.no_redact {
-            extract_from_session_unredacted(cass_session)
+        let client = cass_client.as_ref().expect("search client");
+        let search_limit = args
+            .sessions
+            .checked_mul(3)
+            .ok_or_else(|| MsError::Config("--sessions is too large".into()))?;
+        let matches = if query == "*" {
+            client
+                .incremental_sessions(search_limit)
+                .ok()
+                .filter(|items| !items.is_empty())
+                .map_or_else(|| client.search(query, search_limit), Ok)?
         } else {
-            extract_from_session(cass_session)
+            client.search(query, search_limit)?
         };
-        match extracted {
-            Ok(patterns) => {
-                let _ = cass_client
-                    .mark_session_processed(&cass_session.id, &cass_session.content_hash);
-                if ctx.output_format == OutputFormat::Human && !patterns.is_empty() {
-                    println!(
-                        "  {} patterns from {} (dominant phase: {})",
-                        patterns.len(),
-                        cass_session.id,
-                        dominant_phase.as_deref().unwrap_or("Unknown")
-                    );
-                }
-                session.state.patterns_extracted += patterns.len();
-                all_patterns.extend(patterns);
+        let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
+        let mut seen = std::collections::HashSet::new();
+        for mut matched in matches {
+            if !seen.insert(matched.session_id.clone()) {
+                continue;
             }
-            Err(e) => {
-                if ctx.output_format == OutputFormat::Human {
-                    eprintln!(
-                        "  Warning: Failed to extract from {}: {}",
-                        cass_session.id, e
-                    );
-                }
+            let mark = marks
+                .iter()
+                .find(|mark| {
+                    [matched.session_id.as_str(), matched.path.as_str()]
+                        .contains(&mark.session_id.as_str())
+                })
+                .map(|mark| mark.mark_type.clone());
+            // Search snippets are not needed to replay a fetch, and may contain raw secrets.
+            matched.snippet = None;
+            saved.candidates.push(BuildCandidate { matched, mark });
+        }
+        if saved.candidates.is_empty() {
+            save_auto_failure(ctx, session, saved, "No matching sessions found")?;
+            if let Some(tracker) = &tracker {
+                tracker.on_failure("No matching sessions found")?;
             }
+            return output_no_sessions(ctx, session, query);
         }
+        session.advance_phase();
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
 
-        if session.is_timed_out() {
-            if let Some(t) = &tracker {
-                t.on_failure("Build timed out during pattern extraction loop")?;
+    if session.phase == BuildPhase::QualityFilter {
+        debug!(target: "build", stage = "quality_filter", "stage start");
+        let quality_config = crate::cass::QualityConfig {
+            min_score: args.min_session_quality,
+            ..Default::default()
+        };
+        let scorer = QualityScorer::new(quality_config.clone());
+        if ctx.output_format == OutputFormat::Human {
+            println!("\nPhase 2: Filtering and caching source sessions...");
+        }
+        while saved.quality_cursor < saved.candidates.len() && saved.sources.len() < args.sessions {
+            if session.is_timed_out() {
+                return output_auto_timeout(ctx, session, saved);
             }
-            return output_timeout(ctx, &mut session, &output_dir);
-        }
-    }
-
-    all_patterns = crate::cass::mining::aggregate_patterns(all_patterns)?;
-    session.phase_progress = 1.0;
-    session.advance_phase(); // -> FilterPatterns
-
-    if all_patterns.is_empty() {
-        if let Some(t) = &tracker {
-            t.on_failure("No patterns extracted from sessions")?;
-        }
-        return output_no_patterns(ctx, &session, &query, quality_sessions.len());
-    }
-
-    if ctx.output_format == OutputFormat::Human {
-        println!("  Total: {} patterns extracted", all_patterns.len());
-    }
-
-    // =========================================================================
-    // Phase 4: Filter patterns
-    // =========================================================================
-    debug!(target: "build", stage = "filter_patterns", "stage start");
-    if ctx.output_format == OutputFormat::Human {
-        println!("\n{} Filtering by confidence...", "Phase 4:");
-    }
-
-    if session.is_timed_out() {
-        if let Some(t) = &tracker {
-            t.on_failure("Build timed out during pattern filtering")?;
-        }
-        return output_timeout(ctx, &mut session, &output_dir);
-    }
-
-    let mut high_confidence_patterns = Vec::new();
-    let mut uncertain_patterns = Vec::new();
-    for p in all_patterns {
-        if p.confidence >= args.min_confidence {
-            high_confidence_patterns.push(p);
-        } else if p.confidence >= 0.3 && (args.no_injection_filter || p.taint_label.is_none()) {
-            uncertain_patterns.push(p);
-        }
-    }
-
-    if !uncertain_patterns.is_empty() {
-        let uncertainties_path = ctx.ms_root.join(".ms").join("uncertainties.json");
-        if let Ok((queue, mut existing_items)) = load_uncertainties(&uncertainties_path) {
-            for pat in uncertain_patterns {
-                let item = crate::cass::UncertaintyItem {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    confidence: pat.confidence,
-                    threshold: args.min_confidence,
-                    reason: crate::cass::UncertaintyReason::InsufficientInstances {
-                        have: pat.frequency.max(1) as u32,
-                        need: 5,
-                        variance: (1.0 - pat.confidence).clamp(0.0, 1.0),
-                    },
-                    pattern_candidate: pat,
-                    suggested_queries: Vec::new(),
-                    status: crate::cass::UncertaintyStatus::Pending,
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
-                    attempts: Vec::new(),
-                    critique: None,
-                    source_instance: None,
-                    cluster_info: None,
+            let candidate = saved.candidates[saved.quality_cursor].clone();
+            if candidate.mark.as_deref() == Some("anti_pattern") {
+                saved
+                    .skipped_sessions
+                    .push((candidate.matched.session_id, 0.0));
+            } else {
+                let client = cass_client.as_ref().expect("quality client");
+                let mut source = match client.get_session(&candidate.matched.path) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        // Leave the failing candidate pending; never silently lose a source
+                        // merely because CASS went away partway through a long build.
+                        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                        return Err(error);
+                    }
                 };
-                let id = queue.enqueue(item);
-                if let Some(enqueued) = queue.get(&id) {
-                    existing_items.push(enqueued);
+                if source.metadata.message_count == 0 {
+                    source.metadata.message_count = source.messages.len();
+                }
+                let already_saved = saved
+                    .sources
+                    .iter()
+                    .any(|prior| prior.session.id == source.id);
+                if !already_saved {
+                    let mut quality = match ctx.db.get_session_quality(&source.id) {
+                        Ok(Some(cached)) if cached.content_hash == source.content_hash => {
+                            crate::cass::SessionQuality {
+                                score: cached.score,
+                                signals: cached.signals,
+                                missing: Vec::new(),
+                                computed_at: chrono::Utc::now(),
+                            }
+                        }
+                        _ => {
+                            let quality = scorer.score(&source);
+                            let _ = ctx.db.upsert_session_quality(
+                                &crate::storage::sqlite::SessionQualityRecord {
+                                    session_id: source.id.clone(),
+                                    content_hash: source.content_hash.clone(),
+                                    score: quality.score,
+                                    signals: quality.signals.clone(),
+                                    missing: quality
+                                        .missing
+                                        .iter()
+                                        .map(|signal| signal.description().to_string())
+                                        .collect(),
+                                    computed_at: quality.computed_at.to_rfc3339(),
+                                },
+                            );
+                            quality
+                        }
+                    };
+                    let exemplary = candidate.mark.as_deref() == Some("exemplary");
+                    if exemplary {
+                        quality.score = (quality.score + 0.25).min(1.0);
+                    }
+                    if exemplary || quality.passes_threshold(&quality_config) {
+                        // Extract from the original input so redaction cannot erase taint.
+                        let extracted = if args.no_redact {
+                            extract_from_session_unredacted(&source)
+                        } else {
+                            extract_from_session(&source)
+                        };
+                        let patterns = match extracted {
+                            Ok(patterns) => patterns,
+                            Err(error) => {
+                                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                                return Err(error);
+                            }
+                        };
+                        let phase_summary = source_phase_summary(&source);
+                        let clean = crate::cass::mining::without_tainted_messages(
+                            &source,
+                            args.no_injection_filter,
+                        );
+                        let cached = if args.no_redact {
+                            clean
+                        } else {
+                            crate::cass::mining::with_secrets_redacted(&clean)
+                        };
+                        saved.sources.push(QualifiedSource {
+                            candidate_id: candidate.matched.session_id,
+                            session: cached,
+                            quality,
+                            patterns,
+                            phase_summary,
+                        });
+                    } else {
+                        saved
+                            .skipped_sessions
+                            .push((candidate.matched.session_id, quality.score));
+                    }
                 }
             }
-            let _ = save_uncertainties(&uncertainties_path, &existing_items);
+            saved.quality_cursor += 1;
+            session.phase_progress = saved.quality_cursor as f64 / saved.candidates.len() as f64;
+            if session.should_checkpoint() {
+                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+            }
+        }
+        if saved.sources.is_empty() {
+            save_auto_failure(ctx, session, saved, "No sessions passed quality threshold")?;
+            if let Some(tracker) = &tracker {
+                tracker.on_failure("No sessions passed quality threshold")?;
+            }
+            return output_no_quality(
+                ctx,
+                session,
+                query,
+                &saved.skipped_sessions,
+                args.min_session_quality,
+            );
+        }
+        session.advance_phase();
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
+
+    if session.phase == BuildPhase::ExtractPatterns {
+        debug!(target: "build", stage = "extract_patterns", "stage start");
+        if ctx.output_format == OutputFormat::Human {
+            println!("\nPhase 3: Combining saved source patterns...");
+        }
+        while saved.extraction_cursor < saved.sources.len() {
+            if session.is_timed_out() {
+                return output_auto_timeout(ctx, session, saved);
+            }
+            let source = &saved.sources[saved.extraction_cursor];
+            saved.patterns.extend(source.patterns.iter().cloned());
+            saved.extraction_cursor += 1;
+            session.phase_progress = saved.extraction_cursor as f64 / saved.sources.len() as f64;
+            if session.should_checkpoint() {
+                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+            }
+        }
+        saved.patterns =
+            crate::cass::mining::aggregate_patterns(std::mem::take(&mut saved.patterns))?;
+        if saved.patterns.is_empty() {
+            save_auto_failure(ctx, session, saved, "No patterns extracted from sessions")?;
+            if let Some(tracker) = &tracker {
+                tracker.on_failure("No patterns extracted from sessions")?;
+            }
+            return output_no_patterns(ctx, session, query, saved.sources.len());
+        }
+        // Generalization is the final CASS-dependent operation. Its result (including
+        // an unavailable/insufficient result) is frozen before marking extraction done.
+        let simple: Vec<_> = saved
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                pattern.confidence >= args.min_confidence
+                    && (args.no_injection_filter || pattern.taint_label.is_none())
+            })
+            .map(crate::cass::Pattern::from_extracted)
+            .collect();
+        if let Some(top) = simple.first() {
+            let draft = crate::cass::synthesis::synthesize_skill(&simple)?;
+            let transformer =
+                build_transformer(cass_client.take().expect("extraction client"), &args)?;
+            let instance = crate::cass::SpecificInstance {
+                id: top.id.clone(),
+                content: top.content.clone(),
+                context: crate::cass::transformation::InstanceContext {
+                    file_type: None,
+                    project_type: None,
+                    tags: draft.tags,
+                    description: Some(query.to_string()),
+                },
+                source: crate::cass::transformation::InstanceSource {
+                    session_id: saved.sources[0].session.id.clone(),
+                    message_indices: vec![0],
+                    observed_at: None,
+                },
+                is_counter_example: false,
+            };
+            saved.refinement_note = transformer
+                .transform(&instance)
+                .ok()
+                .map(|generalized| generalized.principle);
+        }
+        saved.refinement_done = true;
+        session.advance_phase();
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
+
+    if session.phase == BuildPhase::FilterPatterns {
+        if session.is_timed_out() {
+            return output_auto_timeout(ctx, session, saved);
+        }
+        debug!(target: "build", stage = "filter_patterns", "stage start");
+        saved.filtered_patterns = saved
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                pattern.confidence >= args.min_confidence
+                    && (args.no_injection_filter || pattern.taint_label.is_none())
+            })
+            .cloned()
+            .collect();
+        persist_auto_uncertainties(ctx, session, saved)?;
+        session.state.patterns_filtered = saved.filtered_patterns.len();
+        if let Err(reason) = session.check_quality_gates() {
+            save_auto_failure(ctx, session, saved, &reason)?;
+            if let Some(tracker) = &tracker {
+                tracker.on_failure(&format!("Quality gate failed: {reason}"))?;
+            }
+            return output_gate_fail(ctx, session, &reason);
+        }
+        session.advance_phase();
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
+
+    if session.phase == BuildPhase::Synthesize {
+        if session.is_timed_out() {
+            return output_auto_timeout(ctx, session, saved);
+        }
+        debug!(target: "build", stage = "synthesize", "stage start");
+        if saved.prepared.is_none() {
+            saved.prepared = Some(prepare_auto_build(session, saved)?);
+            // No publication writes occur before these exact bytes are recoverable.
+            session.save_auto_checkpoint(&ctx.ms_root, saved)?;
         }
     }
 
-    session.phase_progress = 0.5;
-
-    if ctx.output_format == OutputFormat::Human {
-        println!(
-            "  {} patterns above confidence threshold ({:.0}%)",
-            high_confidence_patterns.len(),
-            args.min_confidence * 100.0
-        );
+    if !matches!(session.phase, BuildPhase::Synthesize | BuildPhase::Complete) {
+        return Err(MsError::ValidationFailed(format!(
+            "Build {} cannot resume phase {}: {}",
+            session.session_id,
+            session.phase,
+            saved
+                .failure_reason
+                .as_deref()
+                .unwrap_or("unsupported checkpoint state"),
+        )));
     }
-
-    // Filter out tainted patterns (unless --no-injection-filter)
-    let pre_taint_count = high_confidence_patterns.len();
-    let filtered_patterns: Vec<_> = if args.no_injection_filter {
-        high_confidence_patterns
-    } else {
-        high_confidence_patterns
-            .into_iter()
-            .filter(|p| p.taint_label.is_none())
-            .collect()
-    };
-
-    session.state.patterns_filtered = filtered_patterns.len();
+    publish_auto_build(saved)?;
+    if let Ok(cache) = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))
+    {
+        for source in &saved.sources {
+            cache.update(&source.session.id, &source.session.content_hash)?;
+        }
+    }
+    session.phase = BuildPhase::Complete;
     session.phase_progress = 1.0;
-    session.advance_phase(); // -> Synthesize
-
-    if ctx.output_format == OutputFormat::Human && filtered_patterns.len() < pre_taint_count {
-        println!(
-            "  {} patterns after taint filtering",
-            filtered_patterns.len()
-        );
+    session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    if let Some(tracker) = tracker {
+        tracker.on_success(&format!("Auto build: {query}"))?;
     }
+    Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+    output_auto_complete(ctx, session, saved)
+}
 
-    // Check quality gates before synthesis
-    if let Err(gate_error) = session.check_quality_gates() {
-        if let Some(t) = &tracker {
-            t.on_failure(&format!("Quality gate failed: {gate_error}"))?;
+/// Stable item identities make a replay after a queue write idempotent.
+fn persist_auto_uncertainties(
+    ctx: &AppContext,
+    session: &BuildSession,
+    saved: &AutoBuildCheckpoint,
+) -> Result<()> {
+    let uncertain: Vec<_> = saved
+        .patterns
+        .iter()
+        .filter(|pattern| {
+            pattern.confidence < saved.options.min_confidence
+                && pattern.confidence >= 0.3
+                && (saved.options.no_injection_filter || pattern.taint_label.is_none())
+        })
+        .collect();
+    if uncertain.is_empty() {
+        return Ok(());
+    }
+    let path = ctx.ms_root.join(".ms").join("uncertainties.json");
+    let (queue, mut items) = load_uncertainties(&path)?;
+    for pattern in uncertain {
+        let id = format!("{}:{}", session.session_id, pattern.id);
+        if items.iter().any(|item| item.id == id) {
+            continue;
         }
-        return output_gate_fail(ctx, &session, &gate_error);
-    }
-
-    // =========================================================================
-    // Phase 5: Synthesize (write outputs)
-    // =========================================================================
-    debug!(target: "build", stage = "synthesize", "stage start");
-    if ctx.output_format == OutputFormat::Human {
-        println!("\n{} Writing outputs...", "Phase 5:");
-    }
-
-    if session.is_timed_out() {
-        if let Some(t) = &tracker {
-            t.on_failure("Build timed out during synthesis")?;
+        let item = crate::cass::UncertaintyItem {
+            id,
+            confidence: pattern.confidence,
+            threshold: saved.options.min_confidence,
+            reason: crate::cass::UncertaintyReason::InsufficientInstances {
+                have: pattern.frequency.max(1) as u32,
+                need: 5,
+                variance: (1.0 - pattern.confidence).clamp(0.0, 1.0),
+            },
+            pattern_candidate: pattern.clone(),
+            suggested_queries: Vec::new(),
+            status: crate::cass::UncertaintyStatus::Pending,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            attempts: Vec::new(),
+            critique: None,
+            source_instance: None,
+            cluster_info: None,
+        };
+        let id = queue.enqueue(item);
+        if let Some(item) = queue.get(&id) {
+            items.push(item);
         }
-        return output_timeout(ctx, &mut session, &output_dir);
     }
+    save_uncertainties(&path, &items)
+}
 
-    // Write patterns JSON
-    let patterns_path = output_dir.join("patterns.json");
-    let patterns_json = serde_json::to_string_pretty(&filtered_patterns)?;
+fn prepare_auto_build(
+    session: &BuildSession,
+    saved: &AutoBuildCheckpoint,
+) -> Result<PreparedBuild> {
+    use sha2::{Digest, Sha256};
+
+    let args = &saved.options;
+    let query = args
+        .from_cass
+        .as_deref()
+        .expect("validated checkpoint query");
+    let patterns = &saved.filtered_patterns;
+    let patterns_json = serde_json::to_string_pretty(patterns)?;
     let patterns_json = if args.no_redact {
         patterns_json
     } else {
         crate::security::secret_scanner::redact_secrets(&patterns_json)
     };
-    fs::write(&patterns_path, &patterns_json)?;
-
-    // Synthesize SKILL.md from filtered patterns
-    let simple_patterns: Vec<crate::cass::Pattern> = filtered_patterns
+    let simple_patterns: Vec<_> = patterns
         .iter()
         .map(crate::cass::Pattern::from_extracted)
         .collect();
     let mut draft = crate::cass::synthesis::synthesize_skill(&simple_patterns)?;
-    let mut refinement_note = None;
-    if let Some(top_pat) = simple_patterns.first() {
-        let transformer = build_transformer(cass_client, args)?;
-        let instance = crate::cass::SpecificInstance {
-            id: top_pat.id.clone(),
-            content: top_pat.content.clone(),
-            context: crate::cass::transformation::InstanceContext {
-                file_type: None,
-                project_type: None,
-                tags: draft.tags.clone(),
-                description: Some(query.clone()),
-            },
-            source: crate::cass::transformation::InstanceSource {
-                session_id: session
-                    .state
-                    .qualified_session_ids
-                    .first()
-                    .cloned()
-                    .unwrap_or_default(),
-                message_indices: vec![0],
-                observed_at: None,
-            },
-            is_counter_example: false,
-        };
-        if let Ok(generalized) = transformer.transform(&instance) {
-            refinement_note = Some(generalized.principle);
-        }
-    }
     if let Some(name) = &args.name {
         let _ = crate::cass::refinement::refine_skill(&mut draft, &format!("name:{name}"));
     }
     let _ = crate::cass::refinement::refine_skill(&mut draft, "+tag:cass-mined");
-    let skill_id: String = args
+    let skill_id = args
         .name
         .as_deref()
-        .unwrap_or(&query)
+        .unwrap_or(query)
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character.to_ascii_lowercase()
             } else {
                 '-'
             }
@@ -1834,7 +1889,7 @@ fn run_auto(
     };
     let skill_name = args.name.clone().unwrap_or_else(|| {
         if draft.name.is_empty() {
-            query.clone()
+            query.to_string()
         } else {
             draft.name.clone()
         }
@@ -1844,37 +1899,31 @@ fn run_auto(
     } else {
         draft.description.clone()
     };
-    let mut skill_spec = synthesize_build_spec(
+    let mut spec = synthesize_build_spec(
         &skill_id,
         &skill_name,
         &skill_desc,
         &draft.tags,
-        &filtered_patterns,
-        refinement_note.as_deref(),
+        patterns,
+        saved.refinement_note.as_deref(),
     );
 
-    let mut antipattern_error: Option<String> = None;
+    let mut antipattern_error = None;
     if !args.no_antipatterns {
-        let raw_sessions: Vec<_> = quality_sessions
+        // These cached sessions were taint-filtered before checkpoint redaction.
+        let sources: Vec<_> = saved
+            .sources
             .iter()
-            .map(|(s, _)| {
-                let clean =
-                    crate::cass::mining::without_tainted_messages(s, args.no_injection_filter);
-                // Before mining: a rule truncates its text, and a cut token no longer matches
-                // the scan of the finished file below
-                if args.no_redact {
-                    clean
-                } else {
-                    crate::cass::mining::with_secrets_redacted(&clean)
-                }
-            })
+            .map(|source| source.session.clone())
             .collect();
-        let detector = crate::antipatterns::DefaultDetector::default();
-        match crate::antipatterns::mine_anti_patterns(&raw_sessions, &detector) {
+        match crate::antipatterns::mine_anti_patterns(
+            &sources,
+            &crate::antipatterns::DefaultDetector::default(),
+        ) {
             Ok(mut antipatterns) => {
-                for ap in &mut antipatterns {
+                for antipattern in &mut antipatterns {
                     crate::antipatterns::link_to_pattern(
-                        ap,
+                        antipattern,
                         crate::antipatterns::PatternId::new(&skill_id),
                     );
                 }
@@ -1882,203 +1931,211 @@ fn run_auto(
                 if !section.is_empty() {
                     let supplemental =
                         crate::core::spec_lens::parse_markdown(&section.to_markdown())?;
-                    skill_spec.sections.extend(supplemental.sections);
+                    spec.sections.extend(supplemental.sections);
                 }
             }
-            Err(err) => {
-                tracing::warn!(error = %err, "anti-pattern mining failed during ms build");
-                if ctx.output_format == OutputFormat::Human {
-                    eprintln!("Warning: anti-pattern mining failed: {err}");
-                }
-                antipattern_error = Some(err.to_string());
+            Err(error) => {
+                tracing::warn!(error = %error, "anti-pattern mining failed during ms build");
+                antipattern_error = Some(error.to_string());
             }
         }
     }
-
     if !args.no_redact {
-        redact_build_spec(&mut skill_spec);
+        redact_build_spec(&mut spec);
     }
+    crate::core::validation::validate(&spec)?;
+    let spec_json = serde_json::to_string_pretty(&spec)?;
+    let markdown = crate::core::spec_lens::compile_markdown(&spec);
 
-    crate::core::validation::validate(&skill_spec)?;
-    let spec_json = serde_json::to_string_pretty(&skill_spec)?;
-    let canonical_spec_path = output_dir.join("skill.spec.json");
-    fs::write(&canonical_spec_path, &spec_json)?;
-    if let Some(spec_path) = &args.output_spec {
-        fs::write(spec_path, &spec_json)?;
-    }
-    let skill_md = crate::core::spec_lens::compile_markdown(&skill_spec);
-    let skill_md_path = output_dir.join("SKILL.md");
-    fs::write(&skill_md_path, &skill_md)?;
-
-    // Provenance belongs to this unindexed package. Indexing imports it with the spec.
-    {
-        use sha2::{Digest, Sha256};
-        let mut rules_map = std::collections::BTreeMap::new();
-        let mut total_conf = 0.0_f32;
-        let mut ref_count = 0_usize;
-
-        for pat in &filtered_patterns {
-            let mut core_refs = Vec::new();
-            for ev in &pat.evidence {
-                let min_idx = ev.message_indices.iter().copied().min().unwrap_or(0) as u32;
-                let max_idx = ev
-                    .message_indices
-                    .iter()
-                    .copied()
-                    .max()
-                    .unwrap_or(min_idx as usize) as u32;
-                let excerpt = ev.snippet.as_ref().map(|s| {
-                    if args.no_redact {
-                        s.clone()
-                    } else {
-                        crate::security::secret_scanner::redact_secrets(s)
-                    }
-                });
-                let hash_source = excerpt.as_deref().unwrap_or(&pat.id);
-                let hash = hex::encode(Sha256::digest(hash_source.as_bytes()));
-                let level = if excerpt.is_some() {
+    let mut rules = std::collections::BTreeMap::new();
+    let mut total_confidence = 0.0_f32;
+    let mut ref_count = 0_usize;
+    for pattern in patterns {
+        let mut references = Vec::new();
+        for evidence in &pattern.evidence {
+            let first = evidence.message_indices.iter().copied().min().unwrap_or(0) as u32;
+            let last = evidence
+                .message_indices
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(first as usize) as u32;
+            let excerpt = evidence.snippet.as_ref().map(|text| {
+                if args.no_redact {
+                    text.clone()
+                } else {
+                    crate::security::secret_scanner::redact_secrets(text)
+                }
+            });
+            let hash = hex::encode(Sha256::digest(
+                excerpt.as_deref().unwrap_or(&pattern.id).as_bytes(),
+            ));
+            let confidence = (pattern.confidence * evidence.relevance.max(0.5)).clamp(0.0, 1.0);
+            total_confidence += confidence;
+            ref_count += 1;
+            references.push(crate::core::EvidenceRef {
+                session_id: evidence.session_id.clone(),
+                message_range: (first, last),
+                snippet_hash: hash,
+                level: if excerpt.is_some() {
                     crate::core::EvidenceLevel::Excerpt
                 } else {
                     crate::core::EvidenceLevel::Pointer
-                };
-                core_refs.push(crate::core::EvidenceRef {
-                    session_id: ev.session_id.clone(),
-                    message_range: (min_idx, max_idx),
-                    snippet_hash: hash,
-                    excerpt,
-                    level,
-                    confidence: (pat.confidence * ev.relevance.max(0.5)).clamp(0.0, 1.0),
-                });
-            }
-
-            for r in &core_refs {
-                total_conf += r.confidence;
-                ref_count += 1;
-            }
-            rules_map.insert(pat.id.clone(), core_refs);
+                },
+                excerpt,
+                confidence,
+            });
         }
-
-        let rules_with_evidence = rules_map.values().filter(|v| !v.is_empty()).count();
-        let avg_confidence = if ref_count > 0 {
-            total_conf / ref_count as f32
-        } else {
-            0.0
-        };
-        let evidence_index = crate::core::SkillEvidenceIndex {
-            rules: rules_map,
-            coverage: crate::core::EvidenceCoverage {
-                total_rules: filtered_patterns.len(),
-                rules_with_evidence,
-                avg_confidence,
+        rules.insert(pattern.id.clone(), references);
+    }
+    let rules_with_evidence = rules
+        .values()
+        .filter(|references| !references.is_empty())
+        .count();
+    let evidence = crate::core::SkillEvidenceIndex {
+        rules,
+        coverage: crate::core::EvidenceCoverage {
+            total_rules: patterns.len(),
+            rules_with_evidence,
+            avg_confidence: if ref_count == 0 {
+                0.0
+            } else {
+                total_confidence / ref_count as f32
             },
-        };
-        let evidence_path = output_dir.join("evidence.json");
-        fs::write(
-            &evidence_path,
-            serde_json::to_string_pretty(&evidence_index)?,
-        )?;
-    }
-
-    session.phase_progress = 0.5;
-
-    if ctx.output_format == OutputFormat::Human {
-        println!("  Patterns: {}", patterns_path.display());
-        println!("  Skill: {}", skill_md_path.display());
-        println!("  Spec: {}", canonical_spec_path.display());
-    }
-
-    // Write build manifest
-    let pattern_irs: Vec<crate::cass::mining::PatternIR> = filtered_patterns
-        .iter()
-        .map(crate::cass::mining::pattern_to_ir)
-        .collect();
+        },
+    };
     let manifest = json!({
         "version": "1.0.0",
         "session_id": session.session_id,
         "query": query,
         "since": args.since,
+        "since_cutoff": saved.since_cutoff,
         "build_type": "auto",
         "generalize": args.generalize,
         "llm_critique": args.llm_critique,
-        "sessions_used": quality_sessions.iter().map(|(s, q)| json!({
-            "id": s.id,
-            "quality_score": q.score,
+        "sessions_used": saved.sources.iter().map(|source| json!({
+            "id": source.session.id,
+            "content_hash": source.session.content_hash,
+            "quality_score": source.quality.score,
         })).collect::<Vec<_>>(),
-        "session_phases": session_phase_summaries,
-        "patterns_extracted": filtered_patterns.len(),
-        "pattern_ir_count": pattern_irs.len(),
-        "skill_path": skill_md_path.display().to_string(),
-        "spec_path": canonical_spec_path.display().to_string(),
+        "session_phases": saved.sources.iter().map(|source| &source.phase_summary).collect::<Vec<_>>(),
+        "patterns_extracted": patterns.len(),
+        "pattern_ir_count": patterns.len(),
+        "skill_path": saved.output_dir.join("SKILL.md"),
+        "spec_path": saved.output_dir.join("skill.spec.json"),
         "quality_gates": {
             "min_confidence": args.min_confidence,
             "min_session_quality": args.min_session_quality,
             "min_sessions": session.gates.min_sessions,
             "min_patterns": session.gates.min_patterns,
         },
-        "cm_context_used": cm_context.is_some(),
+        "cm_context_used": saved.cm_context_used,
         "filters": {
             "redaction_enabled": !args.no_redact,
             "injection_filter_enabled": !args.no_injection_filter,
         },
         "antipattern_error": antipattern_error,
-        "created_at": chrono::Utc::now().to_rfc3339(),
+        "created_at": session.checkpoint.created_at.to_rfc3339(),
+        "algorithm_version": saved.algorithm_version,
     });
-    let manifest_path = output_dir.join("build-manifest.json");
-    fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
+    Ok(PreparedBuild {
+        patterns_json,
+        spec_json,
+        markdown,
+        evidence_json: serde_json::to_string_pretty(&evidence)?,
+        manifest_json: serde_json::to_string_pretty(&manifest)?,
+        antipattern_error,
+    })
+}
 
-    session.phase_progress = 1.0;
-    session.advance_phase(); // -> Complete
-
-    if ctx.output_format == OutputFormat::Human {
-        println!("  Manifest: {}", manifest_path.display());
+fn publish_auto_build(saved: &AutoBuildCheckpoint) -> Result<()> {
+    let prepared = saved.prepared.as_ref().ok_or_else(|| {
+        MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
+    })?;
+    let spec: crate::core::SkillSpec = serde_json::from_str(&prepared.spec_json)?;
+    crate::core::validation::validate(&spec)?;
+    if crate::core::spec_lens::compile_markdown(&spec) != prepared.markdown {
+        return Err(MsError::ValidationFailed(
+            "Checkpoint spec and compiled markdown disagree".into(),
+        ));
     }
+    fs::create_dir_all(&saved.output_dir)?;
+    let manifest_path = saved.output_dir.join("build-manifest.json");
+    if let Some(previous) = crate::utils::fs::read_optional(&manifest_path)? {
+        if previous != prepared.manifest_json {
+            // Keep the previous completion record, but do not leave it claiming that
+            // an interrupted replacement package is still the completed generation.
+            let archived = saved.output_dir.join(format!(
+                "build-manifest-before-{}.json",
+                uuid::Uuid::new_v4().simple(),
+            ));
+            fs::rename(&manifest_path, archived)?;
+            #[cfg(unix)]
+            fs::File::open(&saved.output_dir)?.sync_all()?;
+        }
+    }
+    atomic_write(
+        &saved.output_dir.join("patterns.json"),
+        prepared.patterns_json.as_bytes(),
+    )?;
+    atomic_write(
+        &saved.output_dir.join("skill.spec.json"),
+        prepared.spec_json.as_bytes(),
+    )?;
+    if let Some(path) = &saved.options.output_spec {
+        atomic_write(path, prepared.spec_json.as_bytes())?;
+    }
+    atomic_write(
+        &saved.output_dir.join("SKILL.md"),
+        prepared.markdown.as_bytes(),
+    )?;
+    atomic_write(
+        &saved.output_dir.join("evidence.json"),
+        prepared.evidence_json.as_bytes(),
+    )?;
+    // The manifest is the completion marker and is deliberately published last.
+    atomic_write(
+        &saved.output_dir.join("build-manifest.json"),
+        prepared.manifest_json.as_bytes(),
+    )
+}
 
-    // Final summary
-    let build_warnings = usize::from(antipattern_error.is_some());
-    debug!(
-        target: "build",
-        stage = "complete",
-        files = quality_sessions.len(),
-        warnings = build_warnings,
-        errors = 0_usize,
-    );
+fn output_auto_complete(
+    ctx: &AppContext,
+    session: &BuildSession,
+    saved: &AutoBuildCheckpoint,
+) -> Result<()> {
+    let prepared = saved.prepared.as_ref().expect("published build");
     if ctx.output_format != OutputFormat::Human {
-        let output = json!({
-            "status": "complete",
-            "session_id": session.session_id,
-            "query": query,
-            "sessions_used": quality_sessions.len(),
-            "patterns_extracted": filtered_patterns.len(),
-            "progress": session.overall_progress(),
-            "elapsed_ms": session.started_at.elapsed().as_millis(),
-            "remaining_ms": session.remaining_time().map(|d| d.as_millis()),
-            "output_dir": output_dir.display().to_string(),
-            "skill_path": skill_md_path.display().to_string(),
-            "spec_path": canonical_spec_path.display().to_string(),
-            "patterns_path": patterns_path.display().to_string(),
-            "manifest_path": manifest_path.display().to_string(),
-            "antipattern_error": antipattern_error,
-        });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "complete",
+                "session_id": session.session_id,
+                "query": session.query,
+                "sessions_used": saved.sources.len(),
+                "patterns_extracted": saved.filtered_patterns.len(),
+                "progress": session.overall_progress(),
+                "elapsed_ms": session.elapsed().as_millis(),
+                "remaining_ms": session.remaining_time().map(|duration| duration.as_millis()),
+                "output_dir": saved.output_dir,
+                "skill_path": saved.output_dir.join("SKILL.md"),
+                "spec_path": saved.output_dir.join("skill.spec.json"),
+                "patterns_path": saved.output_dir.join("patterns.json"),
+                "manifest_path": saved.output_dir.join("build-manifest.json"),
+                "antipattern_error": prepared.antipattern_error,
+            }))?
+        );
     } else {
         if should_use_rich_for_build() {
-            let width = terminal_width().clamp(40, 100);
-            println!("\n{}", "─".repeat(width));
+            println!("\n{}", "─".repeat(terminal_width().clamp(40, 100)));
         }
-        println!("\n{} Auto build complete!", "Success:");
+        println!("\nSuccess: Auto build complete!");
         println!("  Session: {}", session.session_id);
-        println!("  Sessions processed: {}", quality_sessions.len());
-        println!("  Patterns extracted: {}", filtered_patterns.len());
-        println!("  Skill: {}", skill_md_path.display());
-        println!("  Output directory: {}", output_dir.display());
+        println!("  Sessions processed: {}", saved.sources.len());
+        println!("  Patterns extracted: {}", saved.filtered_patterns.len());
+        println!("  Skill: {}", saved.output_dir.join("SKILL.md").display());
     }
-
-    if let Some(t) = tracker {
-        t.on_success(&format!("Auto build: {query}"))?;
-    }
-
-    let _ = Checkpoint::remove(&ctx.ms_root, &session.session_id);
-
     Ok(())
 }
 
@@ -2097,7 +2154,7 @@ fn output_timeout(
             "session_id": session.session_id,
             "phase": session.phase.to_string(),
             "progress": session.overall_progress(),
-            "elapsed_ms": session.started_at.elapsed().as_millis(),
+            "elapsed_ms": session.elapsed().as_millis(),
             "remaining_ms": session.remaining_time().map(|d| d.as_millis()),
             "checkpoint_saved": true,
             "resume_command": format!("ms build --resume {}", session.session_id),
@@ -2266,151 +2323,86 @@ fn run_interactive_build(
     run_guided(ctx, args, cm_context, tracker)
 }
 
-/// Resume a previous build session
-fn run_resume(
-    ctx: &AppContext,
-    args: &BuildArgs,
-    session_id: &str,
-    tracker: Option<BeadsTracker>,
-) -> Result<()> {
-    use crate::core::recovery::Checkpoint;
-
-    // Try to load checkpoint
-    let checkpoint = if let Some(cp) = Checkpoint::load(&ctx.ms_root, session_id)? {
-        cp
-    } else {
-        if ctx.output_format != OutputFormat::Human {
-            let output = json!({
-                "error": true,
-                "code": "checkpoint_not_found",
-                "session_id": session_id,
-                "message": format!("No checkpoint found for session: {}", session_id),
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            println!(
-                "{} No checkpoint found for session: {}",
-                "Error:", session_id
-            );
-            println!("\nTo list available checkpoints:");
-            println!("  ls {}/.ms/checkpoints/", ctx.ms_root.display());
+/// Resume the exact saved autonomous build, never reconstructing it from CLI defaults.
+fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()> {
+    let checkpoint = Checkpoint::load(&ctx.ms_root, session_id)?.ok_or_else(|| {
+        MsError::ValidationFailed(format!("No checkpoint found for build {session_id}"))
+    })?;
+    if checkpoint.operation_type != "build" {
+        return Err(MsError::ValidationFailed(format!(
+            "Cannot resume {} checkpoint {session_id} with the autonomous builder",
+            checkpoint.operation_type,
+        )));
+    }
+    if args.guided || args.tui {
+        return Err(MsError::Config(
+            "This checkpoint is autonomous; resume without --guided or --tui".into(),
+        ));
+    }
+    let mut saved = AutoBuildCheckpoint::restore(&checkpoint)?;
+    if saved.phase == BuildPhase::Failed {
+        return Err(MsError::ValidationFailed(format!(
+            "Build {session_id} stopped: {}. Start a new build to change its inputs or quality gates.",
+            saved
+                .failure_reason
+                .as_deref()
+                .unwrap_or("terminal build failure"),
+        )));
+    }
+    // Duration is the budget for this attempt, not a reason to immediately time out
+    // again because a previous attempt exhausted its budget.
+    if let Some(duration) = &args.duration {
+        saved.options.duration = Some(duration.clone());
+    }
+    if let Some(interval) = &args.checkpoint_interval {
+        saved.options.checkpoint_interval = Some(interval.clone());
+    }
+    let query = saved
+        .options
+        .from_cass
+        .as_deref()
+        .expect("validated checkpoint query");
+    let mut session = BuildSession::new(query, gates_from_args(&saved.options));
+    session.session_id = saved.session_id.clone();
+    session.phase = saved.phase;
+    session.phase_progress = saved.phase_progress;
+    session.elapsed_before = Duration::from_millis(saved.elapsed_ms);
+    session.checkpoint = checkpoint;
+    configure_auto_attempt(&mut session, &saved.options)?;
+    session.save_auto_checkpoint(&ctx.ms_root, &mut saved)?;
+    let tracker = saved
+        .options
+        .bead_id
+        .as_ref()
+        .and_then(|id| BeadsTracker::new(id.clone(), saved.options.close_bead_on_success));
+    if session.phase != BuildPhase::Complete {
+        if let Some(tracker) = &tracker {
+            tracker.on_start()?;
         }
-        return Ok(());
-    };
-
-    // Validate checkpoint is for a build operation
-    if checkpoint.operation_type != "build" && checkpoint.operation_type != "wizard" {
-        if ctx.output_format != OutputFormat::Human {
-            let output = json!({
-                "error": true,
-                "code": "invalid_checkpoint_type",
-                "session_id": session_id,
-                "operation_type": checkpoint.operation_type,
-                "message": "Checkpoint is not from a build operation",
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            println!(
-                "{} Checkpoint {} is not from a build operation (type: {})",
-                "Error:", session_id, checkpoint.operation_type
-            );
-        }
-        return Ok(());
     }
 
-    // Display checkpoint info
     if ctx.output_format != OutputFormat::Human {
-        let output = json!({
-            "status": "resuming",
-            "session_id": session_id,
-            "operation_type": checkpoint.operation_type,
-            "phase": checkpoint.phase,
-            "progress": checkpoint.progress,
-            "created_at": checkpoint.created_at.to_rfc3339(),
-            "updated_at": checkpoint.updated_at.to_rfc3339(),
-            "state": checkpoint.state,
-        });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "resuming",
+                "session_id": session.session_id,
+                "phase": session.phase.to_string(),
+                "progress": session.overall_progress(),
+                "output_dir": saved.output_dir,
+                "sources_cached": saved.sources.len(),
+                "extraction_cursor": saved.extraction_cursor,
+            }))?
+        );
     } else {
-        println!("{}", "Resuming build from checkpoint...");
-        println!("  Session: {session_id}");
-        println!("  Phase: {}", checkpoint.phase);
-        println!("  Progress: {:.0}%", checkpoint.progress * 100.0);
-        println!("  Created: {}", checkpoint.created_at);
-
-        if let Some(query) = checkpoint.get_state("query") {
-            println!("  Query: {query}");
-        }
-        if let Some(sessions) = checkpoint.get_state("sessions_processed") {
-            println!("  Sessions processed: {sessions}");
-        }
+        println!(
+            "Resuming build {} at phase {}...",
+            session.session_id, session.phase
+        );
+        println!("  Saved sources: {}", saved.sources.len());
+        println!("  Output: {}", saved.output_dir.display());
     }
-
-    // Resume based on checkpoint type/phase
-    match checkpoint.phase.as_str() {
-        "wizard_started" | "pattern_extraction" | "materialization_test" => {
-            // These are Brenner wizard phases - need to recreate wizard state
-            let query = checkpoint
-                .get_state("query")
-                .unwrap_or("skill patterns")
-                .to_string();
-
-            let output_dir = checkpoint
-                .get_state("output_dir")
-                .map(PathBuf::from)
-                .or_else(|| args.output.clone())
-                .unwrap_or_else(|| {
-                    ctx.ms_root.join("builds").join(
-                        query
-                            .chars()
-                            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                            .collect::<String>(),
-                    )
-                });
-
-            if ctx.output_format == OutputFormat::Human {
-                println!("\n{} Checkpoint indicates Brenner wizard session", "Info:");
-                println!("  Use --guided flag to continue wizard workflow:");
-                println!(
-                    "    ms build --guided --from-cass \"{}\" --output {:?}",
-                    query,
-                    output_dir.display()
-                );
-            }
-        }
-        "auto_build" | "pattern_filtering" | "synthesis" => {
-            // Auto build phases - can resume from checkpoint state
-            if let Some(query) = checkpoint.get_state("query") {
-                if ctx.output_format == OutputFormat::Human {
-                    println!("\n{} Auto build checkpoint found", "Info:");
-                    println!("  Restarting auto build from beginning...");
-                }
-
-                // Get CM context if available
-                let cm_context = if args.with_cm {
-                    let cm_client = CmClient::from_config(&ctx.config.cm);
-                    CmBuildContext::fetch(&cm_client, query).ok().flatten()
-                } else {
-                    None
-                };
-
-                // Resume by restarting with same parameters, using query from checkpoint
-                // (full incremental resume would require more state)
-                return run_auto(ctx, args, cm_context.as_ref(), tracker, Some(query));
-            }
-        }
-        _ => {
-            if ctx.output_format == OutputFormat::Human {
-                println!(
-                    "\n{} Unknown checkpoint phase: {}",
-                    "Warning:", checkpoint.phase
-                );
-                println!("  This checkpoint may be from an older version.");
-            }
-        }
-    }
-
-    Ok(())
+    run_auto_session(ctx, &mut session, &mut saved, tracker)
 }
 
 /// Resolve pending uncertainties

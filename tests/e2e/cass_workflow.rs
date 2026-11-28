@@ -25,7 +25,9 @@ fn stand_in_cass(fixture: &E2EFixture, session: &serde_json::Value) -> Result<Pa
     use std::os::unix::fs::PermissionsExt;
 
     let export = fixture.root.join("export.json");
-    fs::write(&export, session.to_string())?;
+    // cass export returns the message records, not a wrapper Session object.
+    let records = session.get("messages").unwrap_or(session);
+    fs::write(&export, records.to_string())?;
     let cass = fixture.root.join("stand-in-cass");
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n\
@@ -173,6 +175,331 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
     assert_eq!(
         summary["spec_path"],
         built.join("skill.spec.json").to_string_lossy().as_ref()
+    );
+    Ok(())
+}
+
+/// Interrupt after extraction/refinement, then finish with CASS completely unavailable.
+#[cfg(unix)]
+#[test]
+fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> Result<()> {
+    let mut fixture = E2EFixture::new("auto_resume_offline");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    const SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let source = serde_json::json!({
+        "id": "offline-resume-source",
+        "messages": [
+            {"role":"user", "content": format!("Deploy this service. The password is {SECRET}.")},
+            {
+                "role":"assistant",
+                "content":"Verify the workspace before deployment.",
+                "tool_calls":[{"id":"check","name":"Bash","arguments":{"command":"cargo test --workspace"}}]
+            },
+        ],
+    });
+    let cass = stand_in_cass(&fixture, &source)?;
+    let searches = fixture.root.join("search-count");
+    let script = fs::read_to_string(&cass)?.replace(
+        "search) echo",
+        &format!(
+            "search) n=$(cat '{}' 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > '{}'; \
+             if [ \"$n\" -eq 2 ]; then sleep 6; fi; echo",
+            searches.display(),
+            searches.display(),
+        ),
+    );
+    fs::write(&cass, script)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let built = fixture.root.join("original-output");
+    let external_spec = fixture.root.join("original.spec.json");
+    let name = "Saved: \"staging\" #1";
+    let interrupted = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "deploy",
+            "--duration",
+            "5s",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--sessions",
+            "1",
+            "--no-antipatterns",
+            "--name",
+            name,
+            "--output",
+            built.to_str().unwrap(),
+            "--output-spec",
+            external_spec.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(&interrupted, "timeout saves a resumable build");
+    let stopped: serde_json::Value = serde_json::from_str(&interrupted.stdout)?;
+    assert_eq!(stopped["status"], "timeout", "{}", interrupted.stdout);
+    assert_eq!(stopped["phase"], "filter_patterns");
+    let id = stopped["session_id"].as_str().unwrap();
+    let checkpoint_path = fixture
+        .ms_root
+        .join("checkpoints")
+        .join(format!("{id}.json"));
+    let checkpoint_json = fs::read_to_string(&checkpoint_path)?;
+    assert!(
+        !checkpoint_json.contains(SECRET),
+        "Default checkpoints must redact source secrets"
+    );
+    let checkpoint: serde_json::Value = serde_json::from_str(&checkpoint_json)?;
+    let snapshot: serde_json::Value =
+        serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
+    assert_eq!(snapshot["extraction_cursor"], 1);
+    assert_eq!(snapshot["refinement_done"], true);
+    assert!(!snapshot["patterns"].as_array().unwrap().is_empty());
+    let fingerprint = snapshot["sources"][0]["session"]["content_hash"]
+        .as_str()
+        .unwrap();
+    let source_id = snapshot["sources"][0]["session"]["id"].as_str().unwrap();
+    {
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        assert!(
+            cache.is_new_or_changed(source_id, fingerprint)?,
+            "An interrupted build must not consume its input fingerprint"
+        );
+    }
+
+    let unexpected_call = fixture.root.join("unexpected-cass-call");
+    fs::write(
+        &cass,
+        format!(
+            "#!/bin/sh\necho invoked >> '{}'\nexit 9\n",
+            unexpected_call.display(),
+        ),
+    )?;
+    let resumed = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", id, "--duration", "30s"],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(&resumed, "resume from extracted input without CASS");
+    let complete: serde_json::Value = serde_json::from_str(&resumed.stdout)?;
+    assert_eq!(complete["status"], "complete");
+    assert_eq!(complete["session_id"], id);
+    assert_eq!(complete["output_dir"], built.to_string_lossy().as_ref());
+    assert!(
+        !unexpected_call.exists(),
+        "Completed extraction must never query CASS again"
+    );
+    assert!(
+        !checkpoint_path.exists(),
+        "Successful publication retires the active checkpoint"
+    );
+    let spec_json = fs::read_to_string(built.join("skill.spec.json"))?;
+    assert_eq!(spec_json, fs::read_to_string(&external_spec)?);
+    let spec: ms::core::SkillSpec = serde_json::from_str(&spec_json)?;
+    ms::core::validation::validate(&spec)?;
+    assert_eq!(spec.metadata.name, name);
+    assert_eq!(
+        fs::read_to_string(built.join("SKILL.md"))?,
+        ms::core::spec_lens::compile_markdown(&spec)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(built.join("build-manifest.json"))?)?;
+    assert_eq!(manifest["session_id"], id);
+    assert_eq!(manifest["quality_gates"]["min_sessions"], 1);
+    assert_eq!(manifest["quality_gates"]["min_patterns"], 1);
+    assert_eq!(
+        manifest["quality_gates"]["min_confidence"],
+        serde_json::json!(0.1_f32)
+    );
+    assert_eq!(manifest["filters"]["redaction_enabled"], true);
+    assert_eq!(manifest["filters"]["injection_filter_enabled"], true);
+    let evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_str(&fs::read_to_string(built.join("evidence.json"))?)?;
+    for pattern in snapshot["patterns"].as_array().unwrap() {
+        let pattern_id = pattern["id"].as_str().unwrap();
+        assert!(evidence.rules.contains_key(pattern_id));
+        assert!(
+            spec.sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .any(|block| block.id == pattern_id)
+        );
+    }
+    let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+    assert!(!cache.is_new_or_changed(source_id, fingerprint)?);
+    Ok(())
+}
+
+/// A failed output rename must be recoverable from the exact prepared spec/evidence bytes.
+#[cfg(unix)]
+#[test]
+fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<()> {
+    let mut fixture = E2EFixture::new("auto_resume_publication");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let source = serde_json::json!({
+        "id":"publication-source",
+        "messages":[{
+            "role":"assistant",
+            "content":"Check all workspace tests.",
+            "tool_calls":[{"id":"test","name":"Bash","arguments":{"command":"cargo test --workspace"}}],
+        }],
+    });
+    let cass = stand_in_cass(&fixture, &source)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let built = fixture.root.join("interrupted-package");
+    fs::create_dir_all(built.join("SKILL.md"))?;
+    fs::write(
+        built.join("build-manifest.json"),
+        r#"{"session_id":"previous-build"}"#,
+    )?;
+    let failed = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "test",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--sessions",
+            "1",
+            "--no-antipatterns",
+            "--output",
+            built.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        !failed.success,
+        "Writing a package over an obstructing directory must fail"
+    );
+    assert!(
+        !built.join("build-manifest.json").exists(),
+        "A stale completion marker must be archived"
+    );
+    assert!(
+        fs::read_dir(&built)?
+            .filter_map(std::result::Result::ok)
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("build-manifest-before-")
+            })
+    );
+    let checkpoint_path = fs::read_dir(fixture.ms_root.join("checkpoints"))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .expect("Failed publication must leave an active checkpoint");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path)?)?;
+    assert_eq!(checkpoint["phase"], "synthesize");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
+    let id = checkpoint["operation_id"].as_str().unwrap();
+    let prepared = &snapshot["prepared"];
+    assert!(prepared.is_object());
+    {
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        assert_eq!(cache.count()?, 0);
+    }
+
+    fs::rename(built.join("SKILL.md"), built.join("saved-obstruction"))?;
+    let unexpected_call = fixture.root.join("unexpected-remining");
+    fs::write(
+        &cass,
+        format!(
+            "#!/bin/sh\necho invoked >> '{}'\nexit 9\n",
+            unexpected_call.display(),
+        ),
+    )?;
+    let resumed = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", id],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(&resumed, "retry prepared publication");
+    let summary: serde_json::Value = serde_json::from_str(&resumed.stdout)?;
+    assert_eq!(summary["status"], "complete");
+    assert_eq!(summary["session_id"], id);
+    for (file, field) in [
+        ("patterns.json", "patterns_json"),
+        ("skill.spec.json", "spec_json"),
+        ("SKILL.md", "markdown"),
+        ("evidence.json", "evidence_json"),
+        ("build-manifest.json", "manifest_json"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(built.join(file))?,
+            prepared[field].as_str().unwrap()
+        );
+    }
+    assert!(!unexpected_call.exists());
+    assert!(!checkpoint_path.exists());
+    Ok(())
+}
+
+#[test]
+fn test_auto_resume_rejects_missing_legacy_and_conflicting_options() -> Result<()> {
+    let mut fixture = E2EFixture::new("auto_resume_invalid");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let missing = fixture.run_ms(&["--robot", "build", "--resume", "missing-build"]);
+    assert!(
+        !missing.success,
+        "Missing checkpoint must produce a failing exit status"
+    );
+
+    let mut legacy = ms::core::recovery::Checkpoint::new("legacy-build", "build");
+    legacy.update_progress("pattern_filtering", 0.6);
+    legacy.set_state("query", "test");
+    legacy.set_state("patterns_extracted", "100");
+    legacy.save(&fixture.ms_root)?;
+    let unsupported = fixture.run_ms(&["--robot", "build", "--resume", "legacy-build"]);
+    assert!(
+        !unsupported.success,
+        "Counter-only checkpoints must not restart from scratch"
+    );
+    assert!(format!("{}{}", unsupported.stdout, unsupported.stderr).contains("only counters"));
+    let conflict = fixture.run_ms(&["build", "--resume", "legacy-build", "--no-redact"]);
+    assert!(
+        !conflict.success,
+        "Resume must not silently replace the saved safety settings"
+    );
+    assert!(
+        fixture
+            .ms_root
+            .join("checkpoints/legacy-build.json")
+            .exists()
     );
     Ok(())
 }

@@ -1,0 +1,558 @@
+//! Durable inputs and intermediate results for autonomous CASS builds.
+//!
+//! The envelope is checksummed before deserialization. Schema and algorithm versions are
+//! explicit because replaying an older partial build with new extraction rules is unsafe.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{BuildArgs, BuildPhase};
+use crate::cass::mining::ExtractedPattern;
+use crate::cass::{CassClient, Session, SessionMatch, SessionQuality};
+use crate::core::recovery::Checkpoint;
+use crate::error::{MsError, Result};
+
+const SCHEMA_VERSION: u32 = 1;
+const ALGORITHM_VERSION: &str = "cass-auto-v1";
+const SNAPSHOT_KEY: &str = "auto_build_snapshot";
+const CHECKSUM_KEY: &str = "auto_build_sha256";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BuildCandidate {
+    pub matched: SessionMatch,
+    pub mark: Option<String>,
+}
+
+/// Patterns are extracted before the cached session is redacted. This retains the original
+/// message taint classification without writing raw secrets to the default checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QualifiedSource {
+    pub candidate_id: String,
+    pub session: Session,
+    pub quality: SessionQuality,
+    pub patterns: Vec<ExtractedPattern>,
+    pub phase_summary: serde_json::Value,
+}
+
+/// Exact publication bytes make retrying an interrupted write independent of CASS and time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PreparedBuild {
+    pub patterns_json: String,
+    pub spec_json: String,
+    pub markdown: String,
+    pub evidence_json: String,
+    pub manifest_json: String,
+    pub antipattern_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AutoBuildCheckpoint {
+    pub schema_version: u32,
+    pub algorithm_version: String,
+    pub session_id: String,
+    pub phase: BuildPhase,
+    pub phase_progress: f64,
+    pub elapsed_ms: u64,
+    pub options: BuildArgs,
+    pub output_dir: PathBuf,
+    pub cass_config: crate::config::CassConfig,
+    pub cass_data_dir: Option<PathBuf>,
+    pub since_cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    pub cm_context_used: bool,
+    pub candidates: Vec<BuildCandidate>,
+    pub quality_cursor: usize,
+    pub sources: Vec<QualifiedSource>,
+    pub skipped_sessions: Vec<(String, f32)>,
+    pub extraction_cursor: usize,
+    pub patterns: Vec<ExtractedPattern>,
+    pub refinement_done: bool,
+    pub refinement_note: Option<String>,
+    pub filtered_patterns: Vec<ExtractedPattern>,
+    pub prepared: Option<PreparedBuild>,
+    pub failure_reason: Option<String>,
+}
+
+impl AutoBuildCheckpoint {
+    pub fn new(
+        session_id: String,
+        options: BuildArgs,
+        output_dir: PathBuf,
+        cass_config: crate::config::CassConfig,
+        cm_context_used: bool,
+    ) -> Result<Self> {
+        let since_cutoff = options
+            .since
+            .as_deref()
+            .map(super::parse_since_cutoff)
+            .transpose()?;
+        let cass_data_dir = std::env::var_os("CASS_DATA_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map(|path| absolute_path(&path))
+            .transpose()?;
+        Ok(Self {
+            schema_version: SCHEMA_VERSION,
+            algorithm_version: ALGORITHM_VERSION.to_string(),
+            session_id,
+            phase: BuildPhase::SearchSessions,
+            phase_progress: 0.0,
+            elapsed_ms: 0,
+            options,
+            output_dir,
+            cass_config,
+            cass_data_dir,
+            since_cutoff,
+            cm_context_used,
+            candidates: Vec::new(),
+            quality_cursor: 0,
+            sources: Vec::new(),
+            skipped_sessions: Vec::new(),
+            extraction_cursor: 0,
+            patterns: Vec::new(),
+            refinement_done: false,
+            refinement_note: None,
+            filtered_patterns: Vec::new(),
+            prepared: None,
+            failure_reason: None,
+        })
+    }
+
+    pub fn store(&self, checkpoint: &mut Checkpoint) -> Result<()> {
+        self.validate()?;
+        let json = serde_json::to_string(self)?;
+        checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
+        checkpoint.set_state(SNAPSHOT_KEY, json);
+        Ok(())
+    }
+
+    pub fn restore(checkpoint: &Checkpoint) -> Result<Self> {
+        if checkpoint.operation_type != "build" {
+            return Err(invalid("checkpoint is not an autonomous build"));
+        }
+        let json = checkpoint.get_state(SNAPSHOT_KEY).ok_or_else(|| {
+            invalid(
+                "legacy checkpoint has only counters and cannot resume; start a new --auto build",
+            )
+        })?;
+        let checksum = checkpoint
+            .get_state(CHECKSUM_KEY)
+            .ok_or_else(|| invalid("checkpoint is missing its snapshot checksum"))?;
+        if checksum != hex::encode(Sha256::digest(json.as_bytes())) {
+            return Err(invalid(
+                "checkpoint snapshot checksum does not match; no work was resumed",
+            ));
+        }
+        let saved: Self = serde_json::from_str(json)
+            .map_err(|error| invalid(&format!("invalid checkpoint snapshot: {error}")))?;
+        if saved.session_id != checkpoint.operation_id
+            || saved.phase.to_string() != checkpoint.phase
+        {
+            return Err(invalid(
+                "checkpoint identity or phase does not match its snapshot",
+            ));
+        }
+        saved.validate()?;
+        Ok(saved)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version != SCHEMA_VERSION || self.algorithm_version != ALGORITHM_VERSION {
+            return Err(invalid(
+                "unsupported checkpoint schema or extraction algorithm version",
+            ));
+        }
+        if self.session_id.is_empty() || self.options.from_cass.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(invalid("checkpoint is missing the build identity or query"));
+        }
+        if !self.options.auto
+            || self.options.guided
+            || self.options.tui
+            || self.options.resume.is_some()
+            || self.options.redaction_report
+            || self.options.resolve_uncertainties
+        {
+            return Err(invalid(
+                "checkpoint contains incompatible autonomous build options",
+            ));
+        }
+        if self.options.sessions == 0
+            || self.options.sessions.checked_mul(3).is_none()
+            || !self.options.min_confidence.is_finite()
+            || !(0.0..=1.0).contains(&self.options.min_confidence)
+            || !self.options.min_session_quality.is_finite()
+            || !(0.0..=1.0).contains(&self.options.min_session_quality)
+            || !self.phase_progress.is_finite()
+            || !(0.0..=1.0).contains(&self.phase_progress)
+        {
+            return Err(invalid("checkpoint contains invalid limits or progress"));
+        }
+        let method = self.options.generalize.trim().to_lowercase();
+        if method != "heuristic" && method != "llm" {
+            return Err(invalid(
+                "checkpoint contains an unsupported generalization method",
+            ));
+        }
+        if !self.output_dir.is_absolute()
+            || self.options.output.as_ref() != Some(&self.output_dir)
+            || self
+                .options
+                .output_spec
+                .as_ref()
+                .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(invalid(
+                "checkpoint output paths are missing or are not absolute",
+            ));
+        }
+        if self.quality_cursor > self.candidates.len()
+            || self.sources.len() > self.quality_cursor
+            || self.sources.len() > self.options.sessions
+            || self.extraction_cursor > self.sources.len()
+        {
+            return Err(invalid("checkpoint cursors do not match the saved inputs"));
+        }
+        let mut candidate_ids = HashSet::new();
+        for candidate in &self.candidates {
+            if candidate.matched.session_id.is_empty()
+                || !candidate_ids.insert(candidate.matched.session_id.as_str())
+            {
+                return Err(invalid(
+                    "checkpoint has empty or duplicate session candidates",
+                ));
+            }
+        }
+        let mut source_ids = HashSet::new();
+        for source in &self.sources {
+            if source.session.id.is_empty()
+                || source.session.content_hash.is_empty()
+                || !source_ids.insert(source.session.id.as_str())
+                || !self.candidates[..self.quality_cursor]
+                    .iter()
+                    .any(|candidate| candidate.matched.session_id == source.candidate_id)
+            {
+                return Err(invalid(
+                    "checkpoint source identities do not match processed candidates",
+                ));
+            }
+        }
+        if self.phase == BuildPhase::SearchSessions
+            && (!self.candidates.is_empty() || self.quality_cursor != 0 || !self.sources.is_empty())
+        {
+            return Err(invalid(
+                "search checkpoint already contains processed inputs",
+            ));
+        }
+        if matches!(
+            self.phase,
+            BuildPhase::ExtractPatterns
+                | BuildPhase::FilterPatterns
+                | BuildPhase::Synthesize
+                | BuildPhase::Complete
+        ) && (self.sources.is_empty()
+            || (self.quality_cursor != self.candidates.len()
+                && self.sources.len() < self.options.sessions))
+        {
+            return Err(invalid(
+                "checkpoint skipped unfinished session quality filtering",
+            ));
+        }
+        if matches!(
+            self.phase,
+            BuildPhase::FilterPatterns | BuildPhase::Synthesize | BuildPhase::Complete
+        ) && (self.extraction_cursor != self.sources.len() || !self.refinement_done)
+        {
+            return Err(invalid("checkpoint skipped unfinished pattern extraction"));
+        }
+        if self.phase == BuildPhase::Complete && self.prepared.is_none() {
+            return Err(invalid("completed checkpoint has no publication artifacts"));
+        }
+        if self.prepared.is_some()
+            && !matches!(self.phase, BuildPhase::Synthesize | BuildPhase::Complete)
+        {
+            return Err(invalid(
+                "checkpoint publication artifacts belong to a different phase",
+            ));
+        }
+        Ok(())
+    }
+
+    /// No environment-dependent data directory lookup is performed on replay.
+    pub fn cass_client(&self) -> Result<CassClient> {
+        let binary = self
+            .cass_config
+            .cass_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|path| !path.is_empty());
+        if binary.is_none() && !self.cass_config.auto_detect {
+            return Err(MsError::CassUnavailable(
+                "CASS was disabled in the saved build configuration".into(),
+            ));
+        }
+        let mut client = CassClient::with_binary(binary.unwrap_or("cass"))
+            .with_session_pattern(&self.cass_config.session_pattern)
+            .with_since(self.since_cutoff);
+        if let Some(path) = &self.cass_data_dir {
+            client = client.with_data_dir(path);
+        }
+        Ok(client)
+    }
+}
+
+pub(super) fn absolute_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn invalid(message: &str) -> MsError {
+    MsError::ValidationFailed(format!("Cannot resume autonomous build: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cass::SessionMetadata;
+    use crate::cass::mining::{EvidenceRef, PatternType, TaintLabel};
+
+    fn extracted_snapshot() -> AutoBuildCheckpoint {
+        let output = std::env::temp_dir().join("ms-checkpoint-options-test");
+        let options = BuildArgs {
+            from_cass: Some("deploy: staging".into()),
+            since: Some("2026-10-01".into()),
+            bead_id: None,
+            close_bead_on_success: false,
+            guided: false,
+            tui: false,
+            name: Some("Deploy: \"staging\"".into()),
+            sessions: 1,
+            duration: Some("7m".into()),
+            checkpoint_interval: Some("2s".into()),
+            resume: None,
+            with_cm: true,
+            min_session_quality: 0.42,
+            redaction_report: false,
+            no_redact: false,
+            no_antipatterns: true,
+            no_injection_filter: false,
+            generalize: "llm".into(),
+            llm_critique: true,
+            output: Some(output.clone()),
+            output_spec: Some(output.join("export.spec.json")),
+            min_confidence: 0.33,
+            min_sessions: Some(1),
+            min_patterns: Some(1),
+            auto: true,
+            resolve_uncertainties: false,
+        };
+        let mut saved = AutoBuildCheckpoint::new(
+            "build-stable-id".into(),
+            options,
+            output,
+            crate::config::CassConfig::default(),
+            true,
+        )
+        .unwrap();
+        let pattern = ExtractedPattern {
+            id: "source-block-id".into(),
+            pattern_type: PatternType::CommandPattern {
+                commands: vec!["cargo test --workspace".into()],
+                frequency: 1,
+                contexts: Vec::new(),
+            },
+            evidence: vec![EvidenceRef {
+                session_id: "actual-source-id".into(),
+                message_indices: vec![2, 4],
+                relevance: 1.0,
+                snippet: Some("cargo test --workspace".into()),
+            }],
+            confidence: 0.8,
+            frequency: 1,
+            tags: vec!["testing".into()],
+            description: None,
+            taint_label: Some(TaintLabel::Redacted),
+        };
+        saved.candidates.push(BuildCandidate {
+            matched: SessionMatch {
+                session_id: "candidate-id".into(),
+                path: "/sessions/example.jsonl".into(),
+                score: 1.0,
+                snippet: None,
+                content_hash: None,
+                project: None,
+                timestamp: None,
+            },
+            mark: Some("exemplary".into()),
+        });
+        saved.quality_cursor = 1;
+        saved.sources.push(QualifiedSource {
+            candidate_id: "candidate-id".into(),
+            session: Session {
+                id: "actual-source-id".into(),
+                path: "/sessions/example.jsonl".into(),
+                messages: Vec::new(),
+                metadata: SessionMetadata::default(),
+                content_hash: "original-source-fingerprint".into(),
+            },
+            quality: SessionQuality {
+                score: 0.9,
+                signals: vec!["tests passed".into()],
+                missing: Vec::new(),
+                computed_at: chrono::Utc::now(),
+            },
+            patterns: vec![pattern.clone()],
+            phase_summary: serde_json::json!({"session_id":"actual-source-id"}),
+        });
+        saved.extraction_cursor = 1;
+        saved.patterns = vec![pattern];
+        saved.refinement_done = true;
+        saved.refinement_note = Some("Validate the workspace before deploying.".into());
+        saved.phase = BuildPhase::FilterPatterns;
+        saved.elapsed_ms = 12_345;
+        saved
+    }
+
+    fn envelope(saved: &AutoBuildCheckpoint) -> Checkpoint {
+        let mut checkpoint = Checkpoint::new(&saved.session_id, "build");
+        checkpoint.update_progress(saved.phase.to_string(), 0.6);
+        saved.store(&mut checkpoint).unwrap();
+        checkpoint
+    }
+
+    #[test]
+    fn roundtrip_keeps_original_inputs_options_evidence_and_taint() {
+        let saved = extracted_snapshot();
+        let restored = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+        assert_eq!(restored.session_id, "build-stable-id");
+        assert_eq!(restored.phase, BuildPhase::FilterPatterns);
+        assert_eq!(restored.options.name, saved.options.name);
+        assert_eq!(restored.options.output_spec, saved.options.output_spec);
+        assert_eq!(restored.options.min_session_quality, 0.42);
+        assert_eq!(restored.options.min_confidence, 0.33);
+        assert_eq!(restored.options.duration.as_deref(), Some("7m"));
+        assert!(!restored.options.no_redact);
+        assert!(!restored.options.no_injection_filter);
+        assert!(restored.options.no_antipatterns);
+        assert_eq!(restored.options.generalize, "llm");
+        assert!(restored.options.llm_critique);
+        assert_eq!(restored.since_cutoff, saved.since_cutoff);
+        assert_eq!(restored.elapsed_ms, 12_345);
+        assert_eq!(
+            restored.sources[0].session.content_hash,
+            "original-source-fingerprint"
+        );
+        assert_eq!(restored.patterns[0].id, "source-block-id");
+        assert_eq!(restored.patterns[0].evidence[0].message_indices, vec![2, 4]);
+        assert_eq!(restored.patterns[0].taint_label, Some(TaintLabel::Redacted));
+        assert_eq!(restored.refinement_note, saved.refinement_note);
+    }
+
+    #[test]
+    fn damaged_pattern_payload_is_rejected_before_replay() {
+        let mut checkpoint = envelope(&extracted_snapshot());
+        let damaged = checkpoint
+            .get_state(SNAPSHOT_KEY)
+            .unwrap()
+            .replace("cargo test --workspace", "cargo publish --workspace");
+        checkpoint.set_state(SNAPSHOT_KEY, damaged);
+        let error = AutoBuildCheckpoint::restore(&checkpoint).unwrap_err();
+        assert!(error.to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn unsupported_version_and_envelope_identity_are_rejected() {
+        let saved = extracted_snapshot();
+        let mut checkpoint = envelope(&saved);
+        checkpoint.operation_id = "different-build".into();
+        assert!(AutoBuildCheckpoint::restore(&checkpoint).is_err());
+        let mut checkpoint = envelope(&saved);
+        checkpoint.phase = "synthesize".into();
+        assert!(AutoBuildCheckpoint::restore(&checkpoint).is_err());
+
+        let mut future = saved;
+        future.schema_version += 1;
+        let json = serde_json::to_string(&future).unwrap();
+        let mut checkpoint = Checkpoint::new(&future.session_id, "build");
+        checkpoint.phase = future.phase.to_string();
+        checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
+        checkpoint.set_state(SNAPSHOT_KEY, json);
+        assert!(
+            AutoBuildCheckpoint::restore(&checkpoint)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported checkpoint")
+        );
+    }
+
+    #[test]
+    fn incomplete_source_cursors_cannot_claim_finished_extraction() {
+        let mut saved = extracted_snapshot();
+        saved.extraction_cursor = 0;
+        assert!(saved.validate().is_err());
+        saved.extraction_cursor = 1;
+        saved.quality_cursor = 0;
+        assert!(saved.validate().is_err());
+        saved.quality_cursor = 1;
+        saved.refinement_done = false;
+        assert!(saved.validate().is_err());
+        saved.refinement_done = true;
+        saved.sources[0].session.content_hash.clear();
+        assert!(saved.validate().is_err());
+    }
+
+    #[test]
+    fn resume_cli_accepts_defaults_and_runtime_limits_but_rejects_safety_changes() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct ResumeCli {
+            #[command(flatten)]
+            options: BuildArgs,
+        }
+        let parsed = ResumeCli::try_parse_from([
+            "ms",
+            "--resume",
+            "build-stable-id",
+            "--duration",
+            "30s",
+            "--checkpoint-interval",
+            "2s",
+        ])
+        .unwrap();
+        assert_eq!(parsed.options.resume.as_deref(), Some("build-stable-id"));
+        assert!(
+            ResumeCli::try_parse_from(["ms", "--resume", "build-stable-id", "--no-redact",])
+                .is_err()
+        );
+        assert!(
+            ResumeCli::try_parse_from([
+                "ms",
+                "--resume",
+                "build-stable-id",
+                "--output",
+                "/different-output",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn legacy_counter_only_checkpoint_does_not_restart_a_build() {
+        let mut old = Checkpoint::new("old-build", "build");
+        old.phase = "pattern_filtering".into();
+        old.set_state("query", "deploy");
+        old.set_state("patterns_extracted", "100");
+        let error = AutoBuildCheckpoint::restore(&old).unwrap_err();
+        assert!(error.to_string().contains("only counters"));
+    }
+}
