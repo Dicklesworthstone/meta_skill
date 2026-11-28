@@ -788,22 +788,30 @@ impl Checkpoint {
         Ok(operation_id)
     }
 
-    /// Save checkpoint to disk.
-    pub fn save(&self, ms_root: &Path) -> Result<()> {
-        let safe_id = Self::sanitize_operation_id(&self.operation_id)?;
-
-        let checkpoints_dir = ms_root.join("checkpoints");
-        crate::utils::fs::ensure_dir(&checkpoints_dir)
-            .map_err(|e| MsError::Config(format!("Failed to create checkpoints dir: {e}")))?;
-
-        let path = checkpoints_dir.join(format!("{safe_id}.json"));
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| MsError::Config(format!("Failed to serialize checkpoint: {e}")))?;
-
-        std::fs::write(&path, json)
-            .map_err(|e| MsError::Config(format!("Failed to write checkpoint: {e}")))?;
-
+    fn validate(&self) -> Result<()> {
+        Self::sanitize_operation_id(&self.operation_id)?;
+        if self.operation_type.trim().is_empty() {
+            return Err(MsError::ValidationFailed(
+                "checkpoint operation type cannot be empty".to_string(),
+            ));
+        }
+        if !self.progress.is_finite() || !(0.0..=1.0).contains(&self.progress) {
+            return Err(MsError::ValidationFailed(
+                "checkpoint progress must be finite and between zero and one".to_string(),
+            ));
+        }
         Ok(())
+    }
+
+    /// Publish a complete checkpoint without truncating the previous snapshot.
+    pub fn save(&self, ms_root: &Path) -> Result<()> {
+        self.validate()?;
+        let path = ms_root
+            .join("checkpoints")
+            .join(format!("{}.json", self.operation_id));
+        let json = serde_json::to_vec_pretty(self)
+            .map_err(|e| MsError::Config(format!("Failed to serialize checkpoint: {e}")))?;
+        atomic_write(&path, &json)
     }
 
     /// Load checkpoint from disk.
@@ -819,6 +827,13 @@ impl Checkpoint {
 
         let checkpoint: Self = serde_json::from_str(&json)
             .map_err(|e| MsError::Config(format!("Failed to parse checkpoint: {e}")))?;
+        checkpoint.validate()?;
+        if checkpoint.operation_id != operation_id {
+            return Err(MsError::ValidationFailed(format!(
+                "checkpoint identity mismatch: requested '{operation_id}', found '{}'",
+                checkpoint.operation_id
+            )));
+        }
 
         Ok(Some(checkpoint))
     }
@@ -837,6 +852,54 @@ impl Checkpoint {
 
         Ok(true)
     }
+}
+
+/// Atomically publish an artifact in the destination filesystem.
+///
+/// Each writer owns a unique sibling temporary file. A crash or failed write
+/// leaves the last published file intact; incomplete temporary files are never
+/// considered checkpoints. Private permissions protect captured session data.
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let name = path.file_name().ok_or_else(|| {
+        MsError::ValidationFailed("atomic write requires a destination filename".to_string())
+    })?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temporary = parent.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+
+    let publish = || -> std::io::Result<()> {
+        std::fs::create_dir_all(parent)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    };
+    publish().map_err(|error| {
+        MsError::Config(format!(
+            "Failed to atomically publish {}: {error}",
+            path.display()
+        ))
+    })
 }
 
 fn tombstone_file(ms_root: &Path, path: &Path, bucket: &str) -> Result<()> {
@@ -869,6 +932,104 @@ fn tombstone_file(ms_root: &Path, path: &Path, bucket: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_invalid_update_preserves_last_published_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut checkpoint = Checkpoint::new("durable-build", "build");
+        checkpoint.update_progress("extract_patterns", 0.4);
+        checkpoint.set_state("completed_sources", "3");
+        checkpoint.save(dir.path()).unwrap();
+        let published = std::fs::read(dir.path().join("checkpoints/durable-build.json")).unwrap();
+
+        checkpoint.progress = f64::NAN;
+        checkpoint.set_state("completed_sources", "4");
+        assert!(checkpoint.save(dir.path()).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("checkpoints/durable-build.json")).unwrap(),
+            published
+        );
+
+        // An interrupted writer's private staging file is not a checkpoint.
+        std::fs::write(
+            dir.path()
+                .join("checkpoints/.durable-build.interrupted.tmp"),
+            b"{\"operation_id\":",
+        )
+        .unwrap();
+        let loaded = Checkpoint::load(dir.path(), "durable-build")
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.get_state("completed_sources"), Some("3"));
+        assert_eq!(loaded.phase, "extract_patterns");
+    }
+
+    #[test]
+    fn checkpoint_load_rejects_wrong_identity_and_invalid_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new("actual-build", "build");
+        checkpoint.save(dir.path()).unwrap();
+        let path = dir.path().join("checkpoints/requested-build.json");
+        std::fs::write(&path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+        assert!(Checkpoint::load(dir.path(), "requested-build").is_err());
+
+        let mut invalid = checkpoint;
+        invalid.operation_id = "requested-build".to_string();
+        invalid.progress = 1.5;
+        std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+        assert!(Checkpoint::load(dir.path(), "requested-build").is_err());
+    }
+
+    #[test]
+    fn checkpoint_concurrent_publication_keeps_a_complete_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let payloads: Vec<String> = (1..=4)
+            .map(|index| format!("writer-{index}:{}", index.to_string().repeat(index * 8192)))
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(payloads.len()));
+        let writers: Vec<_> = payloads
+            .iter()
+            .map(|payload| {
+                let barrier = barrier.clone();
+                let root = dir.path().to_path_buf();
+                let payload = payload.clone();
+                std::thread::spawn(move || {
+                    let mut checkpoint = Checkpoint::new("concurrent-build", "build");
+                    checkpoint.update_progress("extract_patterns", 0.5);
+                    checkpoint.set_state("payload", payload);
+                    barrier.wait();
+                    checkpoint.save(&root).unwrap();
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let loaded = Checkpoint::load(dir.path(), "concurrent-build")
+            .unwrap()
+            .unwrap();
+        assert!(
+            payloads
+                .iter()
+                .any(|payload| loaded.get_state("payload") == Some(payload.as_str()))
+        );
+        assert_eq!(loaded.phase, "extract_patterns");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_session_data_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        Checkpoint::new("private-build", "build")
+            .save(dir.path())
+            .unwrap();
+        let mode = std::fs::metadata(dir.path().join("checkpoints/private-build.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     #[test]
     fn retry_config_delay_calculation() {
