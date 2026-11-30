@@ -115,9 +115,13 @@ pub struct LoadArgs {
     #[arg(long)]
     pub no_track: bool,
 
-    /// Minimum relevance score for auto-loading (0.0-1.0)
-    #[arg(long, default_value = "0.3")]
-    pub threshold: f32,
+    /// Minimum relevance score (defaults to auto_load.threshold)
+    #[arg(long)]
+    pub threshold: Option<f32>,
+
+    /// Maximum automatically selected skills (defaults to auto_load.max_skills)
+    #[arg(long)]
+    pub max_skills: Option<usize>,
 
     /// Confirm before loading each skill in auto mode
     #[arg(long)]
@@ -277,6 +281,8 @@ pub struct AutoLoadResult {
     pub loaded: Vec<LoadResult>,
     pub skipped: Vec<String>,
     pub total_tokens: usize,
+    pub threshold: f32,
+    pub max_skills: usize,
 }
 
 /// Summary of detected context
@@ -289,6 +295,28 @@ pub struct ContextSummary {
 
 /// Run auto-load: detect context, score skills, load relevant ones
 fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
+    let threshold = args.threshold.unwrap_or(ctx.config.auto_load.threshold);
+    let max_skills = args.max_skills.unwrap_or(ctx.config.auto_load.max_skills);
+    if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
+        return Err(MsError::ValidationFailed(
+            "auto-load threshold must be a finite number between 0 and 1".to_string(),
+        ));
+    }
+    if max_skills == 0 {
+        return Err(MsError::ValidationFailed(
+            "auto-load max-skills must be greater than zero".to_string(),
+        ));
+    }
+    let blend_factor = ctx.config.auto_load.bandit_blend;
+    if !blend_factor.is_finite() || !(0.0..=1.0).contains(&blend_factor) {
+        return Err(MsError::Config(
+            "auto_load.bandit_blend must be a finite number between 0 and 1".to_string(),
+        ));
+    }
+
+    let hidden = super::suggest::preference_ids(ctx, "hidden")?;
+    let favorites = super::suggest::preference_ids(ctx, "favorite")?;
+
     // Collect current working context
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let collector = ContextCollector::new(ContextCollectorConfig::default());
@@ -298,8 +326,8 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let scoring_context = convert_to_scoring_context(&collected);
     let context_summary = summarize_context(&collected);
 
-    // Get all indexed skills
-    let skills = get_all_skill_metadata(ctx)?;
+    // Automatic selection respects explicit preferences and retirement state.
+    let skills = get_all_skill_metadata(ctx, &hidden)?;
 
     if skills.is_empty() && !args.dry_run {
         match ctx.output_format {
@@ -310,7 +338,11 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                         "context": context_summary_to_json(&context_summary),
                         "candidates": [],
                         "loaded": [],
-                        "message": "No skills indexed"
+                        "skipped": [],
+                        "total_tokens": 0,
+                        "threshold": threshold,
+                        "max_skills": max_skills,
+                        "message": "No eligible skills indexed"
                     }
                 });
                 match ctx.output_format {
@@ -326,7 +358,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                 }
             }
             _ => {
-                println!("No skills indexed. Run 'ms index' first.");
+                println!("No eligible skills indexed. Run 'ms list' to inspect the catalog.");
             }
         }
         return Ok(());
@@ -340,14 +372,16 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
     let bandit_scores = get_bandit_scores(&ctx.ms_root, &collected, &skill_ids);
 
-    // Apply bandit score boost (blend_factor from config, default 0.3)
-    let blend_factor = ctx.config.auto_load.bandit_blend;
+    // Apply learned relevance and the same favorite boost used by suggestions.
     for candidate in &mut candidates {
         if let Some(&bandit_score) = bandit_scores.get(&candidate.skill_id) {
-            // Blend: final = (1 - blend) * relevance + blend * bandit
             candidate.score = (1.0 - blend_factor) * candidate.score + blend_factor * bandit_score;
         }
+        if favorites.contains(&candidate.skill_id) {
+            candidate.score = (candidate.score + 0.25).clamp(0.0, 1.0);
+        }
     }
+    sort_auto_candidates(&mut candidates);
 
     // Apply NTM swarm role diversification if --for-ntm is enabled
     if args.for_ntm {
@@ -368,15 +402,9 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         }
     }
 
-    // Re-sort after blending bandit scores / NTM diversification
-    candidates.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    // The threshold applies to the final score reported to the caller.
-    candidates.retain(|candidate| candidate.score >= args.threshold);
+    // Apply thresholds and limits only after all score adjustments.
+    sort_auto_candidates(&mut candidates);
+    candidates.retain(|candidate| candidate.score >= threshold);
 
     if candidates.is_empty() && !args.dry_run {
         match ctx.output_format {
@@ -387,7 +415,11 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                         "context": context_summary_to_json(&context_summary),
                         "candidates": [],
                         "loaded": [],
-                        "message": format!("No skills match threshold {}", args.threshold)
+                        "skipped": [],
+                        "total_tokens": 0,
+                        "threshold": threshold,
+                        "max_skills": max_skills,
+                        "message": format!("No skills match threshold {threshold}")
                     }
                 });
                 match ctx.output_format {
@@ -403,7 +435,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                 }
             }
             _ => {
-                println!("No skills match threshold {}.", args.threshold);
+                println!("No skills match threshold {threshold}.");
                 println!("Try lowering the threshold with --threshold 0.1");
             }
         }
@@ -425,6 +457,11 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     };
 
     for candidate in &candidates {
+        // Failed disclosures and declined confirmations do not consume a slot.
+        if loaded_results.len() + preview.len() >= max_skills {
+            skipped.push(candidate.skill_id.clone());
+            continue;
+        }
         if let Some(budget) = ntm_budget {
             if total_tokens >= budget {
                 skipped.push(candidate.skill_id.clone());
@@ -482,21 +519,17 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             &preview,
             &skipped,
             total_tokens,
-            args,
+            threshold,
+            max_skills,
         );
     }
 
-    // Record auto-load events to the contextual bandit for learning
+    // Usage and its original context were recorded by the successful loads.
+    // Register those loads for later feedback without inventing an outcome.
     if !args.no_track && ctx.config.auto_load.learning_enabled {
-        let scores: Vec<(String, f32)> = candidates
-            .iter()
-            .map(|c| (c.skill_id.clone(), c.score))
-            .collect();
         record_auto_load_events(
             &ctx.ms_root,
-            &collected,
             &loaded_results,
-            &scores,
             &ctx.config.auto_load,
             ctx.verbosity.into(),
         );
@@ -508,14 +541,24 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         loaded: loaded_results,
         skipped,
         total_tokens,
+        threshold,
+        max_skills,
     };
 
     match ctx.output_format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
-            output_auto_robot(ctx, &auto_result, args)
+            output_auto_robot(ctx, &auto_result)
         }
         _ => output_auto_human(ctx, &auto_result, args),
     }
+}
+
+fn sort_auto_candidates(candidates: &mut [RankedSkill]) {
+    candidates.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
 }
 
 /// Convert `CollectedContext` to `WorkingContext` for scoring
@@ -569,83 +612,89 @@ fn default_bandit_path(ms_root: &std::path::Path) -> PathBuf {
     ms_root.join("contextual_bandit.json")
 }
 
-/// Record auto-load events to the contextual bandit for learning.
-///
-/// This function records that skills were auto-loaded based on context,
-/// enabling the bandit to learn which skills are relevant in different contexts.
+/// Register emitted auto-loads and update history without treating selection as
+/// a completed outcome. The load tracker retains context for later feedback.
 fn record_auto_load_events(
     ms_root: &std::path::Path,
-    collected: &CollectedContext,
     loaded_skills: &[LoadResult],
-    _scores: &[(String, f32)], // Reserved for future: weighted feedback based on relevance
     config: &crate::config::AutoLoadConfig,
     verbosity: i32,
 ) {
     use crate::suggestions::bandit::{contextual::ContextualBanditConfig, features::FEATURE_DIM};
 
-    // Skip if persistence is disabled
-    if !config.persist_state {
+    if !config.persist_state || loaded_skills.is_empty() {
         return;
     }
 
-    // Extract context features from the collected context
-    let extractor = DefaultFeatureExtractor::new();
-    let history_path = UserHistory::default_path();
-    let mut history = UserHistory::load(&history_path);
-    let features = extractor.extract_from_collected(collected, &history);
-
-    // Record each skill load to user history
-    for result in loaded_skills {
-        history.record_skill_load(&result.skill_id);
-    }
-
-    // Save updated user history
-    if let Err(e) = history.save(&history_path) {
-        if verbosity > 0 {
-            eprintln!("warning: failed to save user history: {e}");
-        }
-    }
-
-    // Load the bandit or create new with configured parameters
     let bandit_path = default_bandit_path(ms_root);
-    let mut bandit = match ContextualBandit::load(&bandit_path) {
-        Ok(b) => b,
-        Err(e) => {
-            if verbosity > 1 {
-                eprintln!("note: creating new bandit (load failed: {e})");
+    let mut bandit = if bandit_path.exists() {
+        match ContextualBandit::load(&bandit_path) {
+            Ok(bandit) => bandit,
+            Err(err) => {
+                tracing::warn!(
+                    path = %bandit_path.display(),
+                    error = %err,
+                    "preserving corrupt contextual bandit state; skipping auto-load registration"
+                );
+                return;
             }
-            // Create new bandit with config from AutoLoadConfig
-            let bandit_config = ContextualBanditConfig {
+        }
+    } else {
+        ContextualBandit::new(
+            ContextualBanditConfig {
                 exploration_rate: config.exploration_rate,
                 learning_rate: config.learning_rate,
                 cold_start_threshold: config.cold_start_threshold,
                 ..Default::default()
-            };
-            ContextualBandit::new(bandit_config, FEATURE_DIM)
+            },
+            FEATURE_DIM,
+        )
+    };
+
+    let history_path = UserHistory::default_path();
+    let mut history: UserHistory = match std::fs::read_to_string(&history_path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(history) => history,
+            Err(err) => {
+                tracing::warn!(
+                    path = %history_path.display(),
+                    error = %err,
+                    "preserving corrupt user history; skipping auto-load registration"
+                );
+                return;
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => UserHistory::default(),
+        Err(err) => {
+            tracing::warn!(
+                path = %history_path.display(),
+                error = %err,
+                "could not read user history; skipping auto-load registration"
+            );
+            return;
         }
     };
 
-    // Register and update each loaded skill
     for result in loaded_skills {
-        // Register the skill if not already known
+        history.record_skill_load(&result.skill_id);
         bandit.register_skill(&result.skill_id);
-
-        // Record as LoadedOnly initially - user feedback will upgrade this
-        bandit.update(&result.skill_id, &features, &SkillFeedback::LoadedOnly);
     }
 
-    // Save the updated bandit
-    if let Err(e) = bandit.save(&bandit_path) {
+    if let Err(err) = history.save(&history_path) {
         if verbosity > 0 {
-            eprintln!("warning: failed to save bandit: {e}");
+            eprintln!("warning: failed to save user history: {err}");
+        }
+    }
+    if let Err(err) = bandit.save(&bandit_path) {
+        if verbosity > 0 {
+            eprintln!("warning: failed to save bandit: {err}");
         }
     }
 }
 
-/// Get bandit-boosted scores for skills based on historical learning.
-///
-/// This function samples from the contextual bandit to boost scores for
-/// skills that have historically performed well in similar contexts.
+/// Use learned scores that remain stable between preview and actual loading
+/// when context and feedback state are unchanged. Unobserved arms do not affect
+/// automatic selection merely because they were registered during an earlier load.
 fn get_bandit_scores(
     ms_root: &std::path::Path,
     collected: &CollectedContext,
@@ -656,20 +705,20 @@ fn get_bandit_scores(
     let features = extractor.extract_from_collected(collected, &history);
 
     let bandit_path = default_bandit_path(ms_root);
-    let mut bandit = match ContextualBandit::load(&bandit_path) {
-        Ok(b) => b,
+    let bandit = match ContextualBandit::load(&bandit_path) {
+        Ok(bandit) => bandit,
         Err(_) => return HashMap::new(),
     };
-
-    let mut scores = HashMap::new();
-    for skill_id in skill_ids {
-        if bandit.has_skill(skill_id) {
-            let sample = bandit.sample(skill_id, &features);
-            scores.insert(skill_id.clone(), sample);
-        }
-    }
-
-    scores
+    let eligible: HashSet<_> = skill_ids.iter().map(String::as_str).collect();
+    bandit
+        .recommend_deterministic(&features, bandit.num_skills())
+        .into_iter()
+        .filter(|recommendation| {
+            recommendation.components.pull_count > 0
+                && eligible.contains(recommendation.skill_id.as_str())
+        })
+        .map(|recommendation| (recommendation.skill_id, recommendation.score))
+        .collect()
 }
 
 /// Create a context summary for output
@@ -685,8 +734,11 @@ fn summarize_context(collected: &CollectedContext) -> ContextSummary {
     }
 }
 
-/// Get all skill metadata from the database
-fn get_all_skill_metadata(ctx: &AppContext) -> Result<Vec<SkillMetadata>> {
+/// Read the complete catalog, excluding skills ineligible for automatic selection.
+fn get_all_skill_metadata(
+    ctx: &AppContext,
+    hidden: &HashSet<String>,
+) -> Result<Vec<SkillMetadata>> {
     let mut all_skills = Vec::new();
     let mut offset = 0usize;
     let limit = 200usize;
@@ -699,7 +751,9 @@ fn get_all_skill_metadata(ctx: &AppContext) -> Result<Vec<SkillMetadata>> {
         offset += batch.len();
 
         for skill in batch {
-            all_skills.push(skill_record_to_metadata(&skill));
+            if !skill.is_deprecated && !hidden.contains(&skill.id) {
+                all_skills.push(skill_record_to_metadata(&skill));
+            }
         }
     }
 
@@ -766,7 +820,8 @@ fn output_dry_run(
     preview: &[(&RankedSkill, usize)],
     skipped: &[String],
     total_tokens: usize,
-    args: &LoadArgs,
+    threshold: f32,
+    max_skills: usize,
 ) -> Result<()> {
     match ctx.output_format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
@@ -789,7 +844,8 @@ fn output_dry_run(
                             }
                         })
                     }).collect::<Vec<_>>(),
-                    "threshold": args.threshold,
+                    "threshold": threshold,
+                    "max_skills": max_skills,
                     "total_tokens": total_tokens,
                     "skipped": skipped
                 }
@@ -843,9 +899,8 @@ fn output_dry_run(
 
             println!();
             println!(
-                "Total: {} skills, ~{total_tokens} tokens (threshold: {})",
-                preview.len(),
-                args.threshold
+                "Total: {} skills, ~{total_tokens} tokens (threshold: {threshold}, limit: {max_skills})",
+                preview.len()
             );
         }
     }
@@ -917,7 +972,7 @@ fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
 }
 
 /// Output auto-load results in robot mode (JSON/TOON)
-fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs) -> Result<()> {
+fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult) -> Result<()> {
     let output = serde_json::json!({
         "status": "ok",
         "timestamp": chrono::Utc::now().to_rfc3339(),
@@ -948,7 +1003,8 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
             }).collect::<Vec<_>>(),
             "skipped": result.skipped,
             "total_tokens": result.total_tokens,
-            "threshold": args.threshold
+            "threshold": result.threshold,
+            "max_skills": result.max_skills
         },
         "warnings": []
     });
@@ -1162,6 +1218,7 @@ pub(crate) fn load_skill_in_dir(
                 working_dir,
                 None,
                 None,
+                !args.auto,
             );
         }
         record_usage(
@@ -1171,6 +1228,7 @@ pub(crate) fn load_skill_in_dir(
             working_dir,
             experiment_id.as_deref(),
             variant_id.as_deref(),
+            !args.auto,
         );
     }
 
@@ -1538,6 +1596,7 @@ fn record_usage(
     working_dir: &Path,
     experiment_id: Option<&str>,
     variant_id: Option<&str>,
+    learn_from_selection: bool,
 ) {
     let disclosure_level = match plan {
         DisclosurePlan::Level(level) => level.level_num(),
@@ -1612,7 +1671,9 @@ fn record_usage(
             crate::suggestions::tracking::InteractionType::Searched,
         );
     }
-    if was_pending_suggestion {
+    // An automatically selected skill is still awaiting an observed outcome.
+    // Do not count that selection as a second reward before explicit feedback.
+    if was_pending_suggestion && learn_from_selection {
         let bandit_path = default_bandit_path(&ctx.ms_root);
         match ContextualBandit::load(&bandit_path) {
             Ok(mut bandit) => {
@@ -2350,7 +2411,8 @@ mod tests {
             skill: Some("test".to_string()),
             auto: false,
             no_track: false,
-            threshold: 0.3,
+            threshold: None,
+            max_skills: None,
             confirm: false,
             dry_run: false,
             level: None,

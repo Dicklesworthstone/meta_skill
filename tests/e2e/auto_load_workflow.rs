@@ -861,3 +861,390 @@ fn test_auto_load_multi_language() -> Result<()> {
 
     Ok(())
 }
+
+
+// =============================================================================
+// TEST: AUTOMATIC SELECTION PREFERENCES, LIMITS, AND OBSERVED FEEDBACK
+// =============================================================================
+
+fn create_auto_candidate(
+    fixture: &mut E2EFixture,
+    id: &str,
+    parent: Option<&str>,
+) -> Result<()> {
+    let extends = parent.map_or_else(String::new, |parent| format!("extends: {parent}\n"));
+    fixture.create_skill(
+        id,
+        &format!(
+            "---\nid: {id}\nname: {id}\ndescription: Rust workflow guidance\n\
+             context:\n  project_types: [rust]\n{extends}---\n\n# {id}\n\n\
+             ## Rules\n\n- Validate errors before returning a result.\n"
+        ),
+    )?;
+    Ok(())
+}
+
+fn auto_selected_ids(json: &serde_json::Value, field: &str) -> Vec<String> {
+    json["data"][field]
+        .as_array()
+        .expect("selected skills array")
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn test_auto_load_honors_preferences_and_successful_limit() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_selection_preferences")?;
+    for id in [
+        "auto-a",
+        "auto-b",
+        "auto-hidden",
+        "auto-retired",
+        "auto-z-favorite",
+    ] {
+        create_auto_candidate(&mut fixture, id, None)?;
+    }
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"test\"",
+    )?;
+    index_skills(&mut fixture);
+
+    let output = fixture.run_ms(&["--robot", "hide", "add", "auto-hidden"]);
+    fixture.assert_success(&output, "hide an automatic candidate");
+    let output = fixture.run_ms(&["--robot", "favorite", "add", "auto-z-favorite"]);
+    fixture.assert_success(&output, "favorite an automatic candidate");
+    {
+        let db = ms::storage::sqlite::Database::open(fixture.ms_root.join("ms.db"))?;
+        db.update_skill_deprecation("auto-retired", true, Some("superseded"))?;
+    }
+    for (key, value) in [
+        ("auto_load.threshold", "0"),
+        ("auto_load.max_skills", "2"),
+        ("auto_load.bandit_blend", "0"),
+    ] {
+        let output = fixture.run_ms(&["--robot", "config", key, value]);
+        fixture.assert_success(&output, "configure automatic selection");
+    }
+
+    let preview = fixture.run_ms(&["--robot", "load", "--auto", "--dry-run", "--deps", "off"]);
+    fixture.assert_success(&preview, "preview eligible automatic candidates");
+    let preview = preview.json();
+    let actual = fixture.run_ms(&["--robot", "load", "--auto", "--no-track", "--deps", "off"]);
+    fixture.assert_success(&actual, "load eligible automatic candidates");
+    let actual = actual.json();
+
+    assert_eq!(
+        auto_selected_ids(&preview, "would_load"),
+        vec!["auto-z-favorite".to_string(), "auto-a".to_string()]
+    );
+    assert_eq!(
+        auto_selected_ids(&preview, "would_load"),
+        auto_selected_ids(&actual, "loaded")
+    );
+    assert_eq!(auto_selected_ids(&actual, "candidates").len(), 3);
+    assert!(
+        auto_selected_ids(&actual, "candidates")
+            .iter()
+            .all(|id| id != "auto-hidden" && id != "auto-retired")
+    );
+    assert_eq!(actual["data"]["skipped"], serde_json::json!(["auto-b"]));
+    assert_eq!(preview["data"]["skipped"], actual["data"]["skipped"]);
+    assert_eq!(actual["data"]["max_skills"], 2);
+    assert_eq!(actual["data"]["threshold"], 0.0);
+    assert!(!fixture.ms_root.join("contextual_bandit.json").exists());
+    assert!(!fixture.ms_root.join("suggestion_tracking.json").exists());
+    Ok(())
+}
+
+#[test]
+fn test_auto_load_config_env_and_cli_overrides() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_selection_overrides")?;
+    for id in ["override-a", "override-b", "override-c"] {
+        create_auto_candidate(&mut fixture, id, None)?;
+    }
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"test\"",
+    )?;
+    index_skills(&mut fixture);
+    for (key, value) in [
+        ("auto_load.threshold", "0.9"),
+        ("auto_load.max_skills", "1"),
+    ] {
+        let output = fixture.run_ms(&["--robot", "config", key, value]);
+        fixture.assert_success(&output, "set automatic defaults");
+    }
+
+    let configured = fixture.run_ms(&["--robot", "load", "--auto", "--dry-run"]);
+    fixture.assert_success(&configured, "apply configured threshold");
+    assert!(auto_selected_ids(&configured.json(), "would_load").is_empty());
+    let threshold_override =
+        fixture.run_ms(&["--robot", "load", "--auto", "--dry-run", "--threshold", "0"]);
+    fixture.assert_success(&threshold_override, "override threshold only");
+    assert_eq!(
+        auto_selected_ids(&threshold_override.json(), "would_load"),
+        vec!["override-a".to_string()]
+    );
+
+    let env_override = fixture.run_ms_with_env(
+        &["--robot", "load", "--auto", "--dry-run"],
+        &[
+            ("MS_AUTO_LOAD_THRESHOLD", "0"),
+            ("MS_AUTO_LOAD_MAX_SKILLS", "2"),
+        ],
+    );
+    fixture.assert_success(&env_override, "apply automatic environment overrides");
+    assert_eq!(
+        auto_selected_ids(&env_override.json(), "would_load"),
+        vec!["override-a".to_string(), "override-b".to_string()]
+    );
+    let cli_override = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "load",
+            "--auto",
+            "--dry-run",
+            "--threshold",
+            "0",
+            "--max-skills",
+            "3",
+        ],
+        &[
+            ("MS_AUTO_LOAD_THRESHOLD", "0.9"),
+            ("MS_AUTO_LOAD_MAX_SKILLS", "1"),
+        ],
+    );
+    fixture.assert_success(&cli_override, "CLI selection overrides environment");
+    assert_eq!(auto_selected_ids(&cli_override.json(), "would_load").len(), 3);
+    assert_eq!(cli_override.json()["data"]["max_skills"], 3);
+    assert_eq!(cli_override.json()["data"]["threshold"], 0.0);
+
+    for (flag, value) in [
+        ("--threshold", "NaN"),
+        ("--threshold", "1.1"),
+        ("--max-skills", "0"),
+    ] {
+        let invalid = fixture.run_ms(&["--robot", "load", "--auto", "--dry-run", flag, value]);
+        assert!(!invalid.success, "invalid {flag}={value} must fail");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_auto_load_failed_disclosure_does_not_consume_limit() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_selection_failed_candidate")?;
+    create_auto_candidate(&mut fixture, "failed-parent", None)?;
+    create_auto_candidate(&mut fixture, "failed-a-child", Some("failed-parent"))?;
+    create_auto_candidate(&mut fixture, "failed-b-valid", None)?;
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"test\"",
+    )?;
+    index_skills(&mut fixture);
+    {
+        let db = ms::storage::sqlite::Database::open(fixture.ms_root.join("ms.db"))?;
+        db.delete_skill("failed-parent")?;
+    }
+
+    let mut args = vec![
+        "--robot",
+        "load",
+        "--auto",
+        "--threshold",
+        "0",
+        "--max-skills",
+        "1",
+        "--dry-run",
+    ];
+    let preview = fixture.run_ms(&args);
+    fixture.assert_success(&preview, "preview past an unresolvable candidate");
+    args.pop();
+    let actual = fixture.run_ms(&args);
+    fixture.assert_success(&actual, "load the next usable candidate");
+    assert_eq!(
+        auto_selected_ids(&preview.json(), "would_load"),
+        vec!["failed-b-valid".to_string()]
+    );
+    assert_eq!(
+        auto_selected_ids(&actual.json(), "loaded"),
+        vec!["failed-b-valid".to_string()]
+    );
+    assert_eq!(
+        actual.json()["data"]["skipped"],
+        serde_json::json!(["failed-a-child"])
+    );
+    let db = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+    let used: Vec<String> = db
+        .prepare("SELECT skill_id FROM skill_usage")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    assert_eq!(used, vec!["failed-b-valid".to_string()]);
+    Ok(())
+}
+
+#[test]
+fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()> {
+    use ms::suggestions::bandit::ContextualBandit;
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup_auto_load_fixture("auto_observed_feedback")?;
+    create_auto_candidate(&mut fixture, "observed-rust", None)?;
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"test\"",
+    )?;
+    index_skills(&mut fixture);
+    let data_dir = fixture.root.join("user-data");
+    let data_dir = data_dir.to_str().unwrap();
+    let env = [("XDG_DATA_HOME", data_dir)];
+    let bandit_path = fixture.ms_root.join("contextual_bandit.json");
+    let tracking_path = FeedbackCollector::default_path(&fixture.ms_root);
+
+    let suggestion = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "suggest",
+            "--no-bandit",
+            "--ignore-cooldowns",
+            "--limit",
+            "1",
+        ],
+        &env,
+    );
+    fixture.assert_success(&suggestion, "record a pending suggestion");
+    assert!(
+        FeedbackCollector::load_checked(&tracking_path)?
+            .suggestions
+            .pending_suggestions()
+            .iter()
+            .any(|suggestion| suggestion.skill_id == "observed-rust")
+    );
+
+    let loaded = fixture.run_ms_with_env(
+        &["--robot", "load", "--auto", "--threshold", "0"],
+        &env,
+    );
+    fixture.assert_success(&loaded, "automatically disclose a pending suggestion");
+    assert_eq!(
+        auto_selected_ids(&loaded.json(), "loaded"),
+        vec!["observed-rust".to_string()]
+    );
+    assert_eq!(
+        ContextualBandit::load(&bandit_path)?.total_updates(),
+        0,
+        "automatic selection must not reward itself, even for a pending suggestion"
+    );
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    assert!(tracking.context_for_skill("observed-rust").is_some());
+
+    let feedback = fixture.run_ms_with_env(
+        &["--robot", "feedback", "add", "observed-rust", "--positive"],
+        &env,
+    );
+    fixture.assert_success(&feedback, "learn from an observed outcome");
+    assert_eq!(ContextualBandit::load(&bandit_path)?.total_updates(), 1);
+    assert!(
+        FeedbackCollector::load_checked(&tracking_path)?
+            .end_session()
+            .is_empty(),
+        "terminal feedback must not be rewarded again at session end"
+    );
+
+    let bandit_before = fs::read(&bandit_path)?;
+    let tracking_before = fs::read(&tracking_path)?;
+    #[cfg(target_os = "linux")]
+    let history_path = std::path::Path::new(data_dir).join("ms/user_history.json");
+    #[cfg(target_os = "linux")]
+    let history_before = fs::read(&history_path)?;
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&history_before)?
+            ["skill_load_counts"]["observed-rust"],
+        1
+    );
+    let db_path = fixture.ms_root.join("ms.db");
+    let usage_count = || -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM skill_usage", [], |row| row.get(0))
+            .unwrap()
+    };
+    let usage_before = usage_count();
+    for flag in ["--dry-run", "--no-track"] {
+        let output = fixture.run_ms_with_env(
+            &["--robot", "load", "--auto", "--threshold", "0", flag],
+            &env,
+        );
+        fixture.assert_success(&output, "preview or load without tracking");
+        assert_eq!(fs::read(&bandit_path)?, bandit_before);
+        assert_eq!(fs::read(&tracking_path)?, tracking_before);
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::read(&history_path)?, history_before);
+        assert_eq!(usage_count(), usage_before);
+    }
+
+    let disabled = fixture.run_ms(&["--robot", "config", "auto_load.learning_enabled", "false"]);
+    fixture.assert_success(&disabled, "disable automatic learning");
+    let loaded = fixture.run_ms_with_env(
+        &["--robot", "load", "--auto", "--threshold", "0"],
+        &env,
+    );
+    fixture.assert_success(&loaded, "record usage without automatic learning");
+    assert_eq!(fs::read(&bandit_path)?, bandit_before);
+    #[cfg(target_os = "linux")]
+    assert_eq!(fs::read(&history_path)?, history_before);
+    assert_eq!(usage_count(), usage_before + 1);
+    Ok(())
+}
+
+#[test]
+fn test_auto_load_preserves_corrupt_learning_and_tracking_state() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_corrupt_learning")?;
+    create_auto_candidate(&mut fixture, "corrupt-rust", None)?;
+    index_skills(&mut fixture);
+    let bandit_path = fixture.ms_root.join("contextual_bandit.json");
+    let tracking_path = fixture.ms_root.join("suggestion_tracking.json");
+    let invalid = b"{ preserve this unreadable state";
+    fs::write(&bandit_path, invalid)?;
+    fs::write(&tracking_path, invalid)?;
+    let loaded = fixture.run_ms(&["--robot", "load", "--auto", "--threshold", "0"]);
+    fixture.assert_success(&loaded, "disclose despite unavailable learning state");
+    assert_eq!(
+        auto_selected_ids(&loaded.json(), "loaded"),
+        vec!["corrupt-rust".to_string()]
+    );
+    assert_eq!(fs::read(&bandit_path)?, invalid);
+    assert_eq!(fs::read(&tracking_path)?, invalid);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_auto_load_preserves_corrupt_user_history() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_corrupt_history")?;
+    create_auto_candidate(&mut fixture, "history-rust", None)?;
+    index_skills(&mut fixture);
+    let data_dir = fixture.root.join("user-data");
+    let history_path = data_dir.join("ms/user_history.json");
+    fs::create_dir_all(history_path.parent().unwrap())?;
+    let invalid = b"{ preserve this unreadable history";
+    fs::write(&history_path, invalid)?;
+
+    let loaded = fixture.run_ms_with_env(
+        &["--robot", "load", "--auto", "--threshold", "0"],
+        &[("XDG_DATA_HOME", data_dir.to_str().unwrap())],
+    );
+    fixture.assert_success(&loaded, "disclose without resetting corrupt history");
+    assert_eq!(
+        auto_selected_ids(&loaded.json(), "loaded"),
+        vec!["history-rust".to_string()]
+    );
+    assert_eq!(fs::read(&history_path)?, invalid);
+    assert!(!fixture.ms_root.join("contextual_bandit.json").exists());
+    Ok(())
+}

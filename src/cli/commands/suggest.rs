@@ -546,7 +546,7 @@ fn list_suggestion_skills(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
     }
 }
 
-fn preference_ids(ctx: &AppContext, preference: &str) -> Result<HashSet<String>> {
+pub(super) fn preference_ids(ctx: &AppContext, preference: &str) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
     let mut offset = 0;
     loop {
@@ -742,7 +742,8 @@ fn auto_load_suggestions(
             skill: Some(suggestion.skill_id.clone()),
             auto: false,
             no_track: false,
-            threshold: 0.3,
+            threshold: None,
+            max_skills: None,
             confirm: false,
             dry_run: false,
             level: None,

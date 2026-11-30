@@ -362,7 +362,22 @@ impl Config {
             self.safety.require_verbatim_approval = value;
         }
 
-        // Auto-load learning config
+        // Auto-load selection and learning config
+        if let Some(value) = env_f32("MS_AUTO_LOAD_THRESHOLD")? {
+            validate_weight("MS_AUTO_LOAD_THRESHOLD", value)?;
+            self.auto_load.threshold = value;
+        }
+        if let Some(value) = env_u64("MS_AUTO_LOAD_MAX_SKILLS")? {
+            let limit = usize::try_from(value).map_err(|_| {
+                MsError::Config("MS_AUTO_LOAD_MAX_SKILLS is too large".to_string())
+            })?;
+            if limit == 0 {
+                return Err(MsError::Config(
+                    "MS_AUTO_LOAD_MAX_SKILLS must be greater than zero".to_string(),
+                ));
+            }
+            self.auto_load.max_skills = limit;
+        }
         if let Some(value) = env_bool("MS_AUTO_LOAD_LEARNING_ENABLED")? {
             self.auto_load.learning_enabled = value;
         }
@@ -900,9 +915,17 @@ impl SafetyConfig {
     }
 }
 
-/// Configuration for auto-load learning (contextual bandit)
+/// Configuration for automatic skill selection and feedback learning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoLoadConfig {
+    /// Minimum final relevance score when --threshold is omitted.
+    #[serde(default = "default_auto_load_threshold")]
+    pub threshold: f32,
+
+    /// Maximum successfully loaded root skills when --max-skills is omitted.
+    #[serde(default = "default_auto_load_max_skills")]
+    pub max_skills: usize,
+
     /// Enable learning from auto-load feedback
     #[serde(default = "default_learning_enabled")]
     pub learning_enabled: bool,
@@ -927,6 +950,14 @@ pub struct AutoLoadConfig {
     /// Persist bandit state to disk
     #[serde(default = "default_persist_state")]
     pub persist_state: bool,
+}
+
+const fn default_auto_load_threshold() -> f32 {
+    0.3
+}
+
+const fn default_auto_load_max_skills() -> usize {
+    5
 }
 
 const fn default_learning_enabled() -> bool {
@@ -956,6 +987,8 @@ const fn default_persist_state() -> bool {
 impl Default for AutoLoadConfig {
     fn default() -> Self {
         Self {
+            threshold: default_auto_load_threshold(),
+            max_skills: default_auto_load_max_skills(),
             learning_enabled: default_learning_enabled(),
             exploration_rate: default_exploration_rate(),
             learning_rate: default_learning_rate(),
@@ -968,6 +1001,12 @@ impl Default for AutoLoadConfig {
 
 impl AutoLoadConfig {
     fn merge(&mut self, patch: AutoLoadPatch) {
+        if let Some(value) = patch.threshold {
+            self.threshold = value;
+        }
+        if let Some(value) = patch.max_skills {
+            self.max_skills = value;
+        }
         if let Some(value) = patch.learning_enabled {
             self.learning_enabled = value;
         }
@@ -1183,6 +1222,8 @@ struct SafetyPatch {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct AutoLoadPatch {
+    pub threshold: Option<f32>,
+    pub max_skills: Option<usize>,
     pub learning_enabled: Option<bool>,
     pub exploration_rate: Option<f32>,
     pub learning_rate: Option<f32>,
@@ -1903,6 +1944,8 @@ token_budget = 1500
     #[test]
     fn auto_load_config_defaults() {
         let config = AutoLoadConfig::default();
+        assert!((config.threshold - 0.3).abs() < f32::EPSILON);
+        assert_eq!(config.max_skills, 5);
         assert!(config.learning_enabled);
         assert!((config.exploration_rate - 0.1).abs() < f32::EPSILON);
         assert!((config.learning_rate - 0.01).abs() < f32::EPSILON);
@@ -1924,6 +1967,8 @@ token_budget = 1500
     fn auto_load_config_merge() {
         let mut config = AutoLoadConfig::default();
         let patch = AutoLoadPatch {
+            threshold: Some(0.6),
+            max_skills: Some(3),
             learning_enabled: Some(false),
             exploration_rate: Some(0.2),
             learning_rate: None,
@@ -1934,6 +1979,8 @@ token_budget = 1500
 
         config.merge(patch);
 
+        assert!((config.threshold - 0.6).abs() < f32::EPSILON);
+        assert_eq!(config.max_skills, 3);
         assert!(!config.learning_enabled);
         assert!((config.exploration_rate - 0.2).abs() < f32::EPSILON);
         assert!((config.learning_rate - 0.01).abs() < f32::EPSILON); // unchanged
@@ -1961,6 +2008,8 @@ token_budget = 1500
             &project_config,
             r#"
 [auto_load]
+threshold = 0.7
+max_skills = 2
 learning_enabled = false
 bandit_blend = 0.5
 cold_start_threshold = 50
@@ -1969,6 +2018,8 @@ cold_start_threshold = 50
         .unwrap();
 
         let config = Config::load(None, &ms_root).unwrap();
+        assert!((config.auto_load.threshold - 0.7).abs() < f32::EPSILON);
+        assert_eq!(config.auto_load.max_skills, 2);
         assert!(!config.auto_load.learning_enabled);
         assert!((config.auto_load.bandit_blend - 0.5).abs() < f32::EPSILON);
         assert_eq!(config.auto_load.cold_start_threshold, 50);
