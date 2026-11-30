@@ -1177,6 +1177,7 @@ pub struct MetaSkillLoadResultWrapper {
     pub slices_loaded: usize,
     pub slices_skipped: usize,
     pub packed_content: String,
+    pub warnings: Vec<String>,
 }
 
 /// Try to load as a meta-skill. Returns None if not found as a meta-skill.
@@ -1228,6 +1229,7 @@ pub(crate) fn try_load_meta_skill(
         slices_loaded: result.slices.len(),
         slices_skipped: result.skipped.len(),
         packed_content: result.packed_content,
+        warnings: result.warnings,
     }))
 }
 
@@ -1306,6 +1308,10 @@ fn output_human_meta(
     );
     println!();
 
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
+
     // Content
     println!("{}", result.packed_content);
 
@@ -1331,7 +1337,7 @@ fn output_robot_meta(
             "slices_skipped": result.slices_skipped,
             "content": result.packed_content,
         },
-        "warnings": []
+        "warnings": result.warnings
     });
     match ctx.output_format {
         OutputFormat::Toon => {

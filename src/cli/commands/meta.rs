@@ -322,6 +322,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             "slices_loaded": result.slices.len(),
             "slices_skipped": result.skipped.len(),
             "content": result.packed_content,
+            "warnings": result.warnings,
         });
         return emit_meta_output(ctx, args.json, &json_output);
     }
@@ -338,6 +339,9 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         (result.tokens_used as f64 / args.budget as f64) * 100.0
     );
     println!("Slices loaded: {}", result.slices.len());
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
 
     if !result.skipped.is_empty() {
         println!(

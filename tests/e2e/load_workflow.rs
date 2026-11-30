@@ -1446,3 +1446,349 @@ fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Re
     assert!(content.contains("OPTIONAL_PREREQUISITE_PAYLOAD"));
     Ok(())
 }
+
+
+mod meta_source_resolution {
+    use super::{E2EFixture, Result};
+    use ms::core::overlay::{OverlayModification, SkillOverlay};
+    use ms::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+    use ms::meta_skills::{
+        MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillSliceRef, PinStrategy,
+    };
+
+    fn source_spec(id: &str, blocks: &[(&str, &str)]) -> SkillSpec {
+        let mut spec = SkillSpec::new(id, id);
+        spec.metadata.description = format!("Canonical source {id}");
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: blocks
+                .iter()
+                .map(|(id, content)| SkillBlock {
+                    id: (*id).into(),
+                    block_type: BlockType::Rule,
+                    content: (*content).into(),
+                })
+                .collect(),
+        });
+        spec
+    }
+
+    fn index_spec(fixture: &mut E2EFixture, spec: &SkillSpec) -> Result<()> {
+        let path = fixture.root.join(format!("package-{}", spec.metadata.id));
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("SKILL.md"),
+            ms::core::spec_lens::compile_markdown(spec),
+        )?;
+        std::fs::write(
+            path.join("skill.spec.json"),
+            serde_json::to_string_pretty(spec)?,
+        )?;
+        let output = fixture.run_ms(&["--robot", "index", path.to_str().unwrap()]);
+        fixture.assert_success(&output, "index canonical source");
+        assert_eq!(output.json()["status"], "ok");
+        Ok(())
+    }
+
+    fn source_ref(skill_id: &str, ids: &[&str], required: bool) -> MetaSkillSliceRef {
+        MetaSkillSliceRef {
+            skill_id: skill_id.into(),
+            slice_ids: ids.iter().map(|id| (*id).into()).collect(),
+            level: Some(MetaDisclosureLevel::Deep),
+            priority: if required { 10 } else { 1 },
+            required,
+            conditions: vec![],
+        }
+    }
+
+    fn write_meta(fixture: &E2EFixture, slices: Vec<MetaSkillSliceRef>) -> Result<()> {
+        let definition = MetaSkillDoc {
+            meta_skill: MetaSkillHeader {
+                id: "resolution-kit".into(),
+                name: "Resolution Kit".into(),
+                description: "Load effective source guidance".into(),
+                pin_strategy: PinStrategy::LocalInstalled,
+                metadata: Default::default(),
+                min_context_tokens: 0,
+                recommended_context_tokens: 2000,
+            },
+            slices,
+        };
+        let path = fixture.ms_root.join("meta-skills");
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(
+            path.join("resolution-kit.toml"),
+            toml::to_string_pretty(&definition).expect("serialize meta-skill"),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_load_uses_inheritance_includes_overlays_and_source_predicates() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_effective_source");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+
+        let parent = source_spec("kit-parent", &[("inherited-rule", "ORIGINAL_PARENT_GUIDANCE")]);
+        let included = source_spec("kit-included", &[("included-rule", "INCLUDED_GUIDANCE")]);
+        let mut child = source_spec(
+            "kit-child",
+            &[
+                (
+                    "enabled-rule",
+                    "::: if file:enabled.flag :::\nENABLED_GUIDANCE\n::: endif :::",
+                ),
+                (
+                    "disabled-rule",
+                    "::: if file:absent.flag :::\nINAPPLICABLE_GUIDANCE\n::: endif :::",
+                ),
+            ],
+        );
+        child.extends = Some(parent.metadata.id.clone());
+        child.includes.push(SkillInclude {
+            skill: included.metadata.id.clone(),
+            into: IncludeTarget::Rules,
+            prefix: None,
+            sections: None,
+            position: IncludePosition::Append,
+        });
+        index_spec(&mut fixture, &parent)?;
+        index_spec(&mut fixture, &included)?;
+        index_spec(&mut fixture, &child)?;
+        std::fs::write(fixture.root.join("enabled.flag"), "enabled")?;
+
+        let overlays = fixture.ms_root.join("overlays");
+        std::fs::create_dir_all(&overlays)?;
+        let overlay = SkillOverlay {
+            id: "kit-overlay".into(),
+            skill_id: "kit-child".into(),
+            priority: 1,
+            conditions: vec![],
+            modifications: vec![OverlayModification::ReplaceBlock {
+                block_id: "inherited-rule".into(),
+                content: "EFFECTIVE_PARENT_GUIDANCE".into(),
+            }],
+        };
+        std::fs::write(
+            overlays.join("kit.json"),
+            serde_json::to_string_pretty(&overlay)?,
+        )?;
+        std::fs::write(overlays.join("broken.json"), "{invalid json")?;
+
+        write_meta(
+            &fixture,
+            vec![
+                source_ref(
+                    "kit-child",
+                    &[
+                        "inherited-rule",
+                        "included-rule",
+                        "enabled-rule",
+                        "disabled-rule",
+                    ],
+                    true,
+                ),
+                source_ref("kit-child", &["included-rule"], false),
+            ],
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            "2000",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "load effective meta-skill source");
+        let result = output.json();
+        let content = result["data"]["content"].as_str().expect("meta content");
+        for expected in [
+            "EFFECTIVE_PARENT_GUIDANCE",
+            "INCLUDED_GUIDANCE",
+            "ENABLED_GUIDANCE",
+        ] {
+            assert!(content.contains(expected), "{expected} missing: {content}");
+        }
+        assert!(!content.contains("ORIGINAL_PARENT_GUIDANCE"));
+        assert!(!content.contains("INAPPLICABLE_GUIDANCE"));
+        assert!(!content.contains(":::"));
+        assert_eq!(content.matches("INCLUDED_GUIDANCE").count(), 1);
+        assert_eq!(result["data"]["slices_loaded"], 3);
+        assert_eq!(result["data"]["slices_skipped"], 1);
+        assert_eq!(
+            result["data"]["tokens_used"].as_u64().unwrap() as usize,
+            content.len().div_ceil(4)
+        );
+        assert!(
+            result["warnings"]
+                .as_array()
+                .expect("source diagnostics")
+                .iter()
+                .any(|warning| warning.as_str().unwrap().contains("broken.json"))
+        );
+
+        let ordinary = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "kit-child",
+            "--full",
+            "--no-track",
+        ]);
+        fixture.assert_success(&ordinary, "load the same source directly");
+        let ordinary = ordinary.json();
+        let ordinary_content = ordinary["data"]["content"].as_str().unwrap();
+        for expected in [
+            "EFFECTIVE_PARENT_GUIDANCE",
+            "INCLUDED_GUIDANCE",
+            "ENABLED_GUIDANCE",
+        ] {
+            assert!(ordinary_content.contains(expected));
+        }
+        assert!(!ordinary_content.contains("INAPPLICABLE_GUIDANCE"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_load_expands_prerequisites_and_fails_closed_on_invalid_closures() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_slice_dependencies");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let spec = source_spec(
+            "kit-dependencies",
+            &[
+                ("base", "BASE_GUIDANCE"),
+                ("middle", "::: requires base :::\nMIDDLE_GUIDANCE"),
+                ("step", "::: requires middle :::\nFINAL_GUIDANCE"),
+                ("missing", "::: requires not-installed :::\nINVALID_MISSING"),
+                ("cycle-a", "::: requires cycle-b :::\nINVALID_CYCLE_A"),
+                ("cycle-b", "::: requires cycle-a :::\nINVALID_CYCLE_B"),
+                (
+                    "inactive",
+                    "::: if file:absent.flag :::\nINACTIVE_PREREQUISITE\n::: endif :::",
+                ),
+                ("blocked", "::: requires inactive :::\nINVALID_BLOCKED"),
+            ],
+        );
+        index_spec(&mut fixture, &spec)?;
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("kit-dependencies", &["base"], false),
+                source_ref("kit-dependencies", &["step"], true),
+            ],
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            "2000",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "load transitive prerequisite closure");
+        let result = output.json();
+        let content = result["data"]["content"].as_str().unwrap();
+        let base = content.find("BASE_GUIDANCE").expect("base prerequisite");
+        let middle = content.find("MIDDLE_GUIDANCE").expect("middle prerequisite");
+        let step = content.find("FINAL_GUIDANCE").expect("selected slice");
+        assert!(base < middle && middle < step, "{content}");
+        assert_eq!(content.matches("BASE_GUIDANCE").count(), 1);
+        assert_eq!(result["data"]["slices_loaded"], 3);
+        let used = result["data"]["tokens_used"].as_u64().unwrap() as usize;
+        assert_eq!(used, content.len().div_ceil(4));
+        let tight = (used - 1).to_string();
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            &tight,
+            "--no-track",
+        ]);
+        assert!(!output.success, "required prerequisites must fit too");
+        assert!(!output.stdout.contains("FINAL_GUIDANCE"));
+
+        for (slice_id, diagnostic) in [
+            ("missing", "requires missing slice"),
+            ("cycle-a", "dependency cycle"),
+            ("blocked", "requires inactive slice"),
+        ] {
+            write_meta(
+                &fixture,
+                vec![source_ref("kit-dependencies", &[slice_id], true)],
+            )?;
+            let output = fixture.run_ms(&["--robot", "load", "resolution-kit", "--no-track"]);
+            assert!(!output.success, "invalid required closure {slice_id}");
+            fixture.assert_output_contains(&output, diagnostic);
+
+            write_meta(
+                &fixture,
+                vec![
+                    source_ref("kit-dependencies", &[slice_id], false),
+                    source_ref("kit-dependencies", &["step"], true),
+                ],
+            )?;
+            let output = fixture.run_ms(&["--robot", "load", "resolution-kit", "--no-track"]);
+            fixture.assert_success(&output, "skip invalid optional closure");
+            let result = output.json();
+            let content = result["data"]["content"].as_str().unwrap();
+            assert!(content.contains("FINAL_GUIDANCE"));
+            assert!(!content.contains("INVALID_"));
+            assert_eq!(result["data"]["slices_skipped"], 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_load_omits_optional_fragments_when_prerequisites_do_not_fit() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_optional_closure_budget");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let large_prerequisite = "LONG_PREREQUISITE ".repeat(300);
+        let spec = source_spec(
+            "kit-optional",
+            &[
+                ("independent", "REQUIRED_INDEPENDENT_GUIDANCE"),
+                ("large", &large_prerequisite),
+                ("optional", "::: requires large :::\nOPTIONAL_DEPENDENT"),
+            ],
+        );
+        index_spec(&mut fixture, &spec)?;
+        write_meta(
+            &fixture,
+            vec![source_ref("kit-optional", &["independent"], true)],
+        )?;
+        let output = fixture.run_ms(&["--robot", "load", "resolution-kit", "--no-track"]);
+        fixture.assert_success(&output, "measure required content budget");
+        let used = output.json()["data"]["tokens_used"].as_u64().unwrap();
+        let budget = (used + 50).to_string();
+
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("kit-optional", &["independent"], true),
+                source_ref("kit-optional", &["optional"], false),
+            ],
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            &budget,
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "retain only complete optional closures");
+        let result = output.json();
+        let content = result["data"]["content"].as_str().unwrap();
+        assert!(content.contains("REQUIRED_INDEPENDENT_GUIDANCE"));
+        assert!(!content.contains("OPTIONAL_DEPENDENT"));
+        assert!(!content.contains("LONG_PREREQUISITE"));
+        assert_eq!(result["data"]["slices_loaded"], 1);
+        assert_eq!(result["data"]["slices_skipped"], 2);
+        assert_eq!(result["data"]["tokens_used"].as_u64().unwrap(), used);
+        Ok(())
+    }
+}

@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::app::AppContext;
-use crate::core::resolution::{DbSkillRepository, SkillRepository};
+use crate::core::overlay::{OverlayContext, apply_overlays_from_dir_with_warnings};
+use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 use crate::core::skill::{SkillSlice, SkillSpec};
 use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
@@ -25,6 +26,8 @@ pub struct MetaSkillLoadResult {
     pub skipped: Vec<SkippedSlice>,
     /// Packed content ready for use.
     pub packed_content: String,
+    /// Resolution and overlay diagnostics from the source skills.
+    pub warnings: Vec<String>,
 }
 
 /// A resolved slice from a meta-skill.
@@ -50,6 +53,12 @@ pub struct SkippedSlice {
 struct SliceDependency {
     dependent: (String, String),
     prerequisite: (String, String),
+}
+
+struct SliceSelection {
+    slices: Vec<ResolvedSlice>,
+    dependencies: Vec<SliceDependency>,
+    skipped: Vec<SkippedSlice>,
 }
 
 /// Reason a slice was skipped.
@@ -133,13 +142,14 @@ impl<'a> MetaSkillManager<'a> {
         token_budget: usize,
         condition_ctx: &ConditionContext,
     ) -> Result<MetaSkillLoadResult> {
-        let mut resolved_slices = Vec::new();
+        let mut resolved_slices: Vec<ResolvedSlice> = Vec::new();
+        let mut resolved_positions: HashMap<(String, String), usize> = HashMap::new();
         let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
         let mut loaded_slice_keys: HashSet<(String, String)> = condition_ctx.loaded_slices.clone();
         let mut parsed_skills_cache: HashMap<String, SkillSpec> = HashMap::new();
         let mut slice_dependencies = Vec::new();
 
-        // First pass: resolve all slice references
         for slice_ref in &meta_skill.slices {
             let resolution = self.resolve_slice_ref(
                 slice_ref,
@@ -147,11 +157,14 @@ impl<'a> MetaSkillManager<'a> {
                 condition_ctx,
                 &loaded_slice_keys,
                 &mut parsed_skills_cache,
+                &mut warnings,
             );
 
             match resolution {
-                SliceResolution::Resolved(slices) => {
-                    for slice in slices {
+                SliceResolution::Resolved(selection) => {
+                    slice_dependencies.extend(selection.dependencies);
+                    skipped.extend(selection.skipped);
+                    for slice in selection.slices {
                         for condition in &slice_ref.conditions {
                             if let SliceCondition::DependsOn { skill_id, slice_id } = condition {
                                 slice_dependencies.push(SliceDependency {
@@ -160,8 +173,16 @@ impl<'a> MetaSkillManager<'a> {
                                 });
                             }
                         }
-                        loaded_slice_keys.insert((slice.skill_id.clone(), slice.slice_id.clone()));
-                        resolved_slices.push(slice);
+                        let key = (slice.skill_id.clone(), slice.slice_id.clone());
+                        loaded_slice_keys.insert(key.clone());
+                        if let Some(&position) = resolved_positions.get(&key) {
+                            let existing = &mut resolved_slices[position];
+                            existing.required |= slice.required;
+                            existing.priority = existing.priority.max(slice.priority);
+                        } else {
+                            resolved_positions.insert(key, resolved_slices.len());
+                            resolved_slices.push(slice);
+                        }
                     }
                 }
                 SliceResolution::Skipped(skip) => {
@@ -177,27 +198,33 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
-        // Sort by priority (higher first) then by required status
+        // A prerequisite inherits the priority and required status of its
+        // dependent, so it cannot be demoted by another, optional reference.
         resolved_slices.sort_by(|a, b| {
             b.required
                 .cmp(&a.required)
                 .then_with(|| b.priority.cmp(&a.priority))
         });
 
-        // Pack slices within budget
-        let (packed_slices, tokens_used) =
+        let (mut packed_slices, _) =
             Self::pack_within_budget(meta_skill, resolved_slices, token_budget, &mut skipped)?;
 
-        // Resolving a prerequisite does not guarantee that the budget retained
-        // it. Validate conditions against the content that will actually ship.
+        // Optional fragments whose prerequisites did not fit must not ship on
+        // their own. Required fragments still fail closed in validation.
+        Self::omit_incomplete_optional_slices(
+            &mut packed_slices,
+            &slice_dependencies,
+            condition_ctx.loaded_slices,
+            &mut skipped,
+        );
         Self::validate_packed_dependencies(
             &packed_slices,
             &slice_dependencies,
             condition_ctx.loaded_slices,
         )?;
 
-        // Generate packed content
         let packed_content = Self::render_packed_content(&packed_slices, meta_skill);
+        let tokens_used = packed_content.len().div_ceil(4);
 
         Ok(MetaSkillLoadResult {
             meta_skill_id: meta_skill.id.clone(),
@@ -205,6 +232,7 @@ impl<'a> MetaSkillManager<'a> {
             tokens_used,
             skipped,
             packed_content,
+            warnings,
         })
     }
 
@@ -215,16 +243,14 @@ impl<'a> MetaSkillManager<'a> {
         condition_ctx: &ConditionContext,
         loaded_slices: &HashSet<(String, String)>,
         parsed_skills_cache: &mut HashMap<String, SkillSpec>,
+        warnings: &mut Vec<String>,
     ) -> SliceResolution {
-        // Check conditions first
         if !slice_ref.conditions.is_empty() {
-            // Create updated context with currently loaded slices
             let updated_ctx = ConditionContext {
                 working_dir: condition_ctx.working_dir,
                 tech_stacks: condition_ctx.tech_stacks,
                 loaded_slices,
             };
-
             if !updated_ctx.evaluate_all(&slice_ref.conditions) {
                 return SliceResolution::Skipped(SkippedSlice {
                     skill_id: slice_ref.skill_id.clone(),
@@ -234,9 +260,7 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
-        // Ensure skill is in cache
         if !parsed_skills_cache.contains_key(&slice_ref.skill_id) {
-            // Look up the skill
             let skill_record = match self.lookup_skill(&slice_ref.skill_id) {
                 Some(record) => record,
                 None => {
@@ -248,7 +272,6 @@ impl<'a> MetaSkillManager<'a> {
                 }
             };
 
-            // Verify version against pin_strategy if applicable
             if let Some(actual_ver) = skill_record.version.as_deref() {
                 use super::types::PinStrategy;
                 let required_ver = match pin_strategy {
@@ -271,7 +294,6 @@ impl<'a> MetaSkillManager<'a> {
                 }
             }
 
-            // Preserve canonical source block IDs for explicit slice references.
             let repository = DbSkillRepository::with_archive(&self.ctx.db, &self.ctx.git);
             let spec = match repository.get(&skill_record.id) {
                 Ok(Some(spec)) => spec,
@@ -290,14 +312,47 @@ impl<'a> MetaSkillManager<'a> {
                     });
                 }
             };
+
+            // Kits use the same effective canonical source as an ordinary
+            // load, including inherited blocks, includes, and runtime overlays.
+            let resolved = match resolve_full(&spec, &repository) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    return SliceResolution::Skipped(SkippedSlice {
+                        skill_id: slice_ref.skill_id.clone(),
+                        slice_id: None,
+                        reason: SkipReason::ResolutionError(e.to_string()),
+                    });
+                }
+            };
+            warnings.extend(
+                resolved
+                    .warnings
+                    .iter()
+                    .map(|warning| format!("{}: {warning:?}", slice_ref.skill_id)),
+            );
+            let mut spec = resolved.spec;
+            let overlay_report = apply_overlays_from_dir_with_warnings(
+                &mut spec,
+                &self.ctx.ms_root,
+                &OverlayContext::from_env(),
+            );
+            warnings.extend(overlay_report.warnings.iter().map(ToString::to_string));
             parsed_skills_cache.insert(slice_ref.skill_id.clone(), spec);
         }
 
-        // Get spec from cache
         let spec = &parsed_skills_cache[&slice_ref.skill_id];
-
-        let slice_index = SkillSlicer::slice(spec);
-        let all_slices = slice_index.slices;
+        let all_slices = SkillSlicer::slice(spec).slices;
+        let active_ids: HashSet<&str> = all_slices
+            .iter()
+            .filter(|slice| {
+                slice
+                    .condition
+                    .as_ref()
+                    .is_none_or(|predicate| predicate.evaluate(condition_ctx.working_dir))
+            })
+            .map(|slice| slice.id.as_str())
+            .collect();
 
         if slice_ref.required {
             if let Some(missing) = slice_ref
@@ -313,15 +368,13 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
-        // Filter to requested slices or use level-based selection
         let selected_slices = if slice_ref.slice_ids.is_empty() {
-            // Use level-based selection
             self.select_by_level(&all_slices, slice_ref.level)
         } else {
-            // Use explicit slice IDs
             all_slices
-                .into_iter()
-                .filter(|s| slice_ref.slice_ids.contains(&s.id))
+                .iter()
+                .filter(|slice| slice_ref.slice_ids.contains(&slice.id))
+                .cloned()
                 .collect()
         };
 
@@ -333,19 +386,119 @@ impl<'a> MetaSkillManager<'a> {
             });
         }
 
-        let resolved: Vec<ResolvedSlice> = selected_slices
-            .into_iter()
-            .map(|s| ResolvedSlice {
-                skill_id: slice_ref.skill_id.clone(),
-                slice_id: s.id.clone(),
-                content: s.content.clone(),
-                token_estimate: s.token_estimate,
-                priority: slice_ref.priority,
-                required: slice_ref.required,
-            })
-            .collect();
+        let mut selection = SliceSelection {
+            slices: Vec::new(),
+            dependencies: Vec::new(),
+            skipped: Vec::new(),
+        };
+        let mut selected_ids = HashSet::new();
+        for slice in &selected_slices {
+            if !active_ids.contains(slice.id.as_str()) {
+                selection.skipped.push(SkippedSlice {
+                    skill_id: slice_ref.skill_id.clone(),
+                    slice_id: Some(slice.id.clone()),
+                    reason: SkipReason::ConditionNotMet("slice predicate not satisfied".into()),
+                });
+                continue;
+            }
 
-        SliceResolution::Resolved(resolved)
+            let closure = match Self::slice_dependency_closure(
+                &slice.id,
+                &all_slices,
+                &active_ids,
+                &slice_ref.skill_id,
+                condition_ctx.loaded_slices,
+            ) {
+                Ok(closure) => closure,
+                Err(message) => {
+                    let skip = SkippedSlice {
+                        skill_id: slice_ref.skill_id.clone(),
+                        slice_id: Some(slice.id.clone()),
+                        reason: SkipReason::ResolutionError(message),
+                    };
+                    if slice_ref.required {
+                        return SliceResolution::Skipped(skip);
+                    }
+                    selection.skipped.push(skip);
+                    continue;
+                }
+            };
+
+            for selected in closure {
+                if !selected_ids.insert(selected.id.clone()) {
+                    continue;
+                }
+                for prerequisite in &selected.requires {
+                    selection.dependencies.push(SliceDependency {
+                        dependent: (slice_ref.skill_id.clone(), selected.id.clone()),
+                        prerequisite: (slice_ref.skill_id.clone(), prerequisite.clone()),
+                    });
+                }
+                selection.slices.push(ResolvedSlice {
+                    skill_id: slice_ref.skill_id.clone(),
+                    slice_id: selected.id.clone(),
+                    content: selected.content.clone(),
+                    token_estimate: selected.token_estimate,
+                    priority: slice_ref.priority,
+                    required: slice_ref.required,
+                });
+            }
+        }
+
+        SliceResolution::Resolved(selection)
+    }
+
+    /// Expand local slice prerequisites in dependency order without recursion.
+    fn slice_dependency_closure<'s>(
+        root_id: &str,
+        slices: &'s [SkillSlice],
+        active_ids: &HashSet<&str>,
+        skill_id: &str,
+        previously_loaded: &HashSet<(String, String)>,
+    ) -> std::result::Result<Vec<&'s SkillSlice>, String> {
+        let by_id: HashMap<&str, &SkillSlice> =
+            slices.iter().map(|slice| (slice.id.as_str(), slice)).collect();
+        let root = by_id
+            .get(root_id)
+            .ok_or_else(|| format!("missing slice '{root_id}'"))?;
+        let mut stack = vec![(*root, false)];
+        let mut visiting = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut ordered = Vec::new();
+
+        while let Some((slice, expanded)) = stack.pop() {
+            if visited.contains(slice.id.as_str()) {
+                continue;
+            }
+            if expanded {
+                visiting.remove(slice.id.as_str());
+                visited.insert(slice.id.as_str());
+                ordered.push(slice);
+                continue;
+            }
+            if !visiting.insert(slice.id.as_str()) {
+                return Err(format!("slice dependency cycle at '{}'", slice.id));
+            }
+            if !active_ids.contains(slice.id.as_str()) {
+                return Err(format!(
+                    "slice '{root_id}' requires inactive slice '{}'",
+                    slice.id
+                ));
+            }
+
+            stack.push((slice, true));
+            for dependency in slice.requires.iter().rev() {
+                if previously_loaded.contains(&(skill_id.to_string(), dependency.clone())) {
+                    continue;
+                }
+                let prerequisite = by_id.get(dependency.as_str()).ok_or_else(|| {
+                    format!("slice '{}' requires missing slice '{dependency}'", slice.id)
+                })?;
+                stack.push((*prerequisite, false));
+            }
+        }
+
+        Ok(ordered)
     }
 
     fn select_by_level(
@@ -450,6 +603,50 @@ impl<'a> MetaSkillManager<'a> {
         Ok((packed, used_bytes.div_ceil(4)))
     }
 
+    fn omit_incomplete_optional_slices(
+        slices: &mut Vec<ResolvedSlice>,
+        dependencies: &[SliceDependency],
+        previously_loaded: &HashSet<(String, String)>,
+        skipped: &mut Vec<SkippedSlice>,
+    ) {
+        loop {
+            let included: HashSet<_> = slices
+                .iter()
+                .map(|slice| (slice.skill_id.clone(), slice.slice_id.clone()))
+                .collect();
+            let incomplete: HashSet<_> = dependencies
+                .iter()
+                .filter(|dependency| {
+                    included.contains(&dependency.dependent)
+                        && !included.contains(&dependency.prerequisite)
+                        && !previously_loaded.contains(&dependency.prerequisite)
+                })
+                .map(|dependency| dependency.dependent.clone())
+                .collect();
+
+            let before = slices.len();
+            slices.retain(|slice| {
+                if !slice.required
+                    && incomplete.contains(&(slice.skill_id.clone(), slice.slice_id.clone()))
+                {
+                    skipped.push(SkippedSlice {
+                        skill_id: slice.skill_id.clone(),
+                        slice_id: Some(slice.slice_id.clone()),
+                        reason: SkipReason::ResolutionError(
+                            "a prerequisite was omitted by the token budget".into(),
+                        ),
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+            if slices.len() == before {
+                break;
+            }
+        }
+    }
+
     fn validate_packed_dependencies(
         slices: &[ResolvedSlice],
         dependencies: &[SliceDependency],
@@ -515,7 +712,7 @@ impl<'a> MetaSkillManager<'a> {
 }
 
 enum SliceResolution {
-    Resolved(Vec<ResolvedSlice>),
+    Resolved(SliceSelection),
     Skipped(SkippedSlice),
 }
 
@@ -918,6 +1115,7 @@ mod tests {
             tokens_used: 500,
             skipped: vec![],
             packed_content: "content".to_string(),
+            warnings: vec![],
         };
         let debug = format!("{:?}", result);
         assert!(debug.contains("MetaSkillLoadResult"));

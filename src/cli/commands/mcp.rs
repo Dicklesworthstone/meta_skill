@@ -1264,6 +1264,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
             "budget": args.pack,
             "slices_included": meta.slices_loaded,
             "slices_skipped": meta.slices_skipped,
+            "warnings": meta.warnings,
         });
         return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
     }
