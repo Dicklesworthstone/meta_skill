@@ -956,6 +956,15 @@ impl Database {
         Ok(())
     }
 
+    /// Remove a vector whose source content is no longer current.
+    pub fn delete_embedding(&self, skill_id: &str) -> Result<()> {
+        self.conn.execute_compat(
+            "DELETE FROM skill_embeddings WHERE skill_id = ?",
+            params![skill_id],
+        )?;
+        Ok(())
+    }
+
     pub fn get_embedding(&self, skill_id: &str) -> Result<Option<EmbeddingRecord>> {
         use fsqlite::compat::OptionalExtension;
         let raw = self

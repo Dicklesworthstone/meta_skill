@@ -11,6 +11,7 @@ use walkdir::WalkDir;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
+use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 use crate::core::{GitSkillRepository, ResolutionCache, SkillLayer, spec_lens::parse_markdown};
 use crate::error::{MsError, Result};
 use crate::search::{Embedder, build_embedder, l2_normalize, skill_embedding_text};
@@ -429,6 +430,59 @@ fn expand_path(input: &str) -> PathBuf {
         }
     }
     PathBuf::from(input)
+}
+
+/// Refresh derived search data from the committed registry, without importing
+/// live source files. Sync can replace or delete skills while their original
+/// filesystem copies still contain an older version.
+pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
+    ctx.require_writable_search()?;
+    let _lock =
+        GlobalLock::acquire_timeout(&ctx.ms_root, Duration::from_secs(30))?.ok_or_else(|| {
+            MsError::TransactionFailed(
+                "Could not acquire lock to refresh search after sync".to_string(),
+            )
+        })?;
+
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut records = ctx.db.list_skills(usize::MAX, 0)?;
+    // Resolve and validate the entire snapshot before changing Tantivy. Parents
+    // and included skills may have changed even when a child's own hash did not.
+    for record in &mut records {
+        let spec = repository
+            .get(&record.id)?
+            .ok_or_else(|| MsError::SkillNotFound(record.id.clone()))?;
+        let resolved = resolve_full(&spec, &repository)?;
+        record.name.clone_from(&resolved.spec.metadata.name);
+        record
+            .description
+            .clone_from(&resolved.spec.metadata.description);
+        record.metadata_json = serde_json::to_string(&resolved.spec.metadata)?;
+        record.body = crate::core::spec_lens::compile_markdown(&resolved.spec);
+        record.content_hash = compute_spec_hash(&resolved.spec)?;
+    }
+
+    // Replacing the complete index also removes documents for deleted skills.
+    // Readers see the replacement only after the single Tantivy commit.
+    ctx.search.replace_skills(&records)?;
+    ctx.cache.clear();
+
+    let embedder = build_index_embedder(ctx);
+    for record in &records {
+        if let Some(embedder) = embedder.as_deref() {
+            if !embedding_is_current(ctx, &record.id, embedder, &record.content_hash) {
+                // A failed backend must not leave the old version's vector
+                // ranking the new content. An absent row is retried next sync.
+                ctx.db.delete_embedding(&record.id)?;
+                store_skill_embedding(ctx, embedder, record, &record.content_hash)?;
+            }
+        } else if ctx.db.get_embedding(&record.id)?.is_some_and(|embedding| {
+            embedding.content_hash.as_deref() != Some(record.content_hash.as_str())
+        }) {
+            ctx.db.delete_embedding(&record.id)?;
+        }
+    }
+    Ok(records.len())
 }
 
 /// Build the embedding backend once per index run.

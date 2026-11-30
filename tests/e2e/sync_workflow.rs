@@ -731,6 +731,136 @@ impl SyncedPair {
     }
 }
 
+fn assert_search_ids(fixture: &mut E2EFixture, query: &str, expected: &[&str]) {
+    let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
+    fixture.assert_success(&output, "search synchronized content");
+    let payload = output.json();
+    let mut ids: Vec<_> = payload["results"]
+        .as_array()
+        .expect("search results")
+        .iter()
+        .map(|result| result["id"].as_str().expect("skill id"))
+        .collect();
+    ids.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(ids, expected, "query {query}: {}", output.stdout);
+}
+
+#[test]
+fn test_sync_refreshes_search_and_embeddings_from_committed_skills() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_search_visibility")?;
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    let gamma_markdown = SKILL_GAMMA.replace(
+        "Gamma content for the deletion tests.",
+        "quartzcanary technique for synchronized workflows.",
+    );
+    let gamma = ms::core::spec_lens::parse_markdown(&gamma_markdown)?;
+    remote.write_skill(&gamma)?;
+    let mut child = ms::core::SkillSpec::new("derived-notes", "Derived Notes");
+    child.metadata.description = "Inherited synchronization techniques".to_string();
+    child.extends = Some("gamma-notes".to_string());
+    remote.write_skill(&child)?;
+    let mut alpha = remote.read_skill("alpha-notes")?;
+    alpha.metadata.description = "northquartz remote-only revision".to_string();
+    remote.write_skill(&alpha)?;
+
+    let preview = pair.sync(&["--pull-only", "--dry-run"]);
+    pair.fixture.assert_success(&preview, "preview pull");
+    assert!(preview.json().get("search_index").is_none());
+    assert!(!pair.local_spec("gamma-notes").exists());
+    assert_search_ids(&mut pair.fixture, "quartzcanary", &[]);
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull searchable skills");
+    assert_eq!(output.json()["search_index"]["indexed"], 4);
+    assert_search_ids(
+        &mut pair.fixture,
+        "quartzcanary",
+        &["gamma-notes", "derived-notes"],
+    );
+    assert_search_ids(&mut pair.fixture, "northquartz", &["alpha-notes"]);
+    // The original source is intentionally unchanged. Refreshing search must
+    // not import it over the revision just pulled from another machine.
+    assert_eq!(
+        fs::read_to_string(pair.fixture.skills_dirs["project"].join("alpha-notes/SKILL.md"))?,
+        SKILL_ALPHA
+    );
+    let child_spec = fs::read(pair.local_spec("derived-notes"))?;
+    let old_embedding = {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        db.get_embedding("derived-notes")?
+            .expect("inherited embedding")
+    };
+
+    let updated = ms::core::spec_lens::parse_markdown(
+        &gamma_markdown.replace("quartzcanary", "nebulariver"),
+    )?;
+    remote.write_skill(&updated)?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "pull changed parent");
+    assert_eq!(fs::read(pair.local_spec("derived-notes"))?, child_spec);
+    assert_search_ids(&mut pair.fixture, "quartzcanary", &[]);
+    assert_search_ids(
+        &mut pair.fixture,
+        "nebulariver",
+        &["gamma-notes", "derived-notes"],
+    );
+    {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        let embedding = db
+            .get_embedding("derived-notes")?
+            .expect("updated inherited embedding");
+        assert_ne!(embedding.content_hash, old_embedding.content_hash);
+        assert_ne!(embedding.embedding, old_embedding.embedding);
+    }
+
+    remote.delete_skill("beta-notes")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "pull deletion");
+    {
+        // Inspect Tantivy directly: filtering a stale hit out using SQLite
+        // would hide the defect while it still consumed the result budget.
+        let index = ms::search::Bm25Index::open_readonly(pair.fixture.ms_root.join("index"))?;
+        assert_eq!(index.num_docs(), 3);
+        assert!(index.search("Beta", 10)?.is_empty());
+    }
+
+    // Simulate losing derived search data after the sync state was saved.
+    // A no-op retry must repair it without needing another remote change.
+    {
+        let index = ms::search::Bm25Index::open(pair.fixture.ms_root.join("index"))?;
+        index.clear()?;
+    }
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "repair search on no-op sync");
+    assert_eq!(output.json()["reports"][0]["pulled"], json!([]));
+    let index = ms::search::Bm25Index::open_readonly(pair.fixture.ms_root.join("index"))?;
+    assert_eq!(index.num_docs(), 3);
+    assert_eq!(index.search("nebulariver", 10)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn test_sync_refuses_pull_before_mutation_when_search_writer_is_busy() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_search_writer_guard")?;
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    remote.write_skill(&ms::core::spec_lens::parse_markdown(SKILL_GAMMA)?)?;
+    let writer = ms::search::Bm25Index::open(pair.fixture.ms_root.join("index"))?;
+    let output = pair.sync(&["--pull-only"]);
+    assert!(!output.success, "{}", output.stdout);
+    assert!(error_message(&output).contains("Cannot write to the search index"));
+    assert!(!pair.local_spec("gamma-notes").exists());
+    drop(writer);
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "retry pull after writer releases");
+    assert_search_ids(&mut pair.fixture, "Gamma", &["gamma-notes"]);
+    Ok(())
+}
+
 fn assert_held(output: &CommandOutput, deletion: &str, unreadable: &str) {
     assert!(!output.success, "the sync must fail: {}", output.stdout);
     let message = error_message(output);

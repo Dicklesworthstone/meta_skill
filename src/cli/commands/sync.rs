@@ -9,7 +9,7 @@ use crate::cli::output::{HumanLayout, emit_human, emit_json};
 use crate::error::{MsError, Result};
 use crate::sync::{MachineIdentity, SyncConfig, SyncEngine, SyncOptions, SyncReport, SyncState};
 
-use super::index::{IndexArgs, run_into as run_index_into};
+use super::index::{IndexArgs, refresh_registry_search, run_into as run_index_into};
 
 #[derive(Args, Debug, Default)]
 pub struct SyncArgs {
@@ -44,6 +44,22 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
     }
 
     let config = SyncConfig::load()?;
+    let refresh_registry = !args.dry_run
+        && !args.push_only
+        && config.remotes.iter().any(|remote| {
+            let selected = args
+                .remote
+                .as_deref()
+                .map_or(remote.enabled, |name| remote.name == name);
+            selected
+                && remote.remote_type != crate::sync::config::RemoteType::Ru
+                && remote.direction.allows_pull()
+        });
+    if refresh_registry {
+        // Refuse before changing the archive or database if search cannot be
+        // updated. Otherwise a successful pull can remain invisible to agents.
+        ctx.require_writable_search()?;
+    }
     let machine = MachineIdentity::load_or_generate_with_name(
         config.machine.name.clone(),
         config.machine.description.clone(),
@@ -66,11 +82,27 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
         force: args.force,
     };
 
-    let reports = if let Some(remote) = args.remote.as_deref() {
-        vec![engine.sync_remote(remote, &options)?]
+    let sync_result = if let Some(remote) = args.remote.as_deref() {
+        engine
+            .sync_remote(remote, &options)
+            .map(|report| vec![report])
     } else {
-        engine.sync_all(&options)?
+        engine.sync_all(&options)
     };
+
+    // Refresh even after a partially applied sync fails, and on a no-op retry:
+    // either may need to repair search after an earlier interrupted transfer.
+    // Use committed registry contents, never stale source directories.
+    let search_refresh = if refresh_registry {
+        refresh_registry_search(ctx).map(Some)
+    } else {
+        Ok(None)
+    };
+    if let Err(error) = &search_refresh {
+        tracing::warn!(%error, "failed to refresh search after sync");
+    }
+    let reports = sync_result?;
+    let search_indexed = search_refresh?;
 
     // Only auto-reindex RU repositories when an RU remote actually cloned or pulled changes,
     // scoped to the changed repositories rather than every configured RU repo (meta_skill-rqg5).
@@ -98,6 +130,12 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
             "status": "ok",
             "reports": reports,
         });
+        if let Some(indexed) = search_indexed {
+            payload["search_index"] = serde_json::json!({
+                "refreshed": true,
+                "indexed": indexed,
+            });
+        }
 
         // Auto-reindex if configured and an RU remote had changes
         if should_reindex {
@@ -144,6 +182,11 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
             layout
                 .kv("Duration (ms)", &report.duration_ms.to_string())
                 .blank();
+        }
+        if let Some(indexed) = search_indexed {
+            layout
+                .section("Search index")
+                .kv("Skills", &indexed.to_string());
         }
         emit_human(layout);
 

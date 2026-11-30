@@ -160,8 +160,7 @@ impl Bm25Index {
         })
     }
 
-    /// Index a skill record
-    pub fn index_skill(&self, skill: &SkillRecord) -> Result<()> {
+    fn skill_document(&self, skill: &SkillRecord) -> TantivyDocument {
         // Parse tags and aliases from metadata JSON
         let (tags, aliases) = parse_metadata(&skill.metadata_json);
 
@@ -181,6 +180,12 @@ impl Bm25Index {
         };
         doc.add_u64(self.fields.quality_score, quality_u64);
         doc.add_bool(self.fields.deprecated, skill.is_deprecated);
+        doc
+    }
+
+    /// Index a skill record
+    pub fn index_skill(&self, skill: &SkillRecord) -> Result<()> {
+        let doc = self.skill_document(skill);
 
         // Delete any existing document with this ID first
         let id_term = tantivy::Term::from_field_text(self.fields.id, &skill.id);
@@ -210,6 +215,35 @@ impl Bm25Index {
         // Commit to ensure changes are visible to readers
         self.commit()?;
         Ok(count)
+    }
+
+    /// Publish a complete registry snapshot in one commit. A failed replacement
+    /// rolls back pending changes so readers retain the previous committed index.
+    pub fn replace_skills(&self, skills: &[SkillRecord]) -> Result<usize> {
+        let documents: Vec<_> = skills
+            .iter()
+            .map(|skill| self.skill_document(skill))
+            .collect();
+        let mut writer = self.require_writer()?.write().map_err(|error| {
+            MsError::SearchIndex(tantivy::TantivyError::InternalError(format!(
+                "Failed to acquire write lock: {error}"
+            )))
+        })?;
+        let replacement = (|| -> std::result::Result<(), tantivy::TantivyError> {
+            writer.delete_all_documents()?;
+            for document in documents {
+                writer.add_document(document)?;
+            }
+            writer.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = replacement {
+            let _ = writer.rollback();
+            return Err(MsError::SearchIndex(error));
+        }
+        drop(writer);
+        self.reader.reload()?;
+        Ok(skills.len())
     }
 
     /// Commit pending changes and reload the reader
@@ -546,6 +580,23 @@ mod tests {
     #[test]
     fn test_open_in_memory() {
         let index = Bm25Index::open_in_memory().unwrap();
+        assert!(index.is_empty());
+    }
+
+    #[test]
+    fn test_replace_skills_replaces_updates_deletions_and_empty_snapshots() {
+        let index = Bm25Index::open_in_memory().unwrap();
+        let original = make_test_skill("old", "Old", "Original", "beforecanary");
+        index.index_skills(&[original]).unwrap();
+        let updated = make_test_skill("old", "Changed", "Updated", "aftercanary");
+        let added = make_test_skill("new", "New", "Added", "aftercanary");
+        assert_eq!(index.replace_skills(&[updated, added.clone()]).unwrap(), 2);
+        assert!(index.search("beforecanary", 10).unwrap().is_empty());
+        assert_eq!(index.search("aftercanary", 10).unwrap().len(), 2);
+        assert_eq!(index.replace_skills(&[added]).unwrap(), 1);
+        assert_eq!(index.num_docs(), 1);
+        assert_eq!(index.search("aftercanary", 10).unwrap()[0].skill_id, "new");
+        assert_eq!(index.replace_skills(&[]).unwrap(), 0);
         assert!(index.is_empty());
     }
 
