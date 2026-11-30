@@ -541,6 +541,41 @@ fn test_mcp_search_tool() -> Result<()> {
 }
 
 #[test]
+fn test_mcp_search_registry_when_text_index_is_empty() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_registry_search")?;
+    let added = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "opaque-key",
+        "--target",
+        "rust-testing",
+    ]);
+    fixture.assert_success(&added, "add search alias");
+    ms::search::SearchIndex::open(fixture.ms_root.join("index"))?.clear()?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for (args, expected_id) in [
+        (json!({"query":"opaque-key"}), Some("rust-testing")),
+        (json!({"query":"opaque-key","layer":"org"}), None),
+        (json!({"query":"opaque-key","limit":0}), None),
+        (json!({"query":"asyncio","limit":1}), Some("python-async")),
+    ] {
+        let response = client.call_tool("search", args)?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let result: Value = serde_json::from_str(response.tool_text().expect("search output"))?;
+        assert_eq!(
+            result["count"].as_u64(),
+            Some(u64::from(expected_id.is_some()))
+        );
+        assert_eq!(result["results"][0]["id"].as_str(), expected_id);
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_load_tool() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_load_tool")?;
 

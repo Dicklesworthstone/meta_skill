@@ -450,3 +450,38 @@ fn test_search_no_results() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn exact_alias_lookup_tracks_registry_and_respects_filters() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_live_alias")?;
+    let alias = "opaque-lookup-key";
+    let added = fixture.run_ms(&["--robot", "alias", "add", alias, "--target", "alpha-search"]);
+    fixture.assert_success(&added, "add alias");
+
+    for mode in ["bm25", "hybrid", "semantic"] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "search",
+            alias,
+            "--search-type",
+            mode,
+            "--explain",
+        ]);
+        fixture.assert_success(&output, "lookup alias");
+        let json = output.json();
+        assert_eq!(json["search_type"], "exact_alias");
+        assert_eq!(json["count"], 1);
+        assert_eq!(json["results"][0]["id"], "alpha-search");
+    }
+
+    let filtered = fixture.run_ms(&["--robot", "search", alias, "--tags", "beta"]);
+    fixture.assert_success(&filtered, "filter alias");
+    assert_eq!(filtered.json()["count"], 0);
+
+    let removed = fixture.run_ms(&["--robot", "alias", "remove", alias]);
+    fixture.assert_success(&removed, "remove alias");
+    let missing = fixture.run_ms(&["--robot", "search", alias, "--search-type", "bm25"]);
+    fixture.assert_success(&missing, "search removed alias");
+    assert_eq!(missing.json()["count"], 0);
+    Ok(())
+}

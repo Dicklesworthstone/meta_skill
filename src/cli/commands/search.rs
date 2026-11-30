@@ -6,6 +6,8 @@
 use clap::Args;
 use tracing::debug;
 
+use crate::storage::sqlite::SkillRecord;
+
 use crate::app::AppContext;
 use crate::cli::formatters::SearchResults;
 use crate::cli::output::{Formattable, OutputFormat};
@@ -99,17 +101,54 @@ pub fn run(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
 
     filters = filters.include_deprecated(args.include_deprecated);
 
+    if args.search_type == "semantic" && !ctx.config.search.use_embeddings {
+        return Err(MsError::Config(
+            "semantic search disabled (search.use_embeddings=false)".to_string(),
+        ));
+    }
+
+    // Aliases are registry references. Resolve them before textual retrieval so an
+    // alias can be added or removed without rewriting the search index.
+    if let Some(skill) = exact_alias(ctx, &args.query)? {
+        let mut audit = FilterResult::new(1, &filters);
+        let mut results = Vec::new();
+        let mut explanations = Vec::new();
+        if audit.evaluate_candidate(
+            &parse_tags_from_metadata(&skill.metadata_json),
+            &skill.source_layer,
+            skill.quality_score as f32,
+            skill.is_deprecated,
+        ) && args.limit > 0
+        {
+            explanations.push(HybridResult {
+                skill_id: skill.id.clone(),
+                score: 1.0,
+                bm25_rank: None,
+                semantic_rank: None,
+                bm25_score: None,
+                semantic_score: None,
+            });
+            results.push((skill, 1.0));
+        }
+        if args.explain {
+            return display_explained_results(
+                ctx,
+                &results,
+                &explanations,
+                &RrfConfig::with_weights(0.0, 0.0),
+                &audit,
+                &SearchContext::default(),
+                args,
+                "exact_alias",
+            );
+        }
+        return display_results(ctx, &results, args, "exact_alias");
+    }
+
     // Execute search
     match args.search_type.as_str() {
         "bm25" => search_bm25(ctx, args, &filters),
-        "semantic" => {
-            if !ctx.config.search.use_embeddings {
-                return Err(MsError::Config(
-                    "semantic search disabled (search.use_embeddings=false)".to_string(),
-                ));
-            }
-            search_semantic(ctx, args, &filters)
-        }
+        "semantic" => search_semantic(ctx, args, &filters),
         "hybrid" | _ => {
             if !ctx.config.search.use_embeddings {
                 return search_bm25(ctx, args, &filters);
@@ -117,6 +156,14 @@ pub fn run(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
             search_hybrid(ctx, args, &filters)
         }
     }
+}
+
+/// User-managed aliases live in SQLite independently of indexed skill metadata.
+pub(super) fn exact_alias(ctx: &AppContext, query: &str) -> Result<Option<SkillRecord>> {
+    if let Some(alias) = ctx.db.resolve_alias(query)? {
+        return ctx.db.get_skill(&alias.canonical_id);
+    }
+    Ok(None)
 }
 
 /// Ranked lexical (BM25) candidates for the CLI search path.
@@ -128,18 +175,22 @@ pub fn run(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
 /// older binary) or erroring (corrupt segment, unparsable query syntax). The
 /// fallback assigns descending pseudo-scores so downstream RRF fusion still
 /// sees a rank ordering (issue #144).
-fn bm25_ranked(
+pub(super) fn bm25_ranked(
     ctx: &AppContext,
     query: &str,
     layer_filter: Option<&str>,
     fetch_limit: usize,
 ) -> Result<Vec<(String, f32)>> {
+    if fetch_limit == 0 {
+        return Ok(Vec::new());
+    }
     if ctx.search.is_empty() {
         debug!(
             target: "search",
             "bm25: tantivy index empty; falling back to substring scan"
         );
     } else {
+        let fetch_limit = fetch_limit.min(ctx.search.num_docs() as usize);
         let search_res = if let Some(layer) = layer_filter {
             ctx.search.search_with_layer(query, layer, fetch_limit)
         } else {
@@ -172,7 +223,7 @@ fn bm25_ranked(
 fn search_hybrid(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -> Result<()> {
     // Fetch enough results from both systems for fusion
     // Increase limit to allow for filtering
-    let fetch_limit = args.limit * 50;
+    let fetch_limit = args.limit.saturating_mul(50);
 
     let default_k = RrfConfig::with_k(60.0).k;
     let mut config = RrfConfig::with_weights(
@@ -276,7 +327,12 @@ fn search_hybrid(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -
 
 fn search_bm25(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -> Result<()> {
     // Increase limit to allow for filtering
-    let ranked = bm25_ranked(ctx, &args.query, args.layer.as_deref(), args.limit * 50)?;
+    let ranked = bm25_ranked(
+        ctx,
+        &args.query,
+        args.layer.as_deref(),
+        args.limit.saturating_mul(50),
+    )?;
     let mut filter_audit = FilterResult::new(ranked.len(), filters);
 
     let mut results = Vec::new();
@@ -367,7 +423,7 @@ fn search_semantic(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters)
     }
 
     // Search more to allow filtering
-    let search_results = vector_index.search(&query_embedding, args.limit * 50);
+    let search_results = vector_index.search(&query_embedding, args.limit.saturating_mul(50));
     let mut filter_audit = FilterResult::new(search_results.len(), filters);
 
     let mut results = Vec::new();

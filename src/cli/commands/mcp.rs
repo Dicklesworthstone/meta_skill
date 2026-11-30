@@ -1168,54 +1168,48 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     }
 
     let fetch_limit = limit.saturating_mul(5).max(50);
-    let bm25_hits = ctx.search.search(query, fetch_limit)?;
-    let bm25_ranked: Vec<(String, f32)> = bm25_hits
-        .iter()
-        .map(|r| (r.skill_id.clone(), r.score))
-        .collect();
-
-    // Fuse with semantic embeddings when enabled and available
-    let ranked_pairs: Vec<(String, f32)> = if ctx.config.search.use_embeddings {
-        if let Ok(embedder) = crate::search::build_embedder(&ctx.config.search) {
-            if let Ok(all_embeddings) = ctx
+    let ranked_pairs = if limit == 0 {
+        Vec::new()
+    } else if let Some(skill) = super::search::exact_alias(ctx, query)? {
+        vec![(skill.id, 1.0)]
+    } else {
+        let bm25_ranked = super::search::bm25_ranked(
+            ctx,
+            query,
+            layer_filter.map(|layer| layer.as_str()),
+            fetch_limit,
+        )?;
+        // Fuse with semantic embeddings when enabled and available.
+        if ctx.config.search.use_embeddings
+            && let Ok(embedder) = crate::search::build_embedder(&ctx.config.search)
+            && let Ok(all_embeddings) = ctx
                 .db
                 .get_embeddings_for(embedder.identity(), embedder.dims())
-            {
-                if !all_embeddings.is_empty() {
-                    let query_emb = embedder.embed(query);
-                    let mut vector_index = crate::search::VectorIndex::new(embedder.dims());
-                    for (id, emb) in all_embeddings {
-                        let _ = vector_index.insert(id, emb);
-                    }
-                    let semantic_results = crate::search::admit_semantic_candidates(
-                        &bm25_ranked,
-                        vector_index.search(&query_emb, fetch_limit),
-                        embedder.name() == "hash",
-                    );
-                    let rrf_cfg = crate::search::RrfConfig::with_weights(
-                        ctx.config.search.bm25_weight,
-                        ctx.config.search.semantic_weight,
-                    );
-                    crate::search::fuse_results(&bm25_ranked, &semantic_results, &rrf_cfg)
-                        .into_iter()
-                        .map(|h| (h.skill_id, h.score))
-                        .collect()
-                } else {
-                    bm25_ranked
-                }
-            } else {
-                bm25_ranked
+            && !all_embeddings.is_empty()
+        {
+            let query_emb = embedder.embed(query);
+            let mut vector_index = crate::search::VectorIndex::new(embedder.dims());
+            for (id, emb) in all_embeddings {
+                let _ = vector_index.insert(id, emb);
             }
+            let semantic_results = crate::search::admit_semantic_candidates(
+                &bm25_ranked,
+                vector_index.search(&query_emb, fetch_limit),
+                embedder.name() == "hash",
+            );
+            let config = crate::search::RrfConfig::with_weights(
+                ctx.config.search.bm25_weight,
+                ctx.config.search.semantic_weight,
+            );
+            crate::search::fuse_simple(&bm25_ranked, &semantic_results, &config)
         } else {
             bm25_ranked
         }
-    } else {
-        bm25_ranked
     };
 
     let mut formatted_results = Vec::new();
     for (skill_id, score) in ranked_pairs {
-        if let Ok(Some(skill)) = ctx.db.get_skill(&skill_id) {
+        if let Some(skill) = ctx.db.get_skill(&skill_id)? {
             if !crate::search::matches_skill_record(&filters, &skill) {
                 continue;
             }
@@ -1224,11 +1218,6 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
                 "name": skill.name,
                 "description": skill.description,
                 "layer": skill.source_layer,
-                "score": score,
-            }));
-        } else if layer_filter.is_none() && filters.tags.is_empty() {
-            formatted_results.push(serde_json::json!({
-                "id": skill_id,
                 "score": score,
             }));
         }
