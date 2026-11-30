@@ -121,6 +121,9 @@ impl BuildTui {
         quality_scorer: &QualityScorer,
     ) -> Result<WizardOutput> {
         self.wizard.save_checkpoint()?;
+        if matches!(self.wizard.state(), WizardState::MaterializationTest { .. }) {
+            self.wizard.run_materialization_test()?;
+        }
         loop {
             // Draw UI
             terminal.draw(|f| self.draw(f))?;
@@ -723,8 +726,9 @@ impl BuildTui {
     ) -> Result<()> {
         match key {
             KeyCode::Char('t') => {
-                // Run test
                 self.wizard.start_test()?;
+                self.wizard.run_materialization_test()?;
+                self.focus = FocusPanel::Details;
             }
             KeyCode::Char('s') | KeyCode::Enter => {
                 // Save/complete
@@ -867,8 +871,13 @@ impl BuildTui {
                     Text::from("No eligible source message")
                 }
             }
-            WizardState::SkillFormalization { draft, .. }
-            | WizardState::MaterializationTest { draft, .. } => {
+            WizardState::MaterializationTest { test_results, .. } => Text::from(
+                test_results.as_ref().map_or_else(
+                    || "Materialization checks have not run.".to_string(),
+                    |results| results.report(),
+                ),
+            ),
+            WizardState::SkillFormalization { draft, .. } => {
                 if let Some(rule) = draft.rules.get(idx) {
                     let mut lines: Vec<Line<'static>> = vec![
                         Line::from(Span::styled(
@@ -1453,4 +1462,44 @@ mod tests {
             other => panic!("expected completed wizard: {other:?}"),
         }
     }
+    #[test]
+    fn test_materialization_key_runs_checks_and_displays_failures() {
+        let mut wizard = BrennerWizard::new("quasar", BrennerConfig::default());
+        wizard
+            .confirm_sessions(vec![make_selected_session("source")])
+            .unwrap();
+        wizard.add_move(make_move("rule", CognitiveMoveTag::InnerTruth, 0.95));
+        wizard.finish_extraction().unwrap();
+        wizard.review_move(MoveDecision::Accept).unwrap();
+        wizard.finish_guard().unwrap();
+        if let WizardState::SkillFormalization { draft, .. } = wizard.state() {
+            let mut edited = draft.clone();
+            edited.name = "Deployment checks".into();
+            edited.description = "Validate staging before releasing production changes.".into();
+            wizard.update_draft(edited);
+        }
+        let mut tui = BuildTui::new(wizard);
+        tui.handle_formalization_key(KeyCode::Char('t'), &QualityScorer::with_defaults())
+            .unwrap();
+        let WizardState::MaterializationTest {
+            test_results: Some(results),
+            ..
+        } = tui.wizard.state()
+        else {
+            panic!("the test key must execute checks, not only change the screen");
+        };
+        assert_eq!(results.retrieval_tests_total, 1);
+        assert_eq!(results.retrieval_tests_passed, 0);
+        assert_eq!(tui.focus, FocusPanel::Details);
+        let detail = tui.get_selected_detail();
+        let report = detail
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter().map(|span| span.content.as_ref()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(report.contains("quasar"));
+        assert!(report.contains("0/1 passed"));
+    }
+
 }

@@ -190,6 +190,107 @@ pub struct BrennerSkillDraft {
     pub validation: Option<GeneralizationValidation>,
 }
 
+impl BrennerSkillDraft {
+    /// Canonical source for preview, materialization checks, and publication.
+    /// Reviewed rule IDs are retained so evidence remains attached to its rule.
+    #[must_use]
+    pub fn to_spec(&self) -> crate::core::SkillSpec {
+        use crate::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+        let id = self
+            .name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                    character.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        let mut spec = SkillSpec::new(
+            if id.is_empty() { "guided-skill" } else { &id },
+            &self.name,
+        );
+        spec.metadata.version = "0.1.0".into();
+        spec.metadata.description = self.description.clone();
+        spec.metadata.tags = vec!["brenner-mined".into()];
+        let mut rules = SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: Vec::new(),
+        };
+        for rule in &self.rules {
+            let mut content = format!(
+                "{}\n\nConfidence: {:.0}%",
+                rule.description,
+                rule.confidence * 100.0
+            );
+            if !rule.evidence.is_empty() {
+                content.push_str("\n\nEvidence:\n");
+                for excerpt in &rule.evidence {
+                    content.push_str(&format!("- {excerpt}\n"));
+                }
+            }
+            rules.blocks.push(SkillBlock {
+                id: rule.id.clone(),
+                block_type: BlockType::Rule,
+                content,
+            });
+        }
+        if !rules.blocks.is_empty() {
+            spec.sections.push(rules);
+        }
+        if !self.examples.is_empty() {
+            spec.sections.push(SkillSection {
+                id: "examples".into(),
+                title: "Examples".into(),
+                blocks: self
+                    .examples
+                    .iter()
+                    .enumerate()
+                    .map(|(index, example)| SkillBlock {
+                        id: format!("guided-example-{index}"),
+                        block_type: BlockType::Code,
+                        content: format!(
+                            "{}\n\nContext: {}\n\n{}",
+                            example.title, example.context, example.content
+                        ),
+                    })
+                    .collect(),
+            });
+        }
+        for (id, title, items, block_type) in [
+            ("avoid", "Avoid When", &self.avoid_when, BlockType::Pitfall),
+            (
+                "calibration",
+                "Calibration",
+                &self.calibration,
+                BlockType::Text,
+            ),
+        ] {
+            if !items.is_empty() {
+                spec.sections.push(SkillSection {
+                    id: id.into(),
+                    title: title.into(),
+                    blocks: items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, text)| SkillBlock {
+                            id: format!("guided-{id}-{index}"),
+                            block_type: block_type.clone(),
+                            content: text.clone(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        spec
+    }
+}
+
 /// CASS location supporting a reviewed excerpt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSource {
@@ -288,6 +389,182 @@ pub struct TestResults {
     pub issues: Vec<String>,
 }
 
+impl TestResults {
+    /// A common, scope-limited report for both interactive frontends.
+    #[must_use]
+    pub fn report(&self) -> String {
+        let retrieval = if self.retrieval_tests_total == 0 {
+            "not run".to_string()
+        } else {
+            format!(
+                "{}/{} passed",
+                self.retrieval_tests_passed, self.retrieval_tests_total
+            )
+        };
+        let mut report = format!(
+            "Canonical skill validation: {}\nIsolated BM25 retrieval: {retrieval}\n\
+             These checks do not execute the skill or measure ranking against your catalog.",
+            if self.validation_passed { "PASSED" } else { "FAILED" }
+        );
+        for issue in &self.issues {
+            report.push_str(&format!("\n- {issue}"));
+        }
+        report
+    }
+}
+
+/// Exercise the same canonical package the build command publishes, without
+/// changing the user's catalog or executing any instructions from the draft.
+fn materialization_test(draft: &BrennerSkillDraft, topic: &str) -> TestResults {
+    let mut results = TestResults {
+        retrieval_tests_passed: 0,
+        retrieval_tests_total: 0,
+        validation_passed: true,
+        issues: Vec::new(),
+    };
+    let spec = draft.to_spec();
+    let markdown = crate::core::spec_lens::compile_markdown(&spec);
+
+    if draft.name.trim().is_empty() || draft.rules.is_empty() {
+        results.validation_passed = false;
+        results
+            .issues
+            .push("The draft needs a name and at least one accepted rule.".into());
+    }
+    for rule in &draft.rules {
+        if rule.id.trim().is_empty() || rule.description.trim().is_empty() {
+            results.validation_passed = false;
+            results
+                .issues
+                .push(format!("Rule '{}' needs an ID and a description.", rule.id));
+        }
+        if !rule.confidence.is_finite() || !(0.0..=1.0).contains(&rule.confidence) {
+            results.validation_passed = false;
+            results
+                .issues
+                .push(format!("Rule '{}' has invalid confidence.", rule.id));
+        }
+    }
+    match crate::core::validation::validate(&spec) {
+        Ok(warnings) => results.issues.extend(
+            warnings
+                .into_iter()
+                .map(|warning| format!("{}: {}", warning.field, warning.message)),
+        ),
+        Err(error) => {
+            results.validation_passed = false;
+            results.issues.push(format!("Canonical spec: {error}"));
+        }
+    }
+    match crate::core::spec_lens::parse_markdown(&markdown)
+        .and_then(|parsed| crate::core::validation::validate(&parsed))
+    {
+        Ok(_) => {}
+        Err(error) => {
+            results.validation_passed = false;
+            results.issues.push(format!("Compiled markdown: {error}"));
+        }
+    }
+
+    let mut lint = crate::lint::ValidationEngine::with_defaults();
+    for rule in crate::lint::all_rules() {
+        lint.register(rule);
+    }
+    let diagnostics = lint.validate(&spec);
+    results.validation_passed &= diagnostics.passed;
+    results
+        .issues
+        .extend(diagnostics.diagnostics.iter().map(ToString::to_string));
+
+    if !results.validation_passed {
+        results
+            .issues
+            .push("Retrieval was skipped because validation failed.".into());
+        return results;
+    }
+
+    if let Err(error) = materialization_retrieval(&spec, &markdown, draft, topic, &mut results) {
+        results.validation_passed = false;
+        results.issues.push(format!("Search indexing failed: {error}"));
+    }
+    results
+}
+
+fn materialization_retrieval(
+    spec: &crate::core::SkillSpec,
+    markdown: &str,
+    draft: &BrennerSkillDraft,
+    topic: &str,
+    results: &mut TestResults,
+) -> Result<()> {
+    let mut queries = Vec::new();
+    for text in std::iter::once(topic).chain(
+        draft.examples.iter().map(|example| example.context.as_str()),
+    ) {
+        // Quote natural-language terms so punctuation and words such as AND
+        // cannot accidentally turn a topic into query syntax.
+        let query = text
+            .split(|character: char| !character.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .take(32)
+            .map(|word| format!("\"{word}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !query.is_empty() && !queries.contains(&query) {
+            queries.push(query);
+        }
+        if queries.len() == 8 {
+            break;
+        }
+    }
+    if queries.is_empty() {
+        results
+            .issues
+            .push("No searchable topic or example context was available for retrieval.".into());
+        return Ok(());
+    }
+
+    let record = crate::storage::sqlite::SkillRecord {
+        id: spec.metadata.id.clone(),
+        name: spec.metadata.name.clone(),
+        description: spec.metadata.description.clone(),
+        version: Some(spec.metadata.version.clone()),
+        author: spec.metadata.author.clone(),
+        source_path: String::new(),
+        source_layer: "project".into(),
+        git_remote: None,
+        git_commit: None,
+        content_hash: String::new(),
+        body: markdown.to_string(),
+        metadata_json: serde_json::to_string(&spec.metadata)?,
+        assets_json: "{}".into(),
+        token_count: i64::try_from(markdown.len() / 4).unwrap_or(i64::MAX),
+        quality_score: 0.0,
+        indexed_at: String::new(),
+        modified_at: String::new(),
+        is_deprecated: false,
+        deprecation_reason: None,
+    };
+    let index = crate::search::Bm25Index::open_in_memory()?;
+    index.index_skill(&record)?;
+    index.commit()?;
+    for query in queries {
+        results.retrieval_tests_total += 1;
+        match index.search(&query, 1) {
+            Ok(matches) if matches.iter().any(|hit| hit.skill_id == spec.metadata.id) => {
+                results.retrieval_tests_passed += 1;
+            }
+            Ok(_) => results
+                .issues
+                .push(format!("Retrieval did not find the draft for {query}.")),
+            Err(error) => results
+                .issues
+                .push(format!("Retrieval failed for {query}: {error}")),
+        }
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Wizard Checkpoint
 // =============================================================================
@@ -346,55 +623,7 @@ pub enum WizardOutput {
 /// Generate SKILL.md content from a draft (standalone function)
 #[must_use]
 pub fn generate_skill_md(draft: &BrennerSkillDraft) -> String {
-    let mut md = String::new();
-
-    md.push_str(&format!("# {}\n\n", draft.name));
-    md.push_str(&format!("{}\n\n", draft.description));
-
-    if !draft.rules.is_empty() {
-        md.push_str("## Rules\n\n");
-        for rule in &draft.rules {
-            md.push_str(&format!(
-                "### {} (confidence: {:.0}%)\n\n",
-                rule.id,
-                rule.confidence * 100.0
-            ));
-            md.push_str(&format!("{}\n\n", rule.description));
-            if !rule.evidence.is_empty() {
-                md.push_str("**Evidence:**\n");
-                for ev in &rule.evidence {
-                    md.push_str(&format!("- {ev}\n"));
-                }
-                md.push('\n');
-            }
-        }
-    }
-
-    if !draft.examples.is_empty() {
-        md.push_str("## Examples\n\n");
-        for example in &draft.examples {
-            md.push_str(&format!("### {}\n\n", example.title));
-            md.push_str(&format!("**Context:** {}\n\n", example.context));
-            md.push_str(&format!("```\n{}\n```\n\n", example.content));
-        }
-    }
-
-    if !draft.avoid_when.is_empty() {
-        md.push_str("## Avoid When\n\n");
-        for avoid in &draft.avoid_when {
-            md.push_str(&format!("- {avoid}\n"));
-        }
-        md.push('\n');
-    }
-
-    if !draft.calibration.is_empty() {
-        md.push_str("## Calibration Notes\n\n");
-        for cal in &draft.calibration {
-            md.push_str(&format!("- {cal}\n"));
-        }
-    }
-
-    md
+    crate::core::spec_lens::compile_markdown(&draft.to_spec())
 }
 
 // =============================================================================
@@ -947,6 +1176,18 @@ impl BrennerWizard {
         Ok(())
     }
 
+    /// Run and persist the shared checks for the current draft.
+    pub fn run_materialization_test(&mut self) -> Result<TestResults> {
+        let draft = match &self.state {
+            WizardState::MaterializationTest { draft, .. } => draft,
+            _ => return Err(MsError::Config("Not in materialization test state".into())),
+        };
+        let results = materialization_test(draft, &self.checkpoint.query);
+        self.set_test_results(results.clone());
+        self.save_checkpoint()?;
+        Ok(results)
+    }
+
     /// Set test results
     pub fn set_test_results(&mut self, results: TestResults) {
         if let WizardState::MaterializationTest {
@@ -1484,57 +1725,14 @@ pub fn run_interactive(
                 // Extract data first to avoid borrow issues
                 let draft_clone = draft.clone();
                 let draft_name = draft_clone.name.clone();
-                let rules_len = draft_clone.rules.len();
 
                 println!("\n{}", "=".repeat(60));
                 println!("BRENNER WIZARD - Materialization Test");
                 println!("{}", "=".repeat(60));
+                println!("\nRunning checks for: {draft_name}");
 
-                println!("\nRunning tests for: {draft_name}");
-
-                let rendered_md = wizard.generate_skill_md(&draft_clone);
-                let mut issues = Vec::new();
-                let mut validation_passed = true;
-                match crate::core::spec_lens::parse_markdown(&rendered_md) {
-                    Ok(spec) => {
-                        if let Ok(warnings) = crate::core::validation::validate(&spec) {
-                            for w in warnings {
-                                issues.push(format!("{}: {}", w.field, w.message));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        validation_passed = false;
-                        issues.push(format!("parse_markdown failed: {err}"));
-                    }
-                }
-                let passed_rules = draft_clone
-                    .rules
-                    .iter()
-                    .filter(|r| !r.description.trim().is_empty())
-                    .count();
-                let results = TestResults {
-                    retrieval_tests_passed: passed_rules,
-                    retrieval_tests_total: rules_len,
-                    validation_passed,
-                    issues,
-                };
-                wizard.set_test_results(results.clone());
-                wizard.save_checkpoint()?;
-
-                println!("\nResults:");
-                println!(
-                    "  Retrieval: {}/{}",
-                    results.retrieval_tests_passed, results.retrieval_tests_total
-                );
-                println!(
-                    "  Validation: {}",
-                    if results.validation_passed {
-                        "PASSED"
-                    } else {
-                        "FAILED"
-                    }
-                );
+                let results = wizard.run_materialization_test()?;
+                println!("\n{}", results.report());
 
                 println!("\nCommands:");
                 println!("  c - complete and save");
@@ -1600,6 +1798,132 @@ pub fn run_interactive(
 mod tests {
     use super::*;
 
+    fn materialization_draft() -> BrennerSkillDraft {
+        BrennerSkillDraft {
+            name: "Deployment checks".into(),
+            description: "Validate staging deployment before releasing production changes.".into(),
+            rules: vec![SkillRule {
+                id: "reviewed-staging-rule".into(),
+                description: "Run staging smoke checks before deploying.".into(),
+                evidence: vec!["Staging checks caught the regression before deployment.".into()],
+                source: Some(RuleSource {
+                    session_id: "source-session".into(),
+                    message_range: (4, 4),
+                }),
+                confidence: 0.9,
+            }],
+            examples: Vec::new(),
+            avoid_when: Vec::new(),
+            calibration: Vec::new(),
+            validation: None,
+        }
+    }
+
+    #[test]
+    fn materialization_retrieves_the_canonical_draft_and_reports_real_misses() {
+        let draft = materialization_draft();
+        let found = materialization_test(&draft, "staging:");
+        assert!(found.validation_passed, "{:?}", found.issues);
+        assert_eq!(found.retrieval_tests_total, 1);
+        assert_eq!(found.retrieval_tests_passed, 1);
+
+        let missed = materialization_test(&draft, "quasar");
+        assert!(missed.validation_passed, "{:?}", missed.issues);
+        assert_eq!(missed.retrieval_tests_total, 1);
+        assert_eq!(missed.retrieval_tests_passed, 0);
+        assert!(missed.issues.iter().any(|issue| issue.contains("quasar")));
+    }
+
+    #[test]
+    fn materialization_fails_on_invalid_conditions_and_duplicate_rule_ids() {
+        let mut draft = materialization_draft();
+        draft.rules[0].description = "::: if file:release.flag :::\nIncomplete scope".into();
+        let invalid_scope = materialization_test(&draft, "release");
+        assert!(!invalid_scope.validation_passed);
+        assert_eq!(invalid_scope.retrieval_tests_total, 0);
+        assert!(
+            invalid_scope
+                .issues
+                .iter()
+                .any(|issue| issue.starts_with("Canonical spec:"))
+        );
+
+        let mut duplicate = materialization_draft();
+        duplicate.rules.push(duplicate.rules[0].clone());
+        let duplicate_ids = materialization_test(&duplicate, "staging");
+        assert!(!duplicate_ids.validation_passed);
+        assert!(
+            duplicate_ids
+                .issues
+                .iter()
+                .any(|issue| issue.contains("Duplicate block ID"))
+        );
+    }
+
+    #[test]
+    fn materialization_does_not_count_empty_rules_or_wildcards_as_retrieval() {
+        let mut draft = materialization_draft();
+        draft.rules[0].description = "   ".into();
+        let empty_rule = materialization_test(&draft, "staging");
+        assert!(!empty_rule.validation_passed);
+        assert_eq!(empty_rule.retrieval_tests_total, 0);
+
+        let no_query = materialization_test(&materialization_draft(), "*");
+        assert!(no_query.validation_passed, "{:?}", no_query.issues);
+        assert_eq!(no_query.retrieval_tests_total, 0);
+        assert!(no_query.report().contains("retrieval: not run"));
+    }
+
+    #[test]
+    fn materialization_results_survive_checkpoint_resume() {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = WizardCheckpoint::new(
+            "quasar",
+            WizardState::MaterializationTest {
+                draft: materialization_draft(),
+                test_results: None,
+            },
+        );
+        let id = checkpoint.id.clone();
+        let mut wizard = BrennerWizard::resume(
+            checkpoint,
+            BrennerConfig {
+                output_dir: root.path().join("published"),
+                ..BrennerConfig::default()
+            },
+        )
+        .with_checkpoint_store(root.path().to_path_buf(), serde_json::json!({}))
+        .unwrap();
+        wizard.run_materialization_test().unwrap();
+        let envelope = crate::core::recovery::Checkpoint::load(root.path(), &id)
+            .unwrap()
+            .unwrap();
+        let saved = PersistedWizard::load(&envelope).unwrap();
+        let resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
+        match resumed.state() {
+            WizardState::MaterializationTest {
+                test_results: Some(results),
+                ..
+            } => {
+                assert_eq!(results.retrieval_tests_total, 1);
+                assert_eq!(results.retrieval_tests_passed, 0);
+                assert!(results.issues.iter().any(|issue| issue.contains("quasar")));
+            }
+            other => panic!("expected saved materialization results, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn guided_preview_uses_the_published_canonical_spec_and_preserves_evidence_ids() {
+        let draft = materialization_draft();
+        let spec = draft.to_spec();
+        assert_eq!(spec.sections[0].blocks[0].id, "reviewed-staging-rule");
+        assert_eq!(generate_skill_md(&draft), crate::core::spec_lens::compile_markdown(&spec));
+        let reparsed = crate::core::spec_lens::parse_markdown(&generate_skill_md(&draft)).unwrap();
+        assert_eq!(reparsed.metadata.id, "deployment-checks");
+        assert_eq!(reparsed.metadata.tags, ["brenner-mined"]);
+    }
+
     #[test]
     fn test_wizard_creation() {
         let wizard = BrennerWizard::new("test query", BrennerConfig::default());
@@ -1649,7 +1973,8 @@ mod tests {
 
         let md = wizard.generate_skill_md(&draft);
         assert!(md.contains("Test Skill"));
-        assert!(md.contains("rule-1"));
+        assert_eq!(draft.to_spec().sections[0].blocks[0].id, "rule-1");
+        assert!(md.contains("Always test your code"));
         assert!(md.contains("Avoid When"));
     }
 

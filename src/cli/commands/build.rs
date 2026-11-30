@@ -1313,7 +1313,7 @@ fn run_guided_wizard(
             draft,
             manifest_json,
         } => {
-            let spec = guided_build_spec(&draft);
+            let spec = draft.to_spec();
             crate::core::validation::validate(&spec)?;
             let spec_json = serde_json::to_string_pretty(&spec)?;
             let output_dir = settings
@@ -1413,103 +1413,6 @@ fn guided_evidence_index(
         index.coverage.avg_confidence = confidence / index.coverage.rules_with_evidence as f32;
     }
     index
-}
-
-/// Preserve reviewed rule IDs when publishing a guided draft.
-fn guided_build_spec(draft: &crate::cass::BrennerSkillDraft) -> crate::core::SkillSpec {
-    use crate::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
-
-    let id = draft
-        .name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
-                character.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .to_string();
-    let mut spec = SkillSpec::new(
-        if id.is_empty() { "guided-skill" } else { &id },
-        &draft.name,
-    );
-    spec.metadata.version = "0.1.0".into();
-    spec.metadata.description = draft.description.clone();
-    spec.metadata.tags = vec!["brenner-mined".into()];
-    let mut rules = SkillSection {
-        id: "rules".into(),
-        title: "Rules".into(),
-        blocks: Vec::new(),
-    };
-    for rule in &draft.rules {
-        let mut content = format!(
-            "{}\n\nConfidence: {:.0}%",
-            rule.description,
-            rule.confidence * 100.0
-        );
-        if !rule.evidence.is_empty() {
-            content.push_str("\n\nEvidence:\n");
-            for excerpt in &rule.evidence {
-                content.push_str(&format!("- {excerpt}\n"));
-            }
-        }
-        rules.blocks.push(SkillBlock {
-            id: rule.id.clone(),
-            block_type: BlockType::Rule,
-            content,
-        });
-    }
-    if !rules.blocks.is_empty() {
-        spec.sections.push(rules);
-    }
-    if !draft.examples.is_empty() {
-        spec.sections.push(SkillSection {
-            id: "examples".into(),
-            title: "Examples".into(),
-            blocks: draft
-                .examples
-                .iter()
-                .enumerate()
-                .map(|(index, example)| SkillBlock {
-                    id: format!("guided-example-{index}"),
-                    block_type: BlockType::Code,
-                    content: format!(
-                        "{}\n\nContext: {}\n\n{}",
-                        example.title, example.context, example.content
-                    ),
-                })
-                .collect(),
-        });
-    }
-    for (id, title, items, block_type) in [
-        ("avoid", "Avoid When", &draft.avoid_when, BlockType::Pitfall),
-        (
-            "calibration",
-            "Calibration",
-            &draft.calibration,
-            BlockType::Text,
-        ),
-    ] {
-        if !items.is_empty() {
-            spec.sections.push(SkillSection {
-                id: id.into(),
-                title: title.into(),
-                blocks: items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, text)| SkillBlock {
-                        id: format!("guided-{id}-{index}"),
-                        block_type: block_type.clone(),
-                        content: text.clone(),
-                    })
-                    .collect(),
-            });
-        }
-    }
-    spec
 }
 
 /// Preserve pattern identities and typed blocks in the canonical build output.
