@@ -544,6 +544,169 @@ fn test_mcp_tcp_partial_requests_notifications_and_disconnects_are_isolated() ->
 }
 
 #[test]
+fn test_mcp_stdio_notifications_execute_once_without_responses() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_stdio_notification_dispatch")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    for method in ["ping", "tools/list", "resources/list", "unknown/notification"] {
+        client.notify(method, json!({}))?;
+        let response = client.request("ping", json!({}))?;
+        assert_eq!(response.json["id"], response.request_id, "{}", response.raw);
+    }
+    client.notify("tools/call", json!({"name": "missing-tool"}))?;
+    client.notify(
+        "tools/call",
+        json!({
+            "name": "feedback",
+            "arguments": {"skill_id": "rust-error-handling", "helpful": true},
+        }),
+    )?;
+    let response = client.request("ping", json!({}))?;
+    assert_eq!(response.json["id"], response.request_id, "{}", response.raw);
+
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let records = db.list_skill_feedback(Some("rust-error-handling"), 10, 0)?;
+    assert_eq!(records.len(), 1, "notification must execute exactly once");
+    assert_eq!(records[0].feedback_type, "positive");
+    assert_eq!(records[0].rating, None, "boolean feedback is not a star rating");
+    Ok(())
+}
+
+#[test]
+fn test_mcp_tcp_notifications_and_null_request_ids() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_tcp_notification_dispatch")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut client = server.connect()?;
+
+    for method in ["ping", "tools/list", "resources/list", "unknown/notification"] {
+        client.send(&json!({"jsonrpc": "2.0", "method": method}))?;
+        assert!(client.request("ping", json!({}))?.is_success());
+    }
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {"name": "missing-tool"},
+    }))?;
+    client.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "tools/call",
+        "params": {
+            "name": "feedback",
+            "arguments": {"skill_id": "rust-error-handling", "helpful": false},
+        },
+    }))?;
+    assert!(client.request("ping", json!({}))?.is_success());
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let records = db.list_skill_feedback(Some("rust-error-handling"), 10, 0)?;
+    assert_eq!(records.len(), 1, "notification must execute exactly once");
+    assert_eq!(records[0].feedback_type, "negative");
+    assert_eq!(records[0].rating, None, "boolean feedback is not a star rating");
+
+    client.send(&json!({"jsonrpc": "2.0", "method": "ping", "id": null}))?;
+    let response = client.read_response()?;
+    assert!(response.is_success());
+    assert_eq!(response.json.get("id"), Some(&Value::Null));
+
+    for invalid in [
+        json!({"jsonrpc": "1.0", "method": "ping", "id": 3}),
+        json!({"jsonrpc": "2.0", "method": "ping", "id": false}),
+        json!({"jsonrpc": "2.0", "method": 5}),
+        json!({"jsonrpc": "2.0", "method": "ping", "params": false}),
+    ] {
+        client.send(&invalid)?;
+        let response = client.read_response()?;
+        assert_eq!(response.error_code(), Some(-32600));
+        assert_eq!(response.json.get("id"), Some(&Value::Null));
+    }
+    assert!(client.request("ping", json!({}))?.is_success());
+    Ok(())
+}
+
+/// A rebuild has a gap between moving the old store aside and publishing its
+/// replacement. Failed tool requests during that gap must not reach the old DB.
+#[cfg(unix)]
+fn verify_mcp_store_replacement(
+    fixture: &mut E2EFixture,
+    mut request: impl FnMut(&str, Value) -> Result<McpResponse>,
+) -> Result<()> {
+    let archived = fixture.root.join("archived-ms-store");
+    std::fs::rename(&fixture.ms_root, &archived)?;
+    let feedback = json!({
+        "name": "feedback",
+        "arguments": {"skill_id": "rust-error-handling", "helpful": true},
+    });
+    let missing = request("tools/call", feedback.clone())?;
+    assert_eq!(missing.error_code(), Some(-32603), "{}", missing.raw);
+    assert_eq!(missing.json["error"]["data"]["retryable"], true);
+    assert!(!fixture.ms_root.exists(), "must not fabricate a new store");
+    assert!(request("ping", json!({}))?.is_success());
+
+    // A database may appear before the other replacement components are ready.
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "initialize incomplete replacement store");
+    let index = fixture.ms_root.join("index");
+    let unpublished_index = fixture.root.join("unpublished-index");
+    std::fs::rename(&index, &unpublished_index)?;
+    let missing_index = request("tools/call", feedback.clone())?;
+    assert_eq!(missing_index.error_code(), Some(-32603), "{}", missing_index.raw);
+    assert!(!index.exists(), "must not initialize an empty replacement index");
+    std::fs::rename(&unpublished_index, &index)?;
+
+    // Existing but unreadable replacement files also keep the gate closed.
+    std::fs::rename(
+        fixture.ms_root.join("ms.db"),
+        fixture.ms_root.join("unpublished.ms.db"),
+    )?;
+    std::fs::write(fixture.ms_root.join("ms.db"), b"incomplete database")?;
+    let incomplete = request("tools/call", feedback.clone())?;
+    assert_eq!(incomplete.error_code(), Some(-32603), "{}", incomplete.raw);
+    assert_eq!(incomplete.json["error"]["data"]["retryable"], true);
+    let stale_read = request("tools/call", json!({"name": "list", "arguments": {}}))?;
+    assert_eq!(stale_read.error_code(), Some(-32603));
+
+    let archived_db = ms::storage::Database::open_readonly(archived.join("ms.db"))?;
+    assert_eq!(archived_db.count_skill_feedback("rust-error-handling")?, 0);
+
+    // Preserve the incomplete store, then publish a valid replacement using
+    // the real CLI while the same server process and connection remain alive.
+    std::fs::rename(&fixture.ms_root, fixture.root.join("incomplete-ms-store"))?;
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "initialize replacement store");
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index replacement store");
+    let recovered = request("tools/call", feedback)?;
+    assert!(recovered.is_success(), "{}", recovered.raw);
+    assert!(!recovered.tool_is_error(), "{}", recovered.raw);
+    let recorded: Value = serde_json::from_str(recovered.tool_text().unwrap())?;
+    assert_eq!(recorded["recorded"], true);
+
+    let live_db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(live_db.count_skill_feedback("rust-error-handling")?, 1);
+    assert_eq!(archived_db.count_skill_feedback("rust-error-handling")?, 0);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_mcp_stdio_blocks_orphaned_store_access_and_recovers() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_stdio_store_recovery")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    verify_mcp_store_replacement(&mut fixture, |method, params| client.request(method, params))
+}
+
+#[cfg(unix)]
+#[test]
+fn test_mcp_tcp_blocks_orphaned_store_access_and_recovers() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_tcp_store_recovery")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut client = server.connect()?;
+    assert!(client.request("initialize", json!({}))?.is_success());
+    verify_mcp_store_replacement(&mut fixture, |method, params| client.request(method, params))
+}
+
+#[test]
 fn test_mcp_server_startup() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_server_startup")?;
 

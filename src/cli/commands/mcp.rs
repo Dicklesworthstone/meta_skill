@@ -199,7 +199,7 @@ fn serialize_response_safe(response: &JsonRpcResponse) -> String {
                 None,
             );
             serde_json::to_string(&fallback).unwrap_or_else(|_| {
-                r#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"Serialization failed"}}"#
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Serialization failed"}}"#
                     .to_string()
             })
         }
@@ -237,7 +237,6 @@ pub struct ServeArgs {
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
-    jsonrpc: String,
     id: Option<Value>,
     method: String,
     #[serde(default)]
@@ -247,7 +246,6 @@ struct JsonRpcRequest {
 #[derive(Debug, Serialize)]
 struct JsonRpcResponse {
     jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
@@ -892,8 +890,7 @@ fn run_tcp_server(mut ctx: AppContext, listener: std::net::TcpListener, debug: b
     for event in requests {
         match event {
             TcpEvent::Request { line, reply } => {
-                maybe_reopen_stores(&mut ctx, &mut opened, debug);
-                let response = handle_request(&ctx, &line, debug)
+                let response = handle_request(&mut ctx, &mut opened, &line, debug)
                     .as_ref()
                     .map(serialize_response_safe);
                 // Notifications still acknowledge the worker internally so it
@@ -1013,13 +1010,8 @@ fn run_stdio_server(mut ctx: AppContext, debug: bool) -> Result<()> {
             eprintln!("[ms-mcp] <- {line}");
         }
 
-        // Reopen the DB + search index first if the on-disk store was rebuilt
-        // since we last opened it — otherwise we would serve stale reads and
-        // land writes in the orphaned (renamed) directory (issue #135).
-        maybe_reopen_stores(&mut ctx, &mut opened, debug);
-
         // Handle request - returns None for notifications (no response needed)
-        if let Some(response) = handle_request(&ctx, &line, debug) {
+        if let Some(response) = handle_request(&mut ctx, &mut opened, &line, debug) {
             // CRITICAL: Use safe serialization to ensure no ANSI codes leak through
             let response_json = serialize_response_safe(&response);
 
@@ -1051,78 +1043,139 @@ fn run_stdio_server(mut ctx: AppContext, debug: bool) -> Result<()> {
 
 /// Reopen the backing store if it changed on disk since `opened` was recorded.
 ///
-/// A long-running `ms mcp serve` holds open file descriptors into the state
-/// directory. When a reindex/rebuild renames the live dir to a backup and
-/// writes a fresh one in its place, those descriptors keep following the old
-/// (renamed) inodes: the server serves stale reads and lands writes in the
-/// orphaned backup while still returning `recorded: true` — a silent
-/// split-brain (issue #135).
-///
-/// Detection is via [`AppContext::store_identity`] (device+inode of the db file
-/// and index dir), which changes only when the files are *replaced*, never on
-/// ordinary in-place writes — so this never triggers a spurious reopen. A reopen
-/// is skipped while the db is absent (a rebuild swapped the dir but has not yet
-/// created the fresh db) so we do not fabricate an empty store; the change is
-/// then picked up on the next request once the new db exists. Reopen failures
-/// (e.g. a half-written rebuild) leave the current handles in place and are
-/// retried on the next request.
-fn maybe_reopen_stores(ctx: &mut AppContext, opened: &mut StoreIdentity, debug: bool) {
+/// A long-running MCP server keeps handles to renamed files after a rebuild
+/// moves its state directory aside. Missing or incomplete replacement stores
+/// must block tool execution; otherwise acknowledged writes can land in the
+/// orphaned database while file-based tracking goes into a different directory.
+fn maybe_reopen_stores(
+    ctx: &mut AppContext,
+    opened: &mut StoreIdentity,
+    debug: bool,
+) -> Result<()> {
     let current = ctx.store_identity();
-    if current == *opened || !current.db_present() {
-        return;
+    if current == *opened {
+        return Ok(());
     }
+    if !current.db_present() {
+        return Err(MsError::Config(
+            "MCP backing store is being replaced; retry after the database is available".to_string(),
+        ));
+    }
+    // The general open helpers initialize missing stores. During recovery that
+    // would publish an empty index/archive in the middle of someone else's
+    // rebuild, so require the replacement components to exist first.
+    if !ctx.ms_root.join("index/meta.json").is_file() {
+        return Err(MsError::Config(
+            "MCP replacement search index is not ready; retry after the rebuild".to_string(),
+        ));
+    }
+    git2::Repository::open(ctx.ms_root.join("archive"))?;
+
     match ctx.reopen_stores() {
         Ok(()) => {
-            // Baseline against the store we actually reopened onto.
-            *opened = ctx.store_identity();
+            // Do not baseline the new handles against a later replacement
+            // that raced this reopen. Leave that change visible to the next
+            // request and refuse to use this potentially mixed generation.
+            *opened = current;
+            if ctx.store_identity() != *opened {
+                return Err(MsError::Config(
+                    "MCP backing store changed again during recovery; retry the request".to_string(),
+                ));
+            }
             if debug {
                 eprintln!(
                     "[ms-mcp] Backing store changed on disk; reopened SQLite DB + search index"
                 );
             }
+            Ok(())
         }
-        Err(e) => {
-            warn!("MCP: backing store changed on disk but reopen failed (will retry): {e}");
+        Err(error) => {
+            warn!("MCP: backing store changed on disk but reopen failed (will retry): {error}");
             if debug {
-                eprintln!("[ms-mcp] reopen after store change failed (retry next request): {e}");
+                eprintln!("[ms-mcp] reopen after store change failed (retry next request): {error}");
             }
+            Err(error)
         }
     }
 }
 
-fn handle_request(ctx: &AppContext, line: &str, debug: bool) -> Option<JsonRpcResponse> {
-    // Parse JSON-RPC request
-    let request: JsonRpcRequest = match serde_json::from_str(line) {
-        Ok(r) => r,
-        Err(e) => {
-            return Some(JsonRpcResponse::error(
-                None,
-                PARSE_ERROR,
-                format!("Parse error: {e}"),
-                None,
-            ));
-        }
-    };
-
-    // Validate JSON-RPC version
-    if request.jsonrpc != "2.0" {
-        return Some(JsonRpcResponse::error(
-            request.id,
+/// Distinguish malformed JSON, invalid envelopes, and valid notifications before
+/// touching storage. An explicit null ID is a request, not an absent ID.
+fn parse_request(line: &str) -> std::result::Result<JsonRpcRequest, JsonRpcResponse> {
+    let value: Value = serde_json::from_str(line).map_err(|error| {
+        JsonRpcResponse::error(
+            None,
+            PARSE_ERROR,
+            format!("Parse error: {error}"),
+            None,
+        )
+    })?;
+    let id = value.get("id").cloned();
+    if !value.is_object()
+        || value.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || value.get("method").and_then(Value::as_str).is_none()
+        || value
+            .get("params")
+            .is_some_and(|params| !params.is_object() && !params.is_array())
+        || id
+            .as_ref()
+            .is_some_and(|id| !matches!(id, Value::Null | Value::Number(_) | Value::String(_)))
+    {
+        return Err(JsonRpcResponse::error(
+            None,
             INVALID_REQUEST,
-            "Invalid JSON-RPC version".to_string(),
+            "Invalid JSON-RPC request".to_string(),
             None,
         ));
     }
 
-    // Dispatch method
-    match request.method.as_str() {
+    let mut request: JsonRpcRequest = serde_json::from_value(value).map_err(|error| {
+        JsonRpcResponse::error(
+            None,
+            INVALID_REQUEST,
+            format!("Invalid request: {error}"),
+            None,
+        )
+    })?;
+    // Option<Value> deserialization collapses explicit null and missing fields.
+    request.id = id;
+    Ok(request)
+}
+
+fn handle_request(
+    ctx: &mut AppContext,
+    opened: &mut StoreIdentity,
+    line: &str,
+    debug: bool,
+) -> Option<JsonRpcResponse> {
+    let request = match parse_request(line) {
+        Ok(request) => request,
+        Err(response) => return Some(response),
+    };
+    let notification = request.id.is_none();
+
+    // Protocol discovery and ping remain usable while a rebuild is in progress,
+    // but no tool may read stale data or mutate an orphaned store.
+    if request.method == "tools/call" {
+        if let Err(error) = maybe_reopen_stores(ctx, opened, debug) {
+            return (!notification).then(|| {
+                JsonRpcResponse::error(
+                    request.id,
+                    INTERNAL_ERROR,
+                    format!("MCP backing store unavailable: {error}"),
+                    Some(serde_json::json!({"retryable": true})),
+                )
+            });
+        }
+    }
+
+    let response = match request.method.as_str() {
         "initialize" => Some(handle_initialize(request.id, &request.params)),
         "initialized" | "notifications/initialized" => handle_initialized(request.id),
         "tools/list" => Some(handle_tools_list(request.id)),
         "tools/call" => Some(handle_tools_call(ctx, request.id, &request.params, debug)),
         "ping" => Some(handle_ping(request.id)),
         "shutdown" => Some(handle_shutdown(request.id)),
-        // Return empty results for resource endpoints we don't support
         "resources/list" => Some(JsonRpcResponse::success(
             request.id,
             serde_json::json!({"resources": []}),
@@ -1131,19 +1184,20 @@ fn handle_request(ctx: &AppContext, line: &str, debug: bool) -> Option<JsonRpcRe
             request.id,
             serde_json::json!({"resourceTemplates": []}),
         )),
-        _ => {
-            // JSON-RPC 2.0: notifications (no id) MUST NOT receive a response
-            if request.id.is_none() {
-                None
-            } else {
-                Some(JsonRpcResponse::error(
-                    request.id,
-                    METHOD_NOT_FOUND,
-                    format!("Method not found: {}", request.method),
-                    None,
-                ))
-            }
-        }
+        _ => Some(JsonRpcResponse::error(
+            request.id,
+            METHOD_NOT_FOUND,
+            format!("Method not found: {}", request.method),
+            None,
+        )),
+    };
+    // All valid notifications execute once but emit no envelope, including
+    // known methods and failed tool calls. Otherwise the unsolicited response
+    // can be mistaken for the next request's response on either transport.
+    if notification {
+        None
+    } else {
+        response
     }
 }
 
@@ -1861,12 +1915,11 @@ fn handle_tool_feedback(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 
     // Record feedback using record_skill_feedback
     let feedback_type = if helpful { "positive" } else { "negative" };
-    let rating = if helpful { Some(1) } else { Some(-1) };
     ctx.db
-        .record_skill_feedback(skill_id, feedback_type, rating, comment)?;
+        .record_skill_feedback(skill_id, feedback_type, None, comment)?;
 
     // Also update SignalBandit and ContextualBandit under ms_root
-    let _ = super::feedback::update_bandits(ctx, skill_id, feedback_type, rating, comment);
+    let _ = super::feedback::update_bandits(ctx, skill_id, feedback_type, None, comment);
 
     let output = serde_json::json!({
         "recorded": true,
@@ -2211,6 +2264,45 @@ mod tests {
         );
         assert!(resp.result.is_none());
         assert!(resp.error.is_some());
+    }
+
+    #[test]
+    fn test_parse_request_distinguishes_notifications_and_null_ids() {
+        let notification = parse_request(r#"{"jsonrpc":"2.0","method":"ping"}"#).unwrap();
+        assert!(notification.id.is_none());
+        let null_id =
+            parse_request(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap();
+        assert_eq!(null_id.id, Some(Value::Null));
+        for id in [serde_json::json!(17), serde_json::json!("request-17")] {
+            let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+            assert_eq!(parse_request(&request.to_string()).unwrap().id, Some(id));
+        }
+    }
+
+    #[test]
+    fn test_parse_request_errors_have_null_id() {
+        let malformed = parse_request("{").unwrap_err();
+        assert_eq!(malformed.error.as_ref().unwrap().code, PARSE_ERROR);
+        let encoded: Value = serde_json::from_str(&serialize_response_safe(&malformed)).unwrap();
+        assert_eq!(encoded.get("id"), Some(&Value::Null));
+
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({"jsonrpc": "1.0", "method": "ping", "id": 1}),
+            serde_json::json!({"jsonrpc": "2.0", "method": 5}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "ping", "id": true}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "ping", "id": []}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "ping", "params": false}),
+            serde_json::json!({"jsonrpc": "2.0", "method": "ping", "params": null}),
+        ] {
+            let response = parse_request(&invalid.to_string()).unwrap_err();
+            assert_eq!(response.error.as_ref().unwrap().code, INVALID_REQUEST);
+            let encoded: Value =
+                serde_json::from_str(&serialize_response_safe(&response)).unwrap();
+            assert_eq!(encoded.get("id"), Some(&Value::Null));
+        }
     }
 
     #[test]
