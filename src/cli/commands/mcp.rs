@@ -15,6 +15,11 @@
 //! See [`sanitize_mcp_output`] and [`validate_mcp_json`] for details.
 
 use std::io::{self, BufRead, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -217,7 +222,7 @@ pub enum McpCommand {
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
-    /// Enable TCP transport on specified port (in addition to stdio)
+    /// Serve concurrent clients over TCP on localhost instead of stdio
     #[arg(long)]
     pub tcp_port: Option<u16>,
 
@@ -839,7 +844,10 @@ fn run_serve(ctx: &AppContext, args: &ServeArgs) -> Result<()> {
             ))
         })?;
         if debug {
-            eprintln!("[ms-mcp] TCP transport listening on 127.0.0.1:{port}");
+            eprintln!(
+                "[ms-mcp] TCP transport listening on {}",
+                listener.local_addr()?
+            );
         }
         return run_tcp_server(ctx.clone(), listener, debug);
     }
@@ -851,28 +859,130 @@ fn run_serve(ctx: &AppContext, args: &ServeArgs) -> Result<()> {
     run_stdio_server(ctx.clone(), debug)
 }
 
+// Keep socket I/O concurrent without sharing the non-Sync database/archive
+// handles or racing read-modify-write updates to feedback and cooldown files.
+// Each connection has at most one outstanding request, so an idle client or
+// a client that stops reading its responses cannot hold up other agents.
+const MAX_TCP_CONNECTIONS: usize = 64;
+const MAX_TCP_REQUEST_BYTES: usize = 1024 * 1024;
+
+enum TcpEvent {
+    Request {
+        line: String,
+        reply: mpsc::SyncSender<Option<String>>,
+    },
+    AcceptError(io::Error),
+}
+
+struct TcpConnectionPermit(Arc<AtomicUsize>);
+
+impl Drop for TcpConnectionPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn run_tcp_server(mut ctx: AppContext, listener: std::net::TcpListener, debug: bool) -> Result<()> {
+    let (events, requests) = mpsc::sync_channel(MAX_TCP_CONNECTIONS);
+    std::thread::Builder::new()
+        .name("ms-mcp-accept".to_string())
+        .spawn(move || accept_tcp_clients(listener, events))?;
+
     let mut opened = ctx.store_identity();
-    for stream in listener.incoming().flatten() {
-        let Ok(write_stream) = stream.try_clone() else {
-            continue;
-        };
-        let reader = io::BufReader::new(stream);
-        let mut writer = io::BufWriter::new(write_stream);
-        for line in reader.lines().map_while(std::result::Result::ok) {
-            if line.trim().is_empty() {
-                continue;
+    for event in requests {
+        match event {
+            TcpEvent::Request { line, reply } => {
+                maybe_reopen_stores(&mut ctx, &mut opened, debug);
+                let response = handle_request(&ctx, &line, debug)
+                    .as_ref()
+                    .map(serialize_response_safe);
+                // Notifications still acknowledge the worker internally so it
+                // can read the next request, but emit no bytes on the socket.
+                let _ = reply.send(response);
             }
-            maybe_reopen_stores(&mut ctx, &mut opened, debug);
-            if let Some(response) = handle_request(&ctx, &line, debug) {
-                let response_json = serialize_response_safe(&response);
-                if writeln!(writer, "{response_json}").is_err() || writer.flush().is_err() {
-                    break;
-                }
-            }
+            TcpEvent::AcceptError(error) => return Err(error.into()),
         }
     }
     Ok(())
+}
+
+fn accept_tcp_clients(listener: std::net::TcpListener, events: mpsc::SyncSender<TcpEvent>) {
+    let active = Arc::new(AtomicUsize::new(0));
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let _ = events.send(TcpEvent::AcceptError(error));
+                break;
+            }
+        };
+        // Only the acceptor increments this counter; workers decrement it
+        // when their socket closes, including on spawn failure or panic.
+        if active.load(Ordering::Relaxed) >= MAX_TCP_CONNECTIONS {
+            warn!("MCP TCP connection limit reached; refusing additional client");
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let permit = TcpConnectionPermit(Arc::clone(&active));
+        let events = events.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("ms-mcp-client".to_string())
+            .spawn(move || {
+                let _permit = permit;
+                if let Err(error) = serve_tcp_client(stream, &events) {
+                    debug!(%error, "MCP TCP client disconnected");
+                }
+            })
+        {
+            warn!(%error, "Unable to start MCP TCP client worker");
+        }
+    }
+}
+
+fn serve_tcp_client(
+    stream: std::net::TcpStream,
+    events: &mpsc::SyncSender<TcpEvent>,
+) -> io::Result<()> {
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+    let mut writer = io::BufWriter::new(stream.try_clone()?);
+    let mut reader = io::BufReader::new(stream);
+    loop {
+        let mut bytes = Vec::new();
+        let count = io::Read::take(&mut reader, (MAX_TCP_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut bytes)?;
+        if count == 0 {
+            return Ok(());
+        }
+        if count > MAX_TCP_REQUEST_BYTES {
+            let error = JsonRpcResponse::error(
+                None,
+                -32600,
+                format!("TCP request exceeds {MAX_TCP_REQUEST_BYTES} bytes"),
+                None,
+            );
+            writeln!(writer, "{}", serialize_response_safe(&error))?;
+            writer.flush()?;
+            return Ok(());
+        }
+        let line = String::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (reply, response) = mpsc::sync_channel(1);
+        if events.send(TcpEvent::Request { line, reply }).is_err() {
+            return Ok(());
+        }
+        match response.recv() {
+            Ok(Some(response)) => {
+                writeln!(writer, "{response}")?;
+                writer.flush()?;
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(()),
+        }
+    }
 }
 
 fn run_stdio_server(mut ctx: AppContext, debug: bool) -> Result<()> {
@@ -1324,8 +1434,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
     }
 
-    let loaded =
-        super::load::load_skill_in_dir(ctx, &load_args, &args.skill, &working_dir)?;
+    let loaded = super::load::load_skill_in_dir(ctx, &load_args, &args.skill, &working_dir)?;
     let skill = ctx
         .db
         .get_skill(&loaded.skill_id)?
@@ -1673,8 +1782,7 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let mut suggest_ctx = ctx.clone();
     suggest_ctx.output_format = OutputFormat::Json;
     suggest_ctx.robot_mode = true;
-    let recommendations =
-        super::suggest::recommend(&suggest_ctx, &suggest_args, Some(threshold))?;
+    let recommendations = super::suggest::recommend(&suggest_ctx, &suggest_args, Some(threshold))?;
     let suggestions = &recommendations.output;
     let contexts: Vec<_> = recommendations
         .detected_contexts

@@ -11,6 +11,7 @@ use super::fixture::E2EFixture;
 use ms::error::Result;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -264,6 +265,117 @@ impl Drop for McpClient {
     }
 }
 
+/// TCP fixtures bind an OS-assigned port and read the actual address from the
+/// server's debug stream, avoiding a reserve-port/drop/rebind race in CI.
+struct TcpMcpServer {
+    child: Child,
+    address: SocketAddr,
+}
+
+impl TcpMcpServer {
+    fn spawn(fixture: &E2EFixture) -> Result<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ms"))
+            .args(["mcp", "serve", "--tcp-port", "0", "--debug"])
+            .env("HOME", &fixture.root)
+            .env("MS_ROOT", &fixture.ms_root)
+            .env("MS_CONFIG", &fixture.config_path)
+            .env("MS_PLAIN_OUTPUT", "1")
+            .current_dir(&fixture.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let stderr = child.stderr.take().expect("TCP server stderr");
+        let (ready, address) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr)
+                .lines()
+                .map_while(std::result::Result::ok)
+            {
+                if let Some(address) = line.strip_prefix("[ms-mcp] TCP transport listening on ") {
+                    let _ = ready.send(address.parse::<SocketAddr>());
+                }
+                // Keep draining stderr after startup so debug output cannot
+                // fill the child's pipe and interfere with transport tests.
+            }
+        });
+        match address.recv_timeout(Duration::from_secs(20)) {
+            Ok(Ok(address)) => Ok(Self { child, address }),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(ms::error::MsError::Timeout(format!(
+                    "MCP TCP server did not report its address: {result:?}"
+                )))
+            }
+        }
+    }
+
+    fn connect(&self) -> Result<TcpMcpClient> {
+        let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+        Ok(TcpMcpClient {
+            stream: BufReader::new(stream),
+            request_id: 0,
+        })
+    }
+}
+
+impl Drop for TcpMcpServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct TcpMcpClient {
+    stream: BufReader<TcpStream>,
+    request_id: u64,
+}
+
+impl TcpMcpClient {
+    fn send(&mut self, value: &Value) -> Result<()> {
+        writeln!(self.stream.get_mut(), "{value}")?;
+        self.stream.get_mut().flush()?;
+        Ok(())
+    }
+
+    fn read_response(&mut self) -> Result<McpResponse> {
+        let mut raw = String::new();
+        if self.stream.read_line(&mut raw)? == 0 {
+            return Err(ms::error::MsError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "MCP TCP server closed connection",
+            )));
+        }
+        let json = serde_json::from_str(&raw)?;
+        Ok(McpResponse {
+            raw,
+            json,
+            request_id: self.request_id,
+        })
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<McpResponse> {
+        self.request_id += 1;
+        self.send(&json!({
+            "jsonrpc": "2.0",
+            "id": self.request_id,
+            "method": method,
+            "params": params,
+        }))?;
+        let response = self.read_response()?;
+        assert_eq!(response.json["id"], self.request_id);
+        assert!(!response.contains_ansi(), "{}", response.raw);
+        Ok(response)
+    }
+
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<McpResponse> {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+}
+
 /// Response from MCP server
 struct McpResponse {
     raw: String,
@@ -358,6 +470,78 @@ fn setup_mcp_fixture(scenario: &str) -> Result<E2EFixture> {
 // ============================================================================
 // Tests
 // ============================================================================
+
+#[test]
+fn test_mcp_tcp_idle_client_does_not_block_shared_index_and_search() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_tcp_concurrent_clients")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut first = server.connect()?;
+    assert!(first.request("initialize", json!({}))?.is_success());
+
+    // Keep the first session connected and idle. The old accept/read loop
+    // could never answer this second client until the first disconnected.
+    let mut second = server.connect()?;
+    assert!(second.request("ping", json!({}))?.is_success());
+    fixture.create_skill_in_layer(
+        "tcp-shared-skill",
+        "---\nid: tcp-shared-skill\nname: Shared TCP Skill\ndescription: Verify the tcpnebula protocol\n---\n\n## Rules\n\n- Inspect the tcpnebula before changing it.\n",
+        "project",
+    )?;
+    let indexed = second.call_tool("index", json!({}))?;
+    assert!(!indexed.tool_is_error(), "{}", indexed.raw);
+    let index: Value = serde_json::from_str(indexed.tool_text().unwrap())?;
+    assert_eq!(index["status"], "ok");
+
+    // A different, already-connected agent must immediately observe the
+    // committed index through the same dispatcher and reopened reader.
+    let searched = first.call_tool("search", json!({"query": "tcpnebula"}))?;
+    assert!(!searched.tool_is_error(), "{}", searched.raw);
+    let search: Value = serde_json::from_str(searched.tool_text().unwrap())?;
+    assert_eq!(search["results"][0]["id"], "tcp-shared-skill");
+    let loaded = second.call_tool("load", json!({"skill": "tcp-shared-skill"}))?;
+    assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+    let load: Value = serde_json::from_str(loaded.tool_text().unwrap())?;
+    assert!(load["content"].as_str().unwrap().contains("tcpnebula"));
+    assert!(first.request("ping", json!({}))?.is_success());
+    Ok(())
+}
+
+#[test]
+fn test_mcp_tcp_partial_requests_notifications_and_disconnects_are_isolated() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_tcp_client_isolation")?;
+    let server = TcpMcpServer::spawn(&fixture)?;
+    let mut first = server.connect()?;
+    assert!(first.request("initialize", json!({}))?.is_success());
+    first.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {},
+    }))?;
+    // A notification must produce no socket response and must release the
+    // worker to read the subsequent request with its own response ID.
+    assert!(first.request("ping", json!({}))?.is_success());
+
+    let mut partial = server.connect()?;
+    partial
+        .stream
+        .get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\"")?;
+    partial.stream.get_mut().flush()?;
+    assert!(first.request("ping", json!({}))?.is_success());
+
+    let mut malformed = server.connect()?;
+    malformed.stream.get_mut().write_all(b"not-json\n")?;
+    malformed.stream.get_mut().flush()?;
+    assert_eq!(malformed.read_response()?.error_code(), Some(-32700));
+    assert!(malformed.request("ping", json!({}))?.is_success());
+
+    drop(partial);
+    drop(malformed);
+    assert!(first.request("ping", json!({}))?.is_success());
+    let mut replacement = server.connect()?;
+    assert!(replacement.request("ping", json!({}))?.is_success());
+    Ok(())
+}
 
 #[test]
 fn test_mcp_server_startup() -> Result<()> {
@@ -718,7 +902,9 @@ fn setup_mcp_scoped_source_fixture(scenario: &str) -> Result<E2EFixture> {
             "project",
         )?;
         std::fs::write(
-            fixture.skills_dirs["project"].join(skill_id).join("skill.spec.json"),
+            fixture.skills_dirs["project"]
+                .join(skill_id)
+                .join("skill.spec.json"),
             serde_json::to_string_pretty(&spec)?,
         )?;
     }
@@ -744,7 +930,10 @@ fn test_mcp_load_uses_request_directory_for_sources_and_prerequisites() -> Resul
         assert_eq!(payload["cwd"], project.to_string_lossy().as_ref());
         let marker = directory.to_uppercase();
         let content = payload["content"].as_str().unwrap();
-        assert!(content.contains(&format!("ROOT_{marker}_GUIDANCE")), "{content}");
+        assert!(
+            content.contains(&format!("ROOT_{marker}_GUIDANCE")),
+            "{content}"
+        );
         assert!(!content.contains("ROOT_SERVER_GUIDANCE"), "{content}");
         let dependencies = payload["dependencies"].as_array().unwrap();
         assert_eq!(dependencies.len(), 1, "{payload}");
@@ -773,7 +962,12 @@ fn test_mcp_load_uses_request_directory_for_sources_and_prerequisites() -> Resul
     )?;
     assert!(!response.tool_is_error(), "{}", response.raw);
     let packed: Value = serde_json::from_str(response.tool_text().unwrap())?;
-    assert!(packed["content"].as_str().unwrap().contains("ROOT_ALPHA_GUIDANCE"));
+    assert!(
+        packed["content"]
+            .as_str()
+            .unwrap()
+            .contains("ROOT_ALPHA_GUIDANCE")
+    );
     assert!(
         packed["dependencies"][0]["content"]
             .as_str()
@@ -782,10 +976,7 @@ fn test_mcp_load_uses_request_directory_for_sources_and_prerequisites() -> Resul
     );
     assert!(packed["token_estimate"].as_u64().unwrap() <= 2000);
 
-    let response = client.call_tool(
-        "load",
-        json!({"skill": "scoped-source", "level": "full"}),
-    )?;
+    let response = client.call_tool("load", json!({"skill": "scoped-source", "level": "full"}))?;
     assert!(!response.tool_is_error(), "{}", response.raw);
     let default: Value = serde_json::from_str(response.tool_text().unwrap())?;
     assert_eq!(default["cwd"], fixture.root.to_string_lossy().as_ref());
@@ -800,8 +991,7 @@ fn test_mcp_load_uses_request_directory_for_sources_and_prerequisites() -> Resul
         json!(fixture.root.join("missing-directory")),
         json!(fixture.root.join("server.flag")),
     ] {
-        let response =
-            client.call_tool("load", json!({"skill": "scoped-source", "cwd": cwd}))?;
+        let response = client.call_tool("load", json!({"skill": "scoped-source", "cwd": cwd}))?;
         assert!(response.tool_is_error(), "{}", response.raw);
     }
     client.kill();
@@ -1493,7 +1683,10 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
     assert_eq!(payload["status"], "ok");
     assert_eq!(payload["cwd"], cwd);
     assert_eq!(payload["context"]["cwd"], cwd);
-    assert_eq!(payload["context"]["fingerprint"], cli["context"]["fingerprint"]);
+    assert_eq!(
+        payload["context"]["fingerprint"],
+        cli["context"]["fingerprint"]
+    );
     assert_eq!(payload["count"], 2);
     assert!(
         payload["detected_contexts"]
@@ -1516,7 +1709,12 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
         assert!(mcp["breakdown"]["context_pct"].as_f64().unwrap() > 0.0);
         assert!(!mcp["explanation"].as_str().unwrap().is_empty());
     }
-    assert!(payload["discovery_suggestions"].as_array().unwrap().is_empty());
+    assert!(
+        payload["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
     client.kill();
     Ok(())
@@ -1529,7 +1727,9 @@ fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()>
 
     let fixture = setup_mcp_fixture("mcp_suggest_full_catalog")?;
     let db = Database::open(fixture.ms_root.join("ms.db"))?;
-    let template = db.get_skill("python-async")?.expect("indexed fixture skill");
+    let template = db
+        .get_skill("python-async")?
+        .expect("indexed fixture skill");
     db.with_transaction(|db| {
         for index in 0..201 {
             let mut skill = template.clone();
@@ -1570,7 +1770,12 @@ fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()>
     assert!(!response.tool_is_error(), "{}", response.raw);
     let rejected: Value = serde_json::from_str(response.tool_text().unwrap())?;
     assert_eq!(rejected["count"], 0);
-    assert!(rejected["discovery_suggestions"].as_array().unwrap().is_empty());
+    assert!(
+        rejected["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let tracking_path = FeedbackCollector::default_path(&fixture.ms_root);
     let tracking = FeedbackCollector::load_checked(&tracking_path)?;
     assert!(tracking.suggestions.all_suggestions().is_empty());
@@ -1600,10 +1805,16 @@ fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()>
     let response = client.call_tool("suggest", args)?;
     assert!(!response.tool_is_error(), "{}", response.raw);
     let second: Value = serde_json::from_str(response.tool_text().unwrap())?;
-    assert_eq!(first["context"]["fingerprint"], second["context"]["fingerprint"]);
+    assert_eq!(
+        first["context"]["fingerprint"],
+        second["context"]["fingerprint"]
+    );
     assert_eq!(second["count"], 0, "{second}");
     assert!(
-        second["discovery_suggestions"].as_array().unwrap().is_empty(),
+        second["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "Discovery must respect the same cooldowns: {second}"
     );
     client.kill();
@@ -1679,13 +1890,21 @@ fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() 
         assert!(!response.tool_is_error(), "{}", response.raw);
         let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
         assert_eq!(payload["count"], 0, "{payload}");
-        assert!(payload["discovery_suggestions"].as_array().unwrap().is_empty());
+        assert!(
+            payload["discovery_suggestions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
 
         args["load"] = json!(true);
         let response = client.call_tool("suggest", args.clone())?;
         assert!(!response.tool_is_error(), "{}", response.raw);
         let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
-        assert!(payload["loaded_skills"].as_array().unwrap().is_empty(), "{payload}");
+        assert!(
+            payload["loaded_skills"].as_array().unwrap().is_empty(),
+            "{payload}"
+        );
     }
     let db = Database::open(fixture.ms_root.join("ms.db"))?;
     assert_eq!(db.count_skill_usage("composed-task")?, 0);
@@ -1700,11 +1919,19 @@ fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() 
     assert_eq!(loaded.len(), 2, "{payload}");
     assert_eq!(loaded[0]["skill_id"], "rust-error-handling");
     assert_eq!(loaded[1]["skill_id"], "composed-task");
-    assert!(loaded[0]["content"].as_str().unwrap().contains("## Key Patterns"));
+    assert!(
+        loaded[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("## Key Patterns")
+    );
     let content = loaded[1]["content"].as_str().unwrap();
     assert!(content.contains("REQUEST_CONTEXT_GUIDANCE"), "{content}");
     assert!(!content.contains("SERVER_CONTEXT_GUIDANCE"), "{content}");
-    let used: u64 = loaded.iter().map(|skill| skill["token_count"].as_u64().unwrap()).sum();
+    let used: u64 = loaded
+        .iter()
+        .map(|skill| skill["token_count"].as_u64().unwrap())
+        .sum();
     assert!(used <= 1000, "{payload}");
 
     // A subsequent request without cwd still uses the server's directory.
@@ -1736,7 +1963,11 @@ fn test_mcp_suggest_validates_parameters_and_preserves_empty_context() -> Result
     )?;
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
-    let state_paths = ["suggestion_tracking.json", "cooldowns.json", "contextual_bandit.json"];
+    let state_paths = [
+        "suggestion_tracking.json",
+        "cooldowns.json",
+        "contextual_bandit.json",
+    ];
     let state_before: Vec<_> = state_paths
         .iter()
         .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
@@ -1782,7 +2013,12 @@ fn test_mcp_suggest_validates_parameters_and_preserves_empty_context() -> Result
             .any(|context| context["project_type"] == "Rust")
     );
     assert!(payload["suggestions"].as_array().unwrap().is_empty());
-    assert!(payload["discovery_suggestions"].as_array().unwrap().is_empty());
+    assert!(
+        payload["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
     client.kill();
     Ok(())
