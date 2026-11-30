@@ -797,6 +797,11 @@ fn selective_install_and_update_keep_the_requested_skills() -> Result<()> {
         )?;
     }
     let dir = fixture.skills_dirs.get("project").unwrap().clone();
+    for folder in ["left", "right"] {
+        let nested = dir.join("chosen").join(folder);
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("notes.txt"), b"upstream")?;
+    }
     let make_bundle = |fixture: &mut E2EFixture, version: &str, path: &str| {
         fixture.run_ms(&[
             "--robot",
@@ -823,7 +828,14 @@ fn selective_install_and_update_keep_the_requested_skills() -> Result<()> {
     let installed_source = fixture.ms_root.join("archive/chosen/SKILL.md");
     let pristine = std::fs::read(&installed_source)?;
     std::fs::write(&installed_source, b"Local edits")?;
-    let status = fixture.run_ms(&["--robot", "bundle", "conflicts", "--bundle", "selection", "--modified-only"]);
+    let status = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "conflicts",
+        "--bundle",
+        "selection",
+        "--modified-only",
+    ]);
     fixture.assert_success(&status, "inspect installed source-directory package");
     assert_eq!(status.json()["skills"][0]["summary"]["modified"], 1);
     let updated = make_bundle(&mut fixture, "2.0.0", replacement.to_str().unwrap());
@@ -835,8 +847,14 @@ fn selective_install_and_update_keep_the_requested_skills() -> Result<()> {
     assert_eq!(preview.json()["updates"][0]["conflicts"][0]["modified"], 1);
     let held = fixture.run_ms(&["--robot", "bundle", "update", "selection"]);
     fixture.assert_success(&held, "report local edits on first update");
-    assert_eq!(held.json()["updates"][0]["skipped_reason"], "conflicts_detected");
-    assert_eq!(held.json()["updates"][0]["conflicts"][0]["modified_files"][0], "SKILL.md");
+    assert_eq!(
+        held.json()["updates"][0]["skipped_reason"],
+        "conflicts_detected"
+    );
+    assert_eq!(
+        held.json()["updates"][0]["conflicts"][0]["modified_files"][0],
+        "SKILL.md"
+    );
     assert_eq!(std::fs::read(&installed_source)?, b"Local edits");
     // A forced update must fail before writing when backup storage is unavailable.
     let backup_root = fixture.ms_root.join("archive/bundles/backups");
@@ -844,10 +862,35 @@ fn selective_install_and_update_keep_the_requested_skills() -> Result<()> {
     let forced = fixture.run_ms(&["--robot", "bundle", "update", "selection", "--force"]);
     assert!(!forced.success);
     assert_eq!(std::fs::read(&installed_source)?, b"Local edits");
-    std::fs::write(&installed_source, pristine)?;
-    let update = fixture.run_ms(&["--robot", "bundle", "update", "selection"]);
+    // Retry the same generation with working backup storage. Edits with
+    // equal basenames in different directories must both be recoverable.
+    std::fs::rename(&backup_root, fixture.root.join("occupied"))?;
+    let chosen = installed_source.parent().unwrap();
+    for folder in ["left", "right"] {
+        std::fs::write(chosen.join(folder).join("notes.txt"), folder.as_bytes())?;
+    }
+    let update = fixture.run_ms(&["--robot", "bundle", "update", "selection", "--force"]);
     fixture.assert_success(&update, "apply update");
     assert_eq!(update.json()["updates"][0]["applied"], true);
+    assert_eq!(std::fs::read(&installed_source)?, pristine);
+    let mut saved = Vec::new();
+    for entry in walkdir::WalkDir::new(&backup_root) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            saved.push(std::fs::read(entry.path())?);
+        }
+    }
+    saved.sort();
+    assert_eq!(
+        saved,
+        [b"Local edits".to_vec(), b"left".to_vec(), b"right".to_vec()]
+    );
+    for folder in ["left", "right"] {
+        assert_eq!(
+            std::fs::read(chosen.join(folder).join("notes.txt"))?,
+            b"upstream"
+        );
+    }
     let archive = fixture.ms_root.join("archive");
     assert!(archive.join("skills/by-id/chosen/SKILL.md").exists());
     assert!(!archive.join("skills/by-id/skipped").exists());

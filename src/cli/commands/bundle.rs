@@ -1916,9 +1916,11 @@ fn run_conflicts(ctx: &AppContext, args: &BundleConflictsArgs) -> Result<()> {
     let root = ctx.git.root();
     let registry = BundleRegistry::open(root)?;
     let bundles: Vec<_> = if let Some(id) = &args.bundle {
-        vec![registry.get(id).ok_or_else(|| {
-            MsError::NotFound(format!("bundle '{id}' is not installed"))
-        })?]
+        vec![
+            registry
+                .get(id)
+                .ok_or_else(|| MsError::NotFound(format!("bundle '{id}' is not installed")))?,
+        ]
     } else {
         registry.list().collect()
     };

@@ -628,7 +628,13 @@ fn test_preview_matches_packing_and_preserves_usage() -> Result<()> {
     let uses_before = count_uses();
     for budget in ["1", "1000"] {
         let mut args = vec![
-            "--robot", "load", "--auto", "--threshold", "0", "--pack", budget,
+            "--robot",
+            "load",
+            "--auto",
+            "--threshold",
+            "0",
+            "--pack",
+            budget,
         ];
         args.push("--dry-run");
         let preview = fixture.run_ms(&args);
@@ -673,11 +679,20 @@ fn test_threshold_applies_to_diversified_scores() -> Result<()> {
         "rust-guide",
         &RUST_SKILL.replace("Rust Error Handling", "Rust Guide"),
     )?;
-    fs::write(fixture.root.join("Cargo.toml"), "[package]\nname = \"test\"")?;
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"test\"",
+    )?;
     index_skills(&mut fixture);
 
     let mut args = vec![
-        "--robot", "load", "--auto", "--for-ntm", "--dry-run", "--threshold", "0",
+        "--robot",
+        "load",
+        "--auto",
+        "--for-ntm",
+        "--dry-run",
+        "--threshold",
+        "0",
     ];
     let unfiltered = fixture.run_ms(&args);
     fixture.assert_success(&unfiltered, "preview diversified candidates");

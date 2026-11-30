@@ -1701,7 +1701,11 @@ mod tests {
             .map(|tag| format!("{tag:?}"))
             .collect();
         assert_eq!(
-            draft.rules.iter().map(|rule| rule.id.clone()).collect::<Vec<_>>(),
+            draft
+                .rules
+                .iter()
+                .map(|rule| rule.id.clone())
+                .collect::<Vec<_>>(),
             expected
         );
         assert_eq!(draft.avoid_when, ["Flagged move: Only works offline"]);

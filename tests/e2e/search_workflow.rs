@@ -493,7 +493,14 @@ fn hybrid_search_applies_context_before_truncating() -> Result<()> {
     // the winner. The relative BM25 order itself is deliberately unconstrained.
     let configured = fixture.run_ms(&["--robot", "config", "search.semantic_weight", "0.0"]);
     fixture.assert_success(&configured, "select lexical RRF scores");
-    let initial = fixture.run_ms(&["--robot", "search", "commonterm", "--limit", "3", "--explain"]);
+    let initial = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "commonterm",
+        "--limit",
+        "3",
+        "--explain",
+    ]);
     fixture.assert_success(&initial, "initial ranking");
     let initial = initial.json();
     let promoted = initial["results"][1]["id"]
@@ -503,7 +510,14 @@ fn hybrid_search_applies_context_before_truncating() -> Result<()> {
 
     let loaded = fixture.run_ms(&["--robot", "load", &promoted]);
     fixture.assert_success(&loaded, "record recent load");
-    let limited = fixture.run_ms(&["--robot", "search", "commonterm", "--limit", "1", "--explain"]);
+    let limited = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "commonterm",
+        "--limit",
+        "1",
+        "--explain",
+    ]);
     fixture.assert_success(&limited, "contextual top hit");
     let json = limited.json();
     assert_eq!(json["results"][0]["id"], promoted);
