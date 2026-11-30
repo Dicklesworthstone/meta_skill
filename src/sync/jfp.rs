@@ -594,9 +594,7 @@ pub fn payload_to_skill_spec(payload: &JfpSkillPayload) -> Result<SkillSpec> {
     if !payload.spec.is_null() {
         match serde_json::from_value::<SkillSpec>(payload.spec.clone()) {
             Ok(mut spec) => {
-                if spec.metadata.id.is_empty() {
-                    spec.metadata.id = payload.ms_skill_id.clone();
-                }
+                validate_payload_identity(&mut spec, &payload.ms_skill_id)?;
                 return Ok(spec);
             }
             Err(err) => {
@@ -610,13 +608,24 @@ pub fn payload_to_skill_spec(payload: &JfpSkillPayload) -> Result<SkillSpec> {
     }
     if !payload.skill_md.trim().is_empty() {
         let mut spec = crate::core::spec_lens::parse_markdown(&payload.skill_md)?;
-        if spec.metadata.id.is_empty() {
-            spec.metadata.id = payload.ms_skill_id.clone();
-        }
+        validate_payload_identity(&mut spec, &payload.ms_skill_id)?;
         return Ok(spec);
     }
     serde_json::from_value(payload.spec.clone())
         .map_err(|e| MsError::Config(format!("Failed to deserialize spec: {e}")))
+}
+
+fn validate_payload_identity(spec: &mut SkillSpec, expected_id: &str) -> Result<()> {
+    if spec.metadata.id.is_empty() {
+        spec.metadata.id = expected_id.to_string();
+    }
+    if spec.metadata.id != expected_id {
+        return Err(MsError::ValidationFailed(format!(
+            "JFP payload ID {expected_id} does not match spec ID {}",
+            spec.metadata.id
+        )));
+    }
+    Ok(())
 }
 
 /// Hash spec JSON for content comparison.
@@ -653,6 +662,37 @@ pub fn create_push_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_payload_rejects_mismatched_spec_and_markdown_ids() {
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: original\nname: Original\ndescription: Original instructions\n---\n\n## Rules\n\n- Keep the original skill identity.\n",
+        ).unwrap();
+        let mut payload = skill_spec_to_payload(&spec, "identity-test").unwrap();
+        assert_eq!(
+            payload_to_skill_spec(&payload).unwrap().metadata.id,
+            "original"
+        );
+        payload.ms_skill_id = "unrelated".into();
+        assert!(
+            payload_to_skill_spec(&payload)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        payload.spec = serde_json::Value::Null;
+        assert!(
+            payload_to_skill_spec(&payload)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+        payload.ms_skill_id = "original".into();
+        assert_eq!(
+            payload_to_skill_spec(&payload).unwrap().metadata.id,
+            "original"
+        );
+    }
 
     #[test]
     fn test_protocol_version() {

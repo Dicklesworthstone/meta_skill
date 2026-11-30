@@ -619,6 +619,135 @@ fn test_index_writes_embeddings_for_every_skill() -> Result<()> {
     Ok(())
 }
 
+fn indexed_search_ids(fixture: &mut E2EFixture, query: &str) -> Vec<String> {
+    let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
+    fixture.assert_success(&output, "search indexed composition");
+    output.json()["results"]
+        .as_array()
+        .expect("search results")
+        .iter()
+        .map(|result| result["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn indexed_embedding(fixture: &E2EFixture, skill_id: &str) -> Result<(String, String, Vec<f32>)> {
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    let skill = db.get_skill(skill_id)?.expect("indexed skill");
+    let vector = db.get_embedding(skill_id)?.expect("indexed embedding");
+    Ok((
+        skill.content_hash,
+        vector.content_hash.expect("embedding input hash"),
+        vector.embedding,
+    ))
+}
+
+/// Parent edits must refresh every derived document and vector, even when the
+/// selected index path excludes the dependent source files.
+#[test]
+fn test_index_refreshes_transitive_composites_after_parent_only_changes() -> Result<()> {
+    let mut fixture = E2EFixture::new("index_transitive_composition_refresh");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let parent_markdown = |token: &str| {
+        format!(
+            "---\nid: source-rules\nname: Source Rules\ndescription: Shared guidance\n---\n\n# Source Rules\n\n## Rules\n\n- Follow {token} before every change.\n"
+        )
+    };
+    fixture.create_skill("source-rules", &parent_markdown("obsoletecanary"))?;
+    fixture.create_skill(
+        "derived-rules",
+        "---\nid: derived-rules\nname: Derived Rules\ndescription: Inherited guidance\nextends: source-rules\n---\n\n# Derived Rules\n",
+    )?;
+    fixture.create_skill(
+        "nested-rules",
+        "---\nid: nested-rules\nname: Nested Rules\ndescription: Transitively inherited guidance\nextends: derived-rules\n---\n\n# Nested Rules\n",
+    )?;
+    fixture.create_skill(
+        "included-rules",
+        "---\nid: included-rules\nname: Included Rules\ndescription: Composed guidance\nincludes:\n  - skill: derived-rules\n    into: rules\n---\n\n# Included Rules\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "initial composition index");
+    assert_eq!(output.json()["status"], "ok");
+    let dependent_ids = ["derived-rules", "nested-rules", "included-rules"];
+    let old_hits = indexed_search_ids(&mut fixture, "obsoletecanary");
+    let mut old_vectors = Vec::new();
+    for id in dependent_ids {
+        assert!(old_hits.iter().any(|hit| hit == id), "missing {id}");
+        old_vectors.push(indexed_embedding(&fixture, id)?);
+    }
+
+    fixture.create_skill("source-rules", &parent_markdown("replacementcanary"))?;
+    let source_path = fixture.skills_dirs["project"].join("source-rules");
+    let output = fixture.run_ms(&["--robot", "index", source_path.to_str().unwrap()]);
+    fixture.assert_success(&output, "index only edited parent");
+    assert_eq!(output.json()["status"], "ok");
+    assert_eq!(output.json()["indexed"], 1, "only one source was selected");
+    assert!(indexed_search_ids(&mut fixture, "obsoletecanary").is_empty());
+    let new_hits = indexed_search_ids(&mut fixture, "replacementcanary");
+    for (id, before) in dependent_ids.into_iter().zip(old_vectors) {
+        assert!(new_hits.iter().any(|hit| hit == id), "missing updated {id}");
+        let after = indexed_embedding(&fixture, id)?;
+        assert_eq!(before.0, after.0, "the dependent source did not change");
+        assert_ne!(before.1, after.1, "{id} must use its resolved content hash");
+        assert_ne!(
+            before.2, after.2,
+            "{id} must embed the new inherited content"
+        );
+    }
+
+    // Whole-root indexing prepares unchanged children before the changed
+    // parent batch commits; derived refresh must still see the new snapshot.
+    fixture.create_skill("source-rules", &parent_markdown("finalcanary"))?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index parent edit beside unchanged children");
+    assert_eq!(output.json()["status"], "ok");
+    assert!(indexed_search_ids(&mut fixture, "replacementcanary").is_empty());
+    let final_hits = indexed_search_ids(&mut fixture, "finalcanary");
+    for id in dependent_ids {
+        assert!(final_hits.iter().any(|hit| hit == id), "missing final {id}");
+    }
+
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "unchanged reindex");
+    assert_eq!(output.json()["embeddings"]["written"], 0);
+    Ok(())
+}
+
+#[test]
+fn test_index_refreshes_an_optional_include_when_it_first_appears() -> Result<()> {
+    let mut fixture = E2EFixture::new("index_missing_include_refresh");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    fixture.create_skill(
+        "future-composite",
+        "---\nid: future-composite\nname: Future Composite\ndescription: Optional guidance\nincludes:\n  - skill: late-rules\n    into: rules\n---\n\n# Future Composite\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index without the optional include");
+    assert_eq!(output.json()["status"], "ok");
+
+    fixture.create_skill(
+        "late-rules",
+        "---\nid: late-rules\nname: Late Rules\ndescription: Newly available guidance\n---\n\n# Late Rules\n\n## Rules\n\n- Remember lateincludecanary.\n",
+    )?;
+    let source_path = fixture.skills_dirs["project"].join("late-rules");
+    // Drop the derived graph to exercise recovery from missing cache metadata.
+    {
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        db.conn().execute("DELETE FROM skill_dependency_graph")?;
+    }
+    let output = fixture.run_ms(&["--robot", "index", source_path.to_str().unwrap()]);
+    fixture.assert_success(&output, "index only newly available include");
+    assert_eq!(output.json()["status"], "ok");
+    assert!(
+        indexed_search_ids(&mut fixture, "lateincludecanary")
+            .iter()
+            .any(|id| id == "future-composite")
+    );
+    Ok(())
+}
+
 /// A local OpenAI-style embedding endpoint. Its vector depends on the request
 /// path and model, so two configurations really produce different spaces, and
 /// it records every request it answers.

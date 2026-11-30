@@ -55,16 +55,30 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
                 && remote.remote_type != crate::sync::config::RemoteType::Ru
                 && remote.direction.allows_pull()
         });
-    if refresh_registry {
-        // Refuse before changing the archive or database if search cannot be
-        // updated. Otherwise a successful pull can remain invisible to agents.
-        ctx.require_writable_search()?;
-    }
+    let may_import_ru = !args.dry_run
+        && !args.push_only
+        && ctx.config.ru.enabled
+        && ctx.config.ru.auto_index
+        && config.remotes.iter().any(|remote| {
+            let selected = args
+                .remote
+                .as_deref()
+                .map_or(remote.enabled, |name| remote.name == name);
+            selected && remote.remote_type == crate::sync::config::RemoteType::Ru
+        });
     let machine = MachineIdentity::load_or_generate_with_name(
         config.machine.name.clone(),
         config.machine.description.clone(),
     )?;
     let state = SyncState::load(&ctx.ms_root)?;
+    if refresh_registry
+        || may_import_ru
+        || (!args.dry_run && !state.pending_search_updates.is_empty())
+    {
+        // Check before committing pulled content, so a held writer lock cannot
+        // leave an otherwise successful sync with an outdated search index.
+        ctx.require_writable_search()?;
+    }
     let mut engine = SyncEngine::new(
         config,
         machine,
@@ -90,19 +104,34 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
         engine.sync_all(&options)
     };
 
-    // Refresh even after a partially applied sync fails, and on a no-op retry:
-    // either may need to repair search after an earlier interrupted transfer.
-    // Use committed registry contents, never stale source directories.
-    let search_refresh = if refresh_registry {
-        refresh_registry_search(ctx).map(Some)
+    // Refresh even after a partially applied sync fails, and on a no-op pull
+    // retry. The journal also covers RU imports and push-only repair attempts.
+    // Resolve committed registry contents, never stale source directories.
+    let search_indexed = if refresh_registry
+        || (!args.dry_run && !engine.state().pending_search_updates.is_empty())
+    {
+        let refresh = refresh_registry_search(ctx).and_then(|indexed| {
+            engine.finish_search_refresh()?;
+            Ok(indexed)
+        });
+        match refresh {
+            Ok(indexed) => Some(indexed),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to refresh search after sync");
+                return Err(MsError::Config(format!(
+                    "search refresh is pending; retry ms sync: {err}{}",
+                    sync_result
+                        .as_ref()
+                        .err()
+                        .map(|sync_error| format!("; sync also failed: {sync_error}"))
+                        .unwrap_or_default()
+                )));
+            }
+        }
     } else {
-        Ok(None)
+        None
     };
-    if let Err(error) = &search_refresh {
-        tracing::warn!(%error, "failed to refresh search after sync");
-    }
     let reports = sync_result?;
-    let search_indexed = search_refresh?;
 
     // Only auto-reindex RU repositories when an RU remote actually cloned or pulled changes,
     // scoped to the changed repositories rather than every configured RU repo (meta_skill-rqg5).

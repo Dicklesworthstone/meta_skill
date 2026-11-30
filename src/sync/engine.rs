@@ -64,6 +64,10 @@ pub struct SyncReport {
     /// Local repository paths that changed during an RU sync (scoped reindex targets).
     #[serde(skip)]
     pub changed_ru_paths: Vec<PathBuf>,
+    /// Canonical IDs actually changed locally, including tombstoned skills.
+    /// Report strings may carry display suffixes and are not identifiers.
+    #[serde(skip)]
+    pub changed_skill_ids: Vec<String>,
 }
 
 impl SyncReport {
@@ -224,6 +228,24 @@ impl SyncEngine {
         &self.machine
     }
 
+    /// Write ahead of local mutations: a transaction may commit its source
+    /// before a later derived-artifact or cleanup step returns an error.
+    fn queue_search_refresh(&mut self, ids: impl IntoIterator<Item = String>) -> Result<()> {
+        self.state.pending_search_updates.extend(ids);
+        self.state.pending_search_updates.sort();
+        self.state.pending_search_updates.dedup();
+        self.state.save(&self.ms_root)
+    }
+
+    /// Acknowledge derived search data only after its refresh has committed.
+    pub fn finish_search_refresh(&mut self) -> Result<()> {
+        let mut refreshed = self.state.clone();
+        refreshed.pending_search_updates.clear();
+        refreshed.save(&self.ms_root)?;
+        self.state = refreshed;
+        Ok(())
+    }
+
     pub fn sync_all(&mut self, options: &SyncOptions) -> Result<Vec<SyncReport>> {
         let mut reports = Vec::new();
         for remote in self.config.remotes.clone() {
@@ -253,29 +275,33 @@ impl SyncEngine {
             ..Default::default()
         };
 
-        match remote.remote_type {
-            RemoteType::FileSystem => {
-                self.sync_filesystem(&remote, options, &mut report)?;
-            }
-            RemoteType::Git => {
-                self.sync_git(&remote, options, &mut report)?;
-            }
-            RemoteType::Ru => {
-                self.sync_ru(&remote, options, &mut report)?;
-            }
-            RemoteType::JfpCloud => {
-                self.sync_jfp_cloud(&remote, options, &mut report)?;
-            }
-        }
+        let result = match remote.remote_type {
+            RemoteType::FileSystem => self.sync_filesystem(&remote, options, &mut report),
+            RemoteType::Git => self.sync_git(&remote, options, &mut report),
+            RemoteType::Ru => self.sync_ru(&remote, options, &mut report),
+            RemoteType::JfpCloud => self.sync_jfp_cloud(&remote, options, &mut report),
+        };
 
         if !options.dry_run {
             self.state
-                .last_full_sync
-                .insert(remote.name.clone(), Utc::now());
-            self.machine.record_sync(&remote.name);
+                .pending_search_updates
+                .extend(report.changed_skill_ids.iter().cloned());
+            self.state.pending_search_updates.sort();
+            self.state.pending_search_updates.dedup();
+            if result.is_ok() {
+                self.state
+                    .last_full_sync
+                    .insert(remote.name.clone(), Utc::now());
+                self.machine.record_sync(&remote.name);
+            }
+            // Even a partially failed pull may have committed earlier skills.
+            // Persist those IDs before propagating the error to the caller.
             self.state.save(&self.ms_root)?;
-            self.machine.save()?;
+            if result.is_ok() {
+                self.machine.save()?;
+            }
         }
+        result?;
 
         report.duration_ms = start.elapsed().as_millis();
         Ok(report)
@@ -406,7 +432,7 @@ impl SyncEngine {
     /// would replace a skill from another source is reported and left out. `force` allows
     /// the replacement.
     pub fn index_ru_repo_paths(
-        &self,
+        &mut self,
         repo_paths: &[PathBuf],
         force: bool,
     ) -> Result<RuIndexReport> {
@@ -455,6 +481,7 @@ impl SyncEngine {
         }
 
         let specs: Vec<SkillSpec> = found.iter().map(|(spec, ..)| spec.clone()).collect();
+        self.queue_search_refresh(specs.iter().map(|spec| spec.metadata.id.clone()))?;
         tx_mgr.write_skills_batch_with_layer(&specs, crate::core::SkillLayer::Base)?;
         for (spec, root, path) in found {
             self.db.record_skill_origin(
@@ -718,7 +745,9 @@ impl SyncEngine {
                             spec.metadata.id = fork_id.clone();
                             spec.metadata.name = format!("{} (cloud)", spec.metadata.name);
                             if !options.dry_run {
+                                self.queue_search_refresh([fork_id.clone()])?;
                                 tx_mgr.write_skill_locked(&spec)?;
+                                report.changed_skill_ids.push(fork_id.clone());
                             }
                             report.forked.push(fork_id.clone());
                             report.resolved.push(skill_id.clone());
@@ -748,7 +777,9 @@ impl SyncEngine {
                 let skill_id = &tombstone.ms_skill_id;
                 if self.git.skill_exists(skill_id) {
                     if !options.dry_run {
+                        self.queue_search_refresh([skill_id.clone()])?;
                         tx_mgr.delete_skill_locked(skill_id)?;
+                        report.changed_skill_ids.push(skill_id.clone());
                     }
                     report.pulled.push(format!("{} (deleted)", skill_id));
                     self.state.skill_states.remove(skill_id);
@@ -1103,7 +1134,9 @@ impl SyncEngine {
         let spec = payload_to_skill_spec(payload)?;
 
         if !options.dry_run {
+            self.queue_search_refresh([spec.metadata.id.clone()])?;
             tx_mgr.write_skill_locked(&spec)?;
+            report.changed_skill_ids.push(skill_id.clone());
         }
         report.pulled.push(skill_id.clone());
 
@@ -1305,13 +1338,16 @@ impl SyncEngine {
                             if !options.dry_run {
                                 let package = SkillPackage::read_snapshot(remote_git, r)?;
                                 self.write_local_package(&package, local, &tx_mgr)?;
+                                report.changed_skill_ids.push(id.clone());
                             }
                             effective_local_hash = Some(r.hash.clone());
                             report.pulled.push(id.clone());
                         } else {
                             // Remote deletion propagating to local
                             if !options.dry_run && local.is_some() {
+                                self.queue_search_refresh([id.clone()])?;
                                 tx_mgr.delete_skill_locked(&id)?;
+                                report.changed_skill_ids.push(id.clone());
                             }
                             effective_local_hash = None;
                             report.pulled.push(format!("{id} (deleted)"));
@@ -1443,7 +1479,7 @@ impl SyncEngine {
     }
 
     fn write_local_package(
-        &self,
+        &mut self,
         package: &SkillPackage,
         expected: Option<&SkillSnapshot>,
         tx_mgr: &TxManager,
@@ -1463,6 +1499,7 @@ impl SyncEngine {
                 _ => SkillLayer::Project,
             })
             .unwrap_or(SkillLayer::Project);
+        self.queue_search_refresh([package.spec.metadata.id.clone()])?;
         tx_mgr.write_skill_packages(&[(
             &package.spec,
             layer,
@@ -1472,7 +1509,7 @@ impl SyncEngine {
     }
 
     fn apply_conflict_strategy(
-        &self,
+        &mut self,
         id: &str,
         local: Option<&SkillSnapshot>,
         remote_snap: Option<&SkillSnapshot>,
@@ -1520,11 +1557,14 @@ impl SyncEngine {
                         if !options.dry_run {
                             let package = SkillPackage::read_snapshot(remote_git, snapshot)?;
                             self.write_local_package(&package, local, tx_mgr)?;
+                            report.changed_skill_ids.push(id.to_string());
                         }
                         report.pulled.push(id.to_string());
                     } else {
                         if !options.dry_run && local.is_some() {
+                            self.queue_search_refresh([id.to_string()])?;
                             tx_mgr.delete_skill_locked(id)?;
+                            report.changed_skill_ids.push(id.to_string());
                         }
                         report.pulled.push(format!("{id} (deleted)"));
                     }
@@ -1583,6 +1623,7 @@ impl SyncEngine {
                         package.spec.metadata.name =
                             format!("{} (remote)", package.spec.metadata.name);
                         self.write_local_package(&package, None, tx_mgr)?;
+                        report.changed_skill_ids.push(fork_id.clone());
                     }
                     report.forked.push(fork_id);
                 }
@@ -2379,7 +2420,7 @@ mod tests {
 
     #[test]
     fn package_pull_rechecks_destination_under_the_write_lock() {
-        let (dir, engine, _, _) = package_fixture();
+        let (dir, mut engine, _, _) = package_fixture();
         test_package(dir.path(), "previous")
             .write_archive(&engine.git)
             .unwrap();

@@ -11,7 +11,7 @@ use walkdir::WalkDir;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
-use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+use crate::core::resolution::{DbSkillRepository, SkillRepository};
 use crate::core::{GitSkillRepository, ResolutionCache, SkillLayer, spec_lens::parse_markdown};
 use crate::error::{MsError, Result};
 use crate::search::{Embedder, build_embedder, l2_normalize, skill_embedding_text};
@@ -432,59 +432,6 @@ fn expand_path(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
-/// Refresh derived search data from the committed registry, without importing
-/// live source files. Sync can replace or delete skills while their original
-/// filesystem copies still contain an older version.
-pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
-    ctx.require_writable_search()?;
-    let _lock =
-        GlobalLock::acquire_timeout(&ctx.ms_root, Duration::from_secs(30))?.ok_or_else(|| {
-            MsError::TransactionFailed(
-                "Could not acquire lock to refresh search after sync".to_string(),
-            )
-        })?;
-
-    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
-    let mut records = ctx.db.list_skills(usize::MAX, 0)?;
-    // Resolve and validate the entire snapshot before changing Tantivy. Parents
-    // and included skills may have changed even when a child's own hash did not.
-    for record in &mut records {
-        let spec = repository
-            .get(&record.id)?
-            .ok_or_else(|| MsError::SkillNotFound(record.id.clone()))?;
-        let resolved = resolve_full(&spec, &repository)?;
-        record.name.clone_from(&resolved.spec.metadata.name);
-        record
-            .description
-            .clone_from(&resolved.spec.metadata.description);
-        record.metadata_json = serde_json::to_string(&resolved.spec.metadata)?;
-        record.body = crate::core::spec_lens::compile_markdown(&resolved.spec);
-        record.content_hash = compute_spec_hash(&resolved.spec)?;
-    }
-
-    // Replacing the complete index also removes documents for deleted skills.
-    // Readers see the replacement only after the single Tantivy commit.
-    ctx.search.replace_skills(&records)?;
-    ctx.cache.clear();
-
-    let embedder = build_index_embedder(ctx);
-    for record in &records {
-        if let Some(embedder) = embedder.as_deref() {
-            if !embedding_is_current(ctx, &record.id, embedder, &record.content_hash) {
-                // A failed backend must not leave the old version's vector
-                // ranking the new content. An absent row is retried next sync.
-                ctx.db.delete_embedding(&record.id)?;
-                store_skill_embedding(ctx, embedder, record, &record.content_hash)?;
-            }
-        } else if ctx.db.get_embedding(&record.id)?.is_some_and(|embedding| {
-            embedding.content_hash.as_deref() != Some(record.content_hash.as_str())
-        }) {
-            ctx.db.delete_embedding(&record.id)?;
-        }
-    }
-    Ok(records.len())
-}
-
 /// Build the embedding backend once per index run.
 ///
 /// Semantic search reads `skill_embeddings`, so indexing must populate it
@@ -530,10 +477,10 @@ fn embedding_is_current(
 
 /// Embed the record the search index sees and persist it.
 ///
-/// Returns `Ok(false)` without writing when the backend produced no usable
-/// vector (`ApiEmbedder` degrades to an all-zero vector on request failure):
-/// a zero vector can never rank, and leaving the row absent keeps the skill
-/// eligible for backfill on the next run.
+/// Returns `Ok(false)` without storing a new vector when the backend produced
+/// no usable result (`ApiEmbedder` degrades to zeros on request failure).
+/// Retiring any old vector prevents stale ranking and leaves the skill eligible
+/// for backfill on the next run.
 fn store_skill_embedding(
     ctx: &AppContext,
     embedder: &dyn Embedder,
@@ -548,12 +495,16 @@ fn store_skill_embedding(
     } else {
         embedder.embed(&skill_embedding_text(record))
     };
-    if embedding.len() != embedder.dims() || embedding.iter().all(|v| *v == 0.0) {
+    if embedding.len() != embedder.dims()
+        || embedding.iter().any(|value| !value.is_finite())
+        || embedding.iter().all(|v| *v == 0.0)
+    {
         eprintln!(
             "warning: {}: embedding backend `{}` returned no usable vector; skipping",
             record.id,
             embedder.name()
         );
+        ctx.db.delete_embedding(&record.id)?;
         return Ok(false);
     }
     // `VectorIndex::search` ranks by dot product, which is cosine similarity
@@ -707,6 +658,7 @@ enum PrepareOutcome<'a> {
         embedded: bool,
         mutated_db: bool,
         mutated_search: bool,
+        refresh_ids: Vec<String>,
     },
     Write(PreparedSkill<'a>),
 }
@@ -723,6 +675,7 @@ fn run_index_pass(
     let mut errors: Vec<(String, String)> = Vec::new();
     let mut mutated_db = args.force;
     let mut mutated_search = false;
+    let mut refresh_ids = Vec::new();
 
     let tx_mgr = TxManager::new(
         Arc::clone(&ctx.db),
@@ -736,8 +689,6 @@ fn run_index_pass(
     } else {
         let _ = resolution_cache.load_from_db(ctx.db.conn());
     }
-    let repository = GitSkillRepository::new(&ctx.git);
-
     let mut prepared: Vec<PreparedSkill<'_>> = Vec::new();
     let mut seen_batch_ids: std::collections::HashMap<String, PathBuf> =
         std::collections::HashMap::new();
@@ -754,7 +705,6 @@ fn run_index_pass(
             ctx,
             &tx_mgr,
             &resolution_cache,
-            &repository,
             embedder,
             skill,
             args,
@@ -764,6 +714,7 @@ fn run_index_pass(
                 embedded: did_embed,
                 mutated_db: did_db,
                 mutated_search: did_search,
+                refresh_ids: needs_refresh,
             }) => {
                 indexed += 1;
                 if did_embed {
@@ -771,6 +722,7 @@ fn run_index_pass(
                 }
                 mutated_db |= did_db;
                 mutated_search |= did_search;
+                refresh_ids.extend(needs_refresh);
                 if let Some(pb) = pb {
                     pb.inc(1);
                 }
@@ -846,7 +798,8 @@ fn run_index_pass(
                     &item.spec.metadata.id,
                     &item.skill.path,
                 )?;
-                retired_counts.push(retired);
+                retired_counts.push(retired.len());
+                refresh_ids.extend(retired);
             }
 
             ctx.db.with_transaction(|_| {
@@ -870,27 +823,24 @@ fn run_index_pass(
             })?;
 
             for item in &written {
-                if let Some(record) = search_record_for(
-                    ctx,
-                    &resolution_cache,
-                    &repository,
-                    &item.spec,
-                    item.skill,
-                    &item.new_hash,
-                )? {
-                    ctx.search.index_skill(&record)?;
-                    if let Some(embedder) = embedder {
-                        if store_skill_embedding(ctx, embedder, &record, &item.new_hash)? {
-                            embedded += 1;
-                        }
-                    }
-                }
+                refresh_ids.push(item.spec.metadata.id.clone());
                 indexed += 1;
                 if let Some(pb) = pb {
                     pb.inc(1);
                 }
             }
         }
+    }
+
+    // Resolve only after every source package has committed. An unchanged
+    // composite can depend on a source that was still pending during the
+    // preparation pass, including a source outside its configured root.
+    if !refresh_ids.is_empty() {
+        let refreshed = refresh_search_records(ctx, &resolution_cache, &refresh_ids, embedder)?;
+        embedded += refreshed.embedded;
+        errors.extend(refreshed.errors);
+        mutated_db = true;
+        mutated_search = true;
     }
 
     if mutated_db || args.force {
@@ -1128,8 +1078,8 @@ fn reconcile_superseded_origin_skills(
     resolution_cache: &ResolutionCache,
     current_skill_id: &str,
     source_path: &std::path::Path,
-) -> Result<usize> {
-    let mut retired = 0usize;
+) -> Result<Vec<String>> {
+    let mut retired = Vec::new();
     for old_id in ctx.db.find_skill_ids_by_origin_path(source_path)? {
         if old_id == current_skill_id {
             continue;
@@ -1141,7 +1091,7 @@ fn reconcile_superseded_origin_skills(
         }
         ctx.search.delete_skill(&old_id)?;
         resolution_cache.invalidate(&old_id);
-        retired += 1;
+        retired.push(old_id);
     }
     Ok(retired)
 }
@@ -1301,7 +1251,6 @@ fn prepare_skill_file<'a>(
     ctx: &AppContext,
     tx_mgr: &TxManager,
     resolution_cache: &ResolutionCache,
-    repository: &GitSkillRepository<'_>,
     embedder: Option<&dyn Embedder>,
     skill: &'a DiscoveredSkill,
     args: &IndexArgs,
@@ -1404,53 +1353,31 @@ fn prepare_skill_file<'a>(
                     &spec.metadata.id,
                     &skill.path,
                 )?;
-                if retired > 0 {
+                if !retired.is_empty() {
                     mutated_db = true;
                     mutated_search = true;
                     if existing.is_deprecated {
                         ctx.db
                             .update_skill_deprecation(&spec.metadata.id, false, None)?;
-                        if let Some(record) = search_record_for(
-                            ctx,
-                            resolution_cache,
-                            repository,
-                            &spec,
-                            skill,
-                            &new_hash,
-                        )? {
-                            ctx.search.index_skill(&record)?;
-                        }
                     }
+                }
+
+                let refresh_current = spec.extends.is_some()
+                    || !spec.includes.is_empty()
+                    || !retired.is_empty()
+                    || args.from_ru;
+                let mut refresh_ids = retired;
+                if refresh_current {
+                    refresh_ids.push(spec.metadata.id.clone());
                 }
 
                 let mut did_embed = false;
-                if let Some(embedder) = embedder {
+                if let Some(embedder) = embedder.filter(|_| !refresh_current) {
                     if !embedding_is_current(ctx, &spec.metadata.id, embedder, &new_hash) {
-                        if let Some(record) = search_record_for(
-                            ctx,
-                            resolution_cache,
-                            repository,
-                            &spec,
-                            skill,
-                            &new_hash,
-                        )? {
+                        if let Some(record) = ctx.db.get_skill(&spec.metadata.id)? {
                             did_embed = store_skill_embedding(ctx, embedder, &record, &new_hash)?;
                             mutated_db |= did_embed;
                         }
-                    }
-                }
-
-                if args.from_ru {
-                    if let Some(record) = search_record_for(
-                        ctx,
-                        resolution_cache,
-                        repository,
-                        &spec,
-                        skill,
-                        &new_hash,
-                    )? {
-                        ctx.search.index_skill(&record)?;
-                        mutated_search = true;
                     }
                 }
 
@@ -1461,6 +1388,7 @@ fn prepare_skill_file<'a>(
                     embedded: did_embed,
                     mutated_db,
                     mutated_search,
+                    refresh_ids,
                 });
             }
         }
@@ -1479,34 +1407,200 @@ fn prepare_skill_file<'a>(
     }))
 }
 
+/// Refresh derived search data from the committed registry, without importing
+/// live source files. A complete replacement also repairs interrupted syncs
+/// whose changed IDs predate the durable refresh journal.
+pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
+    ctx.require_writable_search()?;
+    let _lock =
+        GlobalLock::acquire_timeout(&ctx.ms_root, Duration::from_secs(30))?.ok_or_else(|| {
+            MsError::TransactionFailed(
+                "Could not acquire lock to refresh search after sync".to_string(),
+            )
+        })?;
+    let cache = ResolutionCache::new();
+    cache.load_from_db(ctx.db.conn())?;
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut records = Vec::new();
+    let mut invalid_ids = Vec::new();
+    let mut errors = Vec::new();
+    let mut offset = 0;
+    loop {
+        let stored = ctx.db.list_skills(200, offset)?;
+        if stored.is_empty() {
+            break;
+        }
+        offset += stored.len();
+        for record in stored {
+            let resolved = repository.get(&record.id).and_then(|spec| match spec {
+                Some(spec) => search_record_for(ctx, &cache, &repository, &spec),
+                None => Err(MsError::SkillNotFound(record.id.clone())),
+            });
+            match resolved {
+                Ok(Some(record)) => records.push(record),
+                Ok(None) => {
+                    errors.push(format!("{}: skill disappeared during refresh", record.id));
+                    invalid_ids.push(record.id);
+                }
+                Err(error) => {
+                    errors.push(format!("{}: {error}", record.id));
+                    invalid_ids.push(record.id);
+                }
+            }
+        }
+    }
+
+    // Publish all resolvable skills together. Deleted skills and invalid
+    // composites must stop serving their old content even when another skill
+    // prevents this refresh from being acknowledged as complete.
+    ctx.search.replace_skills(&records)?;
+    ctx.cache.clear();
+    for id in invalid_ids {
+        ctx.db.delete_embedding(&id)?;
+        cache.invalidate_from_db(ctx.db.conn(), &id)?;
+    }
+
+    let embedder = build_index_embedder(ctx);
+    for record in &records {
+        if let Some(embedder) = embedder.as_deref() {
+            if !embedding_is_current(ctx, &record.id, embedder, &record.content_hash) {
+                // Retire the old vector before calling a fallible backend or
+                // persisting its replacement. Missing vectors can be retried.
+                ctx.db.delete_embedding(&record.id)?;
+                store_skill_embedding(ctx, embedder, record, &record.content_hash)?;
+            }
+        } else if ctx.db.get_embedding(&record.id)?.is_some_and(|embedding| {
+            embedding.content_hash.as_deref() != Some(record.content_hash.as_str())
+        }) {
+            ctx.db.delete_embedding(&record.id)?;
+        }
+    }
+    cache.save_graph_to_db(ctx.db.conn())?;
+    if errors.is_empty() {
+        Ok(records.len())
+    } else {
+        Err(MsError::ValidationFailed(format!(
+            "search refresh incomplete: {}",
+            errors.join("; ")
+        )))
+    }
+}
+
+struct SearchRefreshSummary {
+    embedded: usize,
+    errors: Vec<(String, String)>,
+}
+
+/// Derive the affected closure from current stored specs as well as the cache
+/// graph. The graph is only a cache: it may not have been populated yet, and a
+/// source deletion deliberately removes its edges from SQLite.
+fn affected_search_ids(
+    ctx: &AppContext,
+    changed_ids: &[String],
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut graph = crate::core::resolution_cache::DependencyGraph::load_from_db(ctx.db.conn())?;
+    let mut offset = 0;
+    loop {
+        let records = ctx.db.list_skills(200, offset)?;
+        if records.is_empty() {
+            break;
+        }
+        offset += records.len();
+        for record in records {
+            // The stored body is compiled from the canonical raw spec, so its
+            // frontmatter retains references even when resolution fails.
+            let spec = parse_markdown(&record.body)?;
+            for dependency in spec
+                .extends
+                .iter()
+                .chain(spec.includes.iter().map(|i| &i.skill))
+            {
+                graph.add_dependency(&record.id, dependency, "dependency");
+            }
+        }
+    }
+    let mut ids: std::collections::BTreeSet<_> = changed_ids.iter().cloned().collect();
+    for id in changed_ids {
+        ids.extend(graph.get_transitive_dependents(id));
+    }
+    Ok(ids)
+}
+
+fn refresh_search_records(
+    ctx: &AppContext,
+    resolution_cache: &ResolutionCache,
+    changed_ids: &[String],
+    embedder: Option<&dyn Embedder>,
+) -> Result<SearchRefreshSummary> {
+    let ids = affected_search_ids(ctx, changed_ids)?;
+    let repository = GitSkillRepository::new(&ctx.git);
+    let source = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut summary = SearchRefreshSummary {
+        embedded: 0,
+        errors: Vec::new(),
+    };
+    for id in ids {
+        resolution_cache.invalidate_from_db(ctx.db.conn(), &id)?;
+        let record = source.get(&id).and_then(|spec| match spec {
+            Some(spec) => search_record_for(ctx, resolution_cache, &repository, &spec),
+            None => Ok(None),
+        });
+        match record {
+            Ok(Some(record)) => {
+                ctx.search.index_skill(&record)?;
+                if let Some(embedder) = embedder {
+                    if !embedding_is_current(ctx, &id, embedder, &record.content_hash)
+                        && store_skill_embedding(ctx, embedder, &record, &record.content_hash)?
+                    {
+                        summary.embedded += 1;
+                    }
+                } else {
+                    // A changed source must not leave an old vector behind if
+                    // embedding generation is disabled or unavailable.
+                    ctx.db.delete_embedding(&id)?;
+                }
+            }
+            Ok(None) => {
+                ctx.search.delete_skill(&id)?;
+                ctx.db.delete_embedding(&id)?;
+            }
+            Err(error) => {
+                // Never keep serving obsolete inherited content after a
+                // required parent disappears or the new graph becomes invalid.
+                ctx.search.delete_skill(&id)?;
+                ctx.db.delete_embedding(&id)?;
+                summary.errors.push((id, error.to_string()));
+            }
+        }
+    }
+    Ok(summary)
+}
+
 /// The record search indexes for `spec`: the resolved skill when it extends
 /// or includes other skills, otherwise the stored raw record.
 ///
 /// Returns `None` only if the raw record is not readable from the database
 /// (it was just written, so this is not expected).
-fn search_record_for(
+fn search_record_for<R: SkillRepository>(
     ctx: &AppContext,
     resolution_cache: &ResolutionCache,
-    repository: &GitSkillRepository<'_>,
+    repository: &R,
     spec: &crate::core::SkillSpec,
-    skill: &DiscoveredSkill,
-    content_hash: &str,
 ) -> Result<Option<SkillRecord>> {
     let needs_resolution = spec.extends.is_some() || !spec.includes.is_empty();
     if !needs_resolution {
         return ctx.db.get_skill(&spec.metadata.id);
     }
 
-    // Create a hash lookup function that reads skills from git archive and hashes them
+    // Read exactly the committed canonical specs used by the resolver.
     let compute_hash = |skill_id: &str| -> Option<String> {
-        // For the current skill, use the already computed hash
         if skill_id == spec.metadata.id {
-            return Some(content_hash.to_string());
+            return compute_spec_hash(spec).ok();
         }
-        // For other skills, read from archive and compute hash
-        ctx.git
-            .read_skill(skill_id)
+        repository
+            .get(skill_id)
             .ok()
+            .flatten()
             .and_then(|dep_spec| compute_spec_hash(&dep_spec).ok())
     };
 
@@ -1525,10 +1619,8 @@ fn search_record_for(
     };
     Ok(Some(build_skill_record_from_resolved(
         &resolved.spec,
-        skill,
-        content_hash,
-        stored.assets_json,
-    )))
+        stored,
+    )?))
 }
 
 /// Persist the discovered filesystem origin of a skill (issue #158).
@@ -1569,50 +1661,24 @@ fn record_skill_origin(
 /// Build a SkillRecord from a resolved SkillSpec for search indexing
 fn build_skill_record_from_resolved(
     spec: &crate::core::SkillSpec,
-    discovered: &DiscoveredSkill,
-    content_hash: &str,
-    assets_json: String,
-) -> SkillRecord {
-    // Concatenate all section content for the body field
-    let body = spec
-        .sections
-        .iter()
-        .flat_map(|section| section.blocks.iter())
-        .map(|block| block.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-
-    // Serialize metadata for the JSON field
-    let metadata_json = serde_json::to_string(&spec.metadata).unwrap_or_default();
-
-    // Version may be empty string, convert to Option
-    let version = if spec.metadata.version.is_empty() {
+    mut stored: SkillRecord,
+) -> Result<SkillRecord> {
+    // Keep the committed layer, quality, deprecation, origin, and companion
+    // metadata. Only content derived from composition changes for retrieval.
+    stored.name = spec.metadata.name.clone();
+    stored.description = spec.metadata.description.clone();
+    stored.version = if spec.metadata.version.is_empty() {
         None
     } else {
         Some(spec.metadata.version.clone())
     };
-
-    SkillRecord {
-        id: spec.metadata.id.clone(),
-        name: spec.metadata.name.clone(),
-        description: spec.metadata.description.clone(),
-        version,
-        author: spec.metadata.author.clone(),
-        source_path: discovered.path.display().to_string(),
-        source_layer: discovered.layer.as_str().to_string(),
-        git_remote: None,
-        git_commit: None,
-        content_hash: content_hash.to_string(),
-        body,
-        metadata_json,
-        assets_json,
-        token_count: 0,     // Will be computed separately if needed
-        quality_score: 0.0, // Will be updated by quality scorer
-        indexed_at: chrono::Utc::now().to_rfc3339(),
-        modified_at: chrono::Utc::now().to_rfc3339(),
-        is_deprecated: false, // Not tracked in current SkillMetadata
-        deprecation_reason: None,
-    }
+    stored.author = spec.metadata.author.clone();
+    stored.body = crate::core::spec_lens::compile_markdown(spec);
+    stored.metadata_json = serde_json::to_string(&spec.metadata)?;
+    // A composite's source hash does not change when a parent changes. Key
+    // its vector by the resolved representation that was actually embedded.
+    stored.content_hash = compute_spec_hash(spec)?;
+    Ok(stored)
 }
 
 fn compute_spec_hash(spec: &crate::core::SkillSpec) -> Result<String> {

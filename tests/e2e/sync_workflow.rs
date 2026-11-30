@@ -731,6 +731,136 @@ impl SyncedPair {
     }
 }
 
+fn publish_search_skill(pair: &SyncedPair, marker: &str) -> Result<()> {
+    let spec = ms::core::spec_lens::parse_markdown(&format!(
+        "---\nid: remote-search\nname: Remote Search\ndescription: Portable search instructions\n---\n\n## Rules\n\n- Follow the {marker} procedure.\n"
+    ))?;
+    let archive = ms::storage::GitArchive::open(pair.remote.path())?;
+    archive.write_skill_packages(&[(&spec, None, None)])?;
+    Ok(())
+}
+
+fn search_ids(fixture: &mut E2EFixture, query: &str) -> Vec<String> {
+    let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
+    fixture.assert_success(&output, "search synchronized content");
+    output.json()["results"]
+        .as_array()
+        .expect("search results")
+        .iter()
+        .map(|result| result["id"].as_str().expect("skill ID").to_string())
+        .collect()
+}
+
+#[test]
+fn test_sync_refreshes_search_and_vectors_for_pulls_updates_and_deletions() -> Result<()> {
+    // An already-populated Tantivy index is essential: an empty index can
+    // fall back to SQLite and hide missing search updates after a pull.
+    let mut pair = SyncedPair::new("sync_search_refresh")?;
+    publish_search_skill(&pair, "quasarcanary")?;
+
+    let preview = pair.sync(&["--pull-only", "--dry-run"]);
+    pair.fixture
+        .assert_success(&preview, "preview remote addition");
+    assert!(search_ids(&mut pair.fixture, "quasarcanary").is_empty());
+    assert!(
+        ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+            .get_skill("remote-search")?
+            .is_none()
+    );
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull searchable skill");
+    assert_eq!(
+        search_ids(&mut pair.fixture, "quasarcanary"),
+        ["remote-search"]
+    );
+    let original = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+        .get_embedding("remote-search")?
+        .expect("pulled skill embedding");
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty()
+    );
+
+    publish_search_skill(&pair, "nebulaafter")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull changed search content");
+    assert!(search_ids(&mut pair.fixture, "quasarcanary").is_empty());
+    assert_eq!(
+        search_ids(&mut pair.fixture, "nebulaafter"),
+        ["remote-search"]
+    );
+    let updated = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+        .get_embedding("remote-search")?
+        .expect("updated skill embedding");
+    assert_ne!(original.content_hash, updated.content_hash);
+    assert_ne!(original.embedding, updated.embedding);
+
+    ms::storage::GitArchive::open(pair.remote.path())?.delete_skill("remote-search")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "pull skill tombstone");
+    assert!(search_ids(&mut pair.fixture, "nebulaafter").is_empty());
+    let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("remote-search")?.is_none());
+    assert!(db.get_embedding("remote-search")?.is_none());
+    // Inspect Tantivy itself too: the CLI could hide an obsolete hit merely
+    // because the corresponding SQLite record no longer exists.
+    let index = ms::search::SearchIndex::open_readonly(pair.fixture.ms_root.join("index"))?;
+    assert!(index.search("nebulaafter", 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_sync_retries_pending_search_refresh_without_another_remote_change() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_search_retry")?;
+    publish_search_skill(&pair, "retrycanary")?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "initial pull");
+
+    // Recreate the durable state left by a committed pull whose derived index
+    // refresh was interrupted. The remote already agrees with local storage.
+    {
+        let index = ms::search::SearchIndex::open(pair.fixture.ms_root.join("index"))?;
+        index.delete_skill("remote-search")?;
+        index.commit()?;
+    }
+    let mut state = ms::sync::SyncState::load(&pair.fixture.ms_root)?;
+    state.pending_search_updates.push("remote-search".into());
+    state.save(&pair.fixture.ms_root)?;
+    assert!(search_ids(&mut pair.fixture, "retrycanary").is_empty());
+
+    let preview = pair.sync(&["--pull-only", "--dry-run"]);
+    pair.fixture
+        .assert_success(&preview, "preview pending repair");
+    assert!(search_ids(&mut pair.fixture, "retrycanary").is_empty());
+    assert_eq!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?.pending_search_updates,
+        ["remote-search"]
+    );
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture.assert_success(&output, "retry pending repair");
+    assert!(
+        output.json()["reports"][0]["pulled"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        search_ids(&mut pair.fixture, "retrycanary"),
+        ["remote-search"]
+    );
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty()
+    );
+    Ok(())
+}
+
 fn assert_search_ids(fixture: &mut E2EFixture, query: &str, expected: &[&str]) {
     let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
     fixture.assert_success(&output, "search synchronized content");
@@ -745,6 +875,107 @@ fn assert_search_ids(fixture: &mut E2EFixture, query: &str, expected: &[&str]) {
     let mut expected = expected.to_vec();
     expected.sort_unstable();
     assert_eq!(ids, expected, "query {query}: {}", output.stdout);
+}
+
+#[test]
+fn test_sync_retires_unresolved_child_search_and_retries_after_parent_restoration() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_unresolved_child_search_retry")?;
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    let parent_markdown = "---\nid: remote-parent\nname: Remote Parent\ndescription: Shared synchronization guidance\n---\n\n## Rules\n\n- Follow orphanedcanary before making changes.\n";
+    let parent = ms::core::spec_lens::parse_markdown(parent_markdown)?;
+    let mut child = ms::core::SkillSpec::new("remote-derived", "Remote Derived");
+    child.metadata.description = "Inherited synchronization guidance".into();
+    child.extends = Some("remote-parent".into());
+    remote.write_skill_packages(&[(&parent, None, None), (&child, None, None)])?;
+
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "pull parent and derived child");
+    assert_search_ids(
+        &mut pair.fixture,
+        "orphanedcanary",
+        &["remote-parent", "remote-derived"],
+    );
+    let child_spec = fs::read(pair.local_spec("remote-derived"))?;
+    let original_embedding =
+        ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+            .get_embedding("remote-derived")?
+            .expect("initial inherited embedding");
+
+    remote.delete_skill("remote-parent")?;
+    let output = pair.sync(&["--pull-only"]);
+    assert!(
+        !output.success,
+        "an unresolved child must make the refresh incomplete"
+    );
+    let message = error_message(&output);
+    assert!(message.contains("search refresh is pending"), "{message}");
+    assert!(message.contains("remote-derived"), "{message}");
+    assert!(message.contains("remote-parent"), "{message}");
+    assert_eq!(fs::read(pair.local_spec("remote-derived"))?, child_spec);
+    {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        assert!(db.get_skill("remote-parent")?.is_none());
+        assert!(db.get_skill("remote-derived")?.is_some());
+        assert!(db.get_embedding("remote-parent")?.is_none());
+        assert!(
+            db.get_embedding("remote-derived")?.is_none(),
+            "an unresolved child must not retain its obsolete inherited vector"
+        );
+        // Inspect Tantivy itself: a CLI filter could conceal an obsolete hit.
+        let index = ms::search::SearchIndex::open_readonly(pair.fixture.ms_root.join("index"))?;
+        assert!(
+            index.search("orphanedcanary", 10)?.is_empty(),
+            "failed resolution must still retire the old inherited document"
+        );
+    }
+    let pending = ms::sync::SyncState::load(&pair.fixture.ms_root)?.pending_search_updates;
+    assert!(
+        pending.iter().any(|id| id == "remote-parent"),
+        "the committed deletion must remain durably queued after refresh failure: {pending:?}"
+    );
+
+    // Only the parent changes remotely. The already-synced child's unchanged
+    // package must be resolved again when the pending refresh is retried.
+    let restored = ms::core::spec_lens::parse_markdown(
+        &parent_markdown.replace("orphanedcanary", "restoredcanary"),
+    )?;
+    remote.write_skill(&restored)?;
+    let output = pair.sync(&["--pull-only"]);
+    pair.fixture
+        .assert_success(&output, "restore parent and retry child refresh");
+    let payload = output.json();
+    let pulled = payload["reports"][0]["pulled"]
+        .as_array()
+        .expect("pulled skills");
+    assert!(pulled.iter().any(|id| id == "remote-parent"));
+    assert!(!pulled.iter().any(|id| id == "remote-derived"));
+    assert_eq!(fs::read(pair.local_spec("remote-derived"))?, child_spec);
+    assert_search_ids(&mut pair.fixture, "orphanedcanary", &[]);
+    assert_search_ids(
+        &mut pair.fixture,
+        "restoredcanary",
+        &["remote-parent", "remote-derived"],
+    );
+    {
+        let db = ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?;
+        assert!(db.get_embedding("remote-parent")?.is_some());
+        let restored_embedding = db
+            .get_embedding("remote-derived")?
+            .expect("repaired child vector");
+        assert_ne!(
+            restored_embedding.content_hash,
+            original_embedding.content_hash
+        );
+        assert_ne!(restored_embedding.embedding, original_embedding.embedding);
+    }
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty(),
+        "successful repair must acknowledge the pending search refresh"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1507,6 +1738,73 @@ mod ru_repositories {
         assert_eq!(
             commit_count, 1,
             "sync_ru must write directly at Base layer without a second Project->Base rewrite commit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_refreshes_imports_when_a_later_remote_fails() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_partial_search_refresh")?;
+        // Populate Tantivy first so SQLite's empty-index fallback cannot hide
+        // a missing refresh of the skill imported by the first remote.
+        ru.fixture.create_skill(
+            "local-anchor",
+            "---\nid: local-anchor\nname: Local Anchor\ndescription: Existing search content\n---\n\n## Rules\n\nKeep anchorcanary available.\n",
+        )?;
+        let indexed = run_in_home(&mut ru.fixture, &["--robot", "index"], &[]);
+        ru.fixture.assert_success(&indexed, "index local anchor");
+        assert_eq!(
+            search_ids(&mut ru.fixture, "anchorcanary"),
+            ["local-anchor"]
+        );
+        ru.write_skill("notes", repository_skill("partialrucanary"))?;
+
+        // RuRemote registered "repos" first. This enabled filesystem remote
+        // is intentionally missing an archive and fails after RU commits.
+        let unavailable = TempDir::new()?;
+        let unavailable_path = unavailable.path().to_str().unwrap();
+        let added = run_in_home(
+            &mut ru.fixture,
+            &[
+                "--robot",
+                "remote",
+                "add",
+                "unavailable",
+                unavailable_path,
+                "--type",
+                "filesystem",
+            ],
+            &[],
+        );
+        ru.fixture.assert_success(&added, "add failing remote");
+
+        let output = run_in_home(&mut ru.fixture, &["--robot", "sync"], &[]);
+        assert!(
+            !output.success,
+            "the later remote must fail: {}",
+            output.stdout
+        );
+        assert!(
+            error_message(&output).contains(unavailable_path),
+            "the error must come from the later remote: {}",
+            output.stdout
+        );
+        assert_eq!(
+            ru.indexed_description().as_deref(),
+            Some("partialrucanary"),
+            "RU must commit its skill before the later failure"
+        );
+        assert_eq!(
+            search_ids(&mut ru.fixture, "partialrucanary"),
+            ["repo-notes"],
+            "partial imports must be searchable before returning the sync error"
+        );
+        let state = ms::sync::SyncState::load(&ru.fixture.ms_root)?;
+        assert!(state.last_full_sync.contains_key("repos"));
+        assert!(!state.last_full_sync.contains_key("unavailable"));
+        assert!(
+            state.pending_search_updates.is_empty(),
+            "successful refresh must acknowledge the imported skill"
         );
         Ok(())
     }

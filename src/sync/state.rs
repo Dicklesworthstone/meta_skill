@@ -40,6 +40,10 @@ pub struct SyncState {
     pub skill_states: HashMap<String, SkillSyncState>,
     #[serde(default)]
     pub last_full_sync: HashMap<String, DateTime<Utc>>,
+    /// Local mutations whose derived search data still needs refreshing.
+    /// Written before each mutation so failed syncs remain repairable on retry.
+    #[serde(default)]
+    pub pending_search_updates: Vec<String>,
 }
 
 impl SyncState {
@@ -66,10 +70,7 @@ impl SyncState {
                 .map_err(|err| MsError::Config(format!("create sync state dir: {err}")))?;
         }
         let rendered = serde_json::to_string_pretty(self)?;
-        std::fs::write(&path, rendered).map_err(|err| {
-            MsError::Config(format!("write sync state {}: {err}", path.display()))
-        })?;
-        Ok(())
+        crate::core::recovery::atomic_write(&path, rendered.as_bytes())
     }
 }
 
