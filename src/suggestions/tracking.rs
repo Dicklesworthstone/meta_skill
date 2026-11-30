@@ -9,9 +9,18 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::suggestions::bandit::ContextualBandit;
 use crate::suggestions::bandit::features::ContextFeatures;
 use crate::suggestions::bandit::rewards::SkillFeedback;
+use crate::suggestions::bandit::{ContextualBandit, SuggestionContext};
+
+/// The context in which a recommendation was shown or a skill was loaded.
+/// Feedback can arrive from another directory or much later, so learning must
+/// use this snapshot rather than recapturing the environment at feedback time.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeedbackContext {
+    pub features: ContextFeatures,
+    pub signals: SuggestionContext,
+}
 
 /// Tracks skill loading sessions for implicit feedback.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,6 +52,10 @@ pub struct SkillSession {
 
     /// Interactions with this skill during the session.
     pub interactions: Vec<SkillInteraction>,
+
+    /// Missing for loads recorded before context attribution was available.
+    #[serde(default)]
+    pub context: Option<FeedbackContext>,
 }
 
 /// An interaction with a skill.
@@ -134,7 +147,7 @@ impl SessionTracker {
     }
 
     /// Record that a skill was loaded.
-    pub fn on_skill_load(&mut self, skill_id: &str) {
+    pub fn on_skill_load(&mut self, skill_id: &str, context: Option<FeedbackContext>) {
         let now = Utc::now();
         self.loaded_skills.insert(
             skill_id.to_string(),
@@ -143,6 +156,7 @@ impl SessionTracker {
                 loaded_at: now,
                 unloaded_at: None,
                 interactions: vec![],
+                context,
             },
         );
         self.interactions.push(SessionInteraction {
@@ -156,7 +170,13 @@ impl SessionTracker {
 
     /// Record that a skill was unloaded.
     pub fn on_skill_unload(&mut self, skill_id: &str) -> Option<SkillFeedback> {
+        let session = self.loaded_skills.get_mut(skill_id)?;
+        if session.unloaded_at.is_some() {
+            return None;
+        }
         let now = Utc::now();
+        session.unloaded_at = Some(now);
+        let feedback = Self::compute_implicit_feedback_static(session);
         self.interactions.push(SessionInteraction {
             skill_id: Some(skill_id.to_string()),
             event: SessionEvent::SkillUnloaded {
@@ -165,12 +185,7 @@ impl SessionTracker {
             timestamp: now,
         });
 
-        if let Some(session) = self.loaded_skills.get_mut(skill_id) {
-            session.unloaded_at = Some(now);
-            Some(Self::compute_implicit_feedback_static(session))
-        } else {
-            None
-        }
+        Some(feedback)
     }
 
     /// Record an interaction with a skill.
@@ -212,9 +227,10 @@ impl SessionTracker {
 
         let mut feedbacks = Vec::new();
         for (skill_id, session) in &mut self.loaded_skills {
-            if session.unloaded_at.is_none() {
-                session.unloaded_at = Some(now);
+            if session.unloaded_at.is_some() {
+                continue;
             }
+            session.unloaded_at = Some(now);
             let feedback = Self::compute_implicit_feedback_static(session);
             feedbacks.push((skill_id.clone(), feedback));
         }
@@ -235,14 +251,14 @@ impl SessionTracker {
                 | InteractionType::ChecklistProgressed => 2,
                 InteractionType::ContentViewed
                 | InteractionType::Searched
-                | InteractionType::LoadedAtLevel { .. } => 1,
+                | InteractionType::LoadedAtLevel { .. } => 0,
             })
             .sum();
         let minutes = base_minutes.saturating_add(bonus_minutes);
 
         if minutes < 1 && session.interactions.is_empty() {
             SkillFeedback::UnloadedQuickly
-        } else if session.interactions.is_empty() {
+        } else if bonus_minutes == 0 {
             SkillFeedback::LoadedOnly
         } else {
             SkillFeedback::UsedDuration {
@@ -318,6 +334,10 @@ pub struct SuggestionRecord {
 
     /// What happened with this suggestion.
     pub outcome: SuggestionOutcome,
+
+    /// Missing for suggestions recorded before context attribution was available.
+    #[serde(default)]
+    pub context: Option<FeedbackContext>,
 }
 
 /// Outcome of a suggestion.
@@ -331,6 +351,8 @@ pub enum SuggestionOutcome {
     Ignored,
     /// User explicitly hid this skill.
     Hidden,
+    /// Explicit feedback supersedes implicit selection/ignore signals.
+    FeedbackProvided,
 }
 
 impl SuggestionTracker {
@@ -345,6 +367,7 @@ impl SuggestionTracker {
         &mut self,
         skill_ids: &[String],
         context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
     ) {
         let now = Utc::now();
         self.last_suggestion_time = Some(now);
@@ -364,6 +387,7 @@ impl SuggestionTracker {
                         context_fingerprint_hash,
                         position,
                         outcome: SuggestionOutcome::Pending,
+                        context: context.clone(),
                     },
                 );
             }
@@ -382,6 +406,14 @@ impl SuggestionTracker {
         if let Some(record) = self.shown_suggestions.get_mut(skill_id) {
             record.outcome = SuggestionOutcome::Hidden;
         }
+    }
+
+    /// The snapshot associated with the suggestion, independent of later loads.
+    #[must_use]
+    pub fn context_for_skill(&self, skill_id: &str) -> Option<&FeedbackContext> {
+        self.shown_suggestions
+            .get(skill_id)
+            .and_then(|record| record.context.as_ref())
     }
 
     /// End tracking and return feedback for ignored suggestions.
@@ -494,8 +526,8 @@ impl FeedbackCollector {
     }
 
     /// Record skill load event.
-    pub fn on_skill_load(&mut self, skill_id: &str) {
-        self.session.on_skill_load(skill_id);
+    pub fn on_skill_load(&mut self, skill_id: &str, context: Option<FeedbackContext>) {
+        self.session.on_skill_load(skill_id, context);
         // If this skill was suggested, mark it as selected
         self.suggestions.on_suggestion_selected(skill_id);
     }
@@ -510,9 +542,39 @@ impl FeedbackCollector {
         &mut self,
         skill_ids: &[String],
         context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
     ) {
         self.suggestions
-            .record_suggestions(skill_ids, context_fingerprint_hash);
+            .record_suggestions(skill_ids, context_fingerprint_hash, context);
+    }
+
+    /// Use the actual load context while a skill is active. A recommendation
+    /// shown after that load ended becomes the next feedback target. Missing
+    /// legacy snapshots stay unattributed rather than using today's directory.
+    #[must_use]
+    pub fn context_for_skill(&self, skill_id: &str) -> Option<&FeedbackContext> {
+        if let Some(session) = self.session.loaded_skills.get(skill_id) {
+            if let Some(suggestion) = self.suggestions.shown_suggestions.get(skill_id) {
+                if session
+                    .unloaded_at
+                    .is_some_and(|ended_at| suggestion.shown_at > ended_at)
+                {
+                    return suggestion.context.as_ref();
+                }
+            }
+            session.context.as_ref()
+        } else {
+            self.suggestions.context_for_skill(skill_id)
+        }
+    }
+
+    /// Settle only this skill. Explicit feedback is the observation; do not also
+    /// emit unload rewards or mark unrelated recommendations as ignored.
+    pub fn on_explicit_feedback(&mut self, skill_id: &str) {
+        let _ = self.session.on_skill_unload(skill_id);
+        if let Some(record) = self.suggestions.shown_suggestions.get_mut(skill_id) {
+            record.outcome = SuggestionOutcome::FeedbackProvided;
+        }
     }
 
     /// End the session and collect all feedback.
@@ -544,6 +606,9 @@ impl FeedbackCollector {
         feedback: &SkillFeedback,
         features: &ContextFeatures,
     ) {
+        let features = self
+            .context_for_skill(skill_id)
+            .map_or(features, |context| &context.features);
         bandit.update(skill_id, features, feedback);
     }
 
@@ -556,12 +621,19 @@ impl FeedbackCollector {
         bandit: &mut ContextualBandit,
         features: &ContextFeatures,
     ) -> Vec<(String, SkillFeedback)> {
-        let all_feedback = self.end_session();
-
+        let mut all_feedback = self.session.end_session();
         for (skill_id, feedback) in &all_feedback {
+            self.update_bandit_for_skill(bandit, skill_id, feedback, features);
+        }
+        let ignored = self.suggestions.end_tracking();
+        for (skill_id, feedback) in &ignored {
+            let features = self
+                .suggestions
+                .context_for_skill(skill_id)
+                .map_or(features, |context| &context.features);
             bandit.update(skill_id, features, feedback);
         }
-
+        all_feedback.extend(ignored);
         all_feedback
     }
 
@@ -575,7 +647,7 @@ impl FeedbackCollector {
         features: &ContextFeatures,
     ) -> Option<SkillFeedback> {
         if let Some(feedback) = self.on_skill_unload(skill_id) {
-            bandit.update(skill_id, features, &feedback);
+            self.update_bandit_for_skill(bandit, skill_id, &feedback, features);
             Some(feedback)
         } else {
             None
@@ -598,7 +670,7 @@ mod tests {
     fn test_skill_load_unload() {
         let mut tracker = SessionTracker::new();
 
-        tracker.on_skill_load("rust-errors");
+        tracker.on_skill_load("rust-errors", None);
         assert!(tracker.is_skill_loaded("rust-errors"));
 
         let feedback = tracker.on_skill_unload("rust-errors");
@@ -611,7 +683,7 @@ mod tests {
     fn test_skill_with_interactions() {
         let mut tracker = SessionTracker::new();
 
-        tracker.on_skill_load("rust-errors");
+        tracker.on_skill_load("rust-errors", None);
         tracker.record_interaction("rust-errors", InteractionType::ContentViewed);
         tracker.record_interaction("rust-errors", InteractionType::RuleFollowed);
 
@@ -628,8 +700,8 @@ mod tests {
     fn test_session_stats() {
         let mut tracker = SessionTracker::new();
 
-        tracker.on_skill_load("skill-a");
-        tracker.on_skill_load("skill-b");
+        tracker.on_skill_load("skill-a", None);
+        tracker.on_skill_load("skill-b", None);
         tracker.record_interaction("skill-a", InteractionType::ExampleUsed);
         let _ = tracker.on_skill_unload("skill-b");
 
@@ -643,7 +715,7 @@ mod tests {
     fn test_suggestion_tracker() {
         let mut tracker = SuggestionTracker::new();
 
-        tracker.record_suggestions(&["skill-a".to_string(), "skill-b".to_string()], None);
+        tracker.record_suggestions(&["skill-a".to_string(), "skill-b".to_string()], None, None);
 
         assert_eq!(tracker.pending_suggestions().len(), 2);
 
@@ -665,6 +737,7 @@ mod tests {
                 "skill-c".to_string(),
             ],
             None,
+            None,
         );
 
         tracker.on_suggestion_selected("skill-a");
@@ -683,10 +756,10 @@ mod tests {
         let mut collector = FeedbackCollector::new();
 
         // Show suggestions
-        collector.on_suggestions_shown(&["skill-a".to_string(), "skill-b".to_string()], None);
+        collector.on_suggestions_shown(&["skill-a".to_string(), "skill-b".to_string()], None, None);
 
         // Load skill-a (marks as selected)
-        collector.on_skill_load("skill-a");
+        collector.on_skill_load("skill-a", None);
 
         // Unload skill-a quickly
         let feedback = collector.on_skill_unload("skill-a");
@@ -695,8 +768,10 @@ mod tests {
         // End session
         let all_feedback = collector.end_session();
 
-        // Should have feedback for skill-a (loaded) and skill-b (ignored)
-        assert!(all_feedback.len() >= 1);
+        // The unloaded skill was already observed; only skill-b is still pending.
+        assert_eq!(all_feedback.len(), 1);
+        assert_eq!(all_feedback[0].0, "skill-b");
+        assert!(collector.end_session().is_empty());
     }
 
     #[test]
@@ -708,7 +783,7 @@ mod tests {
     #[test]
     fn test_loaded_duration_calculation() {
         let mut tracker = SessionTracker::new();
-        tracker.on_skill_load("skill-a");
+        tracker.on_skill_load("skill-a", None);
 
         // Duration should be 0 or close to 0 immediately
         let duration = tracker.skill_load_duration_minutes("skill-a");
@@ -721,8 +796,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = FeedbackCollector::default_path(temp.path());
         let mut collector = FeedbackCollector::new();
-        collector.on_suggestions_shown(&["s1".to_string(), "s2".to_string()], Some(42));
-        collector.on_skill_load("s1");
+        collector.on_suggestions_shown(&["s1".to_string(), "s2".to_string()], Some(42), None);
+        collector.on_skill_load("s1", None);
         collector.save(&path).unwrap();
 
         let mut loaded = FeedbackCollector::load(&path);
@@ -731,6 +806,128 @@ mod tests {
         let ignored = loaded.suggestions.end_tracking();
         assert_eq!(ignored.len(), 1);
         assert_eq!(ignored[0].0, "s2");
+    }
+
+    fn project_context(index: usize) -> FeedbackContext {
+        let mut context = FeedbackContext::default();
+        context.features.project_type[index] = 1.0;
+        context.signals.tech_stack = Some(format!("project-{index}"));
+        context
+    }
+
+    #[test]
+    fn test_unload_and_session_end_emit_each_load_once() {
+        let mut tracker = SessionTracker::new();
+        tracker.on_skill_load("first", None);
+        tracker.on_skill_load("second", None);
+        assert!(tracker.on_skill_unload("first").is_some());
+        assert!(tracker.on_skill_unload("first").is_none());
+
+        let remaining = tracker.end_session();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].0, "second");
+        assert!(tracker.end_session().is_empty());
+        assert!(tracker.on_skill_unload("second").is_none());
+
+        tracker.on_skill_load("first", None);
+        assert!(tracker.on_skill_unload("first").is_some());
+    }
+
+    #[test]
+    fn test_displaying_full_content_is_not_evidence_of_use() {
+        let mut tracker = SessionTracker::new();
+        tracker.on_skill_load("displayed", None);
+        tracker.record_interaction(
+            "displayed",
+            InteractionType::LoadedAtLevel {
+                level: "full".to_string(),
+            },
+        );
+        tracker.record_interaction("displayed", InteractionType::ContentViewed);
+        tracker.record_interaction("displayed", InteractionType::Searched);
+        assert!(matches!(
+            tracker.on_skill_unload("displayed"),
+            Some(SkillFeedback::LoadedOnly)
+        ));
+
+        tracker.on_skill_load("used", None);
+        tracker.record_interaction("used", InteractionType::RuleFollowed);
+        assert!(matches!(
+            tracker.on_skill_unload("used"),
+            Some(SkillFeedback::UsedDuration { .. })
+        ));
+    }
+
+    #[test]
+    fn test_explicit_feedback_leaves_other_loads_and_suggestions_active() {
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(
+            &["first".to_string(), "pending".to_string()],
+            None,
+            Some(project_context(0)),
+        );
+        collector.on_skill_load("first", Some(project_context(0)));
+        collector.on_skill_load("second", Some(project_context(2)));
+        collector.on_explicit_feedback("first");
+
+        assert!(!collector.session.is_skill_loaded("first"));
+        assert!(collector.session.is_skill_loaded("second"));
+        assert_eq!(collector.suggestions.pending_suggestions().len(), 1);
+        assert_eq!(
+            collector.suggestions.pending_suggestions()[0].skill_id,
+            "pending"
+        );
+        let remaining = collector.end_session();
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|(id, _)| id != "first"));
+    }
+
+    #[test]
+    fn test_feedback_context_survives_persistence_and_new_recommendations() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = FeedbackCollector::default_path(temp.path());
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(&["skill".to_string()], Some(1), Some(project_context(2)));
+        collector.on_skill_load("skill", Some(project_context(0)));
+        collector.save(&path).unwrap();
+
+        let mut loaded = FeedbackCollector::load_checked(&path).unwrap();
+        assert_eq!(
+            loaded
+                .context_for_skill("skill")
+                .unwrap()
+                .features
+                .project_type[0],
+            1.0
+        );
+        loaded.on_explicit_feedback("skill");
+        loaded.on_suggestions_shown(&["skill".to_string()], Some(2), Some(project_context(2)));
+        // Give the newly shown recommendation a strictly later timestamp
+        // without depending on wall-clock precision or sleeping.
+        let ended_at = loaded.session.loaded_skills["skill"].unloaded_at.unwrap();
+        loaded
+            .suggestions
+            .shown_suggestions
+            .get_mut("skill")
+            .unwrap()
+            .shown_at = ended_at + chrono::Duration::seconds(1);
+        let context = loaded.context_for_skill("skill").unwrap();
+        assert_eq!(context.features.project_type[0], 0.0);
+        assert_eq!(context.features.project_type[2], 1.0);
+    }
+
+    #[test]
+    fn test_legacy_load_without_context_does_not_borrow_a_prior_suggestion() {
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown(&["skill".to_string()], None, Some(project_context(0)));
+        collector.on_skill_load("skill", None);
+        let mut json = serde_json::to_value(&collector).unwrap();
+        json["session"]["loaded_skills"]["skill"]
+            .as_object_mut()
+            .unwrap()
+            .remove("context");
+        let loaded: FeedbackCollector = serde_json::from_value(json).unwrap();
+        assert!(loaded.context_for_skill("skill").is_none());
     }
 
     #[test]

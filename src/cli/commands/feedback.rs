@@ -6,7 +6,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
 use crate::error::{MsError, Result};
-use crate::suggestions::bandit::{ContextFeatures, ContextualBandit, SkillFeedback};
+use crate::suggestions::bandit::{ContextualBandit, SkillFeedback};
 
 #[derive(Args, Debug)]
 pub struct FeedbackArgs {
@@ -201,9 +201,17 @@ pub(crate) fn update_bandits(
     rating: Option<i64>,
     comment: Option<&str>,
 ) -> Result<()> {
-    use crate::suggestions::bandit::{
-        Reward, SignalBandit, SignalType, SuggestionContext as BanditSuggestionContext,
-    };
+    use crate::suggestions::bandit::{Reward, SignalBandit, SignalType};
+    use crate::suggestions::tracking::FeedbackCollector;
+
+    let tracking_path = FeedbackCollector::default_path(&ctx.ms_root);
+    let mut collector = FeedbackCollector::load_checked(&tracking_path)?;
+    // Untracked/legacy feedback still updates global preferences, but must not
+    // invent a project attribution from the directory receiving the feedback.
+    let context = collector
+        .context_for_skill(skill_id)
+        .cloned()
+        .unwrap_or_default();
 
     let contextual_path = ctx.ms_root.join("contextual_bandit.json");
     let mut bandit = ContextualBandit::load(&contextual_path)?;
@@ -219,9 +227,11 @@ pub(crate) fn update_bandits(
         _ => SkillFeedback::LoadedOnly,
     };
 
-    let features = ContextFeatures::default();
-    bandit.update(skill_id, &features, &feedback);
+    bandit.update(skill_id, &context.features, &feedback);
     bandit.save(&contextual_path)?;
+
+    collector.on_explicit_feedback(skill_id);
+    collector.save(&tracking_path)?;
 
     let signal_path = ctx.ms_root.join("bandit.json");
     let mut signal_bandit = SignalBandit::load(&signal_path)?;
@@ -236,14 +246,8 @@ pub(crate) fn update_bandits(
         _ => None,
     };
     if let Some(reward) = reward {
-        let bandit_ctx = BanditSuggestionContext::default();
-        for signal in [
-            SignalType::Bm25,
-            SignalType::Embedding,
-            SignalType::ProjectMatch,
-            SignalType::UserHistory,
-        ] {
-            signal_bandit.update(signal, reward, &bandit_ctx);
+        for signal in SignalType::all() {
+            signal_bandit.update(*signal, reward, &context.signals);
         }
         signal_bandit.save(&signal_path)?;
     }

@@ -4,13 +4,69 @@ use serde::{Deserialize, Serialize};
 
 use super::types::SignalType;
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum ContextKey {
     TechStack(String),
     TimeOfDay(TimeOfDay),
     ProjectSize(ProjectSize),
     ActivityPattern(String),
+}
+
+// SignalBandit persists these values as JSON object keys. Externally tagged
+// enum serialization only works for standalone values, not map keys, and made
+// the first real contextual feedback impossible to save.
+impl Serialize for ContextKey {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let key = match self {
+            Self::TechStack(value) => format!("tech_stack:{value}"),
+            Self::ActivityPattern(value) => format!("activity_pattern:{value}"),
+            Self::TimeOfDay(value) => format!(
+                "time_of_day:{}",
+                match value {
+                    TimeOfDay::Morning => "morning",
+                    TimeOfDay::Afternoon => "afternoon",
+                    TimeOfDay::Evening => "evening",
+                    TimeOfDay::Night => "night",
+                }
+            ),
+            Self::ProjectSize(value) => format!(
+                "project_size:{}",
+                match value {
+                    ProjectSize::Small => "small",
+                    ProjectSize::Medium => "medium",
+                    ProjectSize::Large => "large",
+                    ProjectSize::Massive => "massive",
+                }
+            ),
+        };
+        serializer.serialize_str(&key)
+    }
+}
+
+impl<'de> Deserialize<'de> for ContextKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let key = String::deserialize(deserializer)?;
+        let parsed = match key.split_once(':') {
+            Some(("tech_stack", value)) => Some(Self::TechStack(value.to_string())),
+            Some(("activity_pattern", value)) => Some(Self::ActivityPattern(value.to_string())),
+            Some(("time_of_day", "morning")) => Some(Self::TimeOfDay(TimeOfDay::Morning)),
+            Some(("time_of_day", "afternoon")) => Some(Self::TimeOfDay(TimeOfDay::Afternoon)),
+            Some(("time_of_day", "evening")) => Some(Self::TimeOfDay(TimeOfDay::Evening)),
+            Some(("time_of_day", "night")) => Some(Self::TimeOfDay(TimeOfDay::Night)),
+            Some(("project_size", "small")) => Some(Self::ProjectSize(ProjectSize::Small)),
+            Some(("project_size", "medium")) => Some(Self::ProjectSize(ProjectSize::Medium)),
+            Some(("project_size", "large")) => Some(Self::ProjectSize(ProjectSize::Large)),
+            Some(("project_size", "massive")) => Some(Self::ProjectSize(ProjectSize::Massive)),
+            _ => None,
+        };
+        parsed.ok_or_else(|| serde::de::Error::custom(format!("invalid bandit context key: {key}")))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, Serialize, Deserialize)]

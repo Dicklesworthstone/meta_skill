@@ -393,7 +393,10 @@ fn test_suggest_discovery_respects_filters_and_cooldowns() -> Result<()> {
         "{second}"
     );
     assert!(
-        second["discovery_suggestions"].as_array().unwrap().is_empty(),
+        second["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "Discovery must not bypass cooldowns: {second}"
     );
 
@@ -469,7 +472,11 @@ fn test_suggest_zero_and_tiny_budgets_do_not_load_or_track_skills() -> Result<()
         "debug-techniques",
         "performance-optimization",
     ] {
-        assert_eq!(db.count_skill_usage(id)?, 0, "Rejected skill {id} was tracked");
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            0,
+            "Rejected skill {id} was tracked"
+        );
     }
     Ok(())
 }
@@ -969,5 +976,238 @@ fn test_suggest_explain_mode() -> Result<()> {
     fixture.log_step("checkpoint:suggest:teardown");
     fixture.checkpoint("suggest_explain_done");
 
+    Ok(())
+}
+
+#[test]
+fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
+    use ms::suggestions::bandit::{ContextKey, SignalBandit};
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup_suggest_fixture("feedback_original_context")?;
+    std::fs::write(
+        fixture.root.join("pyproject.toml"),
+        "[project]\nname = 'feedback'\n",
+    )?;
+    let rust_project = fixture.root.join("rust-project");
+    std::fs::create_dir_all(&rust_project)?;
+    std::fs::write(
+        rust_project.join("Cargo.toml"),
+        "[package]\nname = 'recommendation'\nversion = '0.1.0'\n",
+    )?;
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--cwd",
+        rust_project.to_str().unwrap(),
+        "--domain",
+        "thiserror",
+        "--limit",
+        "1",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&output, "suggest in Rust project");
+    let tracking_path = FeedbackCollector::default_path(&fixture.ms_root);
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    assert_eq!(
+        tracking
+            .context_for_skill("rust-error-handling")
+            .unwrap()
+            .features
+            .project_type[0],
+        1.0,
+    );
+
+    // This command runs in the Python project, but evaluates the Rust suggestion.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "feedback",
+        "add",
+        "rust-error-handling",
+        "--positive",
+    ]);
+    fixture.assert_success(&output, "feedback from another project");
+    assert!(
+        !output.stderr.contains("Failed to update bandit"),
+        "{}",
+        output.stderr
+    );
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture.ms_root.join("contextual_bandit.json"),
+    )?)?;
+    let arm = &state["arms"]["rust-error-handling"];
+    assert_eq!(arm["pulls"], 1);
+    assert!(arm["feature_weights"][0].as_f64().unwrap() > 0.0);
+    assert_eq!(arm["feature_weights"][2], 0.0);
+
+    let signals = SignalBandit::load(&fixture.ms_root.join("bandit.json"))?;
+    assert!(
+        signals
+            .context_modifiers
+            .contains_key(&ContextKey::TechStack("rust".to_string()))
+    );
+    assert!(
+        !signals
+            .context_modifiers
+            .contains_key(&ContextKey::TechStack("python".to_string()))
+    );
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    assert!(tracking.suggestions.pending_suggestions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_outcome_is_one_observation_and_preserves_other_active_skills() -> Result<()> {
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup_suggest_fixture("outcome_scoped_feedback")?;
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = 'loaded-project'\nversion = '0.1.0'\n",
+    )?;
+    for skill in ["rust-error-handling", "git-workflow"] {
+        let output = fixture.run_ms(&["--robot", "load", skill, "--level", "full"]);
+        fixture.assert_success(&output, "load active skill");
+    }
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "debugging",
+        "--limit",
+        "1",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&output, "show another pending suggestion");
+
+    let feedback_project = fixture.root.join("python-project");
+    std::fs::create_dir_all(&feedback_project)?;
+    std::fs::write(
+        feedback_project.join("pyproject.toml"),
+        "[project]\nname = 'other'\n",
+    )?;
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ms"))
+        .args(["--robot", "outcome", "rust-error-handling", "--success"])
+        .env("HOME", &fixture.root)
+        .env("MS_ROOT", &fixture.ms_root)
+        .env("MS_CONFIG", &fixture.config_path)
+        .current_dir(&feedback_project)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Failed to update bandit"));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(response["contextual_reward"], 1.0);
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture.ms_root.join("contextual_bandit.json"),
+    )?)?;
+    assert_eq!(state["total_updates"], 1);
+    let arm = &state["arms"]["rust-error-handling"];
+    assert_eq!(arm["pulls"], 1);
+    assert_eq!(arm["total_reward"], 1.0);
+    assert!(arm["feature_weights"][0].as_f64().unwrap() > 0.0);
+    assert_eq!(arm["feature_weights"][2], 0.0);
+
+    let tracking_path = FeedbackCollector::default_path(&fixture.ms_root);
+    let mut tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    assert!(!tracking.session.is_skill_loaded("rust-error-handling"));
+    assert!(tracking.session.is_skill_loaded("git-workflow"));
+    assert_eq!(tracking.suggestions.pending_suggestions().len(), 1);
+    assert_eq!(
+        tracking.suggestions.pending_suggestions()[0].skill_id,
+        "debug-techniques"
+    );
+    let remaining = tracking.end_session();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().all(|(id, _)| id != "rust-error-handling"));
+    Ok(())
+}
+
+#[test]
+fn test_ignored_recommendations_keep_their_original_context() -> Result<()> {
+    let mut fixture = setup_suggest_fixture("ignored_original_context")?;
+    std::fs::write(
+        fixture.root.join("pyproject.toml"),
+        "[project]\nname = 'next'\n",
+    )?;
+    let rust_project = fixture.root.join("rust-project");
+    std::fs::create_dir_all(&rust_project)?;
+    std::fs::write(
+        rust_project.join("Cargo.toml"),
+        "[package]\nname = 'previous'\nversion = '0.1.0'\n",
+    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--cwd",
+        rust_project.to_str().unwrap(),
+        "--domain",
+        "thiserror",
+        "--limit",
+        "1",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&output, "initial Rust suggestion");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "debugging",
+        "--limit",
+        "1",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&output, "next Python suggestion");
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture.ms_root.join("contextual_bandit.json"),
+    )?)?;
+    let ignored_arm = &state["arms"]["rust-error-handling"];
+    assert_eq!(ignored_arm["pulls"], 1);
+    assert!(ignored_arm["feature_weights"][0].as_f64().unwrap() < 0.0);
+    assert_eq!(ignored_arm["feature_weights"][2], 0.0);
+    assert_eq!(state["arms"]["debug-techniques"]["pulls"], 0);
+    Ok(())
+}
+
+#[test]
+fn test_untracked_feedback_does_not_invent_current_project_attribution() -> Result<()> {
+    use ms::suggestions::bandit::SignalBandit;
+
+    let mut fixture = setup_suggest_fixture("feedback_unknown_context")?;
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = 'unrelated'\nversion = '0.1.0'\n",
+    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "feedback",
+        "add",
+        "rust-error-handling",
+        "--negative",
+    ]);
+    fixture.assert_success(&output, "feedback without a tracked load or suggestion");
+    assert!(
+        !output.stderr.contains("Failed to update bandit"),
+        "{}",
+        output.stderr
+    );
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture.ms_root.join("contextual_bandit.json"),
+    )?)?;
+    let arm = &state["arms"]["rust-error-handling"];
+    assert_eq!(arm["pulls"], 1);
+    assert_eq!(arm["total_reward"], 0.0);
+    for weight in &arm["feature_weights"].as_array().unwrap()[..18] {
+        assert_eq!(weight, &serde_json::json!(0.0));
+    }
+    let signals = SignalBandit::load(&fixture.ms_root.join("bandit.json"))?;
+    assert!(signals.context_modifiers.is_empty());
     Ok(())
 }

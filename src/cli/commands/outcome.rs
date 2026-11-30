@@ -70,68 +70,18 @@ fn update_bandits_from_outcome(
     skill_id: &str,
     success: bool,
 ) -> Result<(f32, f32)> {
-    use crate::suggestions::bandit::{
-        ContextFeatures, ContextualBandit, Reward, SignalBandit, SignalType, SkillFeedback,
-        SuggestionContext as BanditSuggestionContext, aggregate_rewards, compute_contextual_reward,
-    };
-    use crate::suggestions::tracking::FeedbackCollector;
-
-    let contextual_path = ctx.ms_root.join("contextual_bandit.json");
-    let mut contextual = ContextualBandit::load(&contextual_path)?;
-    contextual.register_skill(skill_id);
-    let features = ContextFeatures::default();
-
-    // Flush any pending session/unload feedback for loaded skills and ignored suggestions
-    let tracking_path = FeedbackCollector::default_path(&ctx.ms_root);
-    let mut collector = FeedbackCollector::load_checked(&tracking_path)?;
-
-    let was_loaded = collector.session.is_skill_loaded(skill_id);
-    let load_mins = collector
-        .session
-        .skill_load_duration_minutes(skill_id)
-        .unwrap_or(0);
-    let was_top_suggestion = collector
-        .suggestions
-        .all_suggestions()
-        .iter()
-        .any(|s| s.skill_id == skill_id && s.position == 0);
-
-    let _ = collector.on_skill_unload_and_update_bandit(skill_id, &mut contextual, &features);
-    let _ = collector.end_session_and_update_bandit(&mut contextual, &features);
-    let _ = collector.save(&tracking_path);
-
-    let feedback = if success {
-        SkillFeedback::ExplicitHelpful
-    } else {
-        SkillFeedback::ExplicitNotHelpful { reason: None }
-    };
-    let mut feedback_signals = vec![feedback.clone()];
-    if was_loaded && load_mins > 0 {
-        feedback_signals.push(SkillFeedback::used(load_mins));
-    }
-    let aggregated_reward = aggregate_rewards(&feedback_signals);
-    let contextual_reward = compute_contextual_reward(&feedback, 0.5, was_top_suggestion);
-
-    contextual.update(skill_id, &features, &feedback);
-    contextual.save(&contextual_path)?;
-
-    let signal_path = ctx.ms_root.join("bandit.json");
-    let mut signal_bandit = SignalBandit::load(&signal_path)?;
-    let reward = if aggregated_reward >= 0.5 {
-        Reward::Success
-    } else {
-        Reward::Failure
-    };
-    let signal_reward_val = crate::suggestions::bandit::rewards::legacy_reward_to_f32(&reward);
-    let bandit_ctx = BanditSuggestionContext::default();
-    for signal in SignalType::all() {
-        signal_bandit.update(*signal, reward, &bandit_ctx);
-    }
-    signal_bandit.save(&signal_path)?;
-    Ok((
-        contextual_reward,
-        f32::midpoint(aggregated_reward, signal_reward_val),
-    ))
+    // An outcome is one authoritative observation for one skill. Loading or
+    // displaying it is not additional evidence that it helped, and reporting
+    // this result does not end the user's other skill sessions.
+    super::feedback::update_bandits(
+        ctx,
+        skill_id,
+        if success { "positive" } else { "negative" },
+        None,
+        None,
+    )?;
+    let reward = if success { 1.0 } else { 0.0 };
+    Ok((reward, reward))
 }
 
 fn resolve_skill_id(ctx: &AppContext, input: &str) -> Result<String> {

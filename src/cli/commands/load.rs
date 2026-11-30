@@ -1081,9 +1081,10 @@ pub(crate) fn load_skill_in_dir(
         None
     };
 
-    let disclosed = disclose_in_dir(&spec, &assets, &disclosure_plan, working_dir).map_err(|err| {
-        MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
-    })?;
+    let disclosed =
+        disclose_in_dir(&spec, &assets, &disclosure_plan, working_dir).map_err(|err| {
+            MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
+        })?;
     let slices_included = disclosed.slices_included;
     let dependencies_loaded = dependencies
         .iter()
@@ -1577,7 +1578,24 @@ fn record_usage(
         .pending_suggestions()
         .iter()
         .any(|r| r.skill_id == skill_id);
-    collector.on_skill_load(skill_id);
+    let load_context =
+        match ContextCollector::new(ContextCollectorConfig::default()).collect(working_dir) {
+            Ok(collected) => Some(crate::suggestions::tracking::FeedbackContext {
+                features: DefaultFeatureExtractor::new().extract_from_collected(
+                    &collected,
+                    &UserHistory::load(&UserHistory::default_path()),
+                ),
+                signals: crate::suggestions::bandit::SuggestionContext::from_collected(
+                    &collected,
+                    chrono::Utc::now(),
+                ),
+            }),
+            Err(err) => {
+                tracing::warn!(error = %err, "could not capture load context for later feedback");
+                None
+            }
+        };
+    collector.on_skill_load(skill_id, load_context);
     collector.session.record_interaction(
         skill_id,
         crate::suggestions::tracking::InteractionType::LoadedAtLevel {
@@ -1588,22 +1606,6 @@ fn record_usage(
         skill_id,
         crate::suggestions::tracking::InteractionType::ContentViewed,
     );
-    if disclosure_level >= DisclosureLevel::Standard.level_num() {
-        collector.session.record_interaction(
-            skill_id,
-            crate::suggestions::tracking::InteractionType::RuleFollowed,
-        );
-    }
-    if disclosure_level >= DisclosureLevel::Full.level_num() {
-        collector.session.record_interaction(
-            skill_id,
-            crate::suggestions::tracking::InteractionType::ExampleUsed,
-        );
-        collector.session.record_interaction(
-            skill_id,
-            crate::suggestions::tracking::InteractionType::ChecklistProgressed,
-        );
-    }
     if was_pending_suggestion {
         collector.session.record_interaction(
             skill_id,

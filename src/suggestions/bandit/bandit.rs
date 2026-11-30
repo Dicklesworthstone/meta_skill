@@ -221,4 +221,32 @@ mod tests {
         let sum: f64 = weights.weights.values().sum();
         assert!((sum - 1.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn contextual_feedback_round_trips_through_json_storage() {
+        use crate::suggestions::bandit::context::{ProjectSize, TimeOfDay};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("bandit.json");
+        let mut bandit = SignalBandit::new();
+        let context = SuggestionContext {
+            tech_stack: Some("rust:workspace".to_string()),
+            time_of_day: Some(TimeOfDay::Evening),
+            project_size: Some(ProjectSize::Medium),
+            activity_pattern: Some("test:debug:repeat".to_string()),
+        };
+        bandit.update(SignalType::ProjectMatch, Reward::Success, &context);
+        bandit.save(&path).unwrap();
+        let restored = SignalBandit::load(&path).unwrap();
+        assert_eq!(restored.context_modifiers.len(), 4);
+        for key in context.keys() {
+            let modifier = restored.context_modifiers.get(&key).unwrap();
+            assert_eq!(modifier.observation_count, 1);
+            assert_eq!(modifier.probability_bonus[&SignalType::ProjectMatch], 0.05);
+        }
+        assert_eq!(
+            restored.estimated_weights(&context).weights,
+            bandit.estimated_weights(&context).weights
+        );
+    }
 }

@@ -23,7 +23,7 @@ use crate::suggestions::bandit::features::{
     DefaultFeatureExtractor, FEATURE_DIM, FeatureExtractor, UserHistory,
 };
 use crate::suggestions::bandit::{SignalType, SignalWeights};
-use crate::suggestions::tracking::FeedbackCollector;
+use crate::suggestions::tracking::{FeedbackCollector, FeedbackContext};
 use crate::suggestions::{CooldownStatus, SuggestionCooldownCache};
 
 #[derive(Args, Debug)]
@@ -266,6 +266,13 @@ pub(crate) fn recommend(
     let user_history = load_user_history();
     let context_features =
         feature_extractor.extract_from_collected(&collected_context, &user_history);
+    let feedback_context = FeedbackContext {
+        features: context_features.clone(),
+        signals: crate::suggestions::bandit::SuggestionContext::from_collected(
+            &collected_context,
+            chrono::Utc::now(),
+        ),
+    };
 
     // 6. Read the complete catalog. A fixed first page silently hides older skills.
     let all_skills = list_suggestion_skills(ctx)?;
@@ -297,11 +304,7 @@ pub(crate) fn recommend(
             RelevanceScorer::default(),
         )
     } else {
-        let bandit_ctx = crate::suggestions::bandit::SuggestionContext::from_collected(
-            &collected_context,
-            chrono::Utc::now(),
-        );
-        let weights = signal_bandit.select_weights(&bandit_ctx);
+        let weights = signal_bandit.select_weights(&feedback_context.signals);
         let recs = contextual_bandit.recommend(&context_features, fetch_limit);
         if !contextual_bandit_corrupt {
             let _ = contextual_bandit.save(&contextual_bandit_path);
@@ -458,13 +461,15 @@ pub(crate) fn recommend(
         Ok(mut feedback_collector) => {
             let ignored_prior = feedback_collector.suggestions.end_tracking();
             if !ignored_prior.is_empty() && !args.no_bandit {
+                let unknown_context = FeedbackContext::default();
                 for (ignored_id, fb) in &ignored_prior {
-                    feedback_collector.update_bandit_for_skill(
-                        &mut contextual_bandit,
-                        ignored_id,
-                        fb,
-                        &context_features,
-                    );
+                    // These recommendations may have been shown in another
+                    // project. Never train them on the new request's features.
+                    let original_context = feedback_collector
+                        .suggestions
+                        .context_for_skill(ignored_id)
+                        .unwrap_or(&unknown_context);
+                    contextual_bandit.update(ignored_id, &original_context.features, fb);
                 }
                 if !contextual_bandit_corrupt {
                     let _ = contextual_bandit.save(&contextual_bandit_path);
@@ -475,7 +480,11 @@ pub(crate) fn recommend(
                 .chain(discovery_suggestions.iter())
                 .map(|s| s.skill_id.clone())
                 .collect();
-            feedback_collector.on_suggestions_shown(&all_suggested_ids, Some(fingerprint.as_u64()));
+            feedback_collector.on_suggestions_shown(
+                &all_suggested_ids,
+                Some(fingerprint.as_u64()),
+                Some(feedback_context),
+            );
             let _ = feedback_collector.save(&tracking_path);
         }
         Err(err) => {
@@ -698,7 +707,9 @@ fn apply_suggestion_budget(
         let estimate = skill_map
             .get(&suggestion.skill_id)
             .map(|record| (record.body.len() / 4).max(16))
-            .unwrap_or_else(|| ((suggestion.name.len() + suggestion.description.len()) / 4).max(16));
+            .unwrap_or_else(|| {
+                ((suggestion.name.len() + suggestion.description.len()) / 4).max(16)
+            });
         if estimate <= remaining {
             remaining -= estimate;
             kept.push(suggestion);
