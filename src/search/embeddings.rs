@@ -382,7 +382,11 @@ impl VectorIndex {
             .map(|(id, emb)| (id.clone(), dot_product(query_embedding, emb)))
             .collect();
 
-        scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+        scores.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
         scores.truncate(limit);
         scores
     }

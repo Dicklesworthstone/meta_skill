@@ -17,12 +17,31 @@ pub struct SearchContext {
 }
 
 impl SearchContext {
+    const RECENT_BOOST: f32 = 0.002;
+    const STACK_BOOST: f32 = 0.003;
+
+    /// Upper bound for an unseen candidate in this context.
+    #[must_use]
+    pub fn max_boost(&self) -> f32 {
+        let recent = if self.recent_skills.is_empty() {
+            0.0
+        } else {
+            Self::RECENT_BOOST
+        };
+        let stack = if self.tech_stack.is_empty() {
+            0.0
+        } else {
+            Self::STACK_BOOST
+        };
+        recent + stack
+    }
+
     /// Compute a contextual tie-breaking boost for a candidate skill.
     #[must_use]
     pub fn boost_for(&self, skill_id: &str, skill_tags: &[String]) -> f32 {
         let mut boost = 0.0_f32;
         if self.recent_skills.iter().any(|id| id == skill_id) {
-            boost += 0.002;
+            boost += Self::RECENT_BOOST;
         }
         if !self.tech_stack.is_empty()
             && self
@@ -30,7 +49,7 @@ impl SearchContext {
                 .iter()
                 .any(|t| skill_tags.iter().any(|st| st.eq_ignore_ascii_case(t)))
         {
-            boost += 0.003;
+            boost += Self::STACK_BOOST;
         }
         boost
     }

@@ -278,32 +278,51 @@ fn search_hybrid(ctx: &AppContext, args: &SearchArgs, filters: &SearchFilters) -
     let search_ctx = build_search_context(ctx);
     let mut filter_audit = FilterResult::new(fused.len(), filters);
 
-    // Fetch full skill records and apply filters + SearchContext tie-breaking boost
+    // Select by the score the caller will see. A context boost can promote
+    // a hit across the limit, so the unboosted top K is only a starting point.
+    let mut eligible = Vec::new();
+    let max_boost = search_ctx.max_boost();
+    let mut score_floor = f32::NEG_INFINITY;
+    for mut hit in fused {
+        if hit.score + max_boost < score_floor {
+            break;
+        }
+        let Some(candidate) = ctx.db.get_skill_candidate(&hit.skill_id)? else {
+            continue;
+        };
+        let tags = parse_tags_from_metadata(&candidate.metadata_json);
+        if !filter_audit.evaluate_candidate(
+            &tags,
+            &candidate.source_layer,
+            candidate.quality_score as f32,
+            candidate.is_deprecated,
+        ) {
+            continue;
+        }
+        hit.score += search_ctx.boost_for(&hit.skill_id, &tags);
+        eligible.push(hit);
+        if eligible.len() == args.limit {
+            if max_boost == 0.0 {
+                break;
+            }
+            // Later candidates must beat the lowest of these first K winners
+            // even after receiving the largest possible context adjustment.
+            score_floor = eligible
+                .iter()
+                .map(|r| r.score)
+                .fold(f32::INFINITY, f32::min);
+        }
+    }
+    eligible.sort_by(HybridResult::rank_order);
     let mut results = Vec::new();
     let mut explanations = Vec::new();
-    for mut hit in fused {
-        // Check lightweight metadata first; only load the full skill if it
-        // passes the filters.
-        if let Some(candidate) = ctx.db.get_skill_candidate(&hit.skill_id)? {
-            let skill_tags = parse_tags_from_metadata(&candidate.metadata_json);
-
-            // Apply filters on metadata and record filter audit counts
-            if filter_audit.evaluate_candidate(
-                &skill_tags,
-                &candidate.source_layer,
-                candidate.quality_score as f32,
-                candidate.is_deprecated,
-            ) {
-                if let Some(skill) = ctx.db.get_skill(&hit.skill_id)? {
-                    if matches_skill_record(filters, &skill) {
-                        hit.score += search_ctx.boost_for(&skill.id, &skill_tags);
-                        results.push((skill, hit.score));
-                        explanations.push(hit);
-                    }
-                }
+    for hit in eligible {
+        if let Some(skill) = ctx.db.get_skill(&hit.skill_id)? {
+            if matches_skill_record(filters, &skill) {
+                results.push((skill, hit.score));
+                explanations.push(hit);
             }
         }
-
         if results.len() >= args.limit {
             break;
         }

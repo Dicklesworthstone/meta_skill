@@ -78,6 +78,16 @@ pub struct HybridResult {
     pub semantic_score: Option<f32>,
 }
 
+impl HybridResult {
+    /// Higher scores rank first, with canonical ID ordering for equal scores.
+    pub fn rank_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| self.skill_id.cmp(&other.skill_id))
+    }
+}
+
 /// Fuse BM25 and semantic results using Reciprocal Rank Fusion
 ///
 /// Both input lists are expected to be sorted by score (descending).
@@ -146,11 +156,7 @@ pub fn fuse_results(
 
     // Sort by RRF score (descending)
     let mut results: Vec<HybridResult> = scores.into_values().collect();
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    results.sort_by(HybridResult::rank_order);
 
     results
 }
@@ -250,6 +256,15 @@ mod tests {
         let semantic = vec![("python-basics".to_string(), 0.05)];
         let admitted = admit_semantic_candidates(&[], semantic, true);
         assert!(fuse_simple(&[], &admitted, &RrfConfig::default()).is_empty());
+    }
+
+    #[test]
+    fn tied_fused_scores_are_ordered_by_id() {
+        let lexical = vec![("z".to_string(), 2.0), ("a".to_string(), 1.0)];
+        let semantic = vec![("a".to_string(), 0.8), ("z".to_string(), 0.6)];
+        let hits = fuse_simple(&lexical, &semantic, &RrfConfig::default());
+        assert_eq!(hits[0].1, hits[1].1);
+        assert_eq!(ids(&hits), ["a", "z"]);
     }
 
     #[test]

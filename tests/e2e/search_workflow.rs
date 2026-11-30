@@ -485,3 +485,34 @@ fn exact_alias_lookup_tracks_registry_and_respects_filters() -> Result<()> {
     assert_eq!(missing.json()["count"], 0);
     Ok(())
 }
+
+#[test]
+fn hybrid_search_applies_context_before_truncating() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_context_before_limit")?;
+    // Keep lexical ranks distinct and close enough that a recent load changes
+    // the winner. The relative BM25 order itself is deliberately unconstrained.
+    let configured = fixture.run_ms(&["--robot", "config", "search.semantic_weight", "0.0"]);
+    fixture.assert_success(&configured, "select lexical RRF scores");
+    let initial = fixture.run_ms(&["--robot", "search", "commonterm", "--limit", "3", "--explain"]);
+    fixture.assert_success(&initial, "initial ranking");
+    let initial = initial.json();
+    let promoted = initial["results"][1]["id"]
+        .as_str()
+        .expect("second hit")
+        .to_owned();
+
+    let loaded = fixture.run_ms(&["--robot", "load", &promoted]);
+    fixture.assert_success(&loaded, "record recent load");
+    let limited = fixture.run_ms(&["--robot", "search", "commonterm", "--limit", "1", "--explain"]);
+    fixture.assert_success(&limited, "contextual top hit");
+    let json = limited.json();
+    assert_eq!(json["results"][0]["id"], promoted);
+    let why = &json["results"][0]["explanation"];
+    let boost = why["context_boost"].as_f64().expect("context boost");
+    let base = why["bm25_rrf_contribution"]
+        .as_f64()
+        .expect("lexical contribution");
+    let score = json["results"][0]["score"].as_f64().expect("final score");
+    assert!(boost > 0.0 && (score - base - boost).abs() < 1e-6);
+    Ok(())
+}
