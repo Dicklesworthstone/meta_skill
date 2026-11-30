@@ -152,6 +152,25 @@ pub struct SelectedSession {
 // Skill Draft
 // =============================================================================
 
+impl SelectedSession {
+    /// Source positions survive safety filtering, which empties excluded messages.
+    pub(crate) fn evidence_messages(&self) -> impl Iterator<Item = &super::client::SessionMessage> {
+        self.session
+            .messages
+            .iter()
+            .filter(|msg| !msg.content.trim().is_empty())
+    }
+
+    pub(crate) fn evidence_for(&self, msg: &super::client::SessionMessage) -> MoveEvidence {
+        MoveEvidence {
+            session_id: self.session.id.clone(),
+            message_indices: vec![msg.index],
+            excerpt: msg.content.trim().chars().take(512).collect(),
+            notes: None,
+        }
+    }
+}
+
 /// A draft skill being built
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrennerSkillDraft {
@@ -171,12 +190,38 @@ pub struct BrennerSkillDraft {
     pub validation: Option<GeneralizationValidation>,
 }
 
-/// A rule in a skill
+/// CASS location supporting a reviewed excerpt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleSource {
+    pub session_id: String,
+    pub message_range: (u32, u32),
+}
+
+impl RuleSource {
+    fn from_move(evidence: &MoveEvidence) -> Option<Self> {
+        // Older text-mode moves have no range. The old TUI used this sentinel
+        // for a filtered message and assigned it index zero.
+        if evidence.session_id.is_empty() || evidence.excerpt == "Extracted pattern evidence" {
+            return None;
+        }
+        let first = u32::try_from(*evidence.message_indices.iter().min()?).ok()?;
+        let last = u32::try_from(*evidence.message_indices.iter().max()?).ok()?;
+        Some(Self {
+            session_id: evidence.session_id.clone(),
+            message_range: (first, last),
+        })
+    }
+}
+
+/// A rule in a skill.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SkillRule {
     pub id: String,
     pub description: String,
     pub evidence: Vec<String>,
+    /// Source of the first evidence excerpt, when captured during review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<RuleSource>,
     pub confidence: f32,
 }
 
@@ -864,6 +909,7 @@ impl BrennerWizard {
                 id: m.id.clone(),
                 description: m.description.clone(),
                 evidence: vec![m.evidence.excerpt.clone()],
+                source: RuleSource::from_move(&m.evidence),
                 confidence: m.confidence,
             })
             .collect();
@@ -1210,7 +1256,18 @@ pub fn run_interactive(
                 }
 
                 println!("\nCommands:");
-                println!("  a [tag] [description] - add move");
+                if let Some(session) = sessions.get(*current_session_idx) {
+                    println!("Source messages (first is the default):");
+                    for msg in session.evidence_messages() {
+                        println!(
+                            "  @{} [{}] {}",
+                            msg.index,
+                            msg.role,
+                            crate::utils::format::truncate_string(msg.content.trim(), 100)
+                        );
+                    }
+                }
+                println!("  a TAG [@MESSAGE] DESCRIPTION - add move citing a source message");
                 println!("  n - next session");
                 println!("  f - finish extraction");
                 println!("  q - quit wizard");
@@ -1244,19 +1301,38 @@ pub fn run_interactive(
                             let tag_idx: usize = parts[1].parse().unwrap_or(0);
                             if tag_idx > 0 && tag_idx <= CognitiveMoveTag::all().len() {
                                 let tag = CognitiveMoveTag::all()[tag_idx - 1];
-                                let session = sessions.get(*current_session_idx);
+                                let Some(session) = sessions.get(*current_session_idx) else {
+                                    continue;
+                                };
+                                let rest = parts[2].trim();
+                                let (message, description) =
+                                    if let Some(selector) = rest.strip_prefix('@') {
+                                        let (index, description) = selector
+                                            .split_once(char::is_whitespace)
+                                            .unwrap_or((selector, ""));
+                                        let index = index.parse::<usize>().ok();
+                                        (
+                                            session
+                                                .evidence_messages()
+                                                .find(|msg| Some(msg.index) == index),
+                                            description.trim(),
+                                        )
+                                    } else {
+                                        (session.evidence_messages().next(), rest)
+                                    };
+                                let Some(message) = message else {
+                                    println!("Choose a listed source message.");
+                                    continue;
+                                };
+                                if description.is_empty() {
+                                    println!("Enter a move description.");
+                                    continue;
+                                }
                                 let mov = CognitiveMove {
                                     id: Uuid::new_v4().to_string(),
                                     tag,
-                                    description: parts[2].to_string(),
-                                    evidence: MoveEvidence {
-                                        session_id: session
-                                            .map(|s| s.session.id.clone())
-                                            .unwrap_or_default(),
-                                        message_indices: vec![],
-                                        excerpt: "...".to_string(),
-                                        notes: None,
-                                    },
+                                    description: description.to_string(),
+                                    evidence: session.evidence_for(message),
                                     confidence: 0.7,
                                     reviewed: true,
                                     decision: Some(MoveDecision::Accept),
@@ -1587,6 +1663,7 @@ mod tests {
                 id: "rule-1".to_string(),
                 description: "Always test your code".to_string(),
                 evidence: vec!["Session showed testing".to_string()],
+                source: None,
                 confidence: 0.9,
             }],
             examples: vec![],

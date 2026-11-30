@@ -570,7 +570,7 @@ fn test_guided_eof_pause_resumes_reviewed_draft_offline() -> Result<()> {
             ("MS_CASS_PATH", cass.to_str().unwrap()),
             ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
         ],
-        "0\nc\na 8 Validate all writes before publishing.\nf\ny\nn Reviewed: \"checkpoint\" #1\nk Recheck the environment before deployment.\n",
+        "0\nc\na 8 @1 Validate all writes before publishing.\nf\ny\nn Reviewed: \"checkpoint\" #1\nk Recheck the environment before deployment.\n",
     )?;
     assert!(
         first.status.success(),
@@ -645,6 +645,24 @@ fn test_guided_eof_pause_resumes_reviewed_draft_offline() -> Result<()> {
     );
     assert!(
         fs::read_to_string(output_dir.join("calibration.md"))?.contains("Recheck the environment")
+    );
+    let evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_str(&fs::read_to_string(output_dir.join("evidence.json"))?)?;
+    let refs = &evidence.rules[&rule_id];
+    assert_eq!(evidence.coverage.rules_with_evidence, 1);
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].message_range, (1, 1));
+    assert_eq!(
+        refs[0].excerpt.as_deref(),
+        Some("Validate the entire workspace before committing.")
+    );
+    assert!(!refs[0].session_id.is_empty());
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        refs[0].snippet_hash,
+        hex::encode(Sha256::digest(
+            refs[0].excerpt.as_deref().unwrap().as_bytes()
+        ))
     );
     let manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(
         output_dir.join("mining-manifest.json"),

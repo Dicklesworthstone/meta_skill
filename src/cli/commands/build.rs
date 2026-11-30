@@ -1346,6 +1346,9 @@ fn run_guided_wizard(
                 )
             };
             atomic_write(&calibration_path, calibration.as_bytes())?;
+            let evidence_path = output_dir.join("evidence.json");
+            let evidence = guided_evidence_index(&draft);
+            atomic_write(&evidence_path, &serde_json::to_vec_pretty(&evidence)?)?;
             atomic_write(&manifest_path, manifest_json.as_bytes())?;
             if let Some(tracker) = tracker {
                 tracker.on_success(&draft.name)?;
@@ -1357,7 +1360,7 @@ fn run_guided_wizard(
                     serde_json::to_string_pretty(&json!({
                         "status":"complete", "checkpoint_id":id, "skill_path":skill_path,
                         "spec_path":spec_path, "manifest_path":manifest_path,
-                        "calibration_path":calibration_path,
+                        "calibration_path":calibration_path, "evidence_path":evidence_path,
                     }))?
                 );
             } else {
@@ -1379,6 +1382,37 @@ fn run_guided_wizard(
         }
     }
     Ok(())
+}
+
+/// Include only source-backed excerpts. Legacy reviewed drafts can still be
+/// published, with their missing source references reflected in coverage.
+fn guided_evidence_index(
+    draft: &crate::cass::BrennerSkillDraft,
+) -> crate::core::SkillEvidenceIndex {
+    use sha2::{Digest, Sha256};
+
+    let mut index = crate::core::SkillEvidenceIndex::default();
+    index.coverage.total_rules = draft.rules.len();
+    let mut confidence = 0.0;
+    for rule in &draft.rules {
+        let refs = index.rules.entry(rule.id.clone()).or_default();
+        if let (Some(source), Some(excerpt)) = (&rule.source, rule.evidence.first()) {
+            refs.push(crate::core::EvidenceRef {
+                session_id: source.session_id.clone(),
+                message_range: source.message_range,
+                snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                excerpt: Some(excerpt.clone()),
+                level: crate::core::EvidenceLevel::Excerpt,
+                confidence: rule.confidence,
+            });
+            index.coverage.rules_with_evidence += 1;
+            confidence += rule.confidence;
+        }
+    }
+    if index.coverage.rules_with_evidence > 0 {
+        index.coverage.avg_confidence = confidence / index.coverage.rules_with_evidence as f32;
+    }
+    index
 }
 
 /// Preserve reviewed rule IDs when publishing a guided draft.
