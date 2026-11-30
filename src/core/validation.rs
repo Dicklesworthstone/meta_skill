@@ -30,7 +30,23 @@ pub fn validate(spec: &SkillSpec) -> Result<Vec<ValidationWarning>> {
         });
     }
 
+    validate_conditional_blocks(spec)?;
     Ok(warnings)
+}
+
+/// Reject malformed scopes before canonical or overlaid content is disclosed.
+pub fn validate_conditional_blocks(spec: &SkillSpec) -> Result<()> {
+    for section in &spec.sections {
+        for block in &section.blocks {
+            super::slicing::validate_block_directives(&block.content).map_err(|error| {
+                MsError::ValidationFailed(format!(
+                    "skill '{}' block '{}': {error}",
+                    spec.metadata.id, block.id
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Validate skill code blocks with UBS.
@@ -135,5 +151,66 @@ fn extension_for_language(language: Option<&str>) -> &'static str {
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
         _ => "txt",
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::skill::{BlockType, SkillBlock, SkillSection};
+    use crate::core::slicing::SkillSlicer;
+    use crate::core::spec_lens::{compile_markdown, parse_markdown};
+
+    #[test]
+    fn canonical_scoped_blocks_survive_json_and_markdown_roundtrips() {
+        let mut spec = SkillSpec::new("scoped", "Scoped");
+        spec.metadata.description = "Canonical conditional guidance".into();
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: [
+                ("plain", "ALWAYS"),
+                (
+                    "first",
+                    "::: if file:first.flag :::\nFIRST\n\nSECOND_PARAGRAPH\n::: endif :::",
+                ),
+                (
+                    "second",
+                    "::: if file:second.flag :::\nSECOND\n::: endif :::",
+                ),
+                (
+                    "literal",
+                    "~~~markdown\n::: if unknown:example :::\nLITERAL\n::: endif :::\n~~~",
+                ),
+            ]
+            .into_iter()
+            .map(|(id, content)| SkillBlock {
+                id: id.into(),
+                block_type: BlockType::Rule,
+                content: content.into(),
+            })
+            .collect(),
+        });
+        let canonical: SkillSpec =
+            serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        validate(&canonical).unwrap();
+        let reparsed = parse_markdown(&compile_markdown(&canonical)).unwrap();
+        validate(&reparsed).unwrap();
+
+        for candidate in [&canonical, &reparsed] {
+            let slices = SkillSlicer::slice(candidate).slices;
+            let conditions: Vec<_> = slices
+                .iter()
+                .filter_map(|slice| slice.condition.as_ref().map(|condition| condition.expr.as_str()))
+                .collect();
+            assert_eq!(conditions, ["file:first.flag", "file:second.flag"]);
+            assert!(slices.iter().any(|slice| {
+                slice.condition.is_none() && slice.content.contains("unknown:example")
+            }));
+            assert!(slices.iter().any(|slice| {
+                slice.condition.is_some() && slice.content.contains("SECOND_PARAGRAPH")
+            }));
+        }
     }
 }

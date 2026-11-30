@@ -338,6 +338,13 @@ impl<'a> MetaSkillManager<'a> {
                 &OverlayContext::from_env(),
             );
             warnings.extend(overlay_report.warnings.iter().map(ToString::to_string));
+            if let Err(error) = crate::core::validation::validate_conditional_blocks(&spec) {
+                return SliceResolution::Skipped(SkippedSlice {
+                    skill_id: slice_ref.skill_id.clone(),
+                    slice_id: None,
+                    reason: SkipReason::ResolutionError(error.to_string()),
+                });
+            }
             parsed_skills_cache.insert(slice_ref.skill_id.clone(), spec);
         }
 

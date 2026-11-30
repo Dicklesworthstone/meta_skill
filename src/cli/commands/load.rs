@@ -1000,9 +1000,9 @@ pub(crate) fn load_skill_in_dir(
         let _ = resolution_cache.load_from_db(ctx.db.conn());
         resolution_cache.get_or_resolve(ctx.db.conn(), &skill.id, &spec, &repo, |dep_id| {
             let hash = repo.content_hash(dep_id).ok().flatten();
-            // Invalidate entries produced by the former markdown-only
-            // resolver, even when the underlying skill has not changed.
-            hash.map(|value| format!("canonical-spec-v1:{value}"))
+            // Recompute entries created before conditional scopes and include
+            // prefixes were validated, even when source content is unchanged.
+            hash.map(|value| format!("canonical-spec-v2:{value}"))
         })?
     } else {
         resolve_full(&spec, &repo)?
@@ -1016,6 +1016,7 @@ pub(crate) fn load_skill_in_dir(
         &ctx.ms_root,
         &overlay_ctx,
     );
+    crate::core::validation::validate_conditional_blocks(&spec)?;
 
     // Complete disclosure uses the same committed snapshot as the indexed
     // skill, even if its source files move or change after indexing.
@@ -1199,8 +1200,19 @@ pub(crate) fn try_load_meta_skill(
     args: &LoadArgs,
     skill_ref: &str,
 ) -> Result<Option<MetaSkillLoadResultWrapper>> {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    try_load_meta_skill_in_dir(ctx, args, skill_ref, &working_dir)
+}
+
+/// Resolve project-local meta-skills and source conditions in the requested project.
+pub(crate) fn try_load_meta_skill_in_dir(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+) -> Result<Option<MetaSkillLoadResultWrapper>> {
     let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths(&ctx.ms_root);
+    let meta_skill_paths = get_meta_skill_paths(&ctx.ms_root, working_dir);
 
     // Load registry, but don't fail if no meta-skills exist
     if registry.load_from_paths(&meta_skill_paths).unwrap_or(0) == 0 {
@@ -1221,11 +1233,10 @@ pub(crate) fn try_load_meta_skill(
 
     // Found a meta-skill, load it
     let manager = MetaSkillManager::new(ctx);
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let tech_stacks = detect_tech_stacks(&working_dir);
+    let tech_stacks = detect_tech_stacks(working_dir);
 
     let condition_ctx = ConditionContext {
-        working_dir: &working_dir,
+        working_dir,
         tech_stacks: &tech_stacks,
         loaded_slices: &HashSet::new(),
     };
@@ -1247,7 +1258,7 @@ pub(crate) fn try_load_meta_skill(
 }
 
 /// Get meta-skill directories
-fn get_meta_skill_paths(ms_root: &std::path::Path) -> Vec<PathBuf> {
+fn get_meta_skill_paths(ms_root: &Path, working_dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
     // Active ms_root meta-skills directory
@@ -1257,7 +1268,6 @@ fn get_meta_skill_paths(ms_root: &std::path::Path) -> Vec<PathBuf> {
     }
 
     // Project meta-skills directory
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_meta = working_dir.join(".ms").join("meta-skills");
     if project_meta.exists() && !paths.contains(&project_meta) {
         paths.push(project_meta);
@@ -1816,6 +1826,7 @@ fn add_dependency_node(
         &ctx.ms_root,
         &overlay_ctx,
     );
+    crate::core::validation::validate_conditional_blocks(&spec)?;
     let mut provides = spec.metadata.provides;
     if provides.is_empty() {
         provides.push(fallback_capability.to_string());

@@ -642,6 +642,205 @@ required = true
     Ok(())
 }
 
+fn setup_mcp_scoped_source_fixture(scenario: &str) -> Result<E2EFixture> {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    let mut fixture = setup_mcp_fixture(scenario)?;
+    for directory in ["alpha", "beta"] {
+        let project = fixture.root.join(directory);
+        std::fs::create_dir_all(&project)?;
+        std::fs::write(project.join(format!("{directory}.flag")), "enabled")?;
+    }
+    std::fs::write(fixture.root.join("server.flag"), "enabled")?;
+
+    for (skill_id, marker) in [
+        ("scoped-prerequisite", "DEPENDENCY"),
+        ("scoped-source", "ROOT"),
+    ] {
+        let mut spec = SkillSpec::new(skill_id, skill_id);
+        spec.metadata.description = "Guidance for the requested working directory".to_string();
+        if skill_id == "scoped-source" {
+            spec.metadata.requires = vec!["scoped-prerequisite".to_string()];
+        }
+        spec.sections.push(SkillSection {
+            id: "rules".to_string(),
+            title: "Rules".to_string(),
+            blocks: ["alpha", "beta", "server"]
+                .into_iter()
+                .map(|context| SkillBlock {
+                    id: format!("{context}-guidance"),
+                    block_type: BlockType::Rule,
+                    content: format!(
+                        "::: if file:{context}.flag :::\n{marker}_{}_GUIDANCE\n::: endif :::",
+                        context.to_uppercase()
+                    ),
+                })
+                .collect(),
+        });
+        fixture.create_skill_in_layer(
+            skill_id,
+            &ms::core::spec_lens::compile_markdown(&spec),
+            "project",
+        )?;
+        std::fs::write(
+            fixture.skills_dirs["project"].join(skill_id).join("skill.spec.json"),
+            serde_json::to_string_pretty(&spec)?,
+        )?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index scoped source and prerequisite");
+    Ok(fixture)
+}
+
+#[test]
+fn test_mcp_load_uses_request_directory_for_sources_and_prerequisites() -> Result<()> {
+    let fixture = setup_mcp_scoped_source_fixture("mcp_load_request_context")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    for (directory, level) in [("alpha", "full"), ("beta", "overview")] {
+        let project = fixture.root.join(directory);
+        let response = client.call_tool(
+            "load",
+            json!({"skill": "scoped-source", "cwd": project, "level": level}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["cwd"], project.to_string_lossy().as_ref());
+        let marker = directory.to_uppercase();
+        let content = payload["content"].as_str().unwrap();
+        assert!(content.contains(&format!("ROOT_{marker}_GUIDANCE")), "{content}");
+        assert!(!content.contains("ROOT_SERVER_GUIDANCE"), "{content}");
+        let dependencies = payload["dependencies"].as_array().unwrap();
+        assert_eq!(dependencies.len(), 1, "{payload}");
+        assert_eq!(dependencies[0]["skill_id"], "scoped-prerequisite");
+        let prerequisite = dependencies[0]["content"].as_str().unwrap();
+        assert!(
+            prerequisite.contains(&format!("DEPENDENCY_{marker}_GUIDANCE")),
+            "{prerequisite}"
+        );
+        for other in ["ALPHA", "BETA", "SERVER"] {
+            if other != marker {
+                assert!(!content.contains(&format!("ROOT_{other}_GUIDANCE")));
+                assert!(!prerequisite.contains(&format!("DEPENDENCY_{other}_GUIDANCE")));
+            }
+        }
+    }
+
+    let response = client.call_tool(
+        "load",
+        json!({
+            "skill": "scoped-source",
+            "cwd": fixture.root.join("alpha"),
+            "pack": 2000,
+            "deps": "full"
+        }),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let packed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert!(packed["content"].as_str().unwrap().contains("ROOT_ALPHA_GUIDANCE"));
+    assert!(
+        packed["dependencies"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("DEPENDENCY_ALPHA_GUIDANCE")
+    );
+    assert!(packed["token_estimate"].as_u64().unwrap() <= 2000);
+
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "scoped-source", "level": "full"}),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let default: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(default["cwd"], fixture.root.to_string_lossy().as_ref());
+    let content = default["content"].as_str().unwrap();
+    assert!(content.contains("ROOT_SERVER_GUIDANCE"));
+    assert!(!content.contains("ROOT_ALPHA_GUIDANCE"));
+    assert!(!content.contains("ROOT_BETA_GUIDANCE"));
+
+    for cwd in [
+        json!(""),
+        json!(42),
+        json!(fixture.root.join("missing-directory")),
+        json!(fixture.root.join("server.flag")),
+    ] {
+        let response =
+            client.call_tool("load", json!({"skill": "scoped-source", "cwd": cwd}))?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_discovers_meta_skills_in_each_request_project() -> Result<()> {
+    use ms::meta_skills::{
+        MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillSliceRef, PinStrategy,
+        SliceCondition,
+    };
+
+    let fixture = setup_mcp_scoped_source_fixture("mcp_load_project_meta")?;
+    for directory in ["alpha", "beta"] {
+        let definition = MetaSkillDoc {
+            meta_skill: MetaSkillHeader {
+                id: "project-kit".to_string(),
+                name: format!("{directory} kit"),
+                description: format!("Guidance for the {directory} project"),
+                pin_strategy: PinStrategy::LocalInstalled,
+                metadata: Default::default(),
+                min_context_tokens: 0,
+                recommended_context_tokens: 2000,
+            },
+            slices: vec![MetaSkillSliceRef {
+                skill_id: "scoped-source".to_string(),
+                slice_ids: vec![format!("{directory}-guidance")],
+                level: Some(MetaDisclosureLevel::Deep),
+                priority: 10,
+                required: true,
+                conditions: vec![SliceCondition::FileExists {
+                    value: format!("{directory}.flag"),
+                }],
+            }],
+        };
+        let meta_dir = fixture.root.join(directory).join(".ms/meta-skills");
+        std::fs::create_dir_all(&meta_dir)?;
+        std::fs::write(
+            meta_dir.join("project-kit.toml"),
+            toml::to_string_pretty(&definition).expect("serialize project meta-skill"),
+        )?;
+    }
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for directory in ["alpha", "beta"] {
+        let project = fixture.root.join(directory);
+        let response = client.call_tool(
+            "load",
+            json!({"skill": "project-kit", "cwd": project, "pack": 2000}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["type"], "meta_skill");
+        assert_eq!(payload["name"], format!("{directory} kit"));
+        assert_eq!(payload["cwd"], project.to_string_lossy().as_ref());
+        assert_eq!(payload["slices_included"], 1, "{payload}");
+        let content = payload["content"].as_str().unwrap();
+        assert!(
+            content.contains(&format!("ROOT_{}_GUIDANCE", directory.to_uppercase())),
+            "{content}"
+        );
+        assert!(!content.contains("ROOT_SERVER_GUIDANCE"));
+        assert!(payload["token_estimate"].as_u64().unwrap() <= 2000);
+    }
+
+    // Project-local definitions must not leak into later requests without cwd.
+    let response = client.call_tool("load", json!({"skill": "project-kit"}))?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    client.kill();
+    Ok(())
+}
+
 #[test]
 fn test_mcp_complete_load_returns_archived_companion_contents() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_complete_companions")?;

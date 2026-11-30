@@ -428,6 +428,10 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "description": "Skill or meta-skill ID, or skill alias to load"
                     },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Existing working directory for source conditions, prerequisites, and project-local meta-skills"
+                    },
                     "full": {
                         "type": "boolean",
                         "description": "Include full skill content",
@@ -1245,6 +1249,7 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[derive(Deserialize)]
 struct LoadToolArgs {
     skill: String,
+    cwd: Option<String>,
     #[serde(default)]
     full: bool,
     level: Option<String>,
@@ -1257,6 +1262,16 @@ struct LoadToolArgs {
 fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let args: LoadToolArgs = serde_json::from_value(args.clone())
         .map_err(|err| MsError::ValidationFailed(format!("Invalid load parameters: {err}")))?;
+    let working_dir = if let Some(cwd) = &args.cwd {
+        if cwd.trim().is_empty() || !std::path::Path::new(cwd).is_dir() {
+            return Err(MsError::ValidationFailed(
+                "cwd must name an existing working directory".to_string(),
+            ));
+        }
+        std::path::PathBuf::from(cwd)
+    } else {
+        std::env::current_dir()?
+    };
     if let Some(level) = &args.level {
         if !matches!(
             level.as_str(),
@@ -1302,9 +1317,12 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         for_ntm: args.for_ntm,
     };
 
-    if let Some(meta) = super::load::try_load_meta_skill(ctx, &load_args, &args.skill)? {
+    if let Some(meta) =
+        super::load::try_load_meta_skill_in_dir(ctx, &load_args, &args.skill, &working_dir)?
+    {
         let output = serde_json::json!({
             "type": "meta_skill",
+            "cwd": working_dir.display().to_string(),
             "skill_id": meta.meta_skill_id,
             "name": meta.meta_skill_name,
             "content": meta.packed_content,
@@ -1317,7 +1335,8 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
     }
 
-    let loaded = super::load::load_skill(ctx, &load_args, &args.skill)?;
+    let loaded =
+        super::load::load_skill_in_dir(ctx, &load_args, &args.skill, &working_dir)?;
     let skill = ctx
         .db
         .get_skill(&loaded.skill_id)?
@@ -1325,6 +1344,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let token_estimate = loaded.total_token_count();
     let dependencies = loaded.dependency_payloads();
     let output = serde_json::json!({
+        "cwd": working_dir.display().to_string(),
         "skill_id": loaded.skill_id,
         "name": loaded.name,
         "description": skill.description,

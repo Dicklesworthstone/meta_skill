@@ -112,6 +112,134 @@ pub(crate) fn code_fence_end(line: &str, fence: (u8, usize)) -> bool {
     length >= fence.1 && trimmed[length..].is_empty()
 }
 
+/// Validate the control syntax of one atomic canonical block.
+///
+/// A block has at most one conditional scope, covering all of its content.
+/// Otherwise its single slice predicate could guard unrelated text or be
+/// replaced by a later predicate. Examples inside fenced code remain literal.
+pub fn validate_block_directives(raw: &str) -> crate::error::Result<()> {
+    use crate::error::MsError;
+
+    let mut active = false;
+    let mut seen_condition = false;
+    let mut outside_content = false;
+    let mut code_fence = None;
+
+    for line in raw.lines() {
+        if let Some(fence) = code_fence {
+            if code_fence_end(line, fence) {
+                code_fence = None;
+            }
+            continue;
+        }
+        if let Some(fence) = code_fence_start(line) {
+            code_fence = Some(fence);
+            outside_content |= !active;
+            continue;
+        }
+
+        let trimmed = line.trim();
+        let directive = trimmed.strip_prefix(":::").map(str::trim);
+        let inner = directive.map(|value| value.strip_suffix(":::").unwrap_or(value).trim());
+        let command = inner
+            .and_then(|value| value.split_whitespace().next())
+            .unwrap_or("");
+        let is_control = ["if", "endif", "end", "else", "elif"]
+            .iter()
+            .any(|control| command.eq_ignore_ascii_case(control));
+
+        if is_control {
+            let inner = directive
+                .and_then(|value| value.strip_suffix(":::"))
+                .map(str::trim)
+                .ok_or_else(|| {
+                    MsError::ValidationFailed(
+                        "conditional directives must end with ':::'".into(),
+                    )
+                })?;
+            let operand = inner[command.len()..].trim();
+
+            if command.eq_ignore_ascii_case("if") {
+                if command != "if" {
+                    return Err(MsError::ValidationFailed(
+                        "conditional opening directive must use lowercase 'if'".into(),
+                    ));
+                }
+                if !inner.starts_with("if ") {
+                    return Err(MsError::ValidationFailed(
+                        "conditional opening directive must separate 'if' and its predicate with a space"
+                            .into(),
+                    ));
+                }
+                if active {
+                    return Err(MsError::ValidationFailed(
+                        "nested conditional scopes are not supported in a canonical block".into(),
+                    ));
+                }
+                if seen_condition {
+                    return Err(MsError::ValidationFailed(
+                        "multiple conditional scopes require separate canonical blocks".into(),
+                    ));
+                }
+                if outside_content {
+                    return Err(MsError::ValidationFailed(
+                        "conditional and unconditional content require separate canonical blocks"
+                            .into(),
+                    ));
+                }
+                if super::skill::SlicePredicate::parse(operand).is_none() {
+                    return Err(MsError::ValidationFailed(format!(
+                        "invalid conditional predicate: {operand}"
+                    )));
+                }
+                seen_condition = true;
+                active = true;
+                continue;
+            }
+
+            if command.eq_ignore_ascii_case("endif") || command.eq_ignore_ascii_case("end") {
+                if !operand.is_empty() {
+                    return Err(MsError::ValidationFailed(
+                        "conditional end directive cannot have an operand".into(),
+                    ));
+                }
+                if !active {
+                    return Err(MsError::ValidationFailed(
+                        "conditional end directive has no matching if directive".into(),
+                    ));
+                }
+                active = false;
+                continue;
+            }
+
+            return Err(MsError::ValidationFailed(format!(
+                "unsupported conditional directive: {command}"
+            )));
+        }
+
+        // Prerequisite annotations describe the whole slice and may surround
+        // its conditional scope without introducing unguarded body content.
+        let prerequisite_annotation = directive
+            .and_then(|value| value.strip_suffix(":::"))
+            .is_some_and(|value| value.trim().starts_with("requires "));
+        if !active && !trimmed.is_empty() && !prerequisite_annotation {
+            outside_content = true;
+        }
+    }
+
+    if active {
+        return Err(MsError::ValidationFailed(
+            "unterminated conditional block (missing '::: endif :::')".into(),
+        ));
+    }
+    if seen_condition && outside_content {
+        return Err(MsError::ValidationFailed(
+            "conditional and unconditional content require separate canonical blocks".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Extract `::: if <expr> :::` / `::: endif :::` and `::: requires <id1, id2> :::` directives
 /// from a block's markdown text, returning `(cleaned_content, condition, requires)`.
 pub fn extract_block_directives(
@@ -257,6 +385,86 @@ fn estimate_tokens(content: &str) -> usize {
 mod tests {
     use super::*;
     use crate::core::skill::{SkillMetadata, SkillSection};
+
+
+    #[test]
+    fn test_rejects_ambiguous_or_malformed_canonical_scopes() {
+        for (content, diagnostic) in [
+            (
+                "::: if file:absent.flag :::\nHIDDEN\n::: endif :::\n::: if file:present.flag :::\nVISIBLE\n::: endif :::",
+                "multiple conditional scopes",
+            ),
+            (
+                "::: if file:outer.flag :::\n::: if file:inner.flag :::\nHIDDEN\n::: endif :::\n::: endif :::",
+                "nested conditional scopes",
+            ),
+            (
+                "::: if unsupported:flag :::\nHIDDEN\n::: endif :::",
+                "invalid conditional predicate",
+            ),
+            (
+                "::: if file:absent.flag :::\nHIDDEN",
+                "unterminated conditional block",
+            ),
+            ("HIDDEN\n::: endif :::", "no matching if directive"),
+            (
+                "UNGUARDED\n::: if file:absent.flag :::\nHIDDEN\n::: endif :::",
+                "conditional and unconditional content",
+            ),
+            (
+                "::: if file:absent.flag :::\nHIDDEN\n::: endif :::\nUNGUARDED",
+                "conditional and unconditional content",
+            ),
+            (
+                "::: if file:absent.flag\nHIDDEN\n::: endif :::",
+                "must end with",
+            ),
+            (
+                "::: if\tfile:absent.flag :::\nHIDDEN\n::: endif :::",
+                "with a space",
+            ),
+            (
+                "::: IF file:absent.flag :::\nHIDDEN\n::: endif :::",
+                "lowercase",
+            ),
+            (
+                "::: if file:absent.flag :::\nHIDDEN\n::: else :::\nOTHER\n::: endif :::",
+                "unsupported conditional directive",
+            ),
+        ] {
+            let error = validate_block_directives(content).unwrap_err();
+            assert!(
+                error.to_string().contains(diagnostic),
+                "wrong diagnostic for {content:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_scope_validation_keeps_fenced_directives_literal() {
+        for fence in ["~~~", "\x60\x60\x60\x60"] {
+            let literal = format!(
+                "{fence}markdown\n::: if unsupported:flag :::\n\
+                 ::: if file:other.flag :::\n::: else :::\n::: endif :::\n\
+                 ::: requires example-only :::\n{fence}"
+            );
+            validate_block_directives(&literal).unwrap();
+            let (content, condition, requires) = extract_block_directives(&literal);
+            assert_eq!(content, literal);
+            assert!(condition.is_none());
+            assert!(requires.is_empty());
+
+            let guarded = format!(
+                "::: requires baseline :::\n::: if file:enabled.flag :::\n\
+                 {literal}\n::: endif :::\n::: requires followup :::"
+            );
+            validate_block_directives(&guarded).unwrap();
+            let (content, condition, requires) = extract_block_directives(&guarded);
+            assert_eq!(content, literal);
+            assert_eq!(condition.unwrap().expr, "file:enabled.flag");
+            assert_eq!(requires, ["baseline", "followup"]);
+        }
+    }
 
     #[test]
     fn test_slice_captures_section_title() {

@@ -1532,7 +1532,13 @@ mod meta_source_resolution {
         fixture.assert_success(&output, "init");
 
         let parent = source_spec("kit-parent", &[("inherited-rule", "ORIGINAL_PARENT_GUIDANCE")]);
-        let included = source_spec("kit-included", &[("included-rule", "INCLUDED_GUIDANCE")]);
+        let included = source_spec(
+            "kit-included",
+            &[(
+                "included-rule",
+                "::: if file:enabled.flag :::\nINCLUDED_GUIDANCE\n::: endif :::",
+            )],
+        );
         let mut child = source_spec(
             "kit-child",
             &[
@@ -1550,13 +1556,25 @@ mod meta_source_resolution {
         child.includes.push(SkillInclude {
             skill: included.metadata.id.clone(),
             into: IncludeTarget::Rules,
-            prefix: None,
+            prefix: Some("[Included] ".into()),
             sections: None,
             position: IncludePosition::Append,
         });
         index_spec(&mut fixture, &parent)?;
         index_spec(&mut fixture, &included)?;
         index_spec(&mut fixture, &child)?;
+        let inactive = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "kit-child",
+            "--full",
+            "--no-track",
+        ]);
+        fixture.assert_success(&inactive, "load an inactive prefixed include");
+        let inactive = inactive.json();
+        let inactive_content = inactive["data"]["content"].as_str().unwrap();
+        assert!(!inactive_content.contains("INCLUDED_GUIDANCE"));
+        assert!(!inactive_content.contains("ENABLED_GUIDANCE"));
         std::fs::write(fixture.root.join("enabled.flag"), "enabled")?;
 
         let overlays = fixture.ms_root.join("overlays");
@@ -1615,6 +1633,7 @@ mod meta_source_resolution {
         assert!(!content.contains("INAPPLICABLE_GUIDANCE"));
         assert!(!content.contains(":::"));
         assert_eq!(content.matches("INCLUDED_GUIDANCE").count(), 1);
+        assert!(content.contains("[Included] INCLUDED_GUIDANCE"));
         assert_eq!(result["data"]["slices_loaded"], 3);
         assert_eq!(result["data"]["slices_skipped"], 1);
         assert_eq!(
@@ -1647,6 +1666,148 @@ mod meta_source_resolution {
             assert!(ordinary_content.contains(expected));
         }
         assert!(!ordinary_content.contains("INAPPLICABLE_GUIDANCE"));
+        assert!(ordinary_content.contains("[Included] INCLUDED_GUIDANCE"));
+        Ok(())
+    }
+
+
+    #[test]
+    fn test_canonical_index_rejects_malformed_conditional_scopes() -> Result<()> {
+        let mut fixture = E2EFixture::new("canonical_conditional_validation");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+
+        for (id, body, diagnostic) in [
+            (
+                "multiple-scopes",
+                "::: if file:absent.flag :::\nHIDDEN\n::: endif :::\n::: if file:present.flag :::\nVISIBLE\n::: endif :::",
+                "multiple conditional scopes",
+            ),
+            (
+                "nested-scopes",
+                "::: if file:outer.flag :::\n::: if file:inner.flag :::\nHIDDEN\n::: endif :::\n::: endif :::",
+                "nested conditional scopes",
+            ),
+            (
+                "unknown-scope",
+                "::: if unsupported:flag :::\nHIDDEN\n::: endif :::",
+                "invalid conditional predicate",
+            ),
+            (
+                "unclosed-scope",
+                "::: if file:absent.flag :::\nHIDDEN",
+                "unterminated conditional block",
+            ),
+        ] {
+            let spec = source_spec(id, &[("guarded", body)]);
+            let path = fixture.root.join(id);
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(
+                path.join("SKILL.md"),
+                ms::core::spec_lens::compile_markdown(&spec),
+            )?;
+            std::fs::write(
+                path.join("skill.spec.json"),
+                serde_json::to_string_pretty(&spec)?,
+            )?;
+            let output = fixture.run_ms(&["--robot", "index", path.to_str().unwrap()]);
+            let result = output.json();
+            assert_eq!(result["status"], "partial", "{id}: {result}");
+            assert_eq!(result["indexed"], 0);
+            let error = result["errors"][0]["error"].as_str().unwrap();
+            assert!(error.contains(diagnostic), "{id}: {error}");
+            assert!(error.contains("guarded"), "{id}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_effective_overlay_scopes_are_validated_for_direct_and_meta_loads() -> Result<()> {
+        fn write_overlay(fixture: &E2EFixture, content: &str) -> Result<()> {
+            let overlay = SkillOverlay {
+                id: "scope-overlay".into(),
+                skill_id: "overlay-source".into(),
+                priority: 1,
+                conditions: vec![],
+                modifications: vec![OverlayModification::ReplaceBlock {
+                    block_id: "guarded".into(),
+                    content: content.into(),
+                }],
+            };
+            let path = fixture.ms_root.join("overlays");
+            std::fs::create_dir_all(&path)?;
+            std::fs::write(
+                path.join("scope.json"),
+                serde_json::to_string_pretty(&overlay)?,
+            )?;
+            Ok(())
+        }
+
+        let mut fixture = E2EFixture::new("effective_scope_validation");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        index_spec(
+            &mut fixture,
+            &source_spec("overlay-source", &[("guarded", "ORIGINAL_GUIDANCE")]),
+        )?;
+        index_spec(
+            &mut fixture,
+            &source_spec("safe-source", &[("safe", "SAFE_GUIDANCE")]),
+        )?;
+        write_meta(
+            &fixture,
+            vec![source_ref("overlay-source", &["guarded"], true)],
+        )?;
+        std::fs::write(fixture.root.join("present.flag"), "present")?;
+
+        for (body, diagnostic) in [
+            (
+                "::: if file:absent.flag :::\nMUST_NOT_ESCAPE\n::: endif :::\n::: if file:present.flag :::\nVISIBLE\n::: endif :::",
+                "multiple conditional scopes",
+            ),
+            (
+                "::: if unsupported:flag :::\nMUST_NOT_ESCAPE\n::: endif :::",
+                "invalid conditional predicate",
+            ),
+        ] {
+            write_overlay(&fixture, body)?;
+            for target in ["overlay-source", "resolution-kit"] {
+                let output =
+                    fixture.run_ms(&["--robot", "load", target, "--full", "--no-track"]);
+                assert!(!output.success, "malformed effective scope loaded: {target}");
+                fixture.assert_output_contains(&output, diagnostic);
+                assert!(!output.stdout.contains("MUST_NOT_ESCAPE"));
+            }
+        }
+
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("safe-source", &["safe"], true),
+                source_ref("overlay-source", &["guarded"], false),
+            ],
+        )?;
+        let optional = fixture.run_ms(&["--robot", "load", "resolution-kit", "--no-track"]);
+        fixture.assert_success(&optional, "skip a malformed optional source");
+        let result = optional.json();
+        let content = result["data"]["content"].as_str().unwrap();
+        assert!(content.contains("SAFE_GUIDANCE"));
+        assert!(!content.contains("MUST_NOT_ESCAPE"));
+        assert_eq!(result["data"]["slices_skipped"], 1);
+
+        let literal =
+            "~~~markdown\n::: if unsupported:example :::\nLITERAL_GUIDANCE\n::: endif :::\n~~~";
+        write_overlay(&fixture, literal)?;
+        write_meta(
+            &fixture,
+            vec![source_ref("overlay-source", &["guarded"], true)],
+        )?;
+        for target in ["overlay-source", "resolution-kit"] {
+            let output = fixture.run_ms(&["--robot", "load", target, "--full", "--no-track"]);
+            fixture.assert_success(&output, "keep directive-shaped fenced examples literal");
+            let result = output.json();
+            assert!(result["data"]["content"].as_str().unwrap().contains(literal));
+        }
         Ok(())
     }
 

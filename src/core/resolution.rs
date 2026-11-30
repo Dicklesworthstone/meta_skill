@@ -38,7 +38,11 @@ impl<'a> GitSkillRepository<'a> {
 
 impl<'a> SkillRepository for GitSkillRepository<'a> {
     fn get(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
-        self.git.read_committed_skill(skill_id)
+        let spec = self.git.read_committed_skill(skill_id)?;
+        if let Some(spec) = &spec {
+            super::validation::validate_conditional_blocks(spec)?;
+        }
+        Ok(spec)
     }
 }
 
@@ -107,6 +111,7 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
                         "indexed metadata for '{skill_id}' does not match its committed spec; run ms index to reconcile it"
                     )));
                 }
+                super::validation::validate_conditional_blocks(&spec)?;
                 return Ok(Some(spec));
             }
             if archive.skill_exists(skill_id) {
@@ -129,6 +134,7 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
             .unwrap_or_else(|| spec.metadata.version.clone());
         metadata.author = record.author.or_else(|| spec.metadata.author.clone());
         spec.metadata = metadata;
+        super::validation::validate_conditional_blocks(&spec)?;
         Ok(Some(spec))
     }
 }
@@ -507,6 +513,7 @@ pub fn resolve_full<R: SkillRepository + ?Sized>(
     skill: &SkillSpec,
     repository: &R,
 ) -> Result<ResolvedSkillSpec> {
+    super::validation::validate_conditional_blocks(skill)?;
     // First resolve inheritance
     let mut resolved = resolve_extends(skill, repository)?;
 
@@ -532,6 +539,7 @@ pub fn resolve_full<R: SkillRepository + ?Sized>(
         resolved.spec.includes = Vec::new();
     }
 
+    super::validation::validate_conditional_blocks(&resolved.spec)?;
     Ok(resolved)
 }
 
@@ -599,9 +607,40 @@ fn apply_include(target: &mut SkillSpec, source: &SkillSpec, include: &SkillIncl
 
             if matches {
                 let mut block = block.clone();
-                // Apply prefix if specified
+                // Prefix the body, never its condition or prerequisites. A
+                // label on a directive would turn it into ordinary text and
+                // could expose guarded guidance or drop a required slice.
                 if let Some(prefix) = &include.prefix {
-                    block.content = format!("{}{}", prefix, block.content);
+                    let (content, condition, requires) =
+                        super::slicing::extract_block_directives(&block.content);
+                    let body = if condition.is_some() || !requires.is_empty() {
+                        content.as_str()
+                    } else {
+                        block.content.as_str()
+                    };
+                    let prerequisites = if requires.is_empty() {
+                        String::new()
+                    } else {
+                        format!("::: requires {} :::\n", requires.join(", "))
+                    };
+                    // Keep a leading code fence on its own line so examples
+                    // containing directive-shaped text remain literal.
+                    let separator = if !prefix.ends_with('\n')
+                        && super::slicing::code_fence_start(
+                            body.lines().next().unwrap_or_default(),
+                        )
+                        .is_some()
+                    {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    let prefixed = format!("{prerequisites}{prefix}{separator}{body}");
+                    block.content = if let Some(condition) = condition {
+                        format!("::: if {} :::\n{prefixed}\n::: endif :::", condition.expr)
+                    } else {
+                        prefixed
+                    };
                 }
                 source_blocks.push(block);
             }
@@ -1127,6 +1166,118 @@ mod tests {
             .find(|s| s.id == "rules")
             .unwrap();
         assert_eq!(rules_section.blocks[0].content, "[Error] Handle errors");
+    }
+
+
+    #[test]
+    fn test_include_prefix_preserves_conditions_and_prerequisites() {
+        let mut repo = TestRepository::new();
+        repo.add(make_skill_with_rules(
+            "source",
+            "Source",
+            vec![
+                "BASE",
+                "::: requires rule-1 :::\nSTEP",
+                "::: if file:enabled.flag :::\n::: requires rule-2 :::\nGUARDED\n::: endif :::",
+            ],
+        ));
+        let mut skill = SkillSpec::new("main", "Main");
+        skill.includes.push(SkillInclude {
+            skill: "source".into(),
+            into: IncludeTarget::Rules,
+            prefix: Some("[Included] ".into()),
+            sections: None,
+            position: IncludePosition::Append,
+        });
+
+        let resolved = resolve_full(&skill, &repo).unwrap();
+        let slices = crate::core::slicing::SkillSlicer::slice(&resolved.spec).slices;
+        assert_eq!(slices.len(), 3);
+        assert_eq!(slices[0].content, "[Included] BASE");
+        assert_eq!(slices[1].content, "[Included] STEP");
+        assert_eq!(slices[1].requires, ["rule-1"]);
+        assert!(slices[1].condition.is_none());
+        assert_eq!(slices[2].content, "[Included] GUARDED");
+        assert_eq!(slices[2].requires, ["rule-2"]);
+        let condition = slices[2].condition.as_ref().unwrap();
+        assert_eq!(condition.expr, "file:enabled.flag");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!condition.evaluate(dir.path()));
+        std::fs::write(dir.path().join("enabled.flag"), "enabled").unwrap();
+        assert!(condition.evaluate(dir.path()));
+    }
+
+    #[test]
+    fn test_include_prefix_keeps_fenced_directives_literal() {
+        let literal =
+            "~~~markdown\n::: if unknown:example :::\nLITERAL\n::: endif :::\n~~~";
+        let guarded = format!("::: if file:enabled.flag :::\n{literal}\n::: endif :::");
+        let mut repo = TestRepository::new();
+        repo.add(make_skill_with_rules(
+            "source",
+            "Source",
+            vec![literal, &guarded],
+        ));
+        let mut skill = SkillSpec::new("main", "Main");
+        skill.includes.push(SkillInclude {
+            skill: "source".into(),
+            into: IncludeTarget::Rules,
+            prefix: Some("[Included] ".into()),
+            sections: None,
+            position: IncludePosition::Append,
+        });
+
+        let resolved = resolve_full(&skill, &repo).unwrap();
+        let slices = crate::core::slicing::SkillSlicer::slice(&resolved.spec).slices;
+        assert_eq!(slices.len(), 2);
+        for slice in &slices {
+            assert!(slice.content.contains(literal));
+            assert!(slice.content.starts_with("[Included] \n"));
+        }
+        assert!(slices[0].condition.is_none());
+        assert_eq!(
+            slices[1].condition.as_ref().unwrap().expr,
+            "file:enabled.flag"
+        );
+    }
+
+    #[test]
+    fn test_include_prefix_cannot_introduce_a_nested_scope() {
+        let mut repo = TestRepository::new();
+        repo.add(make_skill_with_rules(
+            "source",
+            "Source",
+            vec!["::: if file:enabled.flag :::\nGUARDED\n::: endif :::"],
+        ));
+        let mut skill = SkillSpec::new("main", "Main");
+        skill.includes.push(SkillInclude {
+            skill: "source".into(),
+            into: IncludeTarget::Rules,
+            prefix: Some("::: if file:other.flag :::\n".into()),
+            sections: None,
+            position: IncludePosition::Append,
+        });
+
+        let error = resolve_full(&skill, &repo).unwrap_err();
+        assert!(error.to_string().contains("nested conditional scopes"));
+    }
+
+    #[test]
+    fn test_resolve_full_validates_canonical_and_inherited_scopes() {
+        let mut repo = TestRepository::new();
+        let invalid = make_skill_with_rules(
+            "invalid",
+            "Invalid",
+            vec!["::: if file:absent.flag :::\nMUST_NOT_ESCAPE"],
+        );
+        repo.add(invalid.clone());
+        let child = make_skill_with_parent("child", "Child", "invalid");
+        for spec in [&invalid, &child] {
+            let error = resolve_full(spec, &repo).unwrap_err();
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("unterminated conditional block"));
+            assert!(diagnostic.contains("rule-1"));
+        }
     }
 
     #[test]
