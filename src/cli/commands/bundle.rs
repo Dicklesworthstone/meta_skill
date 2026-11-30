@@ -11,7 +11,8 @@ use crate::app::AppContext;
 use crate::bundler::github::{GitHubConfig, download_bundle, download_url, publish_bundle};
 use crate::bundler::install::InstallReport;
 use crate::bundler::local_safety::{
-    ModificationStatus, SkillModificationReport, backup_file, detect_modifications, hash_bytes,
+    ModificationStatus, SkillModificationReport, backup_file, detect_modifications_ignoring,
+    hash_bytes,
 };
 use crate::bundler::registry::{BundleRegistry, InstallSource, InstalledBundle, ParsedSource};
 use crate::bundler::{Bundle, BundleInfo, BundleManifest, BundlePackage, BundledSkill};
@@ -813,6 +814,17 @@ fn persist_bundle_skills(
         // Publishing regenerates the canonical Markdown and JSON sidecars. Use
         // those installed bytes as the baseline for archive-layout packages.
         if ctx.git.skill_path(&spec.metadata.id).as_ref() == Some(&target) {
+            for sidecar in [
+                "metadata.yaml",
+                "skill.spec.json",
+                "SKILL.md",
+                "spec.lens.json",
+                "evidence.json",
+                "assets.json",
+                "slices.json",
+            ] {
+                hashes.entry(PathBuf::from(sidecar)).or_default();
+            }
             for (path, hash) in &mut hashes {
                 *hash = crate::bundler::local_safety::hash_file(&target.join(path))?;
             }
@@ -1177,7 +1189,6 @@ fn apply_bundle_update(
     only_skills: &[String],
 ) -> Result<ApplyResult> {
     let mut conflicts = Vec::new();
-    ensure_safe_id(&installed.id)?;
     let backup_root = backup_root(ctx, &installed.id);
     let mut pending = Vec::new();
 
@@ -1554,11 +1565,18 @@ fn read_slice<'a>(input: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a
 fn backup_root(ctx: &AppContext, bundle_id: &str) -> PathBuf {
     let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
     let run = format!("{timestamp}-{}", uuid::Uuid::new_v4());
+    // Legacy manifests allow display-style IDs. Keep backup storage below
+    // the archive even if the ID cannot serve as a single path component.
+    let directory = if ensure_safe_id(bundle_id).is_ok() {
+        bundle_id.to_owned()
+    } else {
+        hash_bytes(bundle_id.as_bytes())
+    };
     ctx.git
         .root()
         .join("bundles")
         .join("backups")
-        .join(bundle_id)
+        .join(directory)
         .join(run)
 }
 
@@ -1953,7 +1971,10 @@ fn run_conflicts(ctx: &AppContext, args: &BundleConflictsArgs) -> Result<()> {
             continue;
         }
         let expected_hashes = load_bundle_meta(&skill_path)?.unwrap_or_default();
-        let report = detect_modifications(&skill_path, &skill_id, &expected_hashes)?;
+        let usage_log = (ctx.git.skill_path(&skill_id).as_ref() == Some(&skill_path))
+            .then_some(Path::new("usage-log.jsonl"));
+        let report =
+            detect_modifications_ignoring(&skill_path, &skill_id, &expected_hashes, usage_log)?;
 
         // Filter to modified only if requested
         if args.modified_only && report.status == ModificationStatus::Clean {

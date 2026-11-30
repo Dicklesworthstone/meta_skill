@@ -644,6 +644,16 @@ fn test_archive_bundle_preserves_companions_evidence_and_publishes_updates() -> 
         "user",
     ]);
     consumer.assert_success(&installed, "install complete archived package");
+    let conflicts = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "conflicts",
+        "--bundle",
+        "portable-bundle",
+        "--modified-only",
+    ]);
+    consumer.assert_success(&conflicts, "check fresh archive-layout install");
+    assert_eq!(conflicts.json()["total_modified"], 0);
     let imported = consumer.run_ms(&[
         "--robot",
         "load",

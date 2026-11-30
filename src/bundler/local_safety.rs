@@ -236,6 +236,16 @@ pub fn detect_modifications(
     skill_id: &str,
     expected_hashes: &HashMap<PathBuf, String>,
 ) -> Result<SkillModificationReport> {
+    detect_modifications_ignoring(skill_path, skill_id, expected_hashes, None)
+}
+
+/// Ignore one runtime-owned file when it is outside the bundle's baseline.
+pub(crate) fn detect_modifications_ignoring(
+    skill_path: &Path,
+    skill_id: &str,
+    expected_hashes: &HashMap<PathBuf, String>,
+    ignore_untracked: Option<&Path>,
+) -> Result<SkillModificationReport> {
     let current_hashes = hash_directory(skill_path)?;
     let mut files = Vec::new();
     let mut summary = ModificationSummary::default();
@@ -277,7 +287,7 @@ pub fn detect_modifications(
 
     // Check for new files (not in manifest)
     for (rel_path, current_hash) in &current_hashes {
-        if !expected_hashes.contains_key(rel_path) {
+        if !expected_hashes.contains_key(rel_path) && Some(rel_path.as_path()) != ignore_untracked {
             summary.new += 1;
             let file_path = skill_path.join(rel_path);
             let metadata = std::fs::metadata(&file_path).ok();
