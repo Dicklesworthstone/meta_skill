@@ -572,15 +572,27 @@ fn minimal_frontmatter(meta: &SkillMetadata) -> DisclosedFrontmatter {
 
 /// Extract just the headings from sections
 fn extract_headings(sections: &[SkillSection]) -> String {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut out = String::new();
     for section in sections {
+        // Overview is also injected into agent context. Never summarize an
+        // excluded block or expose the directive itself as the summary.
+        let first_visible = section.blocks.iter().find_map(|block| {
+            let (content, condition, _) = super::slicing::extract_block_directives(&block.content);
+            (condition
+                .as_ref()
+                .is_none_or(|predicate| predicate.evaluate(&working_dir))
+                && !content.is_empty())
+            .then_some(content)
+        });
+        if first_visible.is_none() && !section.blocks.is_empty() {
+            continue;
+        }
         out.push_str("## ");
         out.push_str(&section.title);
         out.push('\n');
-        // Add one-line summary if first block is text
-        if let Some(first) = section.blocks.first() {
-            let summary: String = first
-                .content
+        if let Some(content) = first_visible {
+            let summary: String = content
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -775,6 +787,58 @@ mod tests {
         .unwrap();
         assert!(packed.assets.is_empty());
         assert!(packed.token_estimate <= 1000);
+    }
+
+    #[test]
+    fn conditional_scope_is_filtered_at_every_disclosure_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = dir.path().join("enabled.flag");
+        let md = format!(
+            "# Scoped Skill\n\nDescription.\n\n## Conditional Rules\n\n\
+             ::: if file:{} :::\nGATED_FIRST\n\nGATED_SECOND\n\n\
+             ```sh\necho GATED_CODE\n```\n::: endif :::\n\n\
+             ## Always\n\nALWAYS_VISIBLE\n",
+            gate.display()
+        );
+        let spec = crate::core::spec_lens::parse_markdown(&md).unwrap();
+        let assets = SkillAssets::default();
+        for level in [
+            DisclosureLevel::Overview,
+            DisclosureLevel::Standard,
+            DisclosureLevel::Full,
+            DisclosureLevel::Complete,
+        ] {
+            let disclosed = disclose_level(&spec, &assets, level);
+            let body = disclosed.body.unwrap();
+            assert!(body.contains("ALWAYS_VISIBLE"), "{level:?}: {body}");
+            assert!(!body.contains("GATED_"), "{level:?}: {body}");
+            assert!(!body.contains("Conditional Rules"), "{level:?}: {body}");
+            assert!(!body.contains("::: if"), "{level:?}: {body}");
+        }
+        let packed = disclose(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(TokenBudget::new(2000)),
+        )
+        .unwrap();
+        assert!(!packed.body.unwrap().contains("GATED_"));
+        std::fs::write(gate, "").unwrap();
+        let full = disclose_level(&spec, &assets, DisclosureLevel::Full);
+        let body = full.body.unwrap();
+        for expected in ["GATED_FIRST", "GATED_SECOND", "GATED_CODE", "ALWAYS_VISIBLE"] {
+            assert!(body.contains(expected), "{body}");
+        }
+        let overview = disclose_level(&spec, &assets, DisclosureLevel::Overview);
+        assert!(overview.body.unwrap().contains("GATED_FIRST"));
+        let packed = disclose(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(TokenBudget::new(2000)),
+        )
+        .unwrap();
+        let body = packed.body.unwrap();
+        assert!(body.contains("GATED_SECOND"));
+        assert!(body.contains("GATED_CODE"));
     }
 
     #[test]

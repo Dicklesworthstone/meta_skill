@@ -95,6 +95,23 @@ fn slice_section(
     }
 }
 
+/// Recognize backtick and tilde fences, including fences longer than three.
+pub(crate) fn code_fence_start(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start();
+    let marker = *trimmed.as_bytes().first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let length = trimmed.bytes().take_while(|byte| *byte == marker).count();
+    (length >= 3).then_some((marker, length))
+}
+
+pub(crate) fn code_fence_end(line: &str, fence: (u8, usize)) -> bool {
+    let trimmed = line.trim();
+    let length = trimmed.bytes().take_while(|byte| *byte == fence.0).count();
+    length >= fence.1 && trimmed[length..].is_empty()
+}
+
 /// Extract `::: if <expr> :::` / `::: endif :::` and `::: requires <id1, id2> :::` directives
 /// from a block's markdown text, returning `(cleaned_content, condition, requires)`.
 pub fn extract_block_directives(
@@ -103,8 +120,23 @@ pub fn extract_block_directives(
     let mut condition = None;
     let mut requires = Vec::new();
     let mut kept_lines = Vec::new();
+    let mut code_fence = None;
 
     for line in raw.lines() {
+        // Directive-shaped text inside an example is literal code. In
+        // particular, it must not replace the condition enclosing the example.
+        if let Some(fence) = code_fence {
+            if code_fence_end(line, fence) {
+                code_fence = None;
+            }
+            kept_lines.push(line);
+            continue;
+        }
+        if let Some(fence) = code_fence_start(line) {
+            code_fence = Some(fence);
+            kept_lines.push(line);
+            continue;
+        }
         let trimmed = line.trim();
         if let Some(inner) = trimmed
             .strip_prefix(":::")

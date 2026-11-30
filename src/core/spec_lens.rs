@@ -3,6 +3,7 @@
 use serde_json::Value as JsonValue;
 
 use super::skill::{BlockType, SkillBlock, SkillMetadata, SkillSection, SkillSpec};
+use super::slicing::{code_fence_end, code_fence_start};
 use crate::error::{MsError, Result};
 
 const PREAMBLE_SECTION_ID: &str = "__preamble";
@@ -171,6 +172,9 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
     let mut current_section: Option<SkillSection> = None;
     let mut in_description = false;
     let mut in_code_block = false;
+    let mut code_fence = None;
+    let mut conditional_lines: Vec<String> = Vec::new();
+    let mut conditional_fence = None;
     let mut code_lines: Vec<String> = Vec::new();
     let mut paragraph_lines: Vec<String> = Vec::new();
     let mut in_frontmatter = false;
@@ -215,6 +219,94 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
             }
             frontmatter_lines.push(line.to_string());
             continue;
+        }
+
+        // Fenced preamble examples are body content, not the H1's description.
+        // Enter code mode below before any following directive-shaped lines.
+        if !in_code_block
+            && conditional_lines.is_empty()
+            && code_fence_start(line).is_some()
+        {
+            in_description = false;
+        }
+
+        // A conditional scope is one atomic block. Splitting it at blank
+        // lines or code fences would leave later instructions unguarded.
+        // Keep nested markdown intact, and treat directives inside code as
+        // literal examples rather than as control syntax.
+        if !conditional_lines.is_empty() {
+            if let Some(fence) = conditional_fence {
+                if code_fence_end(line, fence) {
+                    conditional_fence = None;
+                }
+                conditional_lines.push(line.to_string());
+                continue;
+            }
+            if let Some(fence) = code_fence_start(line) {
+                conditional_fence = Some(fence);
+                conditional_lines.push(line.to_string());
+                continue;
+            }
+            let directive = line
+                .trim()
+                .strip_prefix(":::")
+                .and_then(|rest| rest.strip_suffix(":::"))
+                .map(str::trim);
+            if directive.is_some_and(|inner| inner == "if" || inner.starts_with("if ")) {
+                return Err(MsError::ValidationFailed(
+                    "nested conditional blocks are not supported; use separate conditional scopes"
+                        .to_string(),
+                ));
+            }
+            conditional_lines.push(line.to_string());
+            if directive.is_some_and(|inner| {
+                inner.eq_ignore_ascii_case("endif") || inner.eq_ignore_ascii_case("end")
+            }) {
+                let section = current_section.get_or_insert_with(|| SkillSection {
+                    id: PREAMBLE_SECTION_ID.to_string(),
+                    title: String::new(),
+                    blocks: Vec::new(),
+                });
+                let content = conditional_lines.join("\n");
+                conditional_lines.clear();
+                let block_type =
+                    classify_markdown_block(&section.id, &section.title, &content, false);
+                section.blocks.push(SkillBlock {
+                    id: format!("{}-block-{}", section.id, section.blocks.len() + 1),
+                    block_type,
+                    content,
+                });
+            }
+            continue;
+        }
+
+        if !in_code_block {
+            if let Some(inner) = line
+                .trim()
+                .strip_prefix(":::")
+                .and_then(|rest| rest.strip_suffix(":::"))
+                .map(str::trim)
+            {
+                if inner == "if" || inner.starts_with("if ") {
+                    let expr = inner.strip_prefix("if").unwrap_or("").trim();
+                    if super::skill::SlicePredicate::parse(expr).is_none() {
+                        return Err(MsError::ValidationFailed(format!(
+                            "invalid conditional predicate: {expr}"
+                        )));
+                    }
+                    if let Some(section) = current_section.as_mut() {
+                        flush_paragraph(section, &mut paragraph_lines);
+                    }
+                    in_description = false;
+                    conditional_lines.push(line.to_string());
+                    continue;
+                }
+                if inner.eq_ignore_ascii_case("endif") || inner.eq_ignore_ascii_case("end") {
+                    return Err(MsError::ValidationFailed(
+                        "conditional end directive has no matching if directive".to_string(),
+                    ));
+                }
+            }
         }
 
         // Consult the code-fence state BEFORE heading detection. A start-of-line
@@ -274,12 +366,15 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
             continue;
         };
 
-        if line.trim_start().starts_with("```") {
+        if (!in_code_block && code_fence_start(line).is_some())
+            || code_fence.is_some_and(|fence| code_fence_end(line, fence))
+        {
             if in_code_block {
                 code_lines.push(line.to_string());
                 let content = code_lines.join("\n");
                 code_lines.clear();
                 in_code_block = false;
+                code_fence = None;
                 flush_paragraph(section, &mut paragraph_lines);
                 let block_type =
                     classify_markdown_block(&section.id, &section.title, &content, true);
@@ -291,6 +386,7 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
             } else {
                 flush_paragraph(section, &mut paragraph_lines);
                 in_code_block = true;
+                code_fence = code_fence_start(line);
                 code_lines.push(line.to_string());
             }
             continue;
@@ -308,6 +404,11 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
         }
     }
 
+    if !conditional_lines.is_empty() {
+        return Err(MsError::ValidationFailed(
+            "unterminated conditional block (missing '::: endif :::')".to_string(),
+        ));
+    }
     if let Some(section) = current_section.as_mut() {
         flush_paragraph(section, &mut paragraph_lines);
     }
@@ -444,7 +545,19 @@ pub fn compile_markdown(spec: &SkillSpec) -> String {
         for block in &section.blocks {
             if matches!(block.block_type, BlockType::Code | BlockType::Command) {
                 let content = block.content.trim_end();
-                if content.starts_with("```") || content.starts_with("$ ") {
+                let first_line = content.lines().next().unwrap_or("");
+                let starts_with_directive = first_line
+                    .trim()
+                    .strip_prefix(":::")
+                    .and_then(|rest| rest.strip_suffix(":::"))
+                    .map(str::trim)
+                    .is_some_and(|inner| {
+                        inner.starts_with("if ") || inner.starts_with("requires ")
+                    });
+                if code_fence_start(first_line).is_some()
+                    || content.starts_with("$ ")
+                    || starts_with_directive
+                {
                     output.push_str(content);
                     output.push_str("\n\n");
                 } else {
@@ -499,6 +612,120 @@ fn json_equivalent(left: &JsonValue, right: &JsonValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BlockType, PREAMBLE_SECTION_ID, compile_markdown, parse_markdown};
+
+    #[test]
+    fn conditional_scopes_preserve_paragraphs_code_and_inner_headings() {
+        let md = "# Scoped Skill\n\nDescription.\n\n## Rules\n\nAlways before.\n\n\
+            ::: if file:enabled.flag :::\nGATED_FIRST\n\nGATED_SECOND\n\n\
+            ```sh\necho GATED_CODE\n```\n\n## Gated subsection\nGATED_LAST\n\
+            ::: endif :::\n\nAlways after.\n";
+        let spec = parse_markdown(md).unwrap();
+        assert_eq!(spec.sections.len(), 1);
+        assert_eq!(spec.sections[0].blocks.len(), 3);
+        let slices = crate::core::slicing::SkillSlicer::slice(&spec).slices;
+        assert_eq!(slices.len(), 3);
+        assert!(slices[0].condition.is_none());
+        assert!(slices[2].condition.is_none());
+        let guarded = &slices[1];
+        assert!(guarded.condition.is_some());
+        for expected in ["GATED_FIRST", "GATED_SECOND", "GATED_CODE", "GATED_LAST"] {
+            assert!(guarded.content.contains(expected), "{expected} escaped its scope");
+        }
+        assert!(!guarded.content.contains("::: if"));
+        assert!(!guarded.content.contains("::: endif"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!guarded.condition.as_ref().unwrap().evaluate(dir.path()));
+        std::fs::write(dir.path().join("enabled.flag"), "").unwrap();
+        assert!(guarded.condition.as_ref().unwrap().evaluate(dir.path()));
+        let compiled = compile_markdown(&spec);
+        let reparsed = parse_markdown(&compiled).unwrap();
+        assert_eq!(compile_markdown(&reparsed), compiled);
+    }
+
+    #[test]
+    fn command_conditions_roundtrip_with_compact_or_indented_directives() {
+        for opening in [
+            "::: if file:enabled.flag :::",
+            "  ::: if file:enabled.flag :::",
+            ":::if file:enabled.flag:::",
+        ] {
+            let md = format!(
+                "# Command Skill\n\nDescription.\n\n## Commands\n\n\
+                 {opening}\necho guarded\n:::endif:::\n"
+            );
+            let spec = parse_markdown(&md).unwrap();
+            let compiled = compile_markdown(&spec);
+            let reparsed = parse_markdown(&compiled).unwrap();
+            let slices = crate::core::slicing::SkillSlicer::slice(&reparsed).slices;
+            assert_eq!(slices.len(), 1);
+            assert_eq!(slices[0].condition.as_ref().unwrap().expr, "file:enabled.flag");
+            assert_eq!(slices[0].content, "echo guarded");
+            assert_eq!(compile_markdown(&reparsed), compiled);
+        }
+    }
+
+    #[test]
+    fn conditional_preamble_is_not_unconditional_metadata() {
+        let spec = parse_markdown(
+            "# Conditional Intro\n\n::: if file:enabled.flag :::\n\
+             GATED_INTRO\n\nGATED_DETAILS\n::: endif :::\n",
+        )
+        .unwrap();
+        assert!(!spec.metadata.description.contains("GATED"));
+        let slices = crate::core::slicing::SkillSlicer::slice(&spec).slices;
+        assert_eq!(slices.len(), 1);
+        assert!(slices[0].condition.is_some());
+        assert!(slices[0].content.contains("GATED_DETAILS"));
+    }
+
+    #[test]
+    fn malformed_conditional_scopes_fail_closed() {
+        for body in [
+            "::: if file:x :::\nUnterminated.",
+            "::: if :::\nNo predicate.\n::: endif :::",
+            "::: endif :::\nNo opener.",
+            "::: if unknown:x :::\nInvalid predicate.\n::: endif :::",
+            "::: if file:x :::\n::: if file:y :::\nNested.\n::: endif :::\n::: endif :::",
+        ] {
+            let md = format!("# Invalid Skill\n\nDescription.\n\n## Rules\n\n{body}\n");
+            assert!(parse_markdown(&md).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn fenced_preamble_directives_are_literal_examples() {
+        let md = "# Example\n\n````markdown\n::: if file:missing.flag :::\n\
+            LITERAL_EXAMPLE\n::: endif :::\n````\n\n## Rules\n\nAlways.\n";
+        let spec = parse_markdown(md).unwrap();
+        assert!(spec.metadata.description.is_empty());
+        let slices = crate::core::slicing::SkillSlicer::slice(&spec).slices;
+        assert_eq!(slices.len(), 2);
+        assert!(slices[0].condition.is_none());
+        assert!(slices[0].content.contains("::: if file:missing.flag :::"));
+        assert!(slices[0].content.contains("LITERAL_EXAMPLE"));
+        let compiled = compile_markdown(&spec);
+        assert_eq!(compile_markdown(&parse_markdown(&compiled).unwrap()), compiled);
+    }
+
+    #[test]
+    fn directive_examples_inside_fences_remain_literal() {
+        for fence in ["````", "~~~~"] {
+            let md = format!(
+                "# Fence Skill\n\nDescription.\n\n## Commands\n\n\
+                 ::: if file:enabled.flag :::\n{fence}markdown\n\
+                 ::: if file:example-only.flag :::\n```sh\n\
+                 echo literal\n```\n::: endif :::\n{fence}\n::: endif :::\n"
+            );
+            let spec = parse_markdown(&md).unwrap();
+            let slices = crate::core::slicing::SkillSlicer::slice(&spec).slices;
+            assert_eq!(slices.len(), 1);
+            assert_eq!(slices[0].condition.as_ref().unwrap().expr, "file:enabled.flag");
+            assert!(slices[0].content.contains("::: if file:example-only.flag :::"));
+            assert!(slices[0].content.contains("::: endif :::"));
+            let compiled = compile_markdown(&spec);
+            assert_eq!(compile_markdown(&parse_markdown(&compiled).unwrap()), compiled);
+        }
+    }
 
     #[test]
     fn fenced_hash_comments_are_not_parsed_as_headings() {
