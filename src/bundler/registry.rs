@@ -20,6 +20,8 @@ pub struct InstalledBundle {
     /// entries retain their original follow-the-whole-bundle behavior.
     #[serde(default)]
     pub selected_skills_only: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub skill_paths: HashMap<String, PathBuf>,
     pub checksum: Option<String>,
 }
 

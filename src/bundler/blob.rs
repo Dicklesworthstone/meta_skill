@@ -157,6 +157,7 @@ pub(crate) fn collect_files_for_bundle(
                 || name_str == ".svn"
                 || name_str == ".hg"
                 || name_str == ".DS_Store"
+                || (dir == root && name_str == ".bundle_meta.json")
             {
                 continue;
             }

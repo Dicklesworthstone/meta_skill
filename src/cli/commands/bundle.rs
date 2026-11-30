@@ -723,6 +723,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
         installed_at: chrono::Utc::now(),
         skills: report.installed.clone(),
         selected_skills_only: !only.is_empty(),
+        skill_paths: registered_skill_paths(&package, &report.installed),
         checksum,
     };
     registry.register(installed)?;
@@ -759,6 +760,7 @@ fn persist_bundle_skills(
         }
     }
     let mut packages = Vec::new();
+    let mut baselines = Vec::new();
     for skill_id in skill_ids {
         let bundled = package
             .manifest
@@ -770,7 +772,8 @@ fn persist_bundle_skills(
                     "installed skill {skill_id} is absent from bundle manifest"
                 ))
             })?;
-        let (incoming, _) = bundle_skill_entries(package, bundled)?;
+        let (incoming, hashes) = bundle_skill_entries(package, bundled)?;
+        let target = resolve_bundle_target(ctx.git.root(), &bundled.path, &bundled.name)?;
         let markdown = bundle_entry_text(&incoming, "SKILL.md")?.ok_or_else(|| {
             MsError::ValidationFailed(format!("bundle skill {skill_id} has no SKILL.md"))
         })?;
@@ -798,6 +801,7 @@ fn persist_bundle_skills(
         };
         // A replacement without provenance explicitly clears the old bundle's
         // evidence, instead of attaching it to unrelated new instructions.
+        baselines.push((target, hashes));
         packages.push((spec, layer, evidence.unwrap_or_default(), assets));
     }
     let entries: Vec<_> = packages
@@ -805,7 +809,15 @@ fn persist_bundle_skills(
         .map(|(spec, layer, evidence, assets)| (spec, *layer, Some(evidence), Some(assets)))
         .collect();
     tx_mgr.write_skill_packages(&entries)?;
-    for (spec, _, _, _) in &packages {
+    for ((target, mut hashes), (spec, _, _, _)) in baselines.into_iter().zip(&packages) {
+        // Publishing regenerates the canonical Markdown and JSON sidecars. Use
+        // those installed bytes as the baseline for archive-layout packages.
+        if ctx.git.skill_path(&spec.metadata.id).as_ref() == Some(&target) {
+            for (path, hash) in &mut hashes {
+                *hash = crate::bundler::local_safety::hash_file(&target.join(path))?;
+            }
+        }
+        write_bundle_meta(&target, &hashes)?;
         let record = ctx
             .db
             .get_skill(&spec.metadata.id)?
@@ -1097,7 +1109,7 @@ fn build_update_item(
         error: None,
     };
 
-    let check_only = args.check || args.dry_run || default_check;
+    let check_only = args.check || default_check;
     if !update_available {
         item.available_version = None;
         return Ok(item);
@@ -1126,6 +1138,20 @@ struct ApplyResult {
     skipped_reason: Option<String>,
 }
 
+fn registered_skill_paths(
+    package: &BundlePackage,
+    installed: &[String],
+) -> HashMap<String, PathBuf> {
+    let installed: HashSet<_> = installed.iter().collect();
+    package
+        .manifest
+        .skills
+        .iter()
+        .filter(|skill| installed.contains(&skill.name))
+        .map(|skill| (skill.name.clone(), skill.path.clone()))
+        .collect()
+}
+
 fn validate_selected_skills(package: &BundlePackage, selected: &[String]) -> Result<()> {
     for requested in selected {
         if !package
@@ -1151,6 +1177,7 @@ fn apply_bundle_update(
     only_skills: &[String],
 ) -> Result<ApplyResult> {
     let mut conflicts = Vec::new();
+    ensure_safe_id(&installed.id)?;
     let backup_root = backup_root(ctx, &installed.id);
     let mut pending = Vec::new();
 
@@ -1165,58 +1192,42 @@ fn apply_bundle_update(
         crate::security::path_policy::deny_symlink_escape(&target, ctx.git.root())?;
 
         let report = if target.exists() {
-            if let Some(existing_hashes) = load_bundle_meta(&target)? {
-                let report = detect_modifications(&target, &skill.name, &existing_hashes)?;
-                if report.needs_attention() {
-                    let modified_files = report
-                        .modified_files()
-                        .into_iter()
-                        .map(|f| f.path.display().to_string())
-                        .collect();
-                    let conflicting_files = report
-                        .conflicting_files()
-                        .into_iter()
-                        .map(|f| f.path.display().to_string())
-                        .collect();
-                    conflicts.push(BundleConflictSummary {
-                        skill_id: report.skill_id.clone(),
-                        modified: report.summary.modified,
-                        deleted: report.summary.deleted,
-                        conflict: report.summary.conflict,
-                        modified_files,
-                        conflicting_files,
-                    });
-                }
-                Some(report)
-            } else {
-                if ctx.output_format == OutputFormat::Human {
-                    eprintln!(
-                        "Warning: bundle metadata missing for '{}'; update will overwrite without modification detection.",
-                        skill.name
-                    );
-                }
-                None
+            let baseline = load_bundle_meta(&target)?.unwrap_or_default();
+            let report = crate::bundler::local_safety::detect_update_modifications(
+                &target,
+                &skill.name,
+                &baseline,
+                &new_hashes,
+            )?;
+            if report.needs_attention() {
+                let modified_files = report
+                    .modified_files()
+                    .into_iter()
+                    .map(|f| f.path.display().to_string())
+                    .collect();
+                let conflicting_files = report
+                    .conflicting_files()
+                    .into_iter()
+                    .map(|f| f.path.display().to_string())
+                    .collect();
+                conflicts.push(BundleConflictSummary {
+                    skill_id: report.skill_id.clone(),
+                    modified: report.summary.modified,
+                    deleted: report.summary.deleted,
+                    conflict: report.summary.conflict,
+                    modified_files,
+                    conflicting_files,
+                });
             }
+            Some(report)
         } else {
             None
         };
 
-        pending.push((skill.name.clone(), target, entries, new_hashes, report));
+        pending.push((skill.name.clone(), target, entries, report));
     }
 
-    let strategy = if args.force {
-        crate::bundler::local_safety::ConflictStrategy::BackupAndReplace
-    } else {
-        crate::bundler::local_safety::ConflictStrategy::Abort
-    };
-    if !conflicts.is_empty()
-        && matches!(
-            strategy,
-            crate::bundler::local_safety::ConflictStrategy::Abort
-                | crate::bundler::local_safety::ConflictStrategy::PreferLocal
-                | crate::bundler::local_safety::ConflictStrategy::Interactive
-        )
-    {
+    if !conflicts.is_empty() && !args.force {
         return Ok(ApplyResult {
             applied: false,
             conflicts,
@@ -1224,51 +1235,42 @@ fn apply_bundle_update(
         });
     }
 
-    for (skill_name, target, entries, expected_hashes, report) in pending {
-        let skill_backup_root = backup_root.join(&skill_name);
-        let mut res_result = crate::bundler::local_safety::ResolutionResult::new();
-        let _detected = crate::bundler::local_safety::detect_conflicts(
-            &target,
-            &skill_name,
-            &expected_hashes,
-            &expected_hashes,
-        );
+    if args.dry_run {
+        return Ok(ApplyResult {
+            applied: false,
+            conflicts,
+            skipped_reason: Some("check_only".to_string()),
+        });
+    }
+
+    // Finish backing up every affected skill before writing any replacement.
+    // Preserve subdirectories so equal basenames cannot overwrite a backup.
+    let mut backups = Vec::new();
+    for (skill_name, target, _, report) in &pending {
         if let Some(report) = report {
-            if report.needs_attention()
-                && matches!(
-                    strategy,
-                    crate::bundler::local_safety::ConflictStrategy::BackupAndReplace
-                        | crate::bundler::local_safety::ConflictStrategy::PreferBundle
-                )
+            for file in report
+                .modified_files()
+                .into_iter()
+                .chain(report.conflicting_files())
             {
-                for file in report
-                    .modified_files()
-                    .into_iter()
-                    .chain(report.conflicting_files())
-                {
-                    let path = target.join(&file.path);
-                    if path.exists() {
-                        if let Ok(backup_info) = backup_file(&path, &skill_backup_root) {
-                            res_result.backed_up.push(backup_info);
-                            res_result.replaced.push(file.path.clone());
-                        }
-                    }
-                }
+                let path = target.join(&file.path);
+                let parent = file.path.parent().unwrap_or(Path::new(""));
+                backups.push(backup_file(
+                    &path,
+                    &backup_root.join(skill_name).join(parent),
+                )?);
             }
         }
-        let _complete = res_result.is_complete();
-
-        if let Err(err) = write_bundle_files(&target, &entries)
-            .and_then(|()| {
-                if bundle_entry_text(&entries, "assets.json")?.is_some() {
-                    crate::core::assets::restore_packaged_permissions(&target)?;
-                }
-                Ok(())
-            })
-            .and_then(|()| write_bundle_meta(&target, &expected_hashes))
-        {
-            for backup in &res_result.backed_up {
-                let _ = crate::bundler::local_safety::restore_from_backup(backup);
+    }
+    for (_, target, entries, _) in &pending {
+        if let Err(err) = write_bundle_files(target, entries).and_then(|()| {
+            if bundle_entry_text(entries, "assets.json")?.is_some() {
+                crate::core::assets::restore_packaged_permissions(target)?;
+            }
+            Ok(())
+        }) {
+            for backup in &backups {
+                crate::bundler::local_safety::restore_from_backup(backup)?;
             }
             return Err(err);
         }
@@ -1289,12 +1291,21 @@ fn apply_bundle_update(
         skill_ids.dedup();
     }
 
+    let mut skill_paths = installed.skill_paths.clone();
+    skill_paths.retain(|id, _| skill_ids.contains(id));
+    // Keep paths for previously installed skills outside a forced reinstall's selection.
+    for skill in &candidate.package.manifest.skills {
+        if only_skills.is_empty() || only_skills.contains(&skill.name) {
+            skill_paths.insert(skill.name.clone(), skill.path.clone());
+        }
+    }
     let installed = InstalledBundle {
         id: candidate.package.manifest.bundle.id.clone(),
         version: candidate.package.manifest.bundle.version.clone(),
         source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
         skills: skill_ids,
+        skill_paths,
         selected_skills_only: installed.selected_skills_only && !only_skills.is_empty(),
         checksum: candidate.package.manifest.checksum.clone(),
     };
@@ -1348,6 +1359,11 @@ fn validate_bundle_skill_entries(
     let mut paths = HashSet::new();
     for (path, _) in entries {
         ensure_relative(path)?;
+        if path.starts_with(".bundle_meta.json") {
+            return Err(MsError::ValidationFailed(
+                "bundle entries cannot replace local installation metadata".into(),
+            ));
+        }
         if path.as_os_str().is_empty() || !paths.insert(path) {
             return Err(MsError::ValidationFailed(
                 "bundle has empty or duplicate file paths".into(),
@@ -1536,13 +1552,14 @@ fn read_slice<'a>(input: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a
 }
 
 fn backup_root(ctx: &AppContext, bundle_id: &str) -> PathBuf {
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let run = format!("{timestamp}-{}", uuid::Uuid::new_v4());
     ctx.git
         .root()
         .join("bundles")
         .join("backups")
         .join(bundle_id)
-        .join(timestamp)
+        .join(run)
 }
 
 fn print_update_summary(updates: &[BundleUpdateItem]) {
@@ -1878,70 +1895,64 @@ fn run_conflicts(ctx: &AppContext, args: &BundleConflictsArgs) -> Result<()> {
     } else {
         legacy_dir
     };
-    if !skills_dir.exists() {
-        if ctx.output_format != OutputFormat::Human {
-            return emit_json(&ConflictsReport {
-                skills: vec![],
-                total_modified: 0,
-                total_conflicts: 0,
-            });
+    let root = ctx.git.root();
+    let registry = BundleRegistry::open(root)?;
+    let bundles: Vec<_> = if let Some(id) = &args.bundle {
+        vec![registry.get(id).ok_or_else(|| {
+            MsError::NotFound(format!("bundle '{id}' is not installed"))
+        })?]
+    } else {
+        registry.list().collect()
+    };
+    let mut targets = std::collections::BTreeSet::new();
+    let mut registered = HashSet::new();
+    for bundle in bundles {
+        for id in &bundle.skills {
+            ensure_safe_id(id)?;
+            registered.insert(id.clone());
+            if args.skill.as_ref().is_some_and(|requested| requested != id) {
+                continue;
+            }
+            let path = if let Some(relative) = bundle.skill_paths.get(id) {
+                resolve_bundle_target(root, relative, id)?
+            } else if root.join(id).join("SKILL.md").is_file() {
+                // Legacy source-directory installs used the skill ID as their path.
+                root.join(id)
+            } else {
+                skills_dir.join(id)
+            };
+            targets.insert((id.clone(), path));
         }
-        println!("No skills installed.");
-        return Ok(());
     }
 
-    let mut reports = Vec::new();
-
-    // Filter by --skill or --bundle if requested
-    let skill_ids: Vec<String> = if let Some(ref skill) = args.skill {
-        vec![skill.clone()]
-    } else if let Some(ref bundle_id) = args.bundle {
-        let registry = BundleRegistry::open(ctx.git.root())?;
-        let installed = registry
-            .get(bundle_id)
-            .ok_or_else(|| MsError::NotFound(format!("bundle '{bundle_id}' is not installed")))?;
-        installed.skills.clone()
-    } else {
-        // List all installed skills
-        let mut ids = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&skills_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        if name != "by-id" {
-                            ids.push(name.to_string());
-                        }
-                    }
+    // Preserve explicit lookups and inspection of unregistered archive skills.
+    if args.bundle.is_none() {
+        if let Some(id) = &args.skill {
+            ensure_safe_id(id)?;
+            if !registered.contains(id) {
+                targets.insert((id.clone(), skills_dir.join(id)));
+            }
+        } else if skills_dir.exists() {
+            for entry in std::fs::read_dir(&skills_dir)? {
+                let entry = entry?;
+                let id = entry.file_name().to_string_lossy().into_owned();
+                if entry.file_type()?.is_dir() && id != "by-id" && !registered.contains(&id) {
+                    targets.insert((id, entry.path()));
                 }
             }
         }
-        ids.sort();
-        ids
-    };
+    }
 
-    for skill_id in skill_ids {
-        let skill_path = skills_dir.join(&skill_id);
+    let mut reports = Vec::new();
+    for (skill_id, skill_path) in targets {
+        crate::security::path_policy::deny_symlink_escape(&skill_path, root)?;
         if !skill_path.exists() {
             if args.skill.is_some() {
-                return Err(MsError::SkillNotFound(format!(
-                    "skill not found: {skill_id}"
-                )));
+                return Err(MsError::SkillNotFound(skill_id));
             }
             continue;
         }
-
-        // Try to load expected hashes from bundle metadata
-        let meta_path = skill_path.join(".bundle_meta.json");
-        let expected_hashes: HashMap<PathBuf, String> = if meta_path.exists() {
-            match std::fs::read_to_string(&meta_path) {
-                Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-                Err(_) => HashMap::new(),
-            }
-        } else {
-            HashMap::new()
-        };
-
+        let expected_hashes = load_bundle_meta(&skill_path)?.unwrap_or_default();
         let report = detect_modifications(&skill_path, &skill_id, &expected_hashes)?;
 
         // Filter to modified only if requested

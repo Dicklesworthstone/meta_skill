@@ -210,17 +210,18 @@ pub fn hash_directory(path: &Path) -> Result<HashMap<PathBuf, String>> {
         return Ok(hashes);
     }
 
-    for entry in walkdir::WalkDir::new(path)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(std::result::Result::ok)
-    {
+    for entry in walkdir::WalkDir::new(path).follow_links(false) {
+        let entry =
+            entry.map_err(|err| MsError::Config(format!("scan {}: {err}", path.display())))?;
         if entry.file_type().is_file() {
             let rel_path = entry
                 .path()
                 .strip_prefix(path)
                 .map_err(|e| MsError::Config(format!("strip prefix: {e}")))?
                 .to_path_buf();
+            if rel_path == Path::new(".bundle_meta.json") {
+                continue;
+            }
             let hash = hash_file(entry.path())?;
             hashes.insert(rel_path, hash);
         }
@@ -315,6 +316,29 @@ pub fn detect_modifications(
     })
 }
 
+/// Include collisions between a new upstream file and a file added locally.
+pub(crate) fn detect_update_modifications(
+    target: &Path,
+    skill_id: &str,
+    baseline: &HashMap<PathBuf, String>,
+    incoming: &HashMap<PathBuf, String>,
+) -> Result<SkillModificationReport> {
+    let mut report = detect_modifications(target, skill_id, baseline)?;
+    for file in &mut report.files {
+        if file.status == ModificationStatus::New
+            && let Some(hash) = incoming.get(&file.path)
+            && file.current_hash.as_ref() != Some(hash)
+        {
+            file.status = ModificationStatus::Conflict;
+            file.expected_hash = Some(hash.clone());
+            report.summary.new -= 1;
+            report.summary.conflict += 1;
+            report.status = ModificationStatus::Conflict;
+        }
+    }
+    Ok(report)
+}
+
 /// Detect conflicts between local files and incoming bundle
 #[must_use]
 pub fn detect_conflicts(
@@ -397,6 +421,13 @@ pub fn backup_file(original_path: &Path, backup_root: &Path) -> Result<BackupInf
             backup_path.display()
         ))
     })?;
+
+    if hash_file(&backup_path)? != content_hash {
+        return Err(MsError::Config(format!(
+            "backup verification failed for {}",
+            original_path.display()
+        )));
+    }
 
     Ok(BackupInfo {
         original_path: original_path.to_path_buf(),
@@ -490,6 +521,29 @@ impl Default for ResolutionResult {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn update_detects_untracked_collisions_even_without_a_legacy_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, bytes) in [
+            ("changed", "local"),
+            ("identical", "same"),
+            ("notes", "private"),
+            (".bundle_meta.json", "{}"),
+        ] {
+            std::fs::write(dir.path().join(path), bytes).unwrap();
+        }
+        let incoming = HashMap::from([
+            (PathBuf::from("changed"), hash_bytes(b"upstream")),
+            (PathBuf::from("identical"), hash_bytes(b"same")),
+        ]);
+        let report =
+            detect_update_modifications(dir.path(), "skill", &HashMap::new(), &incoming).unwrap();
+        assert_eq!(report.summary.conflict, 1);
+        assert_eq!(report.conflicting_files()[0].path, Path::new("changed"));
+        assert_eq!(report.summary.new, 2);
+        assert_eq!(report.files.len(), 3);
+    }
 
     #[test]
     fn test_hash_bytes() {
