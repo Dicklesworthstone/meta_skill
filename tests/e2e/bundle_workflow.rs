@@ -774,3 +774,51 @@ fn test_archive_bundle_preserves_companions_evidence_and_publishes_updates() -> 
     assert_eq!(shown.json()["skill"]["layer"], "user");
     Ok(())
 }
+
+#[test]
+fn selective_install_and_update_keep_the_requested_skills() -> Result<()> {
+    let mut fixture = E2EFixture::new("selective_bundle_update");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    for name in ["chosen", "skipped"] {
+        fixture.create_skill(
+            name,
+            &format!("---\nname: {name}\ndescription: Test {name}\n---\n\n# {name}\n"),
+        )?;
+    }
+    let dir = fixture.skills_dirs.get("project").unwrap().clone();
+    let make_bundle = |fixture: &mut E2EFixture, version: &str, path: &str| {
+        fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "create",
+            "selection",
+            "--from-dir",
+            dir.to_str().unwrap(),
+            "--bundle-version",
+            version,
+            "--output",
+            path,
+        ])
+    };
+    let path = fixture.root.join("selection.msb");
+    let replacement = fixture.root.join("replacement.msb");
+    let bundle = path.to_str().unwrap();
+    let created = make_bundle(&mut fixture, "1.0.0", bundle);
+    fixture.assert_success(&created, "create bundle");
+    let missing = fixture.run_ms(&["--robot", "install", bundle, "--skills", "missing"]);
+    assert!(!missing.success);
+    let installed = fixture.run_ms(&["--robot", "install", bundle, "--skills", "chosen"]);
+    fixture.assert_success(&installed, "install selected skill");
+    let updated = make_bundle(&mut fixture, "2.0.0", replacement.to_str().unwrap());
+    fixture.assert_success(&updated, "create update");
+    std::fs::copy(replacement, &path)?;
+    let update = fixture.run_ms(&["--robot", "bundle", "update", "selection"]);
+    fixture.assert_success(&update, "apply update");
+    assert_eq!(update.json()["updates"][0]["applied"], true);
+    let archive = fixture.ms_root.join("archive");
+    assert!(archive.join("skills/by-id/chosen/SKILL.md").exists());
+    assert!(!archive.join("skills/by-id/skipped").exists());
+    assert!(!archive.join("skipped").exists());
+    Ok(())
+}

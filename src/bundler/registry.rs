@@ -16,6 +16,10 @@ pub struct InstalledBundle {
     pub source: InstallSource,
     pub installed_at: DateTime<Utc>,
     pub skills: Vec<String>,
+    /// True when --skills restricted the initial installation. Older registry
+    /// entries retain their original follow-the-whole-bundle behavior.
+    #[serde(default)]
+    pub selected_skills_only: bool,
     pub checksum: Option<String>,
 }
 

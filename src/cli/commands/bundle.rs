@@ -571,6 +571,9 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
             tag: args.tag.clone().or(tag),
             asset: args.asset_name.clone().or(asset),
         },
+        InstallSource::File { path } => InstallSource::File {
+            path: std::path::absolute(path)?.to_string_lossy().into_owned(),
+        },
         other => other,
     };
 
@@ -602,6 +605,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
     let checksum = package.manifest.checksum.clone();
 
     let only = normalize_skill_list(&args.skills);
+    validate_selected_skills(&package, &only)?;
     for skill in &package.manifest.skills {
         if only.is_empty() || only.contains(&skill.name) {
             bundle_skill_entries(&package, skill)?;
@@ -631,7 +635,6 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
             no_verify: args.no_verify,
         };
         verify_bundle(ctx, &update_args, &package)?;
-        let only = normalize_skill_list(&args.skills);
         let installed_ids: Vec<_> = package
             .manifest
             .skills
@@ -669,8 +672,6 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
         print_install_report(&report);
         return Ok(());
     }
-
-    let only = normalize_skill_list(&args.skills);
 
     // Install with verification
     let report = if args.no_verify {
@@ -721,6 +722,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
         source,
         installed_at: chrono::Utc::now(),
         skills: report.installed.clone(),
+        selected_skills_only: !only.is_empty(),
         checksum,
     };
     registry.register(installed)?;
@@ -1027,29 +1029,16 @@ fn fetch_update_candidate(
     args: &BundleUpdateArgs,
     installed: &InstalledBundle,
 ) -> Result<UpdateCandidate> {
-    let (bytes, source_override) = match &installed.source {
+    let bytes = match &installed.source {
         InstallSource::GitHub { repo, tag, asset } => {
-            let result =
-                download_bundle(repo, tag.as_deref(), asset.as_deref(), args.token.clone())?;
-            (
-                result.bytes,
-                Some(InstallSource::GitHub {
-                    repo: repo.clone(),
-                    tag: Some(result.tag),
-                    asset: Some(result.asset_name),
-                }),
-            )
+            download_bundle(repo, tag.as_deref(), asset.as_deref(), args.token.clone())?.bytes
         }
-        InstallSource::Url { url } => (download_url(url, args.token.clone())?, None),
-        InstallSource::File { path } => (
-            std::fs::read(path)
-                .map_err(|err| MsError::Config(format!("read bundle {path}: {err}")))?,
-            None,
-        ),
+        InstallSource::Url { url } => download_url(url, args.token.clone())?,
+        InstallSource::File { path } => std::fs::read(path)
+            .map_err(|err| MsError::Config(format!("read bundle {path}: {err}")))?,
     };
 
     let package = BundlePackage::from_bytes(&bytes)?;
-    let source = source_override.unwrap_or_else(|| installed.source.clone());
     if package.manifest.bundle.id != installed.id {
         return Err(MsError::ValidationFailed(format!(
             "bundle id mismatch: expected {}, got {}",
@@ -1057,7 +1046,12 @@ fn fetch_update_candidate(
         )));
     }
     verify_bundle(ctx, args, &package)?;
-    Ok(UpdateCandidate { package, source })
+    // Keep the user's release selector. The resolved tag and asset belong to
+    // this download and can both change the next time we check for updates.
+    Ok(UpdateCandidate {
+        package,
+        source: installed.source.clone(),
+    })
 }
 
 fn verify_bundle(ctx: &AppContext, args: &BundleUpdateArgs, package: &BundlePackage) -> Result<()> {
@@ -1114,7 +1108,12 @@ fn build_update_item(
         return Ok(item);
     }
 
-    let apply_result = apply_bundle_update(ctx, args, installed, &candidate, None, &[])?;
+    let selection = if installed.selected_skills_only {
+        installed.skills.as_slice()
+    } else {
+        &[]
+    };
+    let apply_result = apply_bundle_update(ctx, args, installed, &candidate, None, selection)?;
     item.applied = apply_result.applied;
     item.conflicts = apply_result.conflicts;
     item.skipped_reason = apply_result.skipped_reason;
@@ -1125,6 +1124,22 @@ struct ApplyResult {
     applied: bool,
     conflicts: Vec<BundleConflictSummary>,
     skipped_reason: Option<String>,
+}
+
+fn validate_selected_skills(package: &BundlePackage, selected: &[String]) -> Result<()> {
+    for requested in selected {
+        if !package
+            .manifest
+            .skills
+            .iter()
+            .any(|skill| &skill.name == requested)
+        {
+            return Err(MsError::SkillNotFound(format!(
+                "skill {requested} is absent from the bundle"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn apply_bundle_update(
@@ -1139,19 +1154,7 @@ fn apply_bundle_update(
     let backup_root = backup_root(ctx, &installed.id);
     let mut pending = Vec::new();
 
-    for requested in only_skills {
-        if !candidate
-            .package
-            .manifest
-            .skills
-            .iter()
-            .any(|skill| skill.name == *requested)
-        {
-            return Err(MsError::SkillNotFound(format!(
-                "skill {requested} is absent from the replacement bundle"
-            )));
-        }
-    }
+    validate_selected_skills(&candidate.package, only_skills)?;
 
     for skill in &candidate.package.manifest.skills {
         if !only_skills.is_empty() && !only_skills.contains(&skill.name) {
@@ -1292,6 +1295,7 @@ fn apply_bundle_update(
         source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
         skills: skill_ids,
+        selected_skills_only: installed.selected_skills_only && !only_skills.is_empty(),
         checksum: candidate.package.manifest.checksum.clone(),
     };
     BundleRegistry::open(ctx.git.root())?.register(installed)?;
