@@ -301,7 +301,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     // Get all indexed skills
     let skills = get_all_skill_metadata(ctx)?;
 
-    if skills.is_empty() {
+    if skills.is_empty() && !args.dry_run {
         match ctx.output_format {
             OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
                 let output = serde_json::json!({
@@ -334,11 +334,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     // Score and rank skills
     let scorer = RelevanceScorer::default();
-    let mut candidates = if args.threshold <= 0.0 {
-        scorer.top_n(&skills, &scoring_context, skills.len())
-    } else {
-        scorer.above_threshold(&skills, &scoring_context, args.threshold)
-    };
+    let mut candidates = scorer.rank(&skills, &scoring_context);
 
     // Blend in bandit scores from historical learning
     let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
@@ -379,15 +375,10 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Dry-run has a stable robot schema even when no candidate clears the
-    // requested threshold. In particular, callers must still receive
-    // `would_load: []` and the effective threshold instead of the ordinary
-    // non-dry-run `candidates`/`loaded` envelope.
-    if args.dry_run {
-        return output_dry_run(ctx, &context_summary, &candidates, args);
-    }
+    // The threshold applies to the final score reported to the caller.
+    candidates.retain(|candidate| candidate.score >= args.threshold);
 
-    if candidates.is_empty() {
+    if candidates.is_empty() && !args.dry_run {
         match ctx.output_format {
             OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
                 let output = serde_json::json!({
@@ -421,6 +412,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     // Load skills (with optional confirmation)
     let mut loaded_results = Vec::new();
+    let mut preview = Vec::new();
     let mut skipped = Vec::new();
     let mut total_tokens = 0usize;
     let ntm_budget = if args.for_ntm {
@@ -434,13 +426,13 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     for candidate in &candidates {
         if let Some(budget) = ntm_budget {
-            if total_tokens >= budget && !loaded_results.is_empty() {
+            if total_tokens >= budget {
                 skipped.push(candidate.skill_id.clone());
                 continue;
             }
         }
         // Confirm mode: ask user before each load (only for human-readable output)
-        if args.confirm && ctx.output_format == OutputFormat::Human {
+        if args.confirm && !args.dry_run && ctx.output_format == OutputFormat::Human {
             print!(
                 "Load {} (score: {:.2})? [Y/n] ",
                 candidate.skill_id, candidate.score
@@ -460,13 +452,19 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         // A budget applies to the entire auto-load, including prerequisites.
         // Pass only the remaining allowance to each subsequent candidate.
         let mut candidate_args = args.clone();
+        candidate_args.no_track |= args.dry_run;
         if let Some(budget) = ntm_budget {
             candidate_args.pack = Some(budget.saturating_sub(total_tokens));
         }
         match load_skill(ctx, &candidate_args, &candidate.skill_id) {
             Ok(result) => {
-                total_tokens = total_tokens.saturating_add(result.total_token_count());
-                loaded_results.push(result);
+                let tokens = result.total_token_count();
+                total_tokens = total_tokens.saturating_add(tokens);
+                if args.dry_run {
+                    preview.push((candidate, tokens));
+                } else {
+                    loaded_results.push(result);
+                }
             }
             Err(e) => {
                 if ctx.verbosity > 0 {
@@ -475,6 +473,17 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                 skipped.push(candidate.skill_id.clone());
             }
         }
+    }
+
+    if args.dry_run {
+        return output_dry_run(
+            ctx,
+            &context_summary,
+            &preview,
+            &skipped,
+            total_tokens,
+            args,
+        );
     }
 
     // Record auto-load events to the contextual bandit for learning
@@ -754,7 +763,9 @@ fn context_summary_to_json(summary: &ContextSummary) -> serde_json::Value {
 fn output_dry_run(
     ctx: &AppContext,
     context_summary: &ContextSummary,
-    candidates: &[RankedSkill],
+    preview: &[(&RankedSkill, usize)],
+    skipped: &[String],
+    total_tokens: usize,
     args: &LoadArgs,
 ) -> Result<()> {
     match ctx.output_format {
@@ -764,11 +775,12 @@ fn output_dry_run(
                 "dry_run": true,
                 "data": {
                     "context": context_summary_to_json(context_summary),
-                    "would_load": candidates.iter().map(|c| {
+                    "would_load": preview.iter().map(|(c, tokens)| {
                         serde_json::json!({
                             "skill_id": c.skill_id,
                             "name": c.skill_name,
                             "score": c.score,
+                            "token_count": tokens,
                             "breakdown": {
                                 "project_type": c.breakdown.project_type,
                                 "file_patterns": c.breakdown.file_patterns,
@@ -777,7 +789,9 @@ fn output_dry_run(
                             }
                         })
                     }).collect::<Vec<_>>(),
-                    "threshold": args.threshold
+                    "threshold": args.threshold,
+                    "total_tokens": total_tokens,
+                    "skipped": skipped
                 }
             });
             match ctx.output_format {
@@ -793,13 +807,13 @@ fn output_dry_run(
             }
         }
         OutputFormat::Plain => {
-            for candidate in candidates {
+            for (candidate, _) in preview {
                 println!("{}", candidate.skill_id);
             }
         }
         OutputFormat::Tsv => {
             println!("skill_id\tname\tscore");
-            for candidate in candidates {
+            for (candidate, _) in preview {
                 println!(
                     "{}\t{}\t{:.2}",
                     candidate.skill_id, candidate.skill_name, candidate.score
@@ -810,9 +824,9 @@ fn output_dry_run(
             println!("Would load skills:");
             println!();
 
-            for (i, candidate) in candidates.iter().enumerate() {
+            for (i, (candidate, tokens)) in preview.iter().enumerate() {
                 println!(
-                    "  {}. {} (score: {:.2})",
+                    "  {}. {} (score: {:.2}, ~{tokens} tokens)",
                     i + 1,
                     candidate.skill_id,
                     candidate.score
@@ -829,8 +843,8 @@ fn output_dry_run(
 
             println!();
             println!(
-                "Total: {} skills would be loaded (threshold: {})",
-                candidates.len(),
+                "Total: {} skills, ~{total_tokens} tokens (threshold: {})",
+                preview.len(),
                 args.threshold
             );
         }
@@ -995,7 +1009,7 @@ pub(crate) fn load_skill_in_dir(
         .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
 
     // Resolve inheritance and composition (using persistent SQLite ResolutionCache)
-    let resolved = if spec.extends.is_some() || !spec.includes.is_empty() {
+    let resolved = if !args.dry_run && (spec.extends.is_some() || !spec.includes.is_empty()) {
         let resolution_cache = crate::core::ResolutionCache::new();
         let _ = resolution_cache.load_from_db(ctx.db.conn());
         resolution_cache.get_or_resolve(ctx.db.conn(), &skill.id, &spec, &repo, |dep_id| {

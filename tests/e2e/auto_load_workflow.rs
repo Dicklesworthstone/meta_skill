@@ -607,6 +607,98 @@ fn test_auto_load_dry_run() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn test_preview_matches_packing_and_preserves_usage() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_preview_packing")?;
+    let empty = fixture.run_ms(&["--robot", "load", "--auto", "--dry-run"]);
+    fixture.assert_success(&empty, "preview an empty index");
+    assert_eq!(empty.json()["data"]["would_load"], serde_json::json!([]));
+
+    fixture.create_skill("rust-errors", RUST_SKILL)?;
+    fixture.create_skill("git-workflow", GENERIC_SKILL)?;
+    index_skills(&mut fixture);
+
+    let db_path = fixture.ms_root.join("ms.db");
+    let count_uses = || -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM skill_usage", [], |row| row.get(0))
+            .unwrap()
+    };
+    let uses_before = count_uses();
+    for budget in ["1", "1000"] {
+        let mut args = vec![
+            "--robot", "load", "--auto", "--threshold", "0", "--pack", budget,
+        ];
+        args.push("--dry-run");
+        let preview = fixture.run_ms(&args);
+        fixture.assert_success(&preview, "preview a shared pack budget");
+        let preview = preview.json();
+        assert_eq!(count_uses(), uses_before);
+        args.pop();
+        args.push("--no-track");
+        let actual = fixture.run_ms(&args);
+        fixture.assert_success(&actual, "load with the same budget");
+        let actual = actual.json();
+        let ids_and_tokens = |values: &serde_json::Value| {
+            values
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| {
+                    (
+                        v["skill_id"].as_str().unwrap().to_owned(),
+                        v["token_count"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let planned = ids_and_tokens(&preview["data"]["would_load"]);
+        assert_eq!(planned.len(), if budget == "1" { 0 } else { 2 });
+        assert_eq!(planned, ids_and_tokens(&actual["data"]["loaded"]));
+        assert_eq!(
+            preview["data"]["total_tokens"],
+            actual["data"]["total_tokens"]
+        );
+        assert_eq!(preview["data"]["skipped"], actual["data"]["skipped"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_threshold_applies_to_diversified_scores() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_final_threshold")?;
+    fixture.create_skill("rust-errors", RUST_SKILL)?;
+    fixture.create_skill(
+        "rust-guide",
+        &RUST_SKILL.replace("Rust Error Handling", "Rust Guide"),
+    )?;
+    fs::write(fixture.root.join("Cargo.toml"), "[package]\nname = \"test\"")?;
+    index_skills(&mut fixture);
+
+    let mut args = vec![
+        "--robot", "load", "--auto", "--for-ntm", "--dry-run", "--threshold", "0",
+    ];
+    let unfiltered = fixture.run_ms(&args);
+    fixture.assert_success(&unfiltered, "preview diversified candidates");
+    let json = unfiltered.json();
+    let ranked = json["data"]["would_load"].as_array().unwrap();
+    assert_eq!(ranked.len(), 2);
+    let high = ranked[0]["score"].as_f64().unwrap();
+    let low = ranked[1]["score"].as_f64().unwrap();
+    assert!(high > low && low > 0.0);
+
+    let threshold = ((high + low) / 2.0).to_string();
+    *args.last_mut().unwrap() = &threshold;
+    let filtered = fixture.run_ms(&args);
+    fixture.assert_success(&filtered, "filter the final scores");
+    let filtered = filtered.json();
+    let selected = filtered["data"]["would_load"].as_array().unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(selected[0]["score"].as_f64().unwrap() > (high + low) / 2.0);
+    Ok(())
+}
+
 // =============================================================================
 // TEST: AUTO-LOAD CONFIRM (non-interactive)
 // =============================================================================
