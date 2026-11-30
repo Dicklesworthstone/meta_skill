@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use glob::Pattern;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{MsError, Result};
@@ -146,10 +147,25 @@ pub struct RemoteConfig {
     pub direction: SyncDirection,
     #[serde(default)]
     pub auto_sync: bool,
+    /// Skill-ID glob patterns to exclude. Exclusions take precedence over inclusions.
     #[serde(default)]
     pub exclude_patterns: Vec<String>,
+    /// Skill-ID glob allowlist. An empty list includes every skill.
     #[serde(default)]
     pub include_patterns: Vec<String>,
+}
+
+/// A remote's selection, compiled before any transport or archive writes.
+pub(super) struct SkillFilter {
+    include: Vec<Pattern>,
+    exclude: Vec<Pattern>,
+}
+
+impl SkillFilter {
+    pub(super) fn matches(&self, skill_id: &str) -> bool {
+        (self.include.is_empty() || self.include.iter().any(|pattern| pattern.matches(skill_id)))
+            && !self.exclude.iter().any(|pattern| pattern.matches(skill_id))
+    }
 }
 
 const fn default_remote_enabled() -> bool {
@@ -170,6 +186,47 @@ impl RemoteConfig {
             exclude_patterns: Vec::new(),
             include_patterns: Vec::new(),
         }
+    }
+
+    pub fn validate_skill_patterns(&self) -> Result<()> {
+        self.skill_filter().map(|_| ())
+    }
+
+    pub(super) fn skill_filter(&self) -> Result<SkillFilter> {
+        let compile = |field: &str, patterns: &[String]| -> Result<Vec<Pattern>> {
+            patterns
+                .iter()
+                .map(|pattern| {
+                    if pattern.trim().is_empty() {
+                        return Err(MsError::Config(format!(
+                            "remote {} {field} must not contain an empty skill-ID pattern",
+                            self.name
+                        )));
+                    }
+                    Pattern::new(pattern).map_err(|error| {
+                        MsError::Config(format!(
+                            "remote {} has invalid {field} pattern {pattern:?}: {error}",
+                            self.name
+                        ))
+                    })
+                })
+                .collect()
+        };
+        let filter = SkillFilter {
+            include: compile("include_patterns", &self.include_patterns)?,
+            exclude: compile("exclude_patterns", &self.exclude_patterns)?,
+        };
+        if self.remote_type == RemoteType::Ru
+            && (!self.include_patterns.is_empty() || !self.exclude_patterns.is_empty())
+        {
+            return Err(MsError::Config(format!(
+                "remote {} uses ru, which synchronizes whole repositories and does not support \
+                 skill-ID include_patterns or exclude_patterns; use a filesystem, git, or \
+                 jfp-cloud remote for selective skill sync",
+                self.name
+            )));
+        }
+        Ok(filter)
     }
 }
 
@@ -220,6 +277,7 @@ impl SyncConfig {
         let config: Self = toml::from_str(&contents).map_err(|err| {
             MsError::Config(format!("parse sync config {}: {err}", path.display()))
         })?;
+        config.validate_skill_patterns()?;
         Ok(config)
     }
 
@@ -229,6 +287,7 @@ impl SyncConfig {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        self.validate_skill_patterns()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| MsError::Config(format!("create sync config dir: {err}")))?;
@@ -238,6 +297,13 @@ impl SyncConfig {
         std::fs::write(path, rendered).map_err(|err| {
             MsError::Config(format!("write sync config {}: {err}", path.display()))
         })?;
+        Ok(())
+    }
+
+    pub fn validate_skill_patterns(&self) -> Result<()> {
+        for remote in &self.remotes {
+            remote.validate_skill_patterns()?;
+        }
         Ok(())
     }
 
@@ -297,6 +363,46 @@ mod tests {
         assert_eq!(parsed.remotes.len(), 1);
         assert_eq!(parsed.remotes[0].name, "origin");
         assert_eq!(parsed.remotes[0].direction, SyncDirection::PullOnly);
+    }
+
+    #[test]
+    fn skill_filter_includes_all_by_default_and_exclusions_win() {
+        let mut remote = RemoteConfig::new("shared", RemoteType::FileSystem, "/tmp/skills");
+        assert!(remote.skill_filter().unwrap().matches("anything"));
+        remote.include_patterns = vec!["rust-*".to_string(), "python-?".to_string()];
+        remote.exclude_patterns = vec!["*-private".to_string()];
+        let filter = remote.skill_filter().unwrap();
+        assert!(filter.matches("rust-errors"));
+        assert!(filter.matches("python-a"));
+        assert!(!filter.matches("python-long"));
+        assert!(!filter.matches("rust-private"));
+        assert!(!filter.matches("unrelated"));
+        assert!(!filter.matches("Rust-errors"));
+    }
+
+    #[test]
+    fn skill_filter_validates_every_pattern_before_saving() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config/sync.toml");
+        let mut config = SyncConfig::default();
+        let mut remote = RemoteConfig::new("shared", RemoteType::Git, "example");
+        remote.exclude_patterns = vec!["private-*".to_string(), "[".to_string()];
+        config.upsert_remote(remote.clone());
+        let error = config.save_to(&path).unwrap_err().to_string();
+        assert!(error.contains("shared") && error.contains("exclude_patterns"));
+        assert!(!path.parent().unwrap().exists());
+        remote.exclude_patterns.clear();
+        remote.include_patterns = vec!["  ".to_string()];
+        assert!(remote.validate_skill_patterns().is_err());
+    }
+
+    #[test]
+    fn skill_filter_rejects_unsupported_ru_selection() {
+        let mut remote = RemoteConfig::new("repositories", RemoteType::Ru, "");
+        assert!(remote.validate_skill_patterns().is_ok());
+        remote.exclude_patterns = vec!["private-*".to_string()];
+        let error = remote.validate_skill_patterns().unwrap_err().to_string();
+        assert!(error.contains("whole repositories") && error.contains("selective skill sync"));
     }
 
     #[test]

@@ -1405,6 +1405,38 @@ fn test_sync_still_propagates_a_deletion_that_leaves_skills_behind() -> Result<(
 }
 
 #[test]
+fn test_disabled_skill_sync_skips_fresh_search_refresh_but_repairs_pending_work() -> Result<()> {
+    let mut pair = SyncedPair::new("sync_disabled_search_repair")?;
+    let config_path = pair.sync_config_path();
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.sync.sync_skills = false;
+    config.save_to(&config_path)?;
+
+    let output = pair.sync(&[]);
+    pair.fixture.assert_success(&output, "disabled sync");
+    assert_eq!(
+        output.json()["reports"][0]["skipped_reason"],
+        "sync.sync_skills is disabled"
+    );
+    assert!(output.json().get("search_index").is_none());
+
+    // Disabling new transport must not strand repair work from an earlier pull.
+    let mut state = ms::sync::SyncState::load(&pair.fixture.ms_root)?;
+    state.pending_search_updates.push("alpha-notes".to_string());
+    state.save(&pair.fixture.ms_root)?;
+    let output = pair.sync(&[]);
+    pair.fixture
+        .assert_success(&output, "repair while sync is disabled");
+    assert_eq!(output.json()["search_index"]["refreshed"], true);
+    assert!(
+        ms::sync::SyncState::load(&pair.fixture.ms_root)?
+            .pending_search_updates
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
 fn test_sync_keeps_a_skill_it_cannot_tombstone() -> Result<()> {
     let mut pair = SyncedPair::new("sync_no_tombstone")?;
     fs::remove_dir_all(pair.remote.path().join("skills/by-id/alpha-notes"))?;
@@ -1436,13 +1468,21 @@ struct JfpService {
 
 impl JfpService {
     fn start() -> Self {
+        Self::with_changes(json!({
+            "serverTime": "2026-10-31T00:00:00Z",
+            "hasMore": false,
+            "skills": [],
+        }))
+    }
+
+    fn with_changes(changes: Value) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind JFP service");
         let port = listener.local_addr().expect("service address").port();
         let pushed = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&pushed);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                answer_jfp_request(stream, &log);
+                answer_jfp_request(stream, &log, &changes);
             }
         });
         Self { port, pushed }
@@ -1462,7 +1502,7 @@ impl JfpService {
     }
 }
 
-fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
+fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>, changes: &Value) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone service stream"));
     let mut request_line = String::new();
     reader.read_line(&mut request_line).expect("request line");
@@ -1497,7 +1537,7 @@ fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
             "capabilities": {},
             "device": request["device"],
         }),
-        "/changes" => json!({ "serverTime": now, "hasMore": false, "skills": [] }),
+        "/changes" => changes.clone(),
         "/push" => {
             let items = request["items"].as_array().expect("push items");
             log.lock().expect("push log").extend(items.iter().cloned());
@@ -1521,11 +1561,17 @@ fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>) {
 
 /// A project with a JFP Cloud remote that remembers two skills this archive no longer has.
 fn jfp_fixture(scenario: &str) -> Result<(E2EFixture, JfpService)> {
+    jfp_fixture_with_service(scenario, JfpService::start())
+}
+
+fn jfp_fixture_with_service(
+    scenario: &str,
+    service: JfpService,
+) -> Result<(E2EFixture, JfpService)> {
     let mut fixture = E2EFixture::new(scenario);
     let output = fixture.init();
     fixture.assert_success(&output, "init");
 
-    let service = JfpService::start();
     let state_dir = fixture.ms_root.join("sync");
     fs::create_dir_all(&state_dir)?;
     fs::write(
@@ -1555,6 +1601,191 @@ fn sync_cloud(fixture: &mut E2EFixture, flags: &[&str]) -> CommandOutput {
     let mut args = vec!["--robot", "sync", "cloud"];
     args.extend_from_slice(flags);
     run_in_home(fixture, &args, &[("JFP_CLOUD_TOKEN", "test-token")])
+}
+
+fn set_cloud_selection(fixture: &E2EFixture, include: &[&str], exclude: &[&str]) -> Result<()> {
+    let base = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+    let path = fixture.root.join(base).join("ms/sync.toml");
+    let mut config = SyncConfig::load_from(&path)?;
+    let remote = config
+        .remotes
+        .iter_mut()
+        .find(|remote| remote.name == "cloud")
+        .unwrap();
+    remote.include_patterns = include
+        .iter()
+        .map(|pattern| (*pattern).to_string())
+        .collect();
+    remote.exclude_patterns = exclude
+        .iter()
+        .map(|pattern| (*pattern).to_string())
+        .collect();
+    config.save_to(&path)
+}
+
+#[test]
+fn test_cloud_selection_retains_excluded_queued_uploads_and_deletions() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("sync_cloud_queued_selection")?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("gamma-notes", SKILL_GAMMA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index");
+    // Exclusion must be checked before reading queued content or constructing a push.
+    fs::write(
+        local_spec(&fixture, "alpha-notes"),
+        "{ unreadable excluded skill",
+    )?;
+    let pending = json!([
+        { "skillId": "alpha-notes", "changeType": "update", "contentHash": "private",
+          "queuedAt": "2026-10-31T00:00:00Z", "baseRevisionId": 3 },
+        { "skillId": "beta-notes", "changeType": "delete", "contentHash": "old",
+          "queuedAt": "2026-10-31T00:00:00Z", "baseRevisionId": 4 },
+    ]);
+    fs::write(
+        fixture.ms_root.join("sync/jfp-cloud-state.json"),
+        json!({ "skillRevisions": { "alpha-notes": 3, "beta-notes": 4 }, "pendingQueue": pending })
+            .to_string(),
+    )?;
+    set_cloud_selection(&fixture, &["*-notes"], &["alpha-*", "beta-*"])?;
+    let output = sync_cloud(&mut fixture, &["--force"]);
+    fixture.assert_success(&output, "selective cloud sync");
+    assert!(service.deleted().is_empty());
+    let pushed = service.pushed.lock().unwrap().clone();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0]["msSkillId"], "gamma-notes");
+    let state_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    assert_eq!(state["pendingQueue"], pending);
+    assert_eq!(state["skillRevisions"]["alpha-notes"], 3);
+    assert_eq!(state["skillRevisions"]["beta-notes"], 4);
+
+    // The no-op push path must preserve the excluded queue, too.
+    let output = sync_cloud(&mut fixture, &[]);
+    fixture.assert_success(&output, "selective cloud sync without new edits");
+    let state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+    assert_eq!(state["pendingQueue"], pending);
+    assert_eq!(service.pushed.lock().unwrap().len(), 1);
+    let before = fs::read(&state_path)?;
+    let output = sync_cloud(&mut fixture, &["--dry-run"]);
+    fixture.assert_success(&output, "selective cloud preview");
+    assert_eq!(fs::read(state_path)?, before);
+    Ok(())
+}
+
+#[test]
+fn test_cloud_queued_read_failures_preserve_work_and_hold_deletions() -> Result<()> {
+    for mismatched_id in [false, true] {
+        let scenario = if mismatched_id {
+            "sync_cloud_queued_identity_failure"
+        } else {
+            "sync_cloud_queued_read_failure"
+        };
+        let (mut fixture, service) = jfp_fixture(scenario)?;
+        fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+        fixture.create_skill("gamma-notes", SKILL_GAMMA)?;
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index");
+        let alpha_path = local_spec(&fixture, "alpha-notes");
+        let original = fs::read(&alpha_path)?;
+        if mismatched_id {
+            let mut spec: Value = serde_json::from_slice(&original)?;
+            spec["metadata"]["id"] = json!("another-skill");
+            fs::write(&alpha_path, serde_json::to_vec(&spec)?)?;
+        } else {
+            fs::write(&alpha_path, "{ unreadable queued skill")?;
+        }
+        // Put the deletion first: it must wait for all selected content reads.
+        let pending = json!([
+            { "skillId": "beta-notes", "changeType": "delete", "contentHash": "old-beta",
+              "queuedAt": "2026-10-31T00:00:00Z", "baseRevisionId": 4 },
+            { "skillId": "alpha-notes", "changeType": "update", "contentHash": "queued-alpha",
+              "queuedAt": "2026-10-31T00:00:01Z", "baseRevisionId": 3 },
+        ]);
+        fs::write(
+            fixture.ms_root.join("sync/jfp-cloud-state.json"),
+            json!({ "skillRevisions": { "alpha-notes": 3, "beta-notes": 4 }, "pendingQueue": pending })
+                .to_string(),
+        )?;
+        let state_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+        for _ in 0..2 {
+            let output = sync_cloud(&mut fixture, &["--force", "--push-only"]);
+            assert!(
+                !output.success,
+                "an unreadable queued update must be reported"
+            );
+            let message = error_message(&output);
+            assert!(message.contains("beta-notes (remote copy)"), "{message}");
+            assert!(message.contains("alpha-notes"), "{message}");
+            assert!(service.deleted().is_empty());
+            let pushed = service.pushed.lock().unwrap().clone();
+            assert_eq!(
+                pushed.len(),
+                1,
+                "only the unrelated valid skill may be uploaded"
+            );
+            assert_eq!(pushed[0]["msSkillId"], "gamma-notes");
+            let state: Value = serde_json::from_str(&fs::read_to_string(&state_path)?)?;
+            let retained = state["pendingQueue"].as_array().unwrap();
+            assert_eq!(retained.len(), 2);
+            for item in pending.as_array().unwrap() {
+                assert!(retained.contains(item), "queued metadata was lost: {state}");
+            }
+        }
+
+        fs::write(&alpha_path, original)?;
+        let output = sync_cloud(&mut fixture, &["--force", "--push-only"]);
+        fixture.assert_success(&output, "retry preserved cloud queue after repair");
+        assert_eq!(service.deleted(), ["beta-notes"]);
+        let pushed = service.pushed.lock().unwrap().clone();
+        assert!(
+            pushed
+                .iter()
+                .any(|item| item["msSkillId"] == "alpha-notes" && item["deleted"].is_null())
+        );
+        let state: Value = serde_json::from_str(&fs::read_to_string(state_path)?)?;
+        assert_eq!(state["pendingQueue"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn test_cloud_selection_filters_incoming_content_and_tombstones() -> Result<()> {
+    let alpha = ms::core::spec_lens::parse_markdown(SKILL_ALPHA)?;
+    let gamma = ms::core::spec_lens::parse_markdown(SKILL_GAMMA)?;
+    let service = JfpService::with_changes(json!({
+        "serverTime": "2026-10-31T00:00:00Z",
+        "hasMore": false,
+        "skills": [
+            ms::sync::jfp::skill_spec_to_payload(&alpha, "remote")?,
+            ms::sync::jfp::skill_spec_to_payload(&gamma, "remote")?,
+        ],
+        "tombstones": [
+            { "msSkillId": "alpha-notes", "deletedAt": "2026-10-31T00:00:00Z", "contentHash": "alpha" },
+            { "msSkillId": "beta-notes", "deletedAt": "2026-10-31T00:00:00Z", "contentHash": "beta" },
+        ],
+    }));
+    let (mut fixture, service) = jfp_fixture_with_service("sync_cloud_pull_selection", service)?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("beta-notes", SKILL_BETA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index");
+    let alpha_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
+    set_cloud_selection(&fixture, &["*-notes"], &["alpha-*"])?;
+    let output = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(&output, "selective cloud pull");
+    assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, alpha_before);
+    assert!(!local_spec(&fixture, "beta-notes").exists());
+    assert!(local_spec(&fixture, "gamma-notes").exists());
+    assert!(service.pushed.lock().unwrap().is_empty());
+    let state: Value = serde_json::from_str(&fs::read_to_string(
+        fixture.ms_root.join("sync/jfp-cloud/cloud.json"),
+    )?)?;
+    assert_eq!(state["skillRevisions"]["alpha-notes"], 3);
+    Ok(())
 }
 
 #[test]

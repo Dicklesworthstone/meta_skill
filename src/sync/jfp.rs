@@ -276,16 +276,29 @@ pub struct JfpError {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JfpCloudState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<JfpRemoteIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_server_time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_etag: Option<String>,
+    /// Selection associated with the incremental pull cursor. Changing filters
+    /// must replay remote history so newly included skills can be discovered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_fingerprint: Option<String>,
     #[serde(default)]
     pub skill_revisions: HashMap<String, i64>,
     #[serde(default)]
     pub pending_queue: Vec<JfpPendingChange>,
+}
+
+/// Revision IDs and pending edits belong to one configured cloud destination.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JfpRemoteIdentity {
+    pub name: String,
+    pub url: String,
 }
 
 /// Pending change for offline queue.

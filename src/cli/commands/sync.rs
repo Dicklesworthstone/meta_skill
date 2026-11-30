@@ -44,7 +44,8 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
     }
 
     let config = SyncConfig::load()?;
-    let refresh_registry = !args.dry_run
+    let refresh_registry = config.sync.sync_skills
+        && !args.dry_run
         && !args.push_only
         && config.remotes.iter().any(|remote| {
             let selected = args
@@ -55,7 +56,8 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
                 && remote.remote_type != crate::sync::config::RemoteType::Ru
                 && remote.direction.allows_pull()
         });
-    let may_import_ru = !args.dry_run
+    let may_import_ru = config.sync.sync_skills
+        && !args.dry_run
         && !args.push_only
         && ctx.config.ru.enabled
         && ctx.config.ru.auto_index
@@ -202,6 +204,9 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
                 .kv("Conflicts", &report.conflicts.len().to_string())
                 .kv("Forked", &report.forked.len().to_string())
                 .kv("Skipped", &report.skipped.len().to_string());
+            if let Some(reason) = &report.skipped_reason {
+                layout.kv("Skipped because", reason);
+            }
             for error in &report.errors {
                 layout.kv("Error", error);
             }

@@ -17,10 +17,12 @@ use crate::security::secret_scanner::contains_secrets;
 use crate::storage::{Database, GitArchive, GlobalLock, TxManager};
 
 use super::SyncConfig;
-use super::config::{ConflictStrategy, RemoteAuth, RemoteConfig, RemoteType, validate_remote_name};
+use super::config::{
+    ConflictStrategy, RemoteAuth, RemoteConfig, RemoteType, SkillFilter, validate_remote_name,
+};
 use super::jfp::{
     JfpChangeType, JfpCloudClient, JfpCloudState, JfpDeviceInfo, JfpPendingChange, JfpPushItem,
-    JfpPushStatus, JfpSkillPayload, create_push_item, payload_to_skill_spec,
+    JfpPushStatus, JfpRemoteIdentity, JfpSkillPayload, create_push_item, payload_to_skill_spec,
 };
 
 /// Type alias for the tuple used in push operations.
@@ -54,6 +56,8 @@ pub struct SyncReport {
     pub conflicts: Vec<String>,
     pub forked: Vec<String>,
     pub skipped: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<String>,
     pub errors: Vec<String>,
     /// Deletions this sync did not make because it could not read every skill.
     pub held_deletions: Vec<String>,
@@ -247,6 +251,8 @@ impl SyncEngine {
     }
 
     pub fn sync_all(&mut self, options: &SyncOptions) -> Result<Vec<SyncReport>> {
+        // Fail before the first remote is touched if any selection is invalid.
+        self.config.validate_skill_patterns()?;
         let mut reports = Vec::new();
         for remote in self.config.remotes.clone() {
             if !remote.enabled {
@@ -274,6 +280,12 @@ impl SyncEngine {
             remote: remote_name.to_string(),
             ..Default::default()
         };
+
+        remote.validate_skill_patterns()?;
+        if !self.config.sync.sync_skills {
+            report.skipped_reason = Some("sync.sync_skills is disabled".to_string());
+            return Ok(report);
+        }
 
         let result = match remote.remote_type {
             RemoteType::FileSystem => self.sync_filesystem(&remote, options, &mut report),
@@ -579,6 +591,16 @@ impl SyncEngine {
     ) -> Result<()> {
         let allow_push = remote.direction.allows_push() && !options.pull_only;
         let allow_pull = remote.direction.allows_pull() && !options.push_only;
+        let stored = load_remote_jfp_state(&self.ms_root, &self.config, remote)?;
+        if !options.dry_run {
+            if let Some((path, legacy)) = &stored.legacy_to_bind {
+                // Claim the legacy checkpoint before transport or scoped-state
+                // publication. A crash can then only leave a recoverable,
+                // owner-bound checkpoint, never a queue another remote can adopt.
+                save_jfp_cloud_state(path, legacy)?;
+            }
+        }
+        let mut cloud_state = stored.state;
 
         // Get token from environment or stored JFP credentials
         let token_env = match &remote.auth {
@@ -616,10 +638,6 @@ impl SyncEngine {
         };
         let mut client = JfpCloudClient::new(base_url, &token, device)?;
 
-        // Load cloud state
-        let state_path = self.ms_root.join("sync").join("jfp-cloud-state.json");
-        let mut cloud_state = load_jfp_cloud_state(&state_path);
-
         // Perform handshake
         let handshake = client.handshake()?;
         info!(
@@ -647,7 +665,7 @@ impl SyncEngine {
 
         // Save cloud state
         if !options.dry_run {
-            save_jfp_cloud_state(&state_path, &cloud_state)?;
+            save_jfp_cloud_state(&stored.path, &cloud_state)?;
         }
 
         Ok(())
@@ -662,7 +680,9 @@ impl SyncEngine {
         report: &mut SyncReport,
         allow_push: bool,
     ) -> Result<()> {
+        let filter = remote.skill_filter()?;
         let tx_mgr = TxManager::new(self.db.clone(), self.git.clone(), self.ms_root.clone())?;
+        prepare_jfp_selection(remote, cloud_state)?;
         let mut cursor = cloud_state.last_cursor.clone();
         let mut total_pulled = 0;
 
@@ -676,6 +696,10 @@ impl SyncEngine {
             // Process skills
             for payload in &pull_response.skills {
                 let skill_id = &payload.ms_skill_id;
+                if !filter.matches(skill_id) {
+                    report.skipped.push(skill_id.clone());
+                    continue;
+                }
                 let local_exists = self.git.skill_exists(skill_id);
 
                 let base_hash = self
@@ -813,6 +837,10 @@ impl SyncEngine {
             // Process tombstones (deletions)
             for tombstone in &pull_response.tombstones {
                 let skill_id = &tombstone.ms_skill_id;
+                if !filter.matches(skill_id) {
+                    report.skipped.push(skill_id.clone());
+                    continue;
+                }
                 if self.git.skill_exists(skill_id) {
                     if !options.dry_run {
                         self.queue_search_refresh([skill_id.clone()])?;
@@ -856,26 +884,38 @@ impl SyncEngine {
         options: &SyncOptions,
         report: &mut SyncReport,
     ) -> Result<()> {
+        let filter = remote.skill_filter()?;
         // Collect skills that need pushing (including queued offline changes)
         let mut push_items: Vec<(String, JfpPushItem, JfpChangeType, Option<i64>, bool)> =
             Vec::new();
         let mut next_pending: Vec<JfpPendingChange> = Vec::new();
+        let mut queued_deletions = Vec::new();
+        let mut hold_deletions = false;
 
-        let queued = std::mem::take(&mut cloud_state.pending_queue);
+        let queued = if options.dry_run {
+            cloud_state.pending_queue.clone()
+        } else {
+            std::mem::take(&mut cloud_state.pending_queue)
+        };
         let mut queued_ids = HashSet::new();
 
         for pending in queued {
             queued_ids.insert(pending.skill_id.clone());
+            if !filter.matches(&pending.skill_id) {
+                // Excluding a skill pauses its queued work; it does not discard
+                // edits or send a queued deletion behind the user's back.
+                report.skipped.push(pending.skill_id.clone());
+                next_pending.push(pending);
+                continue;
+            }
 
             let item = match pending.change_type {
-                JfpChangeType::Delete => JfpPushItem {
-                    ms_skill_id: pending.skill_id.clone(),
-                    content_hash: pending.content_hash.clone(),
-                    base_revision_id: pending.base_revision_id,
-                    spec: None,
-                    skill_md: None,
-                    deleted: Some(true),
-                },
+                JfpChangeType::Delete => {
+                    // Other selected inputs may still fail to read. Defer all
+                    // deletions until that safety decision is known.
+                    queued_deletions.push(pending);
+                    continue;
+                }
                 JfpChangeType::Create | JfpChangeType::Update => {
                     let spec = match self.git.read_skill(&pending.skill_id) {
                         Ok(s) => s,
@@ -884,9 +924,20 @@ impl SyncEngine {
                                 "Failed to read queued skill {}: {}",
                                 pending.skill_id, e
                             ));
+                            hold_deletions = true;
+                            next_pending.push(pending);
                             continue;
                         }
                     };
+                    if spec.metadata.id != pending.skill_id {
+                        report.errors.push(format!(
+                            "queued skill {} has mismatched specification ID {}",
+                            pending.skill_id, spec.metadata.id
+                        ));
+                        hold_deletions = true;
+                        next_pending.push(pending);
+                        continue;
+                    }
                     match create_push_item(&spec, pending.base_revision_id, false) {
                         Ok(item) => item,
                         Err(e) => {
@@ -894,6 +945,8 @@ impl SyncEngine {
                                 "Failed to create queued push item for {}: {}",
                                 pending.skill_id, e
                             ));
+                            hold_deletions = true;
+                            next_pending.push(pending);
                             continue;
                         }
                     }
@@ -909,9 +962,13 @@ impl SyncEngine {
             ));
         }
 
-        let skill_ids = self.git.list_skill_ids()?;
+        let skill_ids: Vec<_> = self
+            .git
+            .list_skill_ids()?
+            .into_iter()
+            .filter(|id| filter.matches(id))
+            .collect();
         let skill_ids_set: HashSet<String> = skill_ids.iter().cloned().collect();
-        let mut hold_deletions = false;
 
         for skill_id in &skill_ids {
             if queued_ids.contains(skill_id) {
@@ -933,6 +990,14 @@ impl SyncEngine {
                     continue;
                 }
             };
+            if spec.metadata.id != *skill_id {
+                report.errors.push(format!(
+                    "skill {} has mismatched specification ID {}",
+                    skill_id, spec.metadata.id
+                ));
+                hold_deletions = true;
+                continue;
+            }
 
             // Create hash and check if changed
             let current_hash = hash_skill_spec(&spec)?;
@@ -965,8 +1030,34 @@ impl SyncEngine {
                         "Failed to create push item for {}: {}",
                         skill_id, e
                     ));
+                    hold_deletions = true;
                 }
             }
+        }
+
+        for pending in queued_deletions {
+            if hold_deletions {
+                report
+                    .held_deletions
+                    .push(format!("{} (remote copy)", pending.skill_id));
+                next_pending.push(pending);
+                continue;
+            }
+            let item = JfpPushItem {
+                ms_skill_id: pending.skill_id.clone(),
+                content_hash: pending.content_hash,
+                base_revision_id: pending.base_revision_id,
+                spec: None,
+                skill_md: None,
+                deleted: Some(true),
+            };
+            push_items.push((
+                pending.skill_id,
+                item,
+                JfpChangeType::Delete,
+                pending.base_revision_id,
+                true,
+            ));
         }
 
         // Detect locally deleted skills that were previously synced with this JFP Cloud remote
@@ -980,7 +1071,9 @@ impl SyncEngine {
 
         let mut deleted_ids: Vec<String> = previously_synced_ids
             .into_iter()
-            .filter(|id| !skill_ids_set.contains(id) && !queued_ids.contains(id))
+            .filter(|id| {
+                filter.matches(id) && !skill_ids_set.contains(id) && !queued_ids.contains(id)
+            })
             .collect();
         deleted_ids.sort();
 
@@ -1025,6 +1118,9 @@ impl SyncEngine {
         }
 
         if push_items.is_empty() {
+            if !options.dry_run {
+                cloud_state.pending_queue = next_pending;
+            }
             return Ok(());
         }
 
@@ -1237,6 +1333,7 @@ impl SyncEngine {
         report: &mut SyncReport,
         remote_git: &GitArchive,
     ) -> Result<()> {
+        let filter = remote.skill_filter()?;
         let allow_push = remote.direction.allows_push() && !options.pull_only;
         let allow_pull = remote.direction.allows_pull() && !options.push_only;
         let git_auth = if remote.remote_type == RemoteType::Git {
@@ -1246,8 +1343,8 @@ impl SyncEngine {
         };
         let mut needs_git_push = false;
 
-        let (local_map, local_errors) = self.snapshot_archive(self.git.as_ref())?;
-        let (remote_map, remote_errors) = self.snapshot_archive(remote_git)?;
+        let (local_map, local_errors) = self.snapshot_archive(self.git.as_ref(), &filter)?;
+        let (remote_map, remote_errors) = self.snapshot_archive(remote_git, &filter)?;
 
         // A skill that could not be read is missing from its snapshot, which looks exactly
         // like a deletion, so a sync with any read error deletes nothing.
@@ -1259,7 +1356,7 @@ impl SyncEngine {
         all_ids.extend(local_map.keys().cloned());
         all_ids.extend(remote_map.keys().cloned());
         for (id, st) in &self.state.skill_states {
-            if st.remote_hashes.contains_key(&remote.name) {
+            if filter.matches(id) && st.remote_hashes.contains_key(&remote.name) {
                 all_ids.insert(id.clone());
             }
         }
@@ -1690,8 +1787,13 @@ impl SyncEngine {
     fn snapshot_archive(
         &self,
         archive: &GitArchive,
+        filter: &SkillFilter,
     ) -> Result<(HashMap<String, SkillSnapshot>, HashMap<String, String>)> {
-        let ids = archive.list_skill_ids()?;
+        let ids: Vec<_> = archive
+            .list_skill_ids()?
+            .into_iter()
+            .filter(|id| filter.matches(id))
+            .collect();
         let mut id_to_paths = HashMap::new();
         let mut paths = Vec::new();
 
@@ -1806,10 +1908,10 @@ fn resolve_archive_root(path: &Path) -> Result<PathBuf> {
 }
 
 fn hash_skill_spec(spec: &SkillSpec) -> Result<String> {
-    let json = serde_json::to_vec(spec)?;
-    let mut hasher = Sha256::new();
-    hasher.update(&json);
-    Ok(hex::encode(hasher.finalize()))
+    // Compare the same canonical JSON that the cloud push payload hashes.
+    // Serializing the struct directly uses a different key order and makes
+    // unchanged skills look modified after every successful push.
+    super::jfp::hash_spec_json(&serde_json::to_value(spec)?)
 }
 
 fn open_git_remote(remote: &RemoteConfig, ms_root: &Path) -> Result<GitArchive> {
@@ -2096,15 +2198,109 @@ fn determine_sync_status(
     }
 }
 
-/// Load JFP Cloud state from disk.
-fn load_jfp_cloud_state(path: &Path) -> JfpCloudState {
-    if path.exists() {
-        match std::fs::read_to_string(path) {
-            Ok(contents) => serde_json::from_str(&contents).unwrap_or_default(),
-            Err(_) => JfpCloudState::default(),
+/// A broader selection must replay changes previously skipped by the cursor.
+fn prepare_jfp_selection(remote: &RemoteConfig, state: &mut JfpCloudState) -> Result<()> {
+    let mut include = remote.include_patterns.clone();
+    let mut exclude = remote.exclude_patterns.clone();
+    include.sort();
+    include.dedup();
+    exclude.sort();
+    exclude.dedup();
+    let selection = serde_json::to_vec(&(&remote.name, &remote.url, include, exclude))?;
+    let fingerprint = format!("selection-v1:{}", hex::encode(Sha256::digest(selection)));
+    if state.selection_fingerprint.as_ref() != Some(&fingerprint) {
+        state.last_cursor = None;
+        state.last_etag = None;
+        state.selection_fingerprint = Some(fingerprint);
+    }
+    Ok(())
+}
+
+struct RemoteCloudState {
+    path: PathBuf,
+    state: JfpCloudState,
+    legacy_to_bind: Option<(PathBuf, JfpCloudState)>,
+}
+
+fn load_remote_jfp_state(
+    ms_root: &Path,
+    config: &SyncConfig,
+    remote: &RemoteConfig,
+) -> Result<RemoteCloudState> {
+    validate_remote_name(&remote.name)?;
+    let path = ms_root
+        .join("sync/jfp-cloud")
+        .join(format!("{}.json", remote.name));
+    let identity = JfpRemoteIdentity {
+        name: remote.name.clone(),
+        url: remote.url.clone(),
+    };
+    let mut legacy_to_bind = None;
+    let mut state = if path.exists() {
+        let state = load_jfp_cloud_state(&path)?;
+        if state.remote.as_ref() != Some(&identity) {
+            return Err(MsError::Config(format!(
+                "cloud state {} belongs to a different remote name or URL; use a new remote \
+                 name for a new destination so queued edits and revision IDs stay with their owner",
+                path.display()
+            )));
         }
+        state
     } else {
-        JfpCloudState::default()
+        let legacy_path = ms_root.join("sync/jfp-cloud-state.json");
+        let mut legacy = load_jfp_cloud_state(&legacy_path)?;
+        match legacy.remote.as_ref() {
+            Some(owner) if owner == &identity => legacy,
+            Some(owner) if owner.name == identity.name => {
+                return Err(MsError::Config(format!(
+                    "legacy cloud state {} belongs to a different URL for remote {}; \
+                     use a new remote name for a new destination",
+                    legacy_path.display(),
+                    remote.name
+                )));
+            }
+            Some(_) => JfpCloudState::default(),
+            None if legacy_path.exists() => {
+                if config
+                    .remotes
+                    .iter()
+                    .filter(|r| r.remote_type == RemoteType::JfpCloud)
+                    .count()
+                    != 1
+                {
+                    return Err(MsError::Config(format!(
+                        "legacy cloud state {} has no remote owner and multiple cloud remotes are \
+                         configured; migrate it with only its original cloud remote configured \
+                         before adding another destination",
+                        legacy_path.display()
+                    )));
+                }
+                legacy.remote = Some(identity.clone());
+                legacy_to_bind = Some((legacy_path, legacy.clone()));
+                legacy
+            }
+            None => JfpCloudState::default(),
+        }
+    };
+    state.remote = Some(identity);
+    Ok(RemoteCloudState {
+        path,
+        state,
+        legacy_to_bind,
+    })
+}
+
+/// Malformed state must not silently discard queued edits or revision ownership.
+fn load_jfp_cloud_state(path: &Path) -> Result<JfpCloudState> {
+    if path.exists() {
+        let contents = std::fs::read_to_string(path).map_err(|error| {
+            MsError::Config(format!("read cloud state {}: {error}", path.display()))
+        })?;
+        serde_json::from_str(&contents).map_err(|error| {
+            MsError::Config(format!("parse cloud state {}: {error}", path.display()))
+        })
+    } else {
+        Ok(JfpCloudState::default())
     }
 }
 
@@ -2116,7 +2312,7 @@ fn save_jfp_cloud_state(path: &Path, state: &JfpCloudState) -> Result<()> {
     }
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| MsError::Config(format!("serialize jfp state: {e}")))?;
-    std::fs::write(path, json).map_err(|e| MsError::Config(format!("write jfp state: {e}")))?;
+    crate::core::recovery::atomic_write(path, json.as_bytes())?;
     Ok(())
 }
 
@@ -2199,6 +2395,313 @@ mod tests {
             .sync_with_archive(remote, options, &mut report, remote_git)
             .unwrap();
         report
+    }
+
+    #[test]
+    fn selective_sync_copies_only_included_skills_in_both_directions() {
+        let (dir, mut engine, remote_git, mut remote) = package_fixture();
+        let original = test_package(dir.path(), "selected");
+        for (archive, ids) in [
+            (&*engine.git, ["rust-local", "private-local", "rust-secret"]),
+            (
+                &remote_git,
+                ["rust-remote", "private-remote", "rust-remote-secret"],
+            ),
+        ] {
+            for id in ids {
+                let mut package = original.clone();
+                package.spec.metadata.id = id.to_string();
+                package.write_archive(archive).unwrap();
+            }
+        }
+        remote.include_patterns = vec!["rust-*".to_string()];
+        remote.exclude_patterns = vec!["*-secret".to_string()];
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pushed, ["rust-local"]);
+        assert_eq!(report.pulled, ["rust-remote"]);
+        assert!(report.errors.is_empty());
+        assert!(!remote_git.skill_exists("private-local"));
+        assert!(!remote_git.skill_exists("rust-secret"));
+        assert!(!engine.git.skill_exists("private-remote"));
+        assert!(!engine.git.skill_exists("rust-remote-secret"));
+        assert_eq!(engine.state.skill_states.len(), 2);
+    }
+
+    #[test]
+    fn selective_git_sync_does_not_publish_excluded_local_history() {
+        let (dir, mut engine, remote_git, mut remote) = package_fixture();
+        let original = test_package(dir.path(), "git-filter");
+        for id in ["private-local", "public-local", "public-private"] {
+            let mut package = original.clone();
+            package.spec.metadata.id = id.to_string();
+            package.write_archive(&engine.git).unwrap();
+        }
+        let mut seed = original;
+        seed.spec.metadata.id = "public-remote".to_string();
+        seed.write_archive(&remote_git).unwrap();
+        let upstream_path = dir.path().join("upstream.git");
+        let upstream = git2::build::RepoBuilder::new()
+            .bare(true)
+            .clone(remote_git.root().to_str().unwrap(), &upstream_path)
+            .unwrap();
+        remote.remote_type = RemoteType::Git;
+        remote.url = upstream_path.to_string_lossy().into_owned();
+        remote.include_patterns = vec!["public-*".to_string()];
+        remote.exclude_patterns = vec!["*-private".to_string()];
+        let mut report = SyncReport::default();
+        engine
+            .sync_git(&remote, &SyncOptions::default(), &mut report)
+            .unwrap();
+        assert_eq!(report.pushed, ["public-local"]);
+        assert_eq!(report.pulled, ["public-remote"]);
+        let tree = upstream.head().unwrap().peel_to_tree().unwrap();
+        assert!(
+            tree.get_path(Path::new("skills/by-id/public-local/skill.spec.json"))
+                .is_ok()
+        );
+        let mut history = upstream.revwalk().unwrap();
+        history.push_head().unwrap();
+        for oid in history {
+            let tree = upstream.find_commit(oid.unwrap()).unwrap().tree().unwrap();
+            for id in ["private-local", "public-private"] {
+                assert!(tree.get_path(&Path::new("skills/by-id").join(id)).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn selective_sync_preserves_excluded_state_and_does_not_propagate_deletions() {
+        let (dir, mut engine, remote_git, mut remote) = package_fixture();
+        let original = test_package(dir.path(), "before-filtering");
+        for id in ["public", "private-local", "private-remote"] {
+            let mut package = original.clone();
+            package.spec.metadata.id = id.to_string();
+            package.write_archive(&engine.git).unwrap();
+        }
+        sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        engine.git.delete_skill("private-local").unwrap();
+        remote_git.delete_skill("private-remote").unwrap();
+        let previous = serde_json::to_value(&engine.state).unwrap();
+        remote.exclude_patterns = vec!["private-*".to_string()];
+        let report = sync_packages(
+            &mut engine,
+            &remote_git,
+            &remote,
+            &SyncOptions {
+                force: true,
+                ..Default::default()
+            },
+        );
+        assert!(report.pushed.is_empty() && report.pulled.is_empty());
+        assert!(remote_git.skill_exists("private-local"));
+        assert!(engine.git.skill_exists("private-remote"));
+        assert!(!engine.git.skill_exists("private-local"));
+        assert!(!remote_git.skill_exists("private-remote"));
+        let current = serde_json::to_value(&engine.state).unwrap();
+        for id in ["private-local", "private-remote"] {
+            assert_eq!(current["skill_states"][id], previous["skill_states"][id]);
+        }
+        remote.exclude_patterns.clear();
+        let report = sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        assert_eq!(report.pushed, ["private-local (deleted)"]);
+        assert_eq!(report.pulled, ["private-remote (deleted)"]);
+    }
+
+    #[test]
+    fn disabled_or_invalid_selection_never_opens_the_remote() {
+        let (dir, mut engine, _, mut remote) = package_fixture();
+        let absent = dir.path().join("remote-must-not-be-opened");
+        remote.url = absent.to_string_lossy().into_owned();
+        engine.config.remotes = vec![remote.clone()];
+        engine.config.sync.sync_skills = false;
+        let report = engine
+            .sync_remote(&remote.name, &SyncOptions::default())
+            .unwrap();
+        assert_eq!(
+            report.skipped_reason.as_deref(),
+            Some("sync.sync_skills is disabled")
+        );
+        assert!(!absent.exists());
+        assert!(engine.state.last_full_sync.is_empty());
+        assert!(!engine.ms_root.join("sync").exists());
+
+        engine.config.sync.sync_skills = true;
+        engine.config.remotes[0].include_patterns = vec!["[".to_string()];
+        let error = engine
+            .sync_remote(&remote.name, &SyncOptions::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("include_patterns"));
+        assert!(!absent.exists());
+    }
+
+    #[test]
+    fn changing_cloud_selection_replays_changes_without_discarding_revisions() {
+        let mut remote = RemoteConfig::new("cloud", RemoteType::JfpCloud, "https://example.com");
+        let mut state = JfpCloudState::default();
+        prepare_jfp_selection(&remote, &mut state).unwrap();
+        state.last_cursor = Some("previous-page".to_string());
+        state.last_etag = Some("previous-etag".to_string());
+        state.skill_revisions.insert("private".to_string(), 17);
+        prepare_jfp_selection(&remote, &mut state).unwrap();
+        assert_eq!(state.last_cursor.as_deref(), Some("previous-page"));
+
+        remote.include_patterns = vec!["public-*".to_string(), "shared-*".to_string()];
+        prepare_jfp_selection(&remote, &mut state).unwrap();
+        assert!(state.last_cursor.is_none() && state.last_etag.is_none());
+        assert_eq!(state.skill_revisions["private"], 17);
+        state.last_cursor = Some("selected-page".to_string());
+        remote.include_patterns.reverse();
+        prepare_jfp_selection(&remote, &mut state).unwrap();
+        assert_eq!(state.last_cursor.as_deref(), Some("selected-page"));
+        remote.include_patterns.clear();
+        prepare_jfp_selection(&remote, &mut state).unwrap();
+        assert!(state.last_cursor.is_none());
+    }
+
+    #[test]
+    fn cloud_state_migration_binds_legacy_queue_to_one_remote() {
+        let dir = tempdir().unwrap();
+        let first = RemoteConfig::new(
+            "personal",
+            RemoteType::JfpCloud,
+            "https://example.com/personal",
+        );
+        let second = RemoteConfig::new("work", RemoteType::JfpCloud, "https://example.com/work");
+        let mut config = SyncConfig::default();
+        config.remotes = vec![first.clone()];
+        let legacy_path = dir.path().join("sync/jfp-cloud-state.json");
+        let mut legacy = JfpCloudState::default();
+        legacy
+            .skill_revisions
+            .insert("private-skill".to_string(), 42);
+        legacy.pending_queue.push(JfpPendingChange {
+            skill_id: "private-skill".to_string(),
+            change_type: JfpChangeType::Update,
+            content_hash: "private-hash".to_string(),
+            queued_at: "2026-10-31T00:00:00Z".to_string(),
+            base_revision_id: Some(42),
+        });
+        save_jfp_cloud_state(&legacy_path, &legacy).unwrap();
+        let loaded = load_remote_jfp_state(dir.path(), &config, &first).unwrap();
+        assert_eq!(loaded.state.pending_queue[0].skill_id, "private-skill");
+        assert_eq!(loaded.state.skill_revisions["private-skill"], 42);
+        assert!(
+            !loaded.path.exists(),
+            "loading and dry runs do not migrate state"
+        );
+        let (path, bound_legacy) = loaded.legacy_to_bind.unwrap();
+        save_jfp_cloud_state(&path, &bound_legacy).unwrap();
+        save_jfp_cloud_state(&loaded.path, &loaded.state).unwrap();
+
+        config.remotes.push(second.clone());
+        let other = load_remote_jfp_state(dir.path(), &config, &second).unwrap();
+        assert!(other.state.pending_queue.is_empty());
+        assert!(other.state.skill_revisions.is_empty());
+        assert_ne!(other.path, loaded.path);
+        let mut changed_destination = first;
+        changed_destination.url = "https://example.com/another-account".to_string();
+        let error = load_remote_jfp_state(dir.path(), &config, &changed_destination)
+            .err()
+            .expect("a new endpoint must not reuse revision state");
+        assert!(error.to_string().contains("different remote name or URL"));
+        assert_eq!(
+            load_jfp_cloud_state(&loaded.path)
+                .unwrap()
+                .pending_queue
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn legacy_cloud_owner_is_bound_before_authentication_or_scoped_state() {
+        let (_dir, mut engine, _, _) = package_fixture();
+        let mut remote = RemoteConfig::new(
+            "original",
+            RemoteType::JfpCloud,
+            "https://example.com/original",
+        );
+        remote.auth = Some(RemoteAuth::Token {
+            token_env: format!("MS_MISSING_CLOUD_TOKEN_{}", uuid::Uuid::new_v4().simple()),
+            username: None,
+        });
+        engine.config.remotes = vec![remote.clone()];
+        let legacy_path = engine.ms_root.join("sync/jfp-cloud-state.json");
+        let mut legacy = JfpCloudState::default();
+        legacy.pending_queue.push(JfpPendingChange {
+            skill_id: "private-edit".to_string(),
+            change_type: JfpChangeType::Update,
+            content_hash: "private-hash".to_string(),
+            queued_at: "2026-10-31T00:00:00Z".to_string(),
+            base_revision_id: Some(7),
+        });
+        save_jfp_cloud_state(&legacy_path, &legacy).unwrap();
+        let before = fs::read(&legacy_path).unwrap();
+        let scoped_path = engine.ms_root.join("sync/jfp-cloud/original.json");
+
+        let error = engine
+            .sync_remote(
+                &remote.name,
+                &SyncOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("requires auth token"));
+        assert_eq!(fs::read(&legacy_path).unwrap(), before);
+        assert!(!scoped_path.exists());
+
+        let error = engine
+            .sync_remote(&remote.name, &SyncOptions::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("requires auth token"));
+        assert!(
+            !scoped_path.exists(),
+            "failure must occur before scoped publication"
+        );
+        let bound = load_jfp_cloud_state(&legacy_path).unwrap();
+        assert_eq!(bound.remote.unwrap().name, "original");
+        assert_eq!(bound.pending_queue[0].skill_id, "private-edit");
+
+        let mut retargeted = remote.clone();
+        retargeted.url = "https://example.com/other".to_string();
+        let error = load_remote_jfp_state(&engine.ms_root, &engine.config, &retargeted)
+            .err()
+            .expect("an interrupted migration must not allow URL retargeting");
+        assert!(error.to_string().contains("different URL"));
+
+        // Simulate changing configuration after that interrupted first sync.
+        let other = RemoteConfig::new("other", RemoteType::JfpCloud, "https://example.com/other");
+        engine.config.remotes = vec![other.clone()];
+        let other_state = load_remote_jfp_state(&engine.ms_root, &engine.config, &other).unwrap();
+        assert!(other_state.state.pending_queue.is_empty());
+        engine.config.remotes = vec![remote.clone()];
+        let retry = load_remote_jfp_state(&engine.ms_root, &engine.config, &remote).unwrap();
+        assert_eq!(retry.state.pending_queue[0].skill_id, "private-edit");
+    }
+
+    #[test]
+    fn ambiguous_or_corrupt_cloud_state_is_not_silently_discarded() {
+        let dir = tempdir().unwrap();
+        let first = RemoteConfig::new("personal", RemoteType::JfpCloud, "https://example.com");
+        let second = RemoteConfig::new("work", RemoteType::JfpCloud, "https://example.com");
+        let mut config = SyncConfig::default();
+        config.remotes = vec![first.clone(), second];
+        let path = dir.path().join("sync/jfp-cloud-state.json");
+        save_jfp_cloud_state(&path, &JfpCloudState::default()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let error = load_remote_jfp_state(dir.path(), &config, &first)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("multiple cloud remotes"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(&path, "{ corrupted queue").unwrap();
+        let error = load_remote_jfp_state(dir.path(), &config, &first)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("parse cloud state"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ corrupted queue");
     }
 
     #[test]
@@ -2421,7 +2924,10 @@ mod tests {
         test_package(dir.path(), "first")
             .write_archive(&engine.git)
             .unwrap();
-        let (snapshots, errors) = engine.snapshot_archive(&engine.git).unwrap();
+        let filter = RemoteConfig::new("all", RemoteType::FileSystem, "")
+            .skill_filter()
+            .unwrap();
+        let (snapshots, errors) = engine.snapshot_archive(&engine.git, &filter).unwrap();
         assert!(errors.is_empty());
         test_package(dir.path(), "second")
             .write_archive(&engine.git)
@@ -2462,7 +2968,10 @@ mod tests {
         test_package(dir.path(), "previous")
             .write_archive(&engine.git)
             .unwrap();
-        let (snapshots, _) = engine.snapshot_archive(&engine.git).unwrap();
+        let filter = RemoteConfig::new("all", RemoteType::FileSystem, "")
+            .skill_filter()
+            .unwrap();
+        let (snapshots, _) = engine.snapshot_archive(&engine.git, &filter).unwrap();
         let concurrent = test_package(dir.path(), "concurrent");
         concurrent.write_archive(&engine.git).unwrap();
         let incoming = test_package(dir.path(), "incoming");

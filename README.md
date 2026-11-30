@@ -527,6 +527,24 @@ ms conflicts resolve <skill> --strategy prefer-local --apply
 ms machine info                      # Machine identity
 ```
 
+Select which skills a remote exchanges with repeatable skill-ID globs:
+
+```bash
+ms remote add team /path/to/team-archive --type filesystem \
+  --include 'rust-*' --include 'shared-*' --exclude '*-private'
+ms sync team --dry-run
+```
+
+An empty include list selects all skill IDs; exclusions take precedence. The
+selection applies to pushes, pulls, deletions, and queued cloud uploads. Excluded
+skills stay untouched on both sides, and their queued changes remain paused until
+they are included again. These filters work with filesystem, Git, and JFP Cloud
+remotes; RU operates on whole repositories and rejects skill filters.
+
+Set `sync_skills = false` under `[sync]` in `sync.toml` to pause skill sync before
+contacting a remote. Cloud cursors, revisions, and offline queues belong to a
+remote name and URL; use a new remote name when switching cloud destinations.
+
 #### RU (Repo Updater) Backend
 
 If you use `ru` for repo sync, configure it in `config.toml`:
