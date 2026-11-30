@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{BuildArgs, BuildPhase};
+use super::{BuildArgs, BuildPhase, CmBuildContext};
 use crate::cass::mining::ExtractedPattern;
 use crate::cass::{CassClient, Session, SessionMatch, SessionQuality};
 use crate::core::recovery::Checkpoint;
 use crate::error::{MsError, Result};
 
-const SCHEMA_VERSION: u32 = 1;
-const ALGORITHM_VERSION: &str = "cass-auto-v2";
+const SCHEMA_VERSION: u32 = 2;
+const ALGORITHM_VERSION: &str = "cass-auto-v3";
 const SNAPSHOT_KEY: &str = "auto_build_snapshot";
 const CHECKSUM_KEY: &str = "auto_build_sha256";
 
@@ -65,7 +65,8 @@ pub(super) struct AutoBuildCheckpoint {
     pub cass_config: crate::config::CassConfig,
     pub cass_data_dir: Option<PathBuf>,
     pub since_cutoff: Option<chrono::DateTime<chrono::Utc>>,
-    pub cm_context_used: bool,
+    pub cm_context: Option<CmBuildContext>,
+    pub cm_queries_used: Vec<String>,
     pub candidates: Vec<BuildCandidate>,
     pub quality_cursor: usize,
     pub sources: Vec<QualifiedSource>,
@@ -85,7 +86,7 @@ impl AutoBuildCheckpoint {
         options: BuildArgs,
         output_dir: PathBuf,
         cass_config: crate::config::CassConfig,
-        cm_context_used: bool,
+        cm_context: Option<CmBuildContext>,
     ) -> Result<Self> {
         let since_cutoff = options
             .since
@@ -109,7 +110,8 @@ impl AutoBuildCheckpoint {
             cass_config,
             cass_data_dir,
             since_cutoff,
-            cm_context_used,
+            cm_context,
+            cm_queries_used: Vec::new(),
             candidates: Vec::new(),
             quality_cursor: 0,
             sources: Vec::new(),
@@ -193,6 +195,16 @@ impl AutoBuildCheckpoint {
             || !(0.0..=1.0).contains(&self.phase_progress)
         {
             return Err(invalid("checkpoint contains invalid limits or progress"));
+        }
+        if let Some(context) = &self.cm_context {
+            context.validate_options(&self.options)?;
+        }
+        if self.cm_queries_used.iter().any(|query| {
+            self.cm_context
+                .as_ref()
+                .is_none_or(|context| !context.suggested_queries.contains(query))
+        }) {
+            return Err(invalid("checkpoint contains an unsaved CM query"));
         }
         let method = self.options.generalize.trim().to_lowercase();
         if method != "heuristic" && method != "llm" {
@@ -355,14 +367,29 @@ mod tests {
             auto: true,
             resolve_uncertainties: false,
         };
+        let cm_context = CmBuildContext::prepare(
+            serde_json::from_value(serde_json::json!({
+                "success": true,
+                "relevantBullets": [{
+                    "id":"cm-idempotent",
+                    "content":"Keep service writes idempotent.",
+                    "confidence":0.91,
+                    "helpfulCount":7,
+                }],
+                "suggestedCassQueries":["idempotent recovery"],
+            })).unwrap(),
+            &options,
+            |_| Ok(true),
+        );
         let mut saved = AutoBuildCheckpoint::new(
             "build-stable-id".into(),
             options,
             output,
             crate::config::CassConfig::default(),
-            true,
+            Some(cm_context),
         )
         .unwrap();
+        saved.cm_queries_used = vec!["idempotent recovery".into()];
         let pattern = ExtractedPattern {
             id: "source-block-id".into(),
             pattern_type: PatternType::CommandPattern {
@@ -455,6 +482,33 @@ mod tests {
         assert_eq!(restored.patterns[0].evidence[0].message_indices, vec![2, 4]);
         assert_eq!(restored.patterns[0].taint_label, Some(TaintLabel::Redacted));
         assert_eq!(restored.refinement_note, saved.refinement_note);
+        assert_eq!(restored.cm_queries_used, ["idempotent recovery"]);
+        let cm = restored.cm_context.as_ref().unwrap();
+        assert_eq!(cm.seed_rules[0].rule.id, "cm-idempotent");
+        assert_eq!(cm.seed_rules[0].rule.content, "Keep service writes idempotent.");
+        assert_eq!(cm.seed_rules[0].rule.helpful_count, 7);
+    }
+
+    #[test]
+    fn cm_replay_requires_saved_inputs_and_original_options() {
+        let mut saved = extracted_snapshot();
+        saved.cm_context = None;
+        assert!(saved.validate().unwrap_err().to_string().contains("unsaved CM query"));
+        let mut saved = extracted_snapshot();
+        saved.options.with_cm = false;
+        assert!(saved.validate().is_err());
+
+        let mut legacy = extracted_snapshot();
+        legacy.algorithm_version = "cass-auto-v2".into();
+        let payload = serde_json::to_string(&legacy).unwrap();
+        let mut old = Checkpoint::new(&legacy.session_id, "build");
+        old.phase = legacy.phase.to_string();
+        old.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(payload.as_bytes())));
+        old.set_state(SNAPSHOT_KEY, payload);
+        assert!(AutoBuildCheckpoint::restore(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported checkpoint"));
     }
 
     #[test]

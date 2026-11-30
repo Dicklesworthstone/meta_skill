@@ -652,6 +652,8 @@ pub struct BrennerWizard {
     redact: bool,
     filter_injections: bool,
     initial_name: Option<String>,
+    initial_moves: Vec<CognitiveMove>,
+    initial_pitfalls: Vec<String>,
 }
 
 /// Configuration for the Brenner wizard
@@ -699,6 +701,8 @@ impl BrennerWizard {
             redact: true,
             filter_injections: true,
             initial_name: None,
+            initial_moves: Vec::new(),
+            initial_pitfalls: Vec::new(),
         }
     }
 
@@ -715,6 +719,8 @@ impl BrennerWizard {
             redact: true,
             filter_injections: true,
             initial_name: None,
+            initial_moves: Vec::new(),
+            initial_pitfalls: Vec::new(),
         }
     }
 
@@ -753,6 +759,19 @@ impl BrennerWizard {
                 name
             }
         });
+        self
+    }
+
+    /// Supply sanitized external candidates before session selection. The caller
+    /// persists these inputs in its application context and restores them on resume;
+    /// once extraction starts, move decisions are part of the wizard checkpoint.
+    pub(crate) fn with_external_seeds(
+        mut self,
+        moves: Vec<CognitiveMove>,
+        pitfalls: Vec<String>,
+    ) -> Self {
+        self.initial_moves = moves;
+        self.initial_pitfalls = pitfalls;
         self
     }
 
@@ -929,7 +948,7 @@ impl BrennerWizard {
         }
         self.state = WizardState::MoveExtraction {
             sessions,
-            moves: Vec::new(),
+            moves: self.initial_moves.clone(),
             current_session_idx: 0,
         };
         self.checkpoint.update(self.state.clone());
@@ -1029,7 +1048,10 @@ impl BrennerWizard {
                     let is_needs_evidence = matches!(decision, MoveDecision::NeedsEvidence);
                     mov.decision = Some(decision);
                     mov.reviewed = true;
-                    if is_needs_evidence {
+                    // External seeds have no CASS location. Keep a request for
+                    // more evidence in calibration instead of inventing a mined
+                    // command and a session reference for the uncertainty queue.
+                    if is_needs_evidence && !mov.evidence.session_id.is_empty() {
                         if let Some(ref queue) = self.uncertainty_queue {
                             let pat = super::mining::ExtractedPattern {
                                 id: mov.id.clone(),
@@ -1115,7 +1137,7 @@ impl BrennerWizard {
     /// Build a skill draft from moves
     fn build_skill_draft(&self, moves: &[CognitiveMove]) -> BrennerSkillDraft {
         let mut rules = Vec::new();
-        let mut avoid_when = Vec::new();
+        let mut avoid_when = self.initial_pitfalls.clone();
         let mut calibration = Vec::new();
         for mov in moves {
             match &mov.decision {
