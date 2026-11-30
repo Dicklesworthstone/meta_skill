@@ -16,7 +16,7 @@ use crate::core::recovery::Checkpoint;
 use crate::error::{MsError, Result};
 
 const SCHEMA_VERSION: u32 = 1;
-const ALGORITHM_VERSION: &str = "cass-auto-v1";
+const ALGORITHM_VERSION: &str = "cass-auto-v2";
 const SNAPSHOT_KEY: &str = "auto_build_snapshot";
 const CHECKSUM_KEY: &str = "auto_build_sha256";
 
@@ -492,6 +492,22 @@ mod tests {
                 .to_string()
                 .contains("unsupported checkpoint")
         );
+    }
+
+    #[test]
+    fn legacy_extraction_cannot_replay_description_based_commands() {
+        let mut old = extracted_snapshot();
+        old.algorithm_version = "cass-auto-v1".to_string();
+        if let PatternType::CommandPattern { commands, .. } = &mut old.patterns[0].pattern_type {
+            *commands = vec!["Run the auth test suite and show output".to_string()];
+        }
+        let json = serde_json::to_string(&old).unwrap();
+        let mut checkpoint = Checkpoint::new(&old.session_id, "build");
+        checkpoint.phase = old.phase.to_string();
+        checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
+        checkpoint.set_state(SNAPSHOT_KEY, json);
+        let error = AutoBuildCheckpoint::restore(&checkpoint).unwrap_err();
+        assert!(error.to_string().contains("unsupported checkpoint"));
     }
 
     #[test]

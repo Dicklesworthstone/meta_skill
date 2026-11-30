@@ -679,15 +679,12 @@ fn stringify_tool_result_content(content: Option<&serde_json::Value>) -> String 
 /// human-readable description for shell tools (`Bash`/`Shell`/…). A single
 /// message may contain several markers.
 ///
-/// We map the recovered detail into whichever argument key the miner reads:
-/// `command` for shell tools (mining keys command/error patterns and bash
-/// phase classification on `arguments.command`) and `file_path` for
-/// file-mutating tools (code-change detection / error-resolution steps key on
-/// `arguments.file_path`). `msg_index` is woven into a synthetic, unique id so
-/// taint/evidence tracking sees distinct calls. Markers are best-effort: the
-/// raw shell command is unrecoverable (cass emits only the description), so the
-/// reconstruction is necessarily lossy but restores enough structure for the
-/// existing extractors to produce patterns again (issue #114).
+/// Preserve shell details as descriptions, never as executable commands: the
+/// raw command is unrecoverable from this export shape. File-oriented details
+/// are paths and can be mapped to `file_path`. The recovered tool identity still
+/// contributes activity signals to quality scoring and phase detection without
+/// manufacturing command recipes from prose. `msg_index` is woven into a
+/// synthetic, unique id so taint/evidence tracking sees distinct calls.
 fn parse_inline_tool_markers(content: &str, msg_index: usize) -> Vec<ToolCall> {
     let mut calls = Vec::new();
     let mut rest = content;
@@ -717,10 +714,10 @@ fn parse_inline_tool_markers(content: &str, msg_index: usize) -> Vec<ToolCall> {
 
         let name_lower = name.to_lowercase();
         let arguments = match (name_lower.as_str(), detail) {
-            // Shell tools: the detail is a description, but mining reads it from
-            // `arguments.command`, so surface it there.
+            // A description is not command source. Only structured exports may
+            // populate command/cmd for executable recipe extraction.
             ("bash" | "shell" | "command" | "terminal" | "exec", Some(d)) => {
-                serde_json::json!({ "command": d })
+                serde_json::json!({ "description": d })
             }
             // File-oriented tools: the detail is a file path.
             ("read" | "edit" | "write" | "notebookedit" | "multiedit", Some(d)) => {
@@ -1145,10 +1142,11 @@ mod tests {
 
         let bash = tcs.iter().find(|t| t.name == "Bash").expect("Bash call");
         assert_eq!(
-            bash.arguments.get("command").and_then(|v| v.as_str()),
+            bash.arguments.get("description").and_then(|v| v.as_str()),
             Some("Run the auth test suite and show output"),
-            "shell detail routed to arguments.command"
+            "shell detail remains a description"
         );
+        assert!(bash.arguments.get("command").is_none());
 
         let grep = tcs.iter().find(|t| t.name == "Grep").expect("Grep call");
         assert!(
@@ -1319,6 +1317,54 @@ mod tests {
             Some("/a/b.rs")
         );
         assert!(calls[0].id.starts_with("inline_7_"));
+    }
+
+    #[test]
+    fn test_inline_descriptions_never_become_executable_recipes() {
+        let description = "Run the auth test suite and show output";
+        let mut session = Session {
+            id: "inline-description".to_string(),
+            path: "/sessions/inline-description.jsonl".to_string(),
+            content_hash: "hash".to_string(),
+            metadata: SessionMetadata::default(),
+            messages: vec![SessionMessage {
+                index: 0,
+                role: "assistant".to_string(),
+                content: format!("[Tool: Bash - {description}]"),
+                tool_calls: parse_inline_tool_markers(&format!("[Tool: Bash - {description}]"), 0),
+                tool_results: Vec::new(),
+            }],
+        };
+        let patterns = crate::cass::mining::extract_from_session(&session).unwrap();
+        assert!(patterns.iter().all(|pattern| !matches!(
+            pattern.pattern_type,
+            crate::cass::mining::PatternType::CommandPattern { .. }
+        )));
+
+        session.messages.push(SessionMessage {
+            index: 1,
+            role: "assistant".to_string(),
+            content: "Run the recorded command.".to_string(),
+            tool_calls: vec![ToolCall {
+                id: "structured-command".to_string(),
+                name: "Bash".to_string(),
+                arguments: serde_json::json!({"command":"cargo test -p auth --locked"}),
+            }],
+            tool_results: Vec::new(),
+        });
+        let patterns = crate::cass::mining::extract_from_session(&session).unwrap();
+        let commands: Vec<_> = patterns
+            .iter()
+            .filter_map(|pattern| match &pattern.pattern_type {
+                crate::cass::mining::PatternType::CommandPattern { commands, .. } => {
+                    Some(commands.as_slice())
+                }
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(commands, vec!["cargo test -p auth --locked"]);
     }
 
     #[test]

@@ -179,6 +179,131 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn test_auto_build_keeps_action_conditions_config_values_and_safeguards() -> Result<()> {
+    let mut fixture = E2EFixture::new("auto_build_instruction_fidelity");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let source = serde_json::json!({
+        "messages": [
+            {"role":"user", "content":"Explain how to recover from dependency problems."},
+            {
+                "role":"assistant",
+                "content":concat!(
+                    "If the lockfile is stale, regenerate the lockfile.\n",
+                    "When the network is unavailable, use the offline cache.\n",
+                    "Otherwise: keep the lockfile unchanged.\n\n",
+                    "```toml\nopt-level = 3\nlto = false\n```\n"
+                ),
+            },
+            {
+                "role":"assistant",
+                "content":"Propagate recoverable failures to the caller.",
+                "tool_calls":[
+                    {
+                        "id":"read-source", "name":"Read",
+                        "arguments":{"file_path":"src/lib.rs"},
+                    },
+                    {
+                        "id":"edit-source", "name":"Edit",
+                        "arguments":{
+                            "file_path":"src/lib.rs",
+                            "old_string":"let value = result.unwrap();",
+                            "new_string":"let value = result?;",
+                        },
+                    },
+                ],
+            },
+        ],
+    });
+    let cass = stand_in_cass(&fixture, &source)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let built = fixture.root.join("faithful-build");
+    let result = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "dependency recovery",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--no-antipatterns",
+            "--output",
+            built.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(&result, "build faithful instructions");
+    let summary: serde_json::Value = serde_json::from_str(&result.stdout)?;
+    assert_eq!(summary["status"], "complete");
+    let spec: ms::core::SkillSpec =
+        serde_json::from_str(&fs::read_to_string(built.join("skill.spec.json"))?)?;
+    let section_content = |id: &str| {
+        spec.sections
+            .iter()
+            .find(|section| section.id == id)
+            .unwrap_or_else(|| panic!("missing {id} section"))
+            .blocks
+            .iter()
+            .map(|block| block.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+    let decisions = section_content("decisions");
+    assert!(decisions.contains("**When:** If the lockfile is stale"));
+    assert!(decisions.contains("**Then:** regenerate the lockfile."));
+    assert!(decisions.contains("**When:** When the network is unavailable"));
+    assert!(decisions.contains("**Then:** use the offline cache."));
+    assert!(decisions.contains("Otherwise: keep the lockfile unchanged."));
+    let configuration = section_content("configuration");
+    assert!(configuration.contains("Setting: ` opt-level ` = ` 3 `"));
+    assert!(configuration.contains("Setting: ` lto ` = ` false `"));
+    let refactoring = section_content("refactoring");
+    assert!(refactoring.contains("Before:\n\n```\nlet value = result.unwrap();\n```"));
+    assert!(refactoring.contains("After:\n\n```\nlet value = result?;\n```"));
+    assert!(refactoring.contains("Rationale: Propagate recoverable failures to the caller."));
+    assert!(refactoring.contains("Safety checks:\n- Verify compilation and tests pass"));
+    let tools = spec
+        .sections
+        .iter()
+        .find(|section| section.id == "tools")
+        .unwrap();
+    assert!(
+        tools
+            .blocks
+            .iter()
+            .all(|block| block.block_type == ms::core::BlockType::Text)
+    );
+    assert!(section_content("tools").contains("Common arguments:"));
+
+    let markdown = fs::read_to_string(built.join("SKILL.md"))?;
+    assert_eq!(markdown, ms::core::spec_lens::compile_markdown(&spec));
+    let reparsed = ms::core::spec_lens::parse_markdown(&markdown)?;
+    let rendered = ms::core::spec_lens::compile_markdown(&reparsed);
+    for required in [decisions, configuration, refactoring] {
+        assert!(
+            markdown.contains(&required),
+            "canonical markdown lost {required}"
+        );
+        // Parsing the published artifact must also retain all actionable content.
+        for line in required.lines().filter(|line| !line.trim().is_empty()) {
+            assert!(rendered.contains(line), "reparsed artifact lost {line:?}");
+        }
+    }
+    Ok(())
+}
+
 /// Interrupt after extraction/refinement, then finish with CASS completely unavailable.
 #[cfg(unix)]
 #[test]

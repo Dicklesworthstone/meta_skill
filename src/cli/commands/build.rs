@@ -1456,14 +1456,9 @@ fn synthesize_build_spec(
             PatternType::ConfigPattern { .. } => {
                 (6, "configuration", "Configuration", BlockType::Rule)
             }
-            PatternType::ToolPattern { .. } => (7, "tools", "Tools", BlockType::Command),
+            PatternType::ToolPattern { .. } => (7, "tools", "Tools", BlockType::Text),
         };
-        let content = match &pattern.pattern_type {
-            PatternType::CodePattern { language, code, .. } => {
-                format!("```{language}\n{code}\n```")
-            }
-            _ => crate::cass::Pattern::from_extracted(pattern).content,
-        };
+        let content = crate::cass::Pattern::from_extracted(pattern).content;
         sections
             .entry(rank)
             .or_insert_with(|| SkillSection {
