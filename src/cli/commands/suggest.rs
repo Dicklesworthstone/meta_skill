@@ -12,9 +12,11 @@ use crate::cli::formatters::{
 use crate::cli::output::Formattable;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
 use crate::context::scoring::WorkingContext;
-use crate::context::{ContextCapture, ContextFingerprint, RelevanceScorer, ScoringWeights};
+use crate::context::{
+    ContextCapture, ContextFingerprint, DetectedProject, RelevanceScorer, ScoringWeights,
+};
 use crate::core::SkillMetadata;
-use crate::error::Result;
+use crate::error::{MsError, Result};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
 use crate::suggestions::bandit::features::{
@@ -111,8 +113,38 @@ pub struct ScoreBreakdown {
     pub avg_reward: f64,
 }
 
+/// Shared recommendation result consumed by CLI and MCP presentation layers.
+#[derive(Debug)]
+pub(crate) struct RecommendationResult {
+    pub output: SuggestionOutput,
+    pub detected_contexts: Vec<DetectedProject>,
+}
+
 pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
-    debug!(target: "suggest", mode = ?ctx.output_format, "output mode selected");
+    let result = recommend(ctx, args, None)?;
+    debug!(target: "suggest", stage = "render_complete");
+    if !ctx.output_format.is_machine_readable() && should_use_rich_for_suggest() {
+        let width = terminal_width().clamp(40, 100);
+        println!("{}", "─".repeat(width));
+    }
+    println!("{}", result.output.format(ctx.output_format));
+    Ok(())
+}
+
+/// Rank, select, track, and optionally load recommendations without writing stdout.
+///
+/// Apply the caller's minimum score before limiting results or recording that a
+/// suggestion was shown, so omitted candidates cannot acquire phantom cooldowns.
+pub(crate) fn recommend(
+    ctx: &AppContext,
+    args: &SuggestArgs,
+    min_score: Option<f32>,
+) -> Result<RecommendationResult> {
+    if min_score.is_some_and(|score| !score.is_finite() || !(0.0..=1.0).contains(&score)) {
+        return Err(MsError::ValidationFailed(
+            "suggestion threshold must be a finite number between 0 and 1".to_string(),
+        ));
+    }
 
     // 1. Capture working context and update in-memory session fingerprint cache
     let cwd_path: Option<PathBuf> = args.cwd.as_ref().map(PathBuf::from);
@@ -238,7 +270,15 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
     // 6. Read the complete catalog. A fixed first page silently hides older skills.
     let all_skills = list_suggestion_skills(ctx)?;
     if all_skills.is_empty() {
-        return output_empty_suggestions(ctx, args, &fingerprint, &cache);
+        return Ok(build_recommendation(
+            ctx,
+            args,
+            &fingerprint,
+            &[],
+            &[],
+            &[],
+            &collected_context,
+        ));
     }
     let favorites = preference_ids(ctx, "favorite")?;
     let hidden = preference_ids(ctx, "hidden")?;
@@ -355,6 +395,10 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
         suggestions.retain(|s| s.score >= 0.75 || s.is_favorite);
     }
 
+    if let Some(min_score) = min_score {
+        suggestions.retain(|suggestion| suggestion.score >= min_score);
+    }
+
     // Preserve the same eligible, scored pool for discovery. Discovery must not
     // reintroduce hidden, deprecated, cooling-down or out-of-domain skills.
     let discovery_pool = if args.discover {
@@ -464,14 +508,14 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
 
     // 15c. Auto-load top suggested skills if --load is requested
     let loaded_skills = if args.load {
-        auto_load_suggestions(ctx, args, &suggestions)
+        auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd)
     } else {
         Vec::new()
     };
 
-    // 16. Output results
+    // 16. Return structured results; the caller owns protocol/output formatting.
     debug!(target: "suggest", count = suggestions.len(), "generating suggestions");
-    output_suggestions(
+    Ok(build_recommendation(
         ctx,
         args,
         &fingerprint,
@@ -479,8 +523,7 @@ pub fn run(ctx: &AppContext, args: &SuggestArgs) -> Result<()> {
         &discovery_suggestions,
         &loaded_skills,
         &collected_context,
-        &contextual_bandit,
-    )
+    ))
 }
 
 fn list_suggestion_skills(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
@@ -670,8 +713,9 @@ fn auto_load_suggestions(
     ctx: &AppContext,
     args: &SuggestArgs,
     suggestions: &[Suggestion],
+    working_dir: &std::path::Path,
 ) -> Vec<LoadedSuggestionSkill> {
-    use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill};
+    use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill_in_dir};
 
     let total_budget = args
         .budget
@@ -703,9 +747,9 @@ fn auto_load_suggestions(
             variant_id: None,
             for_ntm: args.for_ntm,
         };
-        // load_skill validates the full root + prerequisite budget before
-        // recording any load. Failed candidates therefore cannot earn feedback.
-        if let Ok(result) = load_skill(ctx, &load_args, &suggestion.skill_id) {
+        // Validate the full root + prerequisite budget before recording a load,
+        // evaluating all conditions in the same project used for recommendation.
+        if let Ok(result) = load_skill_in_dir(ctx, &load_args, &suggestion.skill_id, working_dir) {
             remaining_budget = remaining_budget.saturating_sub(result.total_token_count());
             for dependency in result.dependencies {
                 loaded.push(LoadedSuggestionSkill {
@@ -727,21 +771,8 @@ fn auto_load_suggestions(
     loaded
 }
 
-/// Output when no skills are available.
-fn output_empty_suggestions(
-    ctx: &AppContext,
-    _args: &SuggestArgs,
-    fingerprint: &ContextFingerprint,
-    _cache: &SuggestionCooldownCache,
-) -> Result<()> {
-    let output = SuggestionOutput::new().with_fingerprint(fingerprint.as_u64());
-    println!("{}", output.format(ctx.output_format));
-    Ok(())
-}
-
-/// Unified output function using the new formatter system.
-#[allow(clippy::too_many_arguments)]
-fn output_suggestions(
+/// Build a response shared by CLI formatting and MCP serialization.
+fn build_recommendation(
     ctx: &AppContext,
     args: &SuggestArgs,
     fingerprint: &ContextFingerprint,
@@ -749,8 +780,7 @@ fn output_suggestions(
     discovery_suggestions: &[Suggestion],
     loaded_skills: &[LoadedSuggestionSkill],
     context: &CollectedContext,
-    _bandit: &ContextualBandit,
-) -> Result<()> {
+) -> RecommendationResult {
     // Build context
     let suggestion_context = SuggestionContext {
         cwd: Some(context.cwd.display().to_string()),
@@ -823,13 +853,10 @@ fn output_suggestions(
         });
     }
 
-    debug!(target: "suggest", stage = "render_complete");
-    if !ctx.output_format.is_machine_readable() && should_use_rich_for_suggest() {
-        let width = terminal_width().clamp(40, 100);
-        println!("{}", "─".repeat(width));
+    RecommendationResult {
+        output,
+        detected_contexts: context.detected_projects.clone(),
     }
-    println!("{}", output.format(ctx.output_format));
-    Ok(())
 }
 
 fn suggestion_percentages(suggestion: &Suggestion, bandit_blend: f32) -> ScorePercentageBreakdown {

@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, ValueEnum};
 use tracing::debug;
@@ -16,7 +16,7 @@ use crate::core::dependencies::{
     DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel as DepDisclosure,
 };
 use crate::core::disclosure::{
-    DisclosedContent, DisclosureLevel, DisclosurePlan, PackMode, TokenBudget, disclose,
+    DisclosedContent, DisclosureLevel, DisclosurePlan, PackMode, TokenBudget, disclose_in_dir,
 };
 use crate::core::pack_contracts::{
     PackContractPreset, custom_contracts_path, find_custom_contract,
@@ -953,6 +953,17 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
 }
 
 pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> Result<LoadResult> {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    load_skill_in_dir(ctx, args, skill_ref, &working_dir)
+}
+
+/// Load a skill and its prerequisites in the caller's project context.
+pub(crate) fn load_skill_in_dir(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+) -> Result<LoadResult> {
     // Resolve skill by ID or alias
     let skill = resolve_skill(ctx, skill_ref)?;
 
@@ -1037,7 +1048,7 @@ pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> 
     let (dependencies, dependency_warnings) = if matches!(args.deps, DepsMode::Off) {
         (vec![], vec![])
     } else {
-        load_dependencies(ctx, &skill, &spec.metadata, args)?
+        load_dependencies(ctx, &skill, &spec.metadata, args, working_dir)?
     };
     let dependency_tokens = dependencies.iter().fold(0usize, |total, dependency| {
         total.saturating_add(dependency.total_token_count())
@@ -1055,7 +1066,7 @@ pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> 
         None
     };
 
-    let disclosed = disclose(&spec, &assets, &disclosure_plan).map_err(|err| {
+    let disclosed = disclose_in_dir(&spec, &assets, &disclosure_plan, working_dir).map_err(|err| {
         MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
     })?;
     let slices_included = disclosed.slices_included;
@@ -1132,6 +1143,7 @@ pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> 
                 ctx,
                 &dependency.skill_id,
                 &DisclosurePlan::Level(dependency.disclosed.level),
+                working_dir,
                 None,
                 None,
             );
@@ -1140,6 +1152,7 @@ pub(crate) fn load_skill(ctx: &AppContext, args: &LoadArgs, skill_ref: &str) -> 
             ctx,
             &skill.id,
             &disclosure_plan,
+            working_dir,
             experiment_id.as_deref(),
             variant_id.as_deref(),
         );
@@ -1497,6 +1510,7 @@ fn record_usage(
     ctx: &AppContext,
     skill_id: &str,
     plan: &DisclosurePlan,
+    working_dir: &Path,
     experiment_id: Option<&str>,
     variant_id: Option<&str>,
 ) {
@@ -1504,13 +1518,11 @@ fn record_usage(
         DisclosurePlan::Level(level) => level.level_num(),
         DisclosurePlan::Pack(_) => DisclosureLevel::Standard.level_num(),
     };
-    let project_path = std::env::current_dir()
-        .ok()
-        .map(|path| path.to_string_lossy().to_string());
+    let project_path = working_dir.to_string_lossy();
 
     if let Err(err) = ctx.db.record_skill_usage(
         skill_id,
-        project_path.as_deref(),
+        Some(project_path.as_ref()),
         disclosure_level,
         None,
         experiment_id,
@@ -1605,6 +1617,7 @@ fn load_dependencies(
     skill: &SkillRecord,
     metadata: &SkillMetadata,
     args: &LoadArgs,
+    working_dir: &Path,
 ) -> Result<(Vec<LoadResult>, Vec<String>)> {
     let requires = metadata.requires.clone();
 
@@ -1718,7 +1731,12 @@ fn load_dependencies(
             }
             .to_string(),
         );
-        dependencies.push(load_skill(ctx, &dep_args, &planned.skill_id)?);
+        dependencies.push(load_skill_in_dir(
+            ctx,
+            &dep_args,
+            &planned.skill_id,
+            working_dir,
+        )?);
     }
     Ok((dependencies, warnings))
 }

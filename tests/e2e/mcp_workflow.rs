@@ -1215,30 +1215,341 @@ This is a test.
 }
 
 #[test]
-fn test_mcp_suggest_tool() -> Result<()> {
+fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_suggest_tool")?;
+    let project = fixture.root.join("rust-project");
+    std::fs::create_dir_all(project.join("src"))?;
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"suggest-context\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n")?;
+    let cwd = project.to_string_lossy().into_owned();
 
-    fixture.log_step("Test suggest tool");
+    let cli = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--cwd",
+        &cwd,
+        "--limit",
+        "2",
+        "--explain",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&cli, "CLI context-aware suggestions");
+    let cli = cli.json();
+
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
-
     let response = client.call_tool(
         "suggest",
         json!({
-            "cwd": fixture.root.to_string_lossy(),
-            "limit": 5
+            "cwd": cwd,
+            "limit": 2,
+            "explain": true,
+            "threshold": 0.0,
+            "no_bandit": true,
+            "ignore_cooldowns": true
         }),
     )?;
-
-    assert!(response.is_success(), "suggest tool should succeed");
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    assert!(!response.contains_ansi());
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["status"], "ok");
+    assert_eq!(payload["cwd"], cwd);
+    assert_eq!(payload["context"]["cwd"], cwd);
+    assert_eq!(payload["context"]["fingerprint"], cli["context"]["fingerprint"]);
+    assert_eq!(payload["count"], 2);
     assert!(
-        !response.contains_ansi(),
-        "Response should not contain ANSI codes"
+        payload["detected_contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|context| context["project_type"] == "Rust")
     );
+    let mcp_items = payload["suggestions"].as_array().unwrap();
+    let cli_items = cli["suggestions"].as_array().unwrap();
+    assert_eq!(mcp_items.len(), cli_items.len());
+    for (mcp, cli) in mcp_items.iter().zip(cli_items) {
+        assert_eq!(mcp["skill_id"], cli["skill_id"]);
+        assert!(mcp["skill_id"].as_str().unwrap().starts_with("rust-"));
+        assert!(
+            (mcp["score"].as_f64().unwrap() - cli["confidence"].as_f64().unwrap()).abs()
+                < 0.000_001
+        );
+        assert_eq!(mcp["breakdown"], cli["breakdown"]);
+        assert!(mcp["breakdown"]["context_pct"].as_f64().unwrap() > 0.0);
+        assert!(!mcp["explanation"].as_str().unwrap().is_empty());
+    }
+    assert!(payload["discovery_suggestions"].as_array().unwrap().is_empty());
+    assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
+    client.kill();
+    Ok(())
+}
 
-    let text = response.tool_text().expect("Should have tool text");
-    println!("[MCP] Suggest result: {}", &text[..text.len().min(500)]);
+#[test]
+fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()> {
+    use ms::storage::sqlite::Database;
+    use ms::suggestions::FeedbackCollector;
 
+    let fixture = setup_mcp_fixture("mcp_suggest_full_catalog")?;
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    let template = db.get_skill("python-async")?.expect("indexed fixture skill");
+    db.with_transaction(|db| {
+        for index in 0..201 {
+            let mut skill = template.clone();
+            skill.id = format!("a-unrelated-{index:04}");
+            skill.name = format!("Unrelated {index}");
+            skill.modified_at = "2099-01-01T00:00:00Z".to_string();
+            db.upsert_skill(&skill)?;
+        }
+        for id in ["zz-wanted", "zz-discovery", "zz-hidden", "zz-deprecated"] {
+            let mut skill = template.clone();
+            skill.id = id.to_string();
+            skill.name = id.to_string();
+            skill.description = "Specialized workflow".to_string();
+            skill.metadata_json = r#"{"tags":["needle-domain"]}"#.to_string();
+            skill.modified_at = "2000-01-01T00:00:00Z".to_string();
+            db.upsert_skill(&skill)?;
+        }
+        Ok(())
+    })?;
+    db.set_user_preference("zz-wanted", "favorite")?;
+    db.set_user_preference("zz-hidden", "hidden")?;
+    db.update_skill_deprecation("zz-deprecated", true, Some("Replaced"))?;
+    drop(db);
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut args = json!({
+        "cwd": fixture.root,
+        "limit": 1,
+        "domain": "needle-domain",
+        "discover": true,
+        "no_bandit": true,
+        "threshold": 1.0
+    });
+
+    // A threshold rejection must not record unseen candidates or cool them down.
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let rejected: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(rejected["count"], 0);
+    assert!(rejected["discovery_suggestions"].as_array().unwrap().is_empty());
+    let tracking_path = FeedbackCollector::default_path(&fixture.ms_root);
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    assert!(tracking.suggestions.all_suggestions().is_empty());
+
+    args["threshold"] = json!(0.0);
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let first: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(first["count"], 1);
+    assert_eq!(first["suggestions"][0]["skill_id"], "zz-wanted");
+    let discovery = first["discovery_suggestions"].as_array().unwrap();
+    assert_eq!(discovery.len(), 1, "{first}");
+    assert_eq!(discovery[0]["skill_id"], "zz-discovery");
+    assert_eq!(discovery[0]["is_discovery"], true);
+
+    let tracking = FeedbackCollector::load_checked(&tracking_path)?;
+    let shown = tracking.suggestions.all_suggestions();
+    assert_eq!(shown.len(), 2);
+    for record in shown {
+        assert!(["zz-wanted", "zz-discovery"].contains(&record.skill_id.as_str()));
+        assert_eq!(
+            record.context_fingerprint_hash,
+            first["context"]["fingerprint"].as_u64()
+        );
+    }
+
+    let response = client.call_tool("suggest", args)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let second: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(first["context"]["fingerprint"], second["context"]["fingerprint"]);
+    assert_eq!(second["count"], 0, "{second}");
+    assert!(
+        second["discovery_suggestions"].as_array().unwrap().is_empty(),
+        "Discovery must respect the same cooldowns: {second}"
+    );
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() -> Result<()> {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_mcp_fixture("mcp_suggest_load_budget")?;
+    let project = fixture.root.join("requested-project");
+    std::fs::create_dir_all(&project)?;
+    std::fs::write(project.join("request.flag"), "enabled")?;
+    std::fs::write(fixture.root.join("server.flag"), "enabled")?;
+
+    let mut spec = SkillSpec::new("composed-task", "Composed Task");
+    spec.metadata.description = "Context-sensitive task with prerequisites".to_string();
+    spec.metadata.tags = vec!["composed".to_string()];
+    spec.metadata.requires = vec!["rust-error-handling".to_string()];
+    spec.sections.push(SkillSection {
+        id: "rules".to_string(),
+        title: "Rules".to_string(),
+        blocks: vec![
+            SkillBlock {
+                id: "foundation".to_string(),
+                block_type: BlockType::Rule,
+                content: "Apply the prerequisite guidance before changing files.".to_string(),
+            },
+            SkillBlock {
+                id: "request-context".to_string(),
+                block_type: BlockType::Rule,
+                content: "::: if file:request.flag :::\nREQUEST_CONTEXT_GUIDANCE\n::: endif :::"
+                    .to_string(),
+            },
+            SkillBlock {
+                id: "server-context".to_string(),
+                block_type: BlockType::Rule,
+                content: "::: if file:server.flag :::\nSERVER_CONTEXT_GUIDANCE\n::: endif :::"
+                    .to_string(),
+            },
+        ],
+    });
+    fixture.create_skill_in_layer(
+        "composed-task",
+        &ms::core::spec_lens::compile_markdown(&spec),
+        "project",
+    )?;
+    std::fs::write(
+        fixture.skills_dirs["project"].join("composed-task/skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index context-sensitive suggested skill");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut args = json!({
+        "cwd": project,
+        "domain": "composed",
+        "threshold": 0.0,
+        "no_bandit": true,
+        "ignore_cooldowns": true,
+        "discover": true,
+        "limit": 1,
+        "top": 1
+    });
+    for budget in [0, 1] {
+        args["budget"] = json!(budget);
+        args["load"] = json!(false);
+        let response = client.call_tool("suggest", args.clone())?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["count"], 0, "{payload}");
+        assert!(payload["discovery_suggestions"].as_array().unwrap().is_empty());
+
+        args["load"] = json!(true);
+        let response = client.call_tool("suggest", args.clone())?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert!(payload["loaded_skills"].as_array().unwrap().is_empty(), "{payload}");
+    }
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("composed-task")?, 0);
+    assert_eq!(db.count_skill_usage("rust-error-handling")?, 0);
+    drop(db);
+
+    args["budget"] = json!(1000);
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    let loaded = payload["loaded_skills"].as_array().unwrap();
+    assert_eq!(loaded.len(), 2, "{payload}");
+    assert_eq!(loaded[0]["skill_id"], "rust-error-handling");
+    assert_eq!(loaded[1]["skill_id"], "composed-task");
+    assert!(loaded[0]["content"].as_str().unwrap().contains("## Key Patterns"));
+    let content = loaded[1]["content"].as_str().unwrap();
+    assert!(content.contains("REQUEST_CONTEXT_GUIDANCE"), "{content}");
+    assert!(!content.contains("SERVER_CONTEXT_GUIDANCE"), "{content}");
+    let used: u64 = loaded.iter().map(|skill| skill["token_count"].as_u64().unwrap()).sum();
+    assert!(used <= 1000, "{payload}");
+
+    // A subsequent request without cwd still uses the server's directory.
+    // Loading with explicit context must not change the process directory.
+    args.as_object_mut().unwrap().remove("cwd");
+    let response = client.call_tool("suggest", args)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["cwd"], fixture.root.to_string_lossy().as_ref());
+    let content = payload["loaded_skills"][1]["content"].as_str().unwrap();
+    assert!(content.contains("SERVER_CONTEXT_GUIDANCE"), "{content}");
+    assert!(!content.contains("REQUEST_CONTEXT_GUIDANCE"), "{content}");
+    client.kill();
+
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("composed-task")?, 2);
+    assert_eq!(db.count_skill_usage("rust-error-handling")?, 2);
+    Ok(())
+}
+
+#[test]
+fn test_mcp_suggest_validates_parameters_and_preserves_empty_context() -> Result<()> {
+    let mut fixture = E2EFixture::new("mcp_suggest_validation");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"empty-catalog\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let state_paths = ["suggestion_tracking.json", "cooldowns.json", "contextual_bandit.json"];
+    let state_before: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+    for invalid in [
+        json!({"limit": -1}),
+        json!({"limit": "5"}),
+        json!({"threshold": -0.1}),
+        json!({"threshold": 1.1}),
+        json!({"threshold": "0.3"}),
+        json!({"threshold": 1e40}),
+        json!({"budget": -1}),
+        json!({"top": -1}),
+        json!({"explain": "true"}),
+        json!({"discover": 1}),
+        json!({"no_bandit": "false"}),
+        json!({"domain": " "}),
+        json!({"cwd": ""}),
+        json!({"cwd": fixture.root.join("missing-directory")}),
+        json!({"unknown_filter": true}),
+    ] {
+        let response = client.call_tool("suggest", invalid)?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    for (path, before) in state_paths.iter().zip(state_before) {
+        assert_eq!(std::fs::read(fixture.ms_root.join(path)).ok(), before);
+    }
+
+    let response = client.call_tool(
+        "suggest",
+        json!({"cwd": fixture.root, "discover": true, "no_bandit": true}),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["count"], 0);
+    assert_eq!(payload["cwd"], fixture.root.to_string_lossy().as_ref());
+    assert!(payload["context"]["fingerprint"].as_u64().is_some());
+    assert!(
+        payload["detected_contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|context| context["project_type"] == "Rust")
+    );
+    assert!(payload["suggestions"].as_array().unwrap().is_empty());
+    assert!(payload["discovery_suggestions"].as_array().unwrap().is_empty());
+    assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
     client.kill();
     Ok(())
 }

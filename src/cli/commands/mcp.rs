@@ -24,7 +24,6 @@ use tracing::{debug, warn};
 use crate::app::{AppContext, StoreIdentity};
 use crate::cli::output::OutputFormat;
 use crate::cli::output::emit_json;
-use crate::context::detector::ProjectDetector;
 use crate::core::spec_lens::parse_markdown;
 use crate::error::{MsError, Result};
 use crate::lint::rules::all_rules;
@@ -559,29 +558,78 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "suggest".to_string(),
-            description: "Get context-aware skill suggestions based on working directory"
+            description: "Get context-aware skill suggestions with learned ranking, discovery, and optional loading"
                 .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "cwd": {
                         "type": "string",
-                        "description": "Working directory path for context detection"
+                        "description": "Existing working directory for context detection"
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum suggestions (default: 5)",
+                        "minimum": 0,
+                        "description": "Maximum main suggestions (default: 5)",
                         "default": 5
                     },
                     "explain": {
                         "type": "boolean",
-                        "description": "Include explanation for each suggestion",
+                        "description": "Include an explanation and score breakdown",
                         "default": false
                     },
                     "threshold": {
                         "type": "number",
-                        "description": "Minimum relevance score (0.0-1.0)",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Minimum final score for main and discovery suggestions",
                         "default": 0.3
+                    },
+                    "domain": {
+                        "type": "string",
+                        "description": "Filter suggestions by domain, tag, name, or description"
+                    },
+                    "discover": {
+                        "type": "boolean",
+                        "description": "Include up to three eligible under-explored skills",
+                        "default": false
+                    },
+                    "personal": {
+                        "type": "boolean",
+                        "description": "Give additional weight to historical preferences",
+                        "default": false
+                    },
+                    "budget": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Shared token budget for suggestions, or loaded content when load is true"
+                    },
+                    "load": {
+                        "type": "boolean",
+                        "description": "Load the top suggestions and their prerequisites",
+                        "default": false
+                    },
+                    "top": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Maximum main suggestions to load (used with load)",
+                        "default": 3
+                    },
+                    "ignore_cooldowns": {
+                        "type": "boolean",
+                        "description": "Allow recently shown suggestions to appear again",
+                        "default": false
+                    },
+                    "no_bandit": {
+                        "type": "boolean",
+                        "description": "Use deterministic ranking without bandit exploration",
+                        "default": false
+                    },
+                    "for_ntm": {
+                        "type": "boolean",
+                        "description": "Diversify suggestions for NTM multi-agent planning",
+                        "default": false
                     }
                 }
             }),
@@ -1546,141 +1594,135 @@ fn handle_tool_lint(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuggestToolArgs {
+    cwd: Option<String>,
+    limit: Option<usize>,
+    #[serde(default)]
+    explain: bool,
+    threshold: Option<f32>,
+    domain: Option<String>,
+    #[serde(default)]
+    discover: bool,
+    #[serde(default)]
+    personal: bool,
+    budget: Option<usize>,
+    #[serde(default)]
+    load: bool,
+    top: Option<usize>,
+    #[serde(default)]
+    ignore_cooldowns: bool,
+    #[serde(default)]
+    no_bandit: bool,
+    #[serde(default)]
+    for_ntm: bool,
+}
+
 fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let cwd = args
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-
-    let limit = args
-        .get("limit")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(5) as usize;
-
-    let explain = args
-        .get("explain")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-
-    let threshold = args
-        .get("threshold")
-        .and_then(serde_json::Value::as_f64)
-        .unwrap_or(0.3);
-
-    // Detect project context using available detector
-    let detector = crate::context::DefaultDetector::new();
-    let detected_projects = detector.detect(&cwd);
-    let project_tags: Vec<String> = detected_projects
-        .iter()
-        .map(|p| format!("{:?}", p.project_type).to_lowercase())
-        .collect();
-
-    // Blend SignalBandit weight if persisted
-    let signal_bandit_path = ctx.ms_root.join("bandit.json");
-    let signal_boost =
-        if let Ok(bandit) = crate::suggestions::bandit::SignalBandit::load(&signal_bandit_path) {
-            if bandit.total_selections > 0 {
-                let bandit_ctx = crate::suggestions::bandit::SuggestionContext::default();
-                let weights = bandit.estimated_weights(&bandit_ctx);
-                let boost = weights.get(crate::suggestions::bandit::SignalType::ProjectMatch)
-                    + weights.get(crate::suggestions::bandit::SignalType::Bm25)
-                    + weights.get(crate::suggestions::bandit::SignalType::Embedding);
-                (0.85 + 0.15 * boost).clamp(0.8, 1.2)
-            } else {
-                1.0
-            }
-        } else {
-            1.0
-        };
-
-    // Rank skills by context match + quality score + user preferences + bandit boost
-    let all_skills = ctx.db.list_skills(200, 0)?;
-    let mut scored: Vec<_> = all_skills
-        .into_iter()
-        .filter(|s| !ctx.db.has_user_preference(&s.id, "hidden").unwrap_or(false))
-        .filter_map(|s| {
-            let text_lower = format!("{} {} {}", s.id, s.name, s.description).to_lowercase();
-            let mut score = 0.4 + (s.quality_score * 0.2);
-            for tag in &project_tags {
-                if text_lower.contains(tag) || s.metadata_json.to_lowercase().contains(tag) {
-                    score += 0.3;
-                }
-            }
-            if ctx
-                .db
-                .has_user_preference(&s.id, "favorite")
-                .unwrap_or(false)
-            {
-                score += 0.15;
-            }
-            let final_score = (score * signal_boost).min(1.0);
-            if final_score >= threshold {
-                Some((s, final_score))
-            } else {
-                None
-            }
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored.truncate(limit);
-
-    // Record shown suggestions in FeedbackCollector for implicit bandit learning (preserving corrupt files)
-    if !scored.is_empty() {
-        let shown_ids: Vec<String> = scored.iter().map(|(s, _)| s.id.clone()).collect();
-        let tracking_path = crate::suggestions::FeedbackCollector::default_path(&ctx.ms_root);
-        match crate::suggestions::FeedbackCollector::load_checked(&tracking_path) {
-            Ok(mut collector) => {
-                collector.on_suggestions_shown(&shown_ids, None);
-                let _ = collector.save(&tracking_path);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %tracking_path.display(),
-                    error = %err,
-                    "preserving corrupt suggestion tracking file; skipping MCP tracking save"
-                );
-            }
+    let args: SuggestToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid suggest parameters: {err}")))?;
+    if let Some(cwd) = &args.cwd {
+        if cwd.trim().is_empty() || !std::path::Path::new(cwd).is_dir() {
+            return Err(MsError::ValidationFailed(
+                "cwd must name an existing working directory".to_string(),
+            ));
         }
     }
+    if args
+        .domain
+        .as_deref()
+        .is_some_and(|domain| domain.trim().is_empty())
+    {
+        return Err(MsError::ValidationFailed(
+            "domain must not be empty".to_string(),
+        ));
+    }
 
-    // Format detected contexts
-    let contexts: Vec<_> = detected_projects
+    let threshold = args.threshold.unwrap_or(0.3);
+    let suggest_args = super::suggest::SuggestArgs {
+        limit: args.limit.unwrap_or(5),
+        discover: args.discover,
+        personal: args.personal,
+        explain: args.explain,
+        domain: args.domain,
+        load: args.load,
+        top: args.top.unwrap_or(3),
+        cwd: args.cwd,
+        budget: args.budget,
+        ignore_cooldowns: args.ignore_cooldowns,
+        reset_cooldowns: false,
+        no_bandit: args.no_bandit,
+        bandit_exploration: None,
+        reset_bandit: false,
+        for_ntm: args.for_ntm,
+    };
+
+    // Selection, budgets, cooldowns, and feedback share the CLI pipeline.
+    // Only this adapter renders the MCP response; no command output may reach
+    // the JSON-RPC stream before the response envelope.
+    let mut suggest_ctx = ctx.clone();
+    suggest_ctx.output_format = OutputFormat::Json;
+    suggest_ctx.robot_mode = true;
+    let recommendations =
+        super::suggest::recommend(&suggest_ctx, &suggest_args, Some(threshold))?;
+    let suggestions = &recommendations.output;
+    let contexts: Vec<_> = recommendations
+        .detected_contexts
         .iter()
-        .map(|p| {
+        .map(|project| {
             serde_json::json!({
-                "project_type": format!("{:?}", p.project_type),
-                "confidence": p.confidence,
-                "marker_path": p.marker_path.display().to_string(),
-                "marker_pattern": p.marker_pattern,
+                "project_type": format!("{:?}", project.project_type),
+                "confidence": project.confidence,
+                "marker_path": project.marker_path.display().to_string(),
+                "marker_pattern": project.marker_pattern,
             })
         })
         .collect();
 
     let output = serde_json::json!({
-        "cwd": cwd.display().to_string(),
+        "status": "ok",
+        "cwd": suggestions.context.cwd,
         "threshold": threshold,
         "detected_contexts": contexts,
-        "count": scored.len(),
-        "suggestions": scored.iter().map(|(s, score)| {
-            let mut item = serde_json::json!({
-                "skill_id": s.id,
-                "name": s.name,
-                "description": s.description,
-                "score": score,
-            });
-            if explain {
-                item["explanation"] = serde_json::json!(format!(
-                    "Matched project context {:?} (quality {:.0}%)",
-                    project_tags,
-                    s.quality_score * 100.0
-                ));
-            }
-            item
-        }).collect::<Vec<_>>()
+        "context": suggestions.context,
+        "count": suggestions.suggestions.len(),
+        "suggestions": suggestions.suggestions.iter().map(|item| {
+            suggestion_tool_item(item, suggest_args.explain)
+        }).collect::<Vec<_>>(),
+        "discovery_suggestions": suggestions.discovery_suggestions.iter().map(|item| {
+            suggestion_tool_item(item, suggest_args.explain)
+        }).collect::<Vec<_>>(),
+        "loaded_skills": suggestions.loaded_skills,
     });
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+fn suggestion_tool_item(
+    suggestion: &crate::cli::formatters::SuggestionItem,
+    explain: bool,
+) -> Value {
+    let mut item = serde_json::json!({
+        "skill_id": suggestion.skill_id,
+        "name": suggestion.name,
+        "description": suggestion.description,
+        "score": suggestion.confidence,
+        "is_discovery": suggestion.is_discovery,
+        "tags": suggestion.tags,
+    });
+    if explain {
+        item["explanation"] = serde_json::json!(
+            suggestion
+                .reason
+                .as_deref()
+                .unwrap_or("Ranked from working context and usage history")
+        );
+        if let Some(breakdown) = &suggestion.breakdown {
+            item["breakdown"] = serde_json::json!(breakdown);
+        }
+    }
+    item
 }
 
 fn handle_tool_feedback(ctx: &AppContext, args: &Value) -> Result<ToolResult> {

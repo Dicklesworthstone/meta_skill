@@ -3,6 +3,8 @@
 //! Disclosure reveals skill content incrementally based on need, preventing
 //! context bloat while ensuring agents get the guidance they require.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use super::assets::render_companion;
@@ -297,9 +299,23 @@ pub fn disclose(
     assets: &SkillAssets,
     plan: &DisclosurePlan,
 ) -> Result<DisclosedContent, PackError> {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    disclose_in_dir(spec, assets, plan, &working_dir)
+}
+
+/// Disclose content against the caller's working directory without changing
+/// process state, so simultaneous MCP requests can use different projects.
+pub(crate) fn disclose_in_dir(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    plan: &DisclosurePlan,
+    working_dir: &Path,
+) -> Result<DisclosedContent, PackError> {
     match plan {
-        DisclosurePlan::Level(level) => Ok(disclose_level(spec, assets, *level)),
-        DisclosurePlan::Pack(budget) => disclose_packed(spec, assets, budget),
+        DisclosurePlan::Level(level) => {
+            Ok(disclose_level_in_dir(spec, assets, *level, working_dir))
+        }
+        DisclosurePlan::Pack(budget) => disclose_packed(spec, assets, budget, working_dir),
     }
 }
 
@@ -309,6 +325,16 @@ pub fn disclose_level(
     spec: &SkillSpec,
     assets: &SkillAssets,
     level: DisclosureLevel,
+) -> DisclosedContent {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    disclose_level_in_dir(spec, assets, level, &working_dir)
+}
+
+fn disclose_level_in_dir(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    level: DisclosureLevel,
+    working_dir: &Path,
 ) -> DisclosedContent {
     match level {
         DisclosureLevel::Minimal => {
@@ -326,7 +352,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Overview => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(extract_headings(&spec.sections));
+            let body = Some(extract_headings(&spec.sections, working_dir));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -342,7 +368,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Standard => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let full_body = render_sections(&spec.sections);
+            let full_body = render_sections(&spec.sections, working_dir);
             let body = Some(truncate_examples(&full_body, 1500));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
@@ -359,7 +385,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Full => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_sections(&spec.sections));
+            let body = Some(render_sections(&spec.sections, working_dir));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -375,7 +401,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Complete => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_sections(&spec.sections));
+            let body = Some(render_sections(&spec.sections, working_dir));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref())
                 + estimate_tokens_assets(assets);
@@ -392,7 +418,7 @@ pub fn disclose_level(
         }
         DisclosureLevel::Auto => {
             // Default to Standard for Auto
-            disclose_level(spec, assets, DisclosureLevel::Standard)
+            disclose_level_in_dir(spec, assets, DisclosureLevel::Standard, working_dir)
         }
     }
 }
@@ -402,6 +428,7 @@ fn disclose_packed(
     spec: &SkillSpec,
     _assets: &SkillAssets,
     budget: &TokenBudget,
+    working_dir: &Path,
 ) -> Result<DisclosedContent, PackError> {
     // Start with frontmatter (always included)
     let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
@@ -415,7 +442,6 @@ fn disclose_packed(
     let slice_budget = budget.tokens - frontmatter_tokens;
 
     let slice_index = SkillSlicer::slice(spec);
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let eligible_slices: Vec<_> = slice_index
         .slices
         .into_iter()
@@ -423,7 +449,7 @@ fn disclose_packed(
             slice
                 .condition
                 .as_ref()
-                .is_none_or(|pred| pred.evaluate(&working_dir))
+                .is_none_or(|pred| pred.evaluate(working_dir))
         })
         .map(|mut slice| {
             // Reserve each slice's heading and separator independently. This
@@ -571,8 +597,7 @@ fn minimal_frontmatter(meta: &SkillMetadata) -> DisclosedFrontmatter {
 }
 
 /// Extract just the headings from sections
-fn extract_headings(sections: &[SkillSection]) -> String {
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
     let mut out = String::new();
     for section in sections {
         // Overview is also injected into agent context. Never summarize an
@@ -581,7 +606,7 @@ fn extract_headings(sections: &[SkillSection]) -> String {
             let (content, condition, _) = super::slicing::extract_block_directives(&block.content);
             (condition
                 .as_ref()
-                .is_none_or(|predicate| predicate.evaluate(&working_dir))
+                .is_none_or(|predicate| predicate.evaluate(working_dir))
                 && !content.is_empty())
             .then_some(content)
         });
@@ -610,8 +635,7 @@ fn extract_headings(sections: &[SkillSection]) -> String {
 }
 
 /// Render sections to markdown, evaluating any `::: if <expr> :::` conditional blocks.
-fn render_sections(sections: &[SkillSection]) -> String {
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+fn render_sections(sections: &[SkillSection], working_dir: &Path) -> String {
     let mut out = String::new();
     for section in sections {
         let mut rendered_blocks = Vec::new();
@@ -619,7 +643,7 @@ fn render_sections(sections: &[SkillSection]) -> String {
             let (content, condition, _) = super::slicing::extract_block_directives(&block.content);
             if condition
                 .as_ref()
-                .is_none_or(|pred| pred.evaluate(&working_dir))
+                .is_none_or(|pred| pred.evaluate(working_dir))
                 && !content.is_empty()
             {
                 rendered_blocks.push(content);
@@ -787,6 +811,38 @@ mod tests {
         .unwrap();
         assert!(packed.assets.is_empty());
         assert!(packed.token_estimate <= 1000);
+    }
+
+    #[test]
+    fn explicit_working_directory_controls_level_and_packed_disclosure() {
+        let enabled = tempfile::tempdir().unwrap();
+        let disabled = tempfile::tempdir().unwrap();
+        std::fs::write(enabled.path().join("enabled.flag"), "").unwrap();
+        let spec = crate::core::spec_lens::parse_markdown(
+            "# Scoped Skill\n\nDescription.\n\n## Rules\n\n\
+             ::: if file:enabled.flag :::\nPROJECT_ONLY_CONTENT\n::: endif :::\n",
+        )
+        .unwrap();
+        let assets = SkillAssets::default();
+        for plan in [
+            DisclosurePlan::Level(DisclosureLevel::Overview),
+            DisclosurePlan::Level(DisclosureLevel::Standard),
+            DisclosurePlan::Level(DisclosureLevel::Full),
+            DisclosurePlan::Level(DisclosureLevel::Complete),
+            DisclosurePlan::Level(DisclosureLevel::Auto),
+            DisclosurePlan::Pack(TokenBudget::new(2000)),
+        ] {
+            let visible = disclose_in_dir(&spec, &assets, &plan, enabled.path()).unwrap();
+            let hidden = disclose_in_dir(&spec, &assets, &plan, disabled.path()).unwrap();
+            assert!(
+                visible.body.as_deref().unwrap_or("").contains("PROJECT_ONLY_CONTENT"),
+                "{plan:?}"
+            );
+            assert!(
+                !hidden.body.as_deref().unwrap_or("").contains("PROJECT_ONLY_CONTENT"),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]
