@@ -427,7 +427,7 @@ fn define_tools() -> Vec<Tool> {
                 "properties": {
                     "skill": {
                         "type": "string",
-                        "description": "Skill ID, name, or alias to load"
+                        "description": "Skill or meta-skill ID, or skill alias to load"
                     },
                     "full": {
                         "type": "boolean",
@@ -1080,25 +1080,6 @@ fn handle_shutdown(id: Option<Value>) -> JsonRpcResponse {
 }
 
 // ============================================================================
-// Helpers
-// ============================================================================
-
-/// Expand tilde in path strings to home directory
-fn expand_tilde(input: &str) -> std::path::PathBuf {
-    if let Some(stripped) = input.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(stripped);
-        }
-    }
-    if input == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
-    }
-    std::path::PathBuf::from(input)
-}
-
-// ============================================================================
 // Tool Handlers
 // ============================================================================
 
@@ -1213,29 +1194,35 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 
-fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let skill_id = args.get("skill").and_then(|v| v.as_str()).ok_or_else(|| {
-        MsError::ValidationFailed("Missing required parameter: skill".to_string())
-    })?;
+#[derive(Deserialize)]
+struct LoadToolArgs {
+    skill: String,
+    #[serde(default)]
+    full: bool,
+    level: Option<String>,
+    pack: Option<usize>,
+    #[serde(default)]
+    for_ntm: bool,
+    deps: Option<String>,
+}
 
-    let full = args
-        .get("full")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let level = args.get("level").and_then(|v| v.as_str()).map(String::from);
-    let pack = args
-        .get("pack")
-        .and_then(serde_json::Value::as_u64)
-        .map(|v| v as usize);
-    let for_ntm = args
-        .get("for_ntm")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    let deps = match args.get("deps") {
-        None => super::load::DepsMode::Auto,
-        Some(Value::String(value)) if value == "auto" => super::load::DepsMode::Auto,
-        Some(Value::String(value)) if value == "full" => super::load::DepsMode::Full,
-        Some(Value::String(value)) if value == "off" => super::load::DepsMode::Off,
+fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: LoadToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid load parameters: {err}")))?;
+    if let Some(level) = &args.level {
+        if !matches!(
+            level.as_str(),
+            "minimal" | "overview" | "standard" | "full" | "complete"
+        ) {
+            return Err(MsError::ValidationFailed(
+                "level must be one of: minimal, overview, standard, full, complete".to_string(),
+            ));
+        }
+    }
+    let deps = match args.deps.as_deref() {
+        None | Some("auto") => super::load::DepsMode::Auto,
+        Some("full") => super::load::DepsMode::Full,
+        Some("off") => super::load::DepsMode::Off,
         Some(_) => {
             return Err(MsError::ValidationFailed(
                 "deps must be one of: auto, full, off".to_string(),
@@ -1243,70 +1230,71 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         }
     };
 
-    // Look up skill (supporting aliases)
-    let skill = if let Some(s) = ctx.db.get_skill(skill_id)? {
-        s
-    } else if let Some(alias_res) = ctx.db.resolve_alias(skill_id)? {
-        ctx.db
-            .get_skill(&alias_res.canonical_id)?
-            .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()))?
-    } else {
-        return Err(MsError::SkillNotFound(skill_id.to_string()));
+    // Use the same defaults and resolution as `ms load`, including prerequisite
+    // content. A call without disclosure flags must load the skill, not just
+    // return the metadata already available from `show`.
+    let load_args = super::load::LoadArgs {
+        skill: Some(args.skill.clone()),
+        auto: false,
+        no_track: false,
+        threshold: 0.3,
+        confirm: false,
+        dry_run: false,
+        level: args.level.clone(),
+        pack: args.pack,
+        mode: super::load::CliPackMode::Balanced,
+        contract: None,
+        contract_id: None,
+        max_per_group: 2,
+        full: args.full && args.level.is_none() && args.pack.is_none(),
+        complete: false,
+        deps,
+        experiment_id: None,
+        variant_id: None,
+        for_ntm: args.for_ntm,
     };
 
-    let output =
-        if full || level.is_some() || pack.is_some() || for_ntm || args.get("deps").is_some() {
-            let load_args = super::load::LoadArgs {
-                skill: Some(skill.id.clone()),
-                auto: false,
-                no_track: false,
-                threshold: 0.3,
-                confirm: false,
-                dry_run: false,
-                level: level.clone(),
-                pack,
-                mode: super::load::CliPackMode::Balanced,
-                contract: None,
-                contract_id: None,
-                max_per_group: 2,
-                full: full && level.is_none() && pack.is_none(),
-                complete: false,
-                deps,
-                experiment_id: None,
-                variant_id: None,
-                for_ntm,
-            };
-            let loaded = super::load::load_skill(ctx, &load_args, &skill.id)?;
-            let token_estimate = loaded.total_token_count();
-            let dependencies = loaded.dependency_payloads();
-            serde_json::json!({
-                "skill_id": loaded.skill_id,
-                "name": loaded.name,
-                "description": skill.description,
-                "content": loaded.disclosed.body.unwrap_or_default(),
-                "layer": skill.source_layer,
-                "quality_score": skill.quality_score,
-                "level": format!("{:?}", loaded.disclosed.level).to_lowercase(),
-                "token_estimate": token_estimate,
-                "root_token_estimate": loaded.disclosed.token_estimate,
-                "slices_included": loaded.slices_included,
-                "inheritance_chain": loaded.inheritance_chain,
-                "included_from": loaded.included_from,
-                "dependencies_loaded": loaded.dependencies_loaded,
-                "dependencies": dependencies,
-                "scripts": loaded.disclosed.scripts,
-                "references": loaded.disclosed.references,
-                "assets": loaded.disclosed.assets,
-                "warnings": loaded.warnings,
-            })
-        } else {
-            serde_json::json!({
-                "skill_id": skill.id,
-                "name": skill.name,
-                "description": skill.description,
-                "layer": skill.source_layer,
-            })
-        };
+    if let Some(meta) = super::load::try_load_meta_skill(ctx, &load_args, &args.skill)? {
+        let output = serde_json::json!({
+            "type": "meta_skill",
+            "skill_id": meta.meta_skill_id,
+            "name": meta.meta_skill_name,
+            "content": meta.packed_content,
+            "token_estimate": meta.tokens_used,
+            "budget": args.pack,
+            "slices_included": meta.slices_loaded,
+            "slices_skipped": meta.slices_skipped,
+        });
+        return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
+    }
+
+    let loaded = super::load::load_skill(ctx, &load_args, &args.skill)?;
+    let skill = ctx
+        .db
+        .get_skill(&loaded.skill_id)?
+        .ok_or_else(|| MsError::SkillNotFound(loaded.skill_id.clone()))?;
+    let token_estimate = loaded.total_token_count();
+    let dependencies = loaded.dependency_payloads();
+    let output = serde_json::json!({
+        "skill_id": loaded.skill_id,
+        "name": loaded.name,
+        "description": skill.description,
+        "content": loaded.disclosed.body.unwrap_or_default(),
+        "layer": skill.source_layer,
+        "quality_score": skill.quality_score,
+        "level": format!("{:?}", loaded.disclosed.level).to_lowercase(),
+        "token_estimate": token_estimate,
+        "root_token_estimate": loaded.disclosed.token_estimate,
+        "slices_included": loaded.slices_included,
+        "inheritance_chain": loaded.inheritance_chain,
+        "included_from": loaded.included_from,
+        "dependencies_loaded": loaded.dependencies_loaded,
+        "dependencies": dependencies,
+        "scripts": loaded.disclosed.scripts,
+        "references": loaded.disclosed.references,
+        "assets": loaded.disclosed.assets,
+        "warnings": loaded.warnings,
+    });
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
@@ -1730,54 +1718,57 @@ fn handle_tool_feedback(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 
+#[derive(Deserialize)]
+struct IndexToolArgs {
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    force: bool,
+}
+
 fn handle_tool_index(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let force = args
-        .get("force")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-
-    let custom_paths: Option<Vec<String>> =
-        args.get("paths").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        });
-
-    // Collect all configured paths
-    let paths: Vec<std::path::PathBuf> = if let Some(ref custom) = custom_paths {
-        custom.iter().map(std::path::PathBuf::from).collect()
-    } else {
-        // Collect paths from all configured buckets
-        let mut all_paths = Vec::new();
-        for p in &ctx.config.skill_paths.global {
-            all_paths.push(expand_tilde(p));
-        }
-        for p in &ctx.config.skill_paths.project {
-            all_paths.push(expand_tilde(p));
-        }
-        for p in &ctx.config.skill_paths.community {
-            all_paths.push(expand_tilde(p));
-        }
-        for p in &ctx.config.skill_paths.local {
-            all_paths.push(expand_tilde(p));
-        }
-        all_paths
+    let args: IndexToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid index parameters: {err}")))?;
+    if args.paths.iter().any(|path| path.trim().is_empty()) {
+        return Err(MsError::ValidationFailed(
+            "index paths must not be empty".to_string(),
+        ));
+    }
+    let index_args = super::index::IndexArgs {
+        paths: args.paths,
+        force: args.force,
+        watch: false,
+        all: false,
+        from_ru: false,
     };
 
-    // Check which paths exist
-    let existing_paths: Vec<_> = paths.iter().filter(|p| p.exists()).collect();
+    // Keep the server's normal read-only handle: the writer lock belongs only
+    // to this request and is released on success and failure alike. Reuse the
+    // CLI pipeline for locking, validation, dual persistence, and embeddings.
+    let mut index_ctx = ctx.clone();
+    if index_ctx.search.is_readonly() {
+        index_ctx.search =
+            std::sync::Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index"))?);
+    }
+    index_ctx.output_format = OutputFormat::Json;
+    index_ctx.robot_mode = true;
+    let mut report = Value::Null;
+    let indexed = super::index::run_into(&index_ctx, &index_args, Some(&mut report));
+    drop(index_ctx);
 
-    // For MCP, we report configured paths but recommend CLI for full indexing
-    // Full indexing requires locks and transactions that are better handled by CLI
-    let output = serde_json::json!({
-        "configured_paths": paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "existing_paths": existing_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
-        "force": force,
-        "note": "For full indexing with progress, use: ms index --force",
-        "skill_count": ctx.db.list_skills(1000, 0).map(|s| s.len()).unwrap_or(0),
-    });
+    // Readers must see this request's commit immediately, including any valid
+    // skills persisted before a partial failure. Do not wait for Tantivy's
+    // delayed reload or leave cached results from before the index operation.
+    ctx.cache.clear();
+    let reloaded = ctx.search.reload();
+    indexed?;
+    reloaded?;
 
-    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+    let mut result = ToolResult::text(serde_json::to_string_pretty(&report)?);
+    if report["status"] == "partial" {
+        result.is_error = Some(true);
+    }
+    Ok(result)
 }
 
 fn handle_tool_validate(_ctx: &AppContext, args: &Value) -> Result<ToolResult> {
@@ -2212,33 +2203,6 @@ mod tests {
 
         let actions = props["action"]["enum"].as_array().unwrap();
         assert!(!actions.iter().any(|action| action == "set"));
-    }
-
-    #[test]
-    fn test_expand_tilde_no_tilde() {
-        let result = expand_tilde("./foo/bar");
-        assert_eq!(result, std::path::PathBuf::from("./foo/bar"));
-    }
-
-    #[test]
-    fn test_expand_tilde_with_tilde() {
-        let result = expand_tilde("~/test/path");
-        // Should expand to home dir + path (if home exists)
-        if let Some(home) = dirs::home_dir() {
-            assert_eq!(result, home.join("test/path"));
-        } else {
-            assert_eq!(result, std::path::PathBuf::from("~/test/path"));
-        }
-    }
-
-    #[test]
-    fn test_expand_tilde_only() {
-        let result = expand_tilde("~");
-        if let Some(home) = dirs::home_dir() {
-            assert_eq!(result, home);
-        } else {
-            assert_eq!(result, std::path::PathBuf::from("~"));
-        }
     }
 
     #[test]

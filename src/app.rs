@@ -22,11 +22,11 @@ pub struct AppContext {
     pub verbosity: u8,
     /// Whether this context prefers a read-only search index.
     ///
-    /// Set for the long-running `ms mcp serve`, which only ever reads the
-    /// index: taking the Tantivy writer lock for the server's whole lifetime
-    /// would block every `ms index` for as long as an agent session is open
-    /// (issue #193). Remembered so [`reopen_stores`](Self::reopen_stores)
-    /// applies the same policy after a rebuild.
+    /// Set for the long-running `ms mcp serve`, which uses a temporary writer
+    /// only while handling an indexing request. Keeping the Tantivy writer
+    /// lock for the server's whole lifetime would block `ms index` throughout
+    /// an agent session (issue #193). Remembered so
+    /// [`reopen_stores`](Self::reopen_stores) applies the same policy after a rebuild.
     pub search_readonly_preferred: bool,
 }
 
@@ -171,7 +171,8 @@ impl AppContext {
             &cli.command,
             crate::cli::Commands::Load(load_args) if load_args.no_track && !load_args.auto
         );
-        // The MCP server and `ms load` never write to the search index either.
+        // MCP acquires a temporary writer only during an indexing request;
+        // neither it nor `ms load` needs to hold a writer lock between requests.
         let search_readonly_preferred = db_readonly_preferred
             || matches!(
                 cli.command,
@@ -258,8 +259,8 @@ impl AppContext {
     ///
     /// [`AppContext::from_cli`] transparently falls back to a **read-only**
     /// search index when the writable open fails, so that read-only commands
-    /// (`search`, `load`, `list`, …) keep working alongside a live
-    /// `ms mcp serve` that holds the Tantivy writer lock. Commands that mutate
+    /// (`search`, `load`, `list`, …) keep working alongside an active index
+    /// writer. Commands that mutate
     /// the index (`index`, and the other re-indexing paths) must call this
     /// first: without it they would perform partial SQLite/Git writes and then
     /// abort mid-run with an opaque Tantivy "read-only mode" error — exactly the
@@ -289,8 +290,7 @@ impl AppContext {
             if writer_lock.exists() {
                 format!(
                     "another `ms` process is holding the search-index writer lock at {}. \
-                     A running `ms mcp serve` keeps this lock for its entire lifetime; \
-                     stop it (or any other `ms` writing to this index) and retry. \
+                     Wait for its indexing operation to finish and retry. \
                      If you are certain no such process is running, the lock is stale \
                      and can be deleted.",
                     writer_lock.display()

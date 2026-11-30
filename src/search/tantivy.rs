@@ -146,6 +146,12 @@ impl Bm25Index {
         self.writer.is_none()
     }
 
+    /// Make commits from another index handle immediately visible to searches.
+    pub fn reload(&self) -> Result<()> {
+        self.reader.reload()?;
+        Ok(())
+    }
+
     fn require_writer(&self) -> Result<&RwLock<IndexWriter>> {
         self.writer.as_ref().ok_or_else(|| {
             MsError::SearchIndex(tantivy::TantivyError::InternalError(

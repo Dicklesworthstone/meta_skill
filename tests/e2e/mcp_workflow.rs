@@ -558,8 +558,7 @@ fn test_mcp_load_tool() -> Result<()> {
     let response = client.call_tool(
         "load",
         json!({
-            "skill": "rust-error-handling",
-            "full": true
+            "skill": "rust-error-handling"
         }),
     )?;
 
@@ -580,16 +579,65 @@ fn test_mcp_load_tool() -> Result<()> {
     let text = response.tool_text().expect("Should have tool text");
     println!("[MCP] Load result length: {} chars", text.len());
 
-    // Should contain skill content
+    // The default call must return instructions, not merely searchable metadata.
+    let loaded: Value = serde_json::from_str(text)?;
+    assert_eq!(loaded["skill_id"], "rust-error-handling");
+    assert_eq!(loaded["level"], "standard");
     assert!(
-        text.contains("Rust Error Handling") || text.contains("rust-error-handling"),
-        "Should contain skill name"
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("Use `?` operator"),
+        "default load must include the skill's instructions"
     );
-    assert!(
-        text.contains("Result<T, E>") || text.contains("error"),
-        "Should contain skill content"
-    );
+    assert!(loaded["token_estimate"].as_u64().unwrap() > 0);
 
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_meta_skill_content_and_budget() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_load_meta_skill")?;
+    let meta_dir = fixture.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&meta_dir)?;
+    std::fs::write(
+        meta_dir.join("rust-kit.toml"),
+        r#"
+[meta_skill]
+id = "rust-kit"
+name = "Rust Kit"
+description = "Error handling and tests for Rust work"
+recommended_context_tokens = 2000
+
+[[slices]]
+skill_id = "rust-error-handling"
+level = "deep"
+required = true
+
+[[slices]]
+skill_id = "rust-testing"
+level = "deep"
+required = true
+"#,
+    )?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool("load", json!({"skill": "rust-kit"}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(loaded["type"], "meta_skill");
+    assert_eq!(loaded["skill_id"], "rust-kit");
+    let content = loaded["content"].as_str().unwrap();
+    assert!(content.contains("Use `?` operator"));
+    assert!(content.contains("test_example"));
+    assert!(loaded["token_estimate"].as_u64().unwrap() <= 2000);
+    assert!(loaded["slices_included"].as_u64().unwrap() > 0);
+
+    let rejected = client.call_tool("load", json!({"skill": "rust-kit", "pack": 1}))?;
+    assert!(rejected.tool_is_error());
+    assert!(!rejected.tool_text().unwrap().contains("test_example"));
     client.kill();
     Ok(())
 }
@@ -661,6 +709,20 @@ fn test_mcp_load_respects_packing_failure_and_minimal_disclosure() -> Result<()>
     let payload: Value = serde_json::from_str(minimal.tool_text().unwrap())?;
     assert_eq!(payload["content"], "");
     assert_eq!(payload["level"], "minimal");
+
+    for invalid in [
+        json!({"skill": "rust-error-handling", "pack": -1}),
+        json!({"skill": "rust-error-handling", "pack": "100"}),
+        json!({"skill": "rust-error-handling", "level": "typo"}),
+        json!({"skill": "rust-error-handling", "full": "false"}),
+    ] {
+        let rejected = client.call_tool("load", invalid)?;
+        assert!(rejected.tool_is_error(), "{}", rejected.raw);
+        assert!(
+            !rejected.tool_text().unwrap().contains("fn read_file"),
+            "invalid disclosure arguments must not fall back to unrestricted content"
+        );
+    }
     client.kill();
     Ok(())
 }
@@ -1185,14 +1247,27 @@ fn test_mcp_suggest_tool() -> Result<()> {
 fn test_mcp_index_tool() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_index_tool")?;
 
-    fixture.log_step("Test index tool (re-index)");
+    fixture.log_step("Index a new package through MCP");
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
 
+    // This source is deliberately outside the configured roots. Both its spec
+    // and companion must flow through the normal persistent indexing pipeline.
+    let source = fixture.root.join("external-package");
+    std::fs::create_dir_all(source.join("scripts"))?;
+    std::fs::write(
+        source.join("SKILL.md"),
+        "---\nid: mcp-created\nname: MCP Created\ndescription: Quasarwidget maintenance\n---\n\n## Rules\n\n- Inspect the quasarwidget before applying changes.\n",
+    )?;
+    std::fs::write(
+        source.join("scripts/check.sh"),
+        "echo MCP_INDEX_COMPANION\n",
+    )?;
     let response = client.call_tool(
         "index",
         json!({
-            "force": false
+            "paths": [source],
+            "force": true
         }),
     )?;
 
@@ -1201,18 +1276,136 @@ fn test_mcp_index_tool() -> Result<()> {
         !response.contains_ansi(),
         "Response should not contain ANSI codes"
     );
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let indexed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(indexed["status"], "ok");
+    assert_eq!(indexed["indexed"], 1);
+    assert_eq!(indexed["package_summary"]["skills_with_companions"], 1);
 
-    let text = response.tool_text().expect("Should have tool text");
-    println!("[MCP] Index result: {}", &text[..text.len().min(500)]);
+    // No delay or new server: subsequent requests must observe the commit.
+    let searched = client.call_tool("search", json!({"query": "quasarwidget"}))?;
+    assert!(!searched.tool_is_error(), "{}", searched.raw);
+    let search: Value = serde_json::from_str(searched.tool_text().unwrap())?;
+    assert_eq!(search["results"][0]["id"], "mcp-created");
 
+    // Loading still works after the source disappears because indexing archived
+    // the complete package, rather than only populating the search index.
+    std::fs::rename(&source, fixture.root.join("moved-external-package"))?;
+    let response =
+        client.call_tool("load", json!({"skill": "mcp-created", "level": "complete"}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert!(
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("Inspect the quasarwidget")
+    );
+    assert_eq!(loaded["assets"][0]["path"], "scripts/check.sh");
+    assert_eq!(loaded["assets"][0]["content"], "echo MCP_INDEX_COMPANION\n");
+
+    // A finished MCP indexing request must release its writer lock so the CLI
+    // can update the catalog while this same server remains alive.
+    let cli_index = fixture.run_ms(&["--robot", "index", "--force"]);
+    fixture.assert_success(&cli_index, "CLI index after MCP indexing");
+    assert_eq!(cli_index.json()["indexed"], 3);
+
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_index_rejects_invalid_parameters_and_writer_conflicts() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_index_rejects_invalid")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    fixture.create_skill_in_layer(
+        "pending-skill",
+        "---\nid: pending-skill\nname: Pending Skill\ndescription: Pending indexing\n---\n\n## Rules\n\n- Verify the pending task.\n",
+        "project",
+    )?;
+
+    for invalid in [
+        json!({"paths": "./skills"}),
+        json!({"paths": [123]}),
+        json!({"paths": [""]}),
+        json!({"force": "true"}),
+    ] {
+        let response = client.call_tool("index", invalid)?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    let writer = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+    let response = client.call_tool("index", json!({}))?;
+    assert!(
+        response.tool_is_error(),
+        "a competing writer must fail before persistence"
+    );
+    let missing = client.call_tool("load", json!({"skill": "pending-skill"}))?;
+    assert!(
+        missing.tool_is_error(),
+        "failed indexing must not persist the pending skill"
+    );
+    drop(writer);
+
+    // Retry uses configured paths when no override is provided.
+    let response = client.call_tool("index", json!({}))?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let indexed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(indexed["status"], "ok");
+    assert_eq!(indexed["indexed"], 4);
+    let loaded = client.call_tool("load", json!({"skill": "pending-skill"}))?;
+    assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+    let payload: Value = serde_json::from_str(loaded.tool_text().unwrap())?;
+    assert!(
+        payload["content"]
+            .as_str()
+            .unwrap()
+            .contains("Verify the pending task")
+    );
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_index_reports_partial_failure_and_keeps_valid_skills_searchable() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_index_partial_failure")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    fixture.create_skill_in_layer(
+        "valid-addition",
+        "---\nid: valid-addition\nname: Valid Addition\ndescription: Nebulalens repair\n---\n\n## Rules\n\n- Inspect the nebulalens.\n",
+        "project",
+    )?;
+    fixture.create_skill_in_layer("malformed", "---\nname: [unterminated\n---\n", "project")?;
+
+    let response = client.call_tool("index", json!({}))?;
+    assert!(
+        response.tool_is_error(),
+        "partial failures must be visible to the agent"
+    );
+    let indexed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(indexed["status"], "partial");
+    assert_eq!(indexed["errors"].as_array().unwrap().len(), 1);
+    assert!(
+        indexed["errors"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("malformed")
+    );
+    let searched = client.call_tool("search", json!({"query": "nebulalens"}))?;
+    assert!(!searched.tool_is_error(), "{}", searched.raw);
+    let search: Value = serde_json::from_str(searched.tool_text().unwrap())?;
+    assert_eq!(search["results"][0]["id"], "valid-addition");
+
+    let _writer = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
     client.kill();
     Ok(())
 }
 
 /// Regression test for issue #193: a long-lived `ms mcp serve` must not hold
 /// the Tantivy writer lock for its lifetime, otherwise `ms index` fails for
-/// as long as any agent session is open. The server only ever reads the
-/// search index, so it must open it read-only.
+/// as long as any agent session is open. The server must keep a read-only
+/// handle between requests, acquiring a temporary writer only for indexing.
 #[test]
 fn test_index_succeeds_while_mcp_server_is_running() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_index_while_serving")?;

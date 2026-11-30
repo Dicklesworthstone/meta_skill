@@ -1180,7 +1180,7 @@ pub struct MetaSkillLoadResultWrapper {
 }
 
 /// Try to load as a meta-skill. Returns None if not found as a meta-skill.
-fn try_load_meta_skill(
+pub(crate) fn try_load_meta_skill(
     ctx: &AppContext,
     args: &LoadArgs,
     skill_ref: &str,
