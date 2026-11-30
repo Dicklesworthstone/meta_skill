@@ -66,6 +66,10 @@ impl CacheKey {
         sorted_deps.sort_by_key(|(k, _)| *k);
 
         let mut hasher = Sha256::new();
+        // Version the resolved representation as well as its source inputs. A
+        // cache produced by an older resolver must not hide corrected merge
+        // semantics behind otherwise unchanged dependency hashes.
+        hasher.update(b"resolved-skill-cache-v2\0");
         hasher.update(skill_id.as_bytes());
         for (dep_id, dep_hash) in sorted_deps {
             hasher.update(dep_id.as_bytes());
@@ -182,8 +186,9 @@ impl DependencyGraph {
             }
         }
 
-        // Remove skills that depend on this skill
-        self.dependents.remove(skill_id);
+        // Incoming edges belong to the dependent skills. Refreshing this
+        // skill's own dependencies must not disconnect its children from
+        // future invalidation.
     }
 
     /// Get all skills that would need invalidation if the given skill changes
@@ -393,7 +398,9 @@ impl ResolutionCache {
 
         if let Some(entry) = memory.get(skill_id) {
             // Validate that dependency hashes match
-            if entry.dependency_hashes == *current_dependency_hashes {
+            if entry.dependency_hashes == *current_dependency_hashes
+                && entry.cache_key_hash == CacheKey::new(skill_id, current_dependency_hashes).hash()
+            {
                 return Some(entry.clone());
             }
         }
@@ -461,7 +468,9 @@ impl ResolutionCache {
             .map_err(|e| MsError::Serialization(format!("failed to parse warnings: {e}")))?;
 
         // Validate dependency hashes
-        if dependency_hashes != *current_dependency_hashes {
+        if dependency_hashes != *current_dependency_hashes
+            || cache_key_hash != CacheKey::new(skill_id, current_dependency_hashes).hash()
+        {
             return Ok(None);
         }
 
@@ -555,18 +564,14 @@ impl ResolutionCache {
 
             // Remove old dependencies
             graph.remove_skill(skill_id);
+            DependencyGraph::remove_skill_from_db(conn, skill_id)?;
 
-            // Add new dependencies
-            for parent_id in &resolved.inheritance_chain {
-                if parent_id != skill_id {
-                    graph.add_dependency(skill_id, parent_id, "extends");
-                    DependencyGraph::add_dependency_to_db(conn, skill_id, parent_id, "extends")?;
-                }
-            }
-
-            for included_id in &resolved.included_from {
-                graph.add_dependency(skill_id, included_id, "includes");
-                DependencyGraph::add_dependency_to_db(conn, skill_id, included_id, "includes")?;
+            // The hashes cover the full source dependency closure, including
+            // missing optional includes. Tracking those references ensures a
+            // newly available include invalidates its former dependents too.
+            for dependency_id in dependency_hashes.keys().filter(|id| *id != skill_id) {
+                graph.add_dependency(skill_id, dependency_id, "dependency");
+                DependencyGraph::add_dependency_to_db(conn, skill_id, dependency_id, "dependency")?;
             }
         }
 
@@ -641,23 +646,32 @@ impl ResolutionCache {
         // Build dependency hashes for cache validation
         let mut dependency_hashes = HashMap::new();
 
-        // Add self
-        if let Some(hash) = compute_hash(skill_id) {
-            dependency_hashes.insert(skill_id.to_string(), hash);
-        }
-
-        // Add parent if extends
-        if let Some(parent_id) = &raw_spec.extends {
-            if let Some(hash) = compute_hash(parent_id) {
-                dependency_hashes.insert(parent_id.clone(), hash);
+        dependency_hashes.insert(
+            skill_id.to_string(),
+            compute_hash(skill_id)
+                .map_or_else(|| crate::storage::tx::compute_content_hash(raw_spec), Ok)?,
+        );
+        let mut pending = Vec::new();
+        pending.extend(raw_spec.extends.iter().cloned());
+        pending.extend(
+            raw_spec
+                .includes
+                .iter()
+                .map(|include| include.skill.clone()),
+        );
+        while let Some(dependency_id) = pending.pop() {
+            if dependency_hashes.contains_key(&dependency_id) {
+                continue;
             }
-        }
-
-        // Add includes
-        for include in &raw_spec.includes {
-            if let Some(hash) = compute_hash(&include.skill) {
-                dependency_hashes.insert(include.skill.clone(), hash);
-            }
+            let Some(dependency) = repository.get(&dependency_id)? else {
+                dependency_hashes.insert(dependency_id, "<missing>".to_string());
+                continue;
+            };
+            let hash = compute_hash(&dependency_id)
+                .map_or_else(|| crate::storage::tx::compute_content_hash(&dependency), Ok)?;
+            dependency_hashes.insert(dependency_id, hash);
+            pending.extend(dependency.extends);
+            pending.extend(dependency.includes.into_iter().map(|include| include.skill));
         }
 
         // Try to get from cache
@@ -909,6 +923,160 @@ mod tests {
 
         let dependents = graph.get_transitive_dependents("parent");
         assert!(!dependents.contains("child"));
+    }
+
+    #[test]
+    fn dependency_graph_refresh_keeps_incoming_edges() {
+        let mut graph = DependencyGraph::new();
+        graph.add_dependency("child", "parent", "extends");
+        graph.add_dependency("grandchild", "child", "extends");
+        graph.remove_skill("child");
+        graph.add_dependency("child", "replacement-parent", "extends");
+
+        assert!(graph.get_transitive_dependents("parent").is_empty());
+        let affected = graph.get_transitive_dependents("replacement-parent");
+        assert!(affected.contains("child"));
+        assert!(affected.contains("grandchild"));
+    }
+
+    struct SpecRepository(HashMap<String, SkillSpec>);
+
+    impl crate::core::resolution::SkillRepository for SpecRepository {
+        fn get(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
+            Ok(self.0.get(skill_id).cloned())
+        }
+    }
+
+    impl SpecRepository {
+        fn hash(&self, id: &str) -> Option<String> {
+            self.0
+                .get(id)
+                .and_then(|spec| crate::storage::tx::compute_content_hash(spec).ok())
+        }
+    }
+
+    fn rule_spec(id: &str, content: &str) -> SkillSpec {
+        let mut spec = SkillSpec::new(id, id);
+        spec.sections.push(crate::core::SkillSection {
+            id: "rules".to_string(),
+            title: "Rules".to_string(),
+            blocks: vec![crate::core::SkillBlock {
+                id: "source-rule".to_string(),
+                block_type: crate::core::BlockType::Rule,
+                content: content.to_string(),
+            }],
+        });
+        spec
+    }
+
+    #[test]
+    fn persisted_cache_checks_transitive_sources_and_replaces_old_edges() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = crate::storage::Database::open(temp.path().join("cache.db"))?;
+        let mut parent = SkillSpec::new("parent", "Parent");
+        parent.extends = Some("base".to_string());
+        let mut child = SkillSpec::new("child", "Child");
+        child.extends = Some("parent".to_string());
+        let mut repo = SpecRepository(HashMap::from([
+            ("base".to_string(), rule_spec("base", "Original guidance")),
+            ("parent".to_string(), parent.clone()),
+            ("child".to_string(), child.clone()),
+        ]));
+
+        let cache = ResolutionCache::new();
+        let resolved =
+            cache.get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))?;
+        assert!(
+            crate::core::spec_lens::compile_markdown(&resolved.spec).contains("Original guidance")
+        );
+
+        // Refreshing the intermediate node must preserve child -> parent,
+        // including after persisting and reloading the dependency graph.
+        cache.get_or_resolve(db.conn(), "parent", &parent, &repo, |id| repo.hash(id))?;
+        cache.save_graph_to_db(db.conn())?;
+        let graph = DependencyGraph::load_from_db(db.conn())?;
+        assert!(graph.get_transitive_dependents("parent").contains("child"));
+
+        repo.0
+            .insert("base".to_string(), rule_spec("base", "Updated guidance"));
+        let reopened = ResolutionCache::new();
+        reopened.load_from_db(db.conn())?;
+        let resolved =
+            reopened.get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))?;
+        let content = crate::core::spec_lens::compile_markdown(&resolved.spec);
+        assert!(content.contains("Updated guidance"));
+        assert!(!content.contains("Original guidance"));
+
+        // Reparenting cannot leave obsolete edges in the persistent graph.
+        child.extends = Some("replacement".to_string());
+        repo.0.insert(
+            "replacement".to_string(),
+            rule_spec("replacement", "Replacement guidance"),
+        );
+        repo.0.insert("child".to_string(), child.clone());
+        reopened.get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))?;
+        let graph = DependencyGraph::load_from_db(db.conn())?;
+        assert!(!graph.get_transitive_dependents("base").contains("child"));
+        assert!(
+            graph
+                .get_transitive_dependents("replacement")
+                .contains("child")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_tracks_missing_includes_and_rejects_older_resolver_entries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = crate::storage::Database::open(temp.path().join("cache.db"))?;
+        let mut composite = SkillSpec::new("composite", "Composite");
+        composite.includes.push(crate::core::skill::SkillInclude {
+            skill: "optional".to_string(),
+            into: crate::core::skill::IncludeTarget::Rules,
+            prefix: None,
+            sections: None,
+            position: crate::core::skill::IncludePosition::Append,
+        });
+        let mut repo = SpecRepository(HashMap::from([(
+            "composite".to_string(),
+            composite.clone(),
+        )]));
+        let cache = ResolutionCache::new();
+        cache.get_or_resolve(db.conn(), "composite", &composite, &repo, |id| {
+            repo.hash(id)
+        })?;
+        let graph = DependencyGraph::load_from_db(db.conn())?;
+        assert!(
+            graph
+                .get_transitive_dependents("optional")
+                .contains("composite")
+        );
+
+        repo.0.insert(
+            "optional".to_string(),
+            rule_spec("optional", "Newly included guidance"),
+        );
+        let resolved = cache.get_or_resolve(db.conn(), "composite", &composite, &repo, |id| {
+            repo.hash(id)
+        })?;
+        assert!(
+            crate::core::spec_lens::compile_markdown(&resolved.spec)
+                .contains("Newly included guidance")
+        );
+
+        let hashes = cache.memory.read().entries["composite"]
+            .dependency_hashes
+            .clone();
+        db.conn()
+            .execute("UPDATE resolved_skill_cache SET cache_key_hash = 'old-resolver'")?;
+        let reopened = ResolutionCache::new();
+        reopened.load_from_db(db.conn())?;
+        assert!(
+            reopened
+                .get_from_db(db.conn(), "composite", &hashes)?
+                .is_none()
+        );
+        Ok(())
     }
 
     // =========================================================================

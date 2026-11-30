@@ -270,12 +270,13 @@ pub fn detect_full_cycle<R: SkillRepository + ?Sized>(
     }
 }
 
-/// Resolve a skill's inheritance, applying parent sections.
-/// Does NOT resolve includes - use `resolve_full` for complete resolution.
+/// Resolve a skill's inheritance, applying the parent's fully composed content.
+/// The current skill's own includes remain pending for `resolve_full`.
 pub fn resolve_extends<R: SkillRepository + ?Sized>(
     skill: &SkillSpec,
     repository: &R,
 ) -> Result<ResolvedSkillSpec> {
+    validate_unique_block_ids(skill)?;
     let mut warnings = Vec::new();
 
     // Base case: no extends
@@ -310,8 +311,9 @@ pub fn resolve_extends<R: SkillRepository + ?Sized>(
             child_id: skill.metadata.id.clone(),
         })?;
 
-    // Recursively resolve parent
-    let resolved_parent = resolve_extends(&parent, repository)?;
+    // A complete load inherits the parent's effective content, including its
+    // includes. Resolve those before applying the child's replacement flags.
+    let resolved_parent = resolve_full(&parent, repository)?;
 
     // Check inheritance depth
     let depth = resolved_parent.inheritance_chain.len() + 1;
@@ -322,7 +324,7 @@ pub fn resolve_extends<R: SkillRepository + ?Sized>(
     }
 
     // Merge child onto parent
-    let merged_spec = merge_skills(&resolved_parent.spec, skill, &mut warnings);
+    let merged_spec = merge_skills(&resolved_parent.spec, skill);
 
     // Build inheritance chain
     let mut inheritance_chain = resolved_parent.inheritance_chain;
@@ -340,12 +342,38 @@ pub fn resolve_extends<R: SkillRepository + ?Sized>(
 }
 
 /// Merge a child skill onto a parent, applying inheritance rules
-fn merge_skills(
-    parent: &SkillSpec,
-    child: &SkillSpec,
-    warnings: &mut Vec<ResolutionWarning>,
-) -> SkillSpec {
+fn merge_skills(parent: &SkillSpec, child: &SkillSpec) -> SkillSpec {
     let mut result = parent.clone();
+
+    // Replacement flags apply to all parent blocks of that type, once. Doing
+    // this inside the child loop would discard every child block but the last.
+    for section in &mut result.sections {
+        section
+            .blocks
+            .retain(|block| !replaces_block_type(child, &block.block_type));
+    }
+
+    // Root/child IDs remain addressable by overlays and contracts. Disambiguate
+    // inherited IDs before appending either skill's blocks, and rewrite the
+    // parent's internal prerequisites to the same IDs.
+    let child_ids = child
+        .sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .map(|block| block.id.clone())
+        .collect();
+    let replacements = collision_replacements(
+        result.sections.iter().flat_map(|section| &section.blocks),
+        &child_ids,
+        &parent.metadata.id,
+    );
+    for block in result
+        .sections
+        .iter_mut()
+        .flat_map(|section| &mut section.blocks)
+    {
+        remap_block(block, &replacements);
+    }
 
     // Always replace these from child
     result.metadata.id = child.metadata.id.clone();
@@ -390,22 +418,89 @@ fn merge_skills(
     result.replace_pitfalls = false;
     result.replace_checklist = false;
 
-    // Preserve includes from child (these will be resolved later)
-    result.includes = child.includes.clone();
+    // The parent's includes were applied before replacement. Only the child's
+    // own includes remain pending, including for callers that resolve in stages.
+    result.includes.clone_from(&child.includes);
 
     // Merge sections based on replace_* flags
-    merge_sections(&mut result.sections, &child.sections, child, warnings);
+    merge_sections(&mut result.sections, &child.sections);
 
     result
 }
 
+/// Preserve existing identities while assigning deterministic IDs to incoming
+/// collisions. Reserve every original incoming ID before choosing replacements
+/// so generated names cannot steal another source block's identity.
+fn collision_replacements<'a>(
+    blocks: impl Iterator<Item = &'a SkillBlock>,
+    occupied: &HashSet<String>,
+    source_id: &str,
+) -> HashMap<String, String> {
+    let blocks: Vec<_> = blocks.collect();
+    let mut reserved = occupied.clone();
+    reserved.extend(blocks.iter().map(|block| block.id.clone()));
+    let mut replacements = HashMap::new();
+    // Skill IDs in the archive are path components, but in-memory callers may
+    // supply other names. Keep generated IDs safe in requires directives too.
+    let scope = if source_id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        source_id.to_string()
+    } else {
+        hex::encode(source_id.as_bytes())
+    };
+    for block in blocks {
+        if !occupied.contains(&block.id) || replacements.contains_key(&block.id) {
+            continue;
+        }
+        // A suffix preserves policy-/invariant- prefixes used by the slicer.
+        let base = format!("{}--from-{scope}", block.id);
+        let mut candidate = base.clone();
+        let mut occurrence = 2usize;
+        while !reserved.insert(candidate.clone()) {
+            candidate = format!("{base}-{occurrence}");
+            occurrence += 1;
+        }
+        replacements.insert(block.id.clone(), candidate);
+    }
+    replacements
+}
+
+/// Remap IDs and only real prerequisite directives, leaving fenced examples
+/// untouched. Rebuild a guarded block without moving its content outside the
+/// conditional scope.
+fn remap_block(block: &mut SkillBlock, replacements: &HashMap<String, String>) {
+    if let Some(id) = replacements.get(&block.id) {
+        block.id.clone_from(id);
+    }
+    remap_prerequisites(block, replacements);
+}
+
+fn remap_prerequisites(block: &mut SkillBlock, replacements: &HashMap<String, String>) {
+    let (content, condition, mut requires) =
+        super::slicing::extract_block_directives(&block.content);
+    let mut changed = false;
+    for required in &mut requires {
+        if let Some(id) = replacements.get(required) {
+            if id.as_str() != required.as_str() {
+                required.clone_from(id);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let body = format!("::: requires {} :::\n{content}", requires.join(", "));
+        block.content = if let Some(condition) = condition {
+            format!("::: if {} :::\n{body}\n::: endif :::", condition.expr)
+        } else {
+            body
+        };
+    }
+}
+
 /// Merge child sections into parent sections
-fn merge_sections(
-    parent_sections: &mut Vec<SkillSection>,
-    child_sections: &[SkillSection],
-    child_spec: &SkillSpec,
-    warnings: &mut Vec<ResolutionWarning>,
-) {
+fn merge_sections(parent_sections: &mut Vec<SkillSection>, child_sections: &[SkillSection]) {
     // Build a map of parent sections by ID for efficient lookup
     let mut parent_map: HashMap<String, usize> = parent_sections
         .iter()
@@ -417,13 +512,7 @@ fn merge_sections(
         if let Some(&parent_idx) = parent_map.get(&child_section.id) {
             // Section exists in parent - merge blocks
             let parent_section = &mut parent_sections[parent_idx];
-            merge_blocks(
-                &mut parent_section.blocks,
-                &child_section.blocks,
-                child_spec,
-                warnings,
-                &parent_section.id,
-            );
+            merge_blocks(&mut parent_section.blocks, &child_section.blocks);
             // Update title if child provides one
             if !child_section.title.is_empty() {
                 parent_section.title = child_section.title.clone();
@@ -436,14 +525,18 @@ fn merge_sections(
     }
 }
 
-/// Merge child blocks into parent blocks based on block types and replace flags
-fn merge_blocks(
-    parent_blocks: &mut Vec<SkillBlock>,
-    child_blocks: &[SkillBlock],
-    child_spec: &SkillSpec,
-    _warnings: &mut Vec<ResolutionWarning>,
-    _section_id: &str,
-) {
+const fn replaces_block_type(child: &SkillSpec, block_type: &BlockType) -> bool {
+    match block_type {
+        BlockType::Rule => child.replace_rules,
+        BlockType::Code => child.replace_examples,
+        BlockType::Pitfall => child.replace_pitfalls,
+        BlockType::Checklist => child.replace_checklist,
+        BlockType::Text | BlockType::Command => false,
+    }
+}
+
+/// Merge child blocks into the remaining parent blocks in stable type order.
+fn merge_blocks(parent_blocks: &mut Vec<SkillBlock>, child_blocks: &[SkillBlock]) {
     // Group parent blocks by type for replacement logic
     let mut blocks_by_type: HashMap<BlockType, Vec<SkillBlock>> = HashMap::new();
     for block in parent_blocks.drain(..) {
@@ -455,26 +548,10 @@ fn merge_blocks(
 
     // Process child blocks
     for child_block in child_blocks {
-        let block_type = &child_block.block_type;
-        let should_replace = match block_type {
-            BlockType::Rule => child_spec.replace_rules,
-            BlockType::Code => child_spec.replace_examples,
-            BlockType::Pitfall => child_spec.replace_pitfalls,
-            BlockType::Checklist => child_spec.replace_checklist,
-            // Text, Command blocks: always append
-            _ => false,
-        };
-
-        if should_replace {
-            // Clear parent blocks of this type and add child's
-            blocks_by_type.insert(block_type.clone(), vec![child_block.clone()]);
-        } else {
-            // Append to existing
-            blocks_by_type
-                .entry(block_type.clone())
-                .or_default()
-                .push(child_block.clone());
-        }
+        blocks_by_type
+            .entry(child_block.block_type.clone())
+            .or_default()
+            .push(child_block.clone());
     }
 
     // Rebuild parent_blocks maintaining a reasonable order
@@ -514,10 +591,8 @@ pub fn resolve_full<R: SkillRepository + ?Sized>(
     repository: &R,
 ) -> Result<ResolvedSkillSpec> {
     super::validation::validate_conditional_blocks(skill)?;
-    // First resolve inheritance
-    let mut resolved = resolve_extends(skill, repository)?;
-
-    // Check for cycles involving includes
+    // Check the complete graph before resolving a parent's includes. Otherwise
+    // an includes/extends cycle could recurse before inheritance detects it.
     match detect_full_cycle(&skill.metadata.id, repository)? {
         CycleDetectionResult::NoCycle => {}
         CycleDetectionResult::CycleFound(cycle) => {
@@ -527,6 +602,8 @@ pub fn resolve_full<R: SkillRepository + ?Sized>(
             });
         }
     }
+
+    let mut resolved = resolve_extends(skill, repository)?;
 
     // Apply includes
     if resolved.spec.has_includes() {
@@ -540,7 +617,33 @@ pub fn resolve_full<R: SkillRepository + ?Sized>(
     }
 
     super::validation::validate_conditional_blocks(&resolved.spec)?;
+    validate_unique_block_ids(&resolved.spec)?;
     Ok(resolved)
+}
+
+/// Slices use block IDs globally, including in prerequisite directives. Section
+/// local duplicates cannot be disambiguated safely and would lose packed content.
+fn validate_unique_block_ids(skill: &SkillSpec) -> Result<()> {
+    let mut sections_by_id = HashMap::new();
+    for section in &skill.sections {
+        for block in &section.blocks {
+            if let Some(previous_section) = sections_by_id.insert(&block.id, &section.id) {
+                return Err(MsError::ValidationFailed(format!(
+                    "Skill '{}' has duplicate block ID '{}' in sections '{}' and '{}'; block IDs must be unique across the skill so packed content and prerequisites remain unambiguous",
+                    skill.metadata.id, block.id, previous_section, section.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Identity of each projection of an included source. Separate projections may
+/// supply prerequisites for one another, but repeated copies keep local links.
+struct IncludeProjection {
+    source_skill: String,
+    source_ids: HashSet<String>,
+    block_ids: HashMap<String, String>,
 }
 
 /// Apply includes to a resolved skill spec.
@@ -548,6 +651,7 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
     resolved: &mut ResolvedSkillSpec,
     repository: &R,
 ) -> Result<()> {
+    let mut projections = Vec::new();
     // Process includes in order
     for include in &resolved.spec.includes.clone() {
         // Get the included skill
@@ -568,7 +672,11 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
         let resolved_included = resolve_full(&included_skill, repository)?;
 
         // Apply the include
-        apply_include(&mut resolved.spec, &resolved_included.spec, include);
+        projections.push(apply_include(
+            &mut resolved.spec,
+            &resolved_included.spec,
+            include,
+        ));
 
         // Track included skill
         resolved.included_from.push(include.skill.clone());
@@ -577,11 +685,25 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
         resolved.warnings.extend(resolved_included.warnings);
     }
 
-    Ok(())
+    resolve_included_prerequisites(&mut resolved.spec, &projections)
 }
 
 /// Apply a single include to the target spec.
-fn apply_include(target: &mut SkillSpec, source: &SkillSpec, include: &SkillInclude) {
+fn apply_include(
+    target: &mut SkillSpec,
+    source: &SkillSpec,
+    include: &SkillInclude,
+) -> IncludeProjection {
+    let mut projection = IncludeProjection {
+        source_skill: include.skill.clone(),
+        source_ids: source
+            .sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .map(|block| block.id.clone())
+            .collect(),
+        block_ids: HashMap::new(),
+    };
     let target_block_type = include.into.to_block_type();
 
     // Extract blocks from source that match the target type
@@ -626,10 +748,8 @@ fn apply_include(target: &mut SkillSpec, source: &SkillSpec, include: &SkillIncl
                     // Keep a leading code fence on its own line so examples
                     // containing directive-shaped text remain literal.
                     let separator = if !prefix.ends_with('\n')
-                        && super::slicing::code_fence_start(
-                            body.lines().next().unwrap_or_default(),
-                        )
-                        .is_some()
+                        && super::slicing::code_fence_start(body.lines().next().unwrap_or_default())
+                            .is_some()
                     {
                         "\n"
                     } else {
@@ -648,7 +768,26 @@ fn apply_include(target: &mut SkillSpec, source: &SkillSpec, include: &SkillIncl
     }
 
     if source_blocks.is_empty() {
-        return;
+        return projection;
+    }
+
+    let occupied = target
+        .sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .map(|block| block.id.clone())
+        .collect();
+    let replacements = collision_replacements(
+        source.sections.iter().flat_map(|section| &section.blocks),
+        &occupied,
+        &include.skill,
+    );
+    for block in &mut source_blocks {
+        let original_id = block.id.clone();
+        if let Some(id) = replacements.get(&original_id) {
+            block.id.clone_from(id);
+        }
+        projection.block_ids.insert(original_id, block.id.clone());
     }
 
     // Find or create the target section
@@ -689,6 +828,58 @@ fn apply_include(target: &mut SkillSpec, source: &SkillSpec, include: &SkillIncl
             blocks: source_blocks,
         });
     }
+    projection
+}
+
+/// Resolve source-local links after every include projection has an identity.
+/// This also handles rules and examples included separately, in either order.
+fn resolve_included_prerequisites(
+    target: &mut SkillSpec,
+    projections: &[IncludeProjection],
+) -> Result<()> {
+    for projection in projections {
+        for output_id in projection.block_ids.values() {
+            let block = target
+                .sections
+                .iter_mut()
+                .flat_map(|section| &mut section.blocks)
+                .find(|block| &block.id == output_id)
+                .expect("included block was just inserted");
+            let (_, _, requires) = super::slicing::extract_block_directives(&block.content);
+            let mut replacements = HashMap::new();
+            for required in requires {
+                if let Some(local_id) = projection.block_ids.get(&required) {
+                    replacements.insert(required, local_id.clone());
+                    continue;
+                }
+                if !projection.source_ids.contains(&required) {
+                    continue;
+                }
+                let candidates: HashSet<_> = projections
+                    .iter()
+                    .filter(|other| other.source_skill == projection.source_skill)
+                    .filter_map(|other| other.block_ids.get(&required))
+                    .collect();
+                if candidates.len() != 1 {
+                    let problem = if candidates.is_empty() {
+                        "was omitted by the include filters; include its section and block type too"
+                    } else {
+                        "was included more than once in separate projections; include the requiring block and its prerequisite together to disambiguate the copies"
+                    };
+                    return Err(MsError::ValidationFailed(format!(
+                        "Skill '{}' includes block '{}' from '{}', but its source-local prerequisite '{}' {problem}",
+                        target.metadata.id, output_id, projection.source_skill, required
+                    )));
+                }
+                replacements.insert(
+                    required,
+                    (*candidates.into_iter().next().expect("one candidate")).clone(),
+                );
+            }
+            remap_prerequisites(block, &replacements);
+        }
+    }
+    Ok(())
 }
 
 /// Check for potential conflicts with includes and add warnings.
@@ -979,6 +1170,141 @@ mod tests {
     }
 
     #[test]
+    fn test_replacements_keep_every_child_block_and_clear_all_parent_sections() {
+        let mut repo = TestRepository::new();
+        let mut parent = make_skill("parent", "Parent");
+        let replaced_types = [
+            BlockType::Rule,
+            BlockType::Code,
+            BlockType::Pitfall,
+            BlockType::Checklist,
+        ];
+        for section_id in ["shared", "parent-only"] {
+            parent.sections.push(SkillSection {
+                id: section_id.into(),
+                title: section_id.into(),
+                blocks: replaced_types
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block_type)| SkillBlock {
+                        id: format!("{section_id}-{index}"),
+                        block_type: block_type.clone(),
+                        content: format!("OLD_{section_id}_{index}"),
+                    })
+                    .chain(std::iter::once(SkillBlock {
+                        id: format!("{section_id}-text"),
+                        block_type: BlockType::Text,
+                        content: format!("KEPT_{section_id}"),
+                    }))
+                    .collect(),
+            });
+        }
+        repo.add(parent);
+        let mut child = make_skill_with_parent("child", "Child", "parent");
+        child.replace_rules = true;
+        child.replace_examples = true;
+        child.replace_pitfalls = true;
+        child.replace_checklist = true;
+        child.sections.push(SkillSection {
+            id: "shared".into(),
+            title: "Child content".into(),
+            blocks: replaced_types
+                .iter()
+                .enumerate()
+                .flat_map(|(index, block_type)| {
+                    (0..2).map(move |occurrence| SkillBlock {
+                        id: format!("child-{index}-{occurrence}"),
+                        block_type: block_type.clone(),
+                        content: format!("CHILD_{index}_{occurrence}"),
+                    })
+                })
+                .collect(),
+        });
+
+        let resolved = resolve_full(&child, &repo).unwrap();
+        let body = packed_body(&resolved.spec);
+        assert!(!body.contains("OLD_"));
+        assert!(body.contains("KEPT_shared"));
+        assert!(body.contains("KEPT_parent-only"));
+        for index in 0..4 {
+            for occurrence in 0..2 {
+                assert!(body.contains(&format!("CHILD_{index}_{occurrence}")));
+            }
+        }
+
+        // Replacing a type with no child blocks means removing it, too.
+        child.sections.clear();
+        let resolved = resolve_full(&child, &repo).unwrap();
+        let body = packed_body(&resolved.spec);
+        assert!(!body.contains("OLD_"));
+        assert!(body.contains("KEPT_shared"));
+    }
+
+    #[test]
+    fn test_parent_includes_are_inherited_and_replaced_as_effective_content() {
+        let mut repo = TestRepository::new();
+        repo.add(make_skill_with_rules(
+            "shared",
+            "Shared",
+            vec!["INHERITED_INCLUDE"],
+        ));
+        repo.add(make_skill_with_rules(
+            "local",
+            "Local",
+            vec!["CHILD_INCLUDE"],
+        ));
+        let mut parent = make_skill_with_rules("parent", "Parent", vec!["PARENT_RULE"]);
+        parent.includes.push(include_rules("shared", None));
+        repo.add(parent);
+        let mut child = make_skill_with_rules("child", "Child", vec!["CHILD_RULE"]);
+        child.extends = Some("parent".into());
+        child.includes.push(include_rules("local", None));
+        repo.add(child.clone());
+        let grandchild = make_skill_with_parent("grandchild", "Grandchild", "child");
+
+        let inherited = resolve_full(&grandchild, &repo).unwrap();
+        let body = packed_body(&inherited.spec);
+        for marker in [
+            "PARENT_RULE",
+            "INHERITED_INCLUDE",
+            "CHILD_RULE",
+            "CHILD_INCLUDE",
+        ] {
+            assert_eq!(
+                body.matches(marker).count(),
+                1,
+                "missing or duplicated {marker}"
+            );
+        }
+        assert!(inherited.included_from.contains(&"shared".into()));
+        assert!(inherited.included_from.contains(&"local".into()));
+
+        let pending = resolve_extends(&child, &repo).unwrap();
+        assert_eq!(pending.spec.includes.len(), 1);
+        let staged = resolve_full(&pending.spec, &repo).unwrap();
+        assert_eq!(
+            serde_json::to_value(&staged.spec).unwrap(),
+            serde_json::to_value(&resolve_full(&child, &repo).unwrap().spec).unwrap(),
+        );
+
+        child.replace_rules = true;
+        repo.add(child.clone());
+        let pending = resolve_extends(&child, &repo).unwrap();
+        let staged = resolve_full(&pending.spec, &repo).unwrap();
+        assert_eq!(
+            serde_json::to_value(&staged.spec).unwrap(),
+            serde_json::to_value(&resolve_full(&child, &repo).unwrap().spec).unwrap(),
+            "staged resolution must not reintroduce replaced inherited includes"
+        );
+        let replaced = resolve_full(&grandchild, &repo).unwrap();
+        let body = packed_body(&replaced.spec);
+        assert!(!body.contains("PARENT_RULE"));
+        assert!(!body.contains("INHERITED_INCLUDE"));
+        assert!(body.contains("CHILD_RULE"));
+        assert!(body.contains("CHILD_INCLUDE"));
+    }
+
+    #[test]
     fn test_new_section_from_child() {
         let mut repo = TestRepository::new();
 
@@ -1059,6 +1385,256 @@ mod tests {
                 .collect(),
         });
         spec
+    }
+
+    fn include_rules(skill: &str, prefix: Option<&str>) -> SkillInclude {
+        SkillInclude {
+            skill: skill.into(),
+            into: IncludeTarget::Rules,
+            prefix: prefix.map(str::to_string),
+            sections: None,
+            position: IncludePosition::Append,
+        }
+    }
+
+    fn packed_body(spec: &SkillSpec) -> String {
+        use crate::core::disclosure::{DisclosurePlan, TokenBudget, disclose};
+        let mut budget = TokenBudget::new(10_000);
+        budget.max_per_group = 100;
+        disclose(spec, &Default::default(), &DisclosurePlan::Pack(budget))
+            .unwrap()
+            .body
+            .unwrap()
+    }
+
+    #[test]
+    fn test_composed_packs_keep_colliding_ids_and_their_own_prerequisites() {
+        let mut repo = TestRepository::new();
+        repo.add(make_skill_with_rules(
+            "parent",
+            "Parent",
+            vec!["PARENT_BASE", "::: requires rule-1 :::\nPARENT_STEP"],
+        ));
+        repo.add(make_skill_with_rules(
+            "source",
+            "Source",
+            vec!["SOURCE_BASE", "::: requires rule-1 :::\nSOURCE_STEP"],
+        ));
+        let mut root = make_skill_with_rules(
+            "root",
+            "Root",
+            vec!["ROOT_BASE", "::: requires rule-1 :::\nROOT_STEP"],
+        );
+        root.extends = Some("parent".into());
+        root.includes.push(include_rules("source", Some("FIRST ")));
+        root.includes.push(include_rules("source", Some("SECOND ")));
+
+        let resolved = resolve_full(&root, &repo).unwrap();
+        let slices = crate::core::slicing::SkillSlicer::slice(&resolved.spec).slices;
+        assert_eq!(slices.len(), 8);
+        let unique: HashSet<_> = slices.iter().map(|slice| &slice.id).collect();
+        assert_eq!(unique.len(), slices.len());
+        for (base_marker, step_marker) in [
+            ("ROOT_BASE", "ROOT_STEP"),
+            ("PARENT_BASE", "PARENT_STEP"),
+            ("FIRST SOURCE_BASE", "FIRST SOURCE_STEP"),
+            ("SECOND SOURCE_BASE", "SECOND SOURCE_STEP"),
+        ] {
+            let base = slices
+                .iter()
+                .find(|slice| slice.content == base_marker)
+                .unwrap();
+            let step = slices
+                .iter()
+                .find(|slice| slice.content == step_marker)
+                .unwrap();
+            assert_eq!(step.requires, [base.id.clone()]);
+        }
+        assert_eq!(
+            slices
+                .iter()
+                .find(|slice| slice.content == "ROOT_BASE")
+                .unwrap()
+                .id,
+            "rule-1"
+        );
+        let again = resolve_full(&root, &repo).unwrap();
+        assert_eq!(
+            serde_json::to_value(&resolved.spec).unwrap(),
+            serde_json::to_value(&again.spec).unwrap(),
+            "identities must be deterministic across loads"
+        );
+        let body = packed_body(&resolved.spec);
+        for marker in [
+            "ROOT_BASE",
+            "ROOT_STEP",
+            "PARENT_BASE",
+            "PARENT_STEP",
+            "FIRST SOURCE_BASE",
+            "FIRST SOURCE_STEP",
+            "SECOND SOURCE_BASE",
+            "SECOND SOURCE_STEP",
+        ] {
+            assert_eq!(
+                body.matches(marker).count(),
+                1,
+                "missing or duplicated {marker}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_include_collision_keeps_policy_identity_and_literal_fenced_requires() {
+        let mut repo = TestRepository::new();
+        let mut source =
+            make_skill_with_rules("source", "Source", vec!["SOURCE_POLICY", "SOURCE_STEP"]);
+        source.sections[0].blocks[0].id = "policy-guard".into();
+        source.sections[0].blocks[1].content =
+            "::: requires policy-guard :::\nSOURCE_STEP\n\n~~~markdown\n::: requires policy-guard :::\n~~~".into();
+        repo.add(source);
+        let mut root = make_skill_with_rules("root", "Root", vec!["ROOT_POLICY", "RESERVED_ID"]);
+        root.sections[0].blocks[0].id = "policy-guard".into();
+        root.sections[0].blocks[1].id = "policy-guard--from-source".into();
+        root.includes.push(include_rules("source", None));
+
+        let resolved = resolve_full(&root, &repo).unwrap();
+        let slices = crate::core::slicing::SkillSlicer::slice(&resolved.spec).slices;
+        let policy = slices
+            .iter()
+            .find(|slice| slice.content == "SOURCE_POLICY")
+            .unwrap();
+        assert_eq!(policy.slice_type, crate::core::skill::SliceType::Policy);
+        assert_ne!(policy.id, "policy-guard");
+        assert_ne!(policy.id, "policy-guard--from-source");
+        let step = slices
+            .iter()
+            .find(|slice| slice.content.starts_with("SOURCE_STEP"))
+            .unwrap();
+        assert_eq!(step.requires, [policy.id.clone()]);
+        assert!(
+            step.content
+                .contains("~~~markdown\n::: requires policy-guard :::\n~~~")
+        );
+        let body = packed_body(&resolved.spec);
+        for marker in ["SOURCE_POLICY", "ROOT_POLICY", "RESERVED_ID", "SOURCE_STEP"] {
+            assert!(body.contains(marker));
+        }
+    }
+
+    #[test]
+    fn test_include_projections_remap_cross_type_and_section_prerequisites_in_either_order() {
+        for cross_type in [false, true] {
+            for reverse_order in [false, true] {
+                let mut source = make_skill_with_rules(
+                    "source",
+                    "Source",
+                    vec!["::: requires example-1 :::\nSOURCE_RULE"],
+                );
+                source.sections.push(SkillSection {
+                    id: "prerequisites".into(),
+                    title: "Prerequisites".into(),
+                    blocks: vec![SkillBlock {
+                        id: "example-1".into(),
+                        block_type: if cross_type {
+                            BlockType::Code
+                        } else {
+                            BlockType::Rule
+                        },
+                        content: "SOURCE_EXAMPLE".into(),
+                    }],
+                });
+                let mut root = make_skill_with_rules("root", "Root", vec!["ROOT_EXAMPLE"]);
+                root.sections[0].blocks[0].id = "example-1".into();
+                let mut rule_include = include_rules("source", None);
+                rule_include.sections = Some(vec!["rules".into()]);
+                let mut prerequisite_include = include_rules("source", None);
+                prerequisite_include.sections = Some(vec!["prerequisites".into()]);
+                if cross_type {
+                    prerequisite_include.into = IncludeTarget::Examples;
+                }
+                root.includes = if reverse_order {
+                    vec![prerequisite_include, rule_include]
+                } else {
+                    vec![rule_include, prerequisite_include]
+                };
+                let mut repo = TestRepository::new();
+                repo.add(source);
+
+                let resolved = resolve_full(&root, &repo).unwrap();
+                let slices = crate::core::slicing::SkillSlicer::slice(&resolved.spec).slices;
+                let prerequisite = slices
+                    .iter()
+                    .find(|s| s.content == "SOURCE_EXAMPLE")
+                    .unwrap();
+                let rule = slices.iter().find(|s| s.content == "SOURCE_RULE").unwrap();
+                assert_eq!(rule.requires, [prerequisite.id.clone()]);
+                assert_ne!(prerequisite.id, "example-1");
+                let body = packed_body(&resolved.spec);
+                for marker in ["ROOT_EXAMPLE", "SOURCE_EXAMPLE", "SOURCE_RULE"] {
+                    assert_eq!(body.matches(marker).count(), 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_include_filters_reject_missing_or_ambiguous_source_local_prerequisites() {
+        let mut source = make_skill_with_rules(
+            "source",
+            "Source",
+            vec!["::: requires example-1 :::\nSOURCE_RULE"],
+        );
+        source.sections.push(SkillSection {
+            id: "examples".into(),
+            title: "Examples".into(),
+            blocks: vec![SkillBlock {
+                id: "example-1".into(),
+                block_type: BlockType::Code,
+                content: "SOURCE_EXAMPLE".into(),
+            }],
+        });
+        let mut root = make_skill_with_rules("root", "Root", vec!["UNRELATED_ROOT_BLOCK"]);
+        root.sections[0].blocks[0].id = "example-1".into();
+        root.includes.push(include_rules("source", None));
+        let mut repo = TestRepository::new();
+        repo.add(source);
+        let error = resolve_full(&root, &repo).unwrap_err().to_string();
+        assert!(error.contains("example-1"));
+        assert!(error.contains("omitted by the include filters"));
+
+        for prefix in ["FIRST ", "SECOND "] {
+            let mut include = include_rules("source", Some(prefix));
+            include.into = IncludeTarget::Examples;
+            root.includes.push(include);
+        }
+        let error = resolve_full(&root, &repo).unwrap_err().to_string();
+        assert!(error.contains("example-1"));
+        assert!(error.contains("included more than once"));
+    }
+
+    #[test]
+    fn test_duplicate_block_ids_across_sections_fail_before_packing() {
+        let mut source = make_skill_with_rules("source", "Source", vec!["FIRST_RULE"]);
+        source.sections.push(SkillSection {
+            id: "other-rules".into(),
+            title: "Other rules".into(),
+            blocks: vec![SkillBlock {
+                id: "rule-1".into(),
+                block_type: BlockType::Rule,
+                content: "SECOND_RULE".into(),
+            }],
+        });
+        let mut repo = TestRepository::new();
+        let error = resolve_full(&source, &repo).unwrap_err().to_string();
+        assert!(error.contains("duplicate block ID 'rule-1'"));
+        assert!(error.contains("other-rules"));
+        repo.add(source);
+        let mut root = make_skill("root", "Root");
+        root.includes.push(include_rules("source", None));
+        assert!(resolve_full(&root, &repo).is_err());
+        root.includes.clear();
+        root.extends = Some("source".into());
+        assert!(resolve_full(&root, &repo).is_err());
     }
 
     #[test]
@@ -1168,7 +1744,6 @@ mod tests {
         assert_eq!(rules_section.blocks[0].content, "[Error] Handle errors");
     }
 
-
     #[test]
     fn test_include_prefix_preserves_conditions_and_prerequisites() {
         let mut repo = TestRepository::new();
@@ -1209,8 +1784,7 @@ mod tests {
 
     #[test]
     fn test_include_prefix_keeps_fenced_directives_literal() {
-        let literal =
-            "~~~markdown\n::: if unknown:example :::\nLITERAL\n::: endif :::\n~~~";
+        let literal = "~~~markdown\n::: if unknown:example :::\nLITERAL\n::: endif :::\n~~~";
         let guarded = format!("::: if file:enabled.flag :::\n{literal}\n::: endif :::");
         let mut repo = TestRepository::new();
         repo.add(make_skill_with_rules(
