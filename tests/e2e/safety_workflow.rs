@@ -744,3 +744,237 @@ fn test_safety_workflow_complete() -> Result<()> {
     fixture.generate_report();
     Ok(())
 }
+
+
+/// A simulation must execute the committed canonical package and report its
+/// actual outcome, including failure in robot mode.
+#[cfg(unix)]
+mod simulation_steps {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::E2EFixture;
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+    use ms::error::Result;
+    use serde_json::Value;
+
+    fn fixture_with_guard(scenario: &str) -> Result<(E2EFixture, PathBuf)> {
+        let mut fixture = E2EFixture::new(scenario);
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let guard = fixture.root.join("simulation-dcg");
+        fs::write(
+            &guard,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'dcg 0.0.0'; exit 0; fi\necho '{\"decision\":\"allow\"}'\n",
+        )?;
+        fs::set_permissions(&guard, fs::Permissions::from_mode(0o755))?;
+        Ok((fixture, guard))
+    }
+
+    fn write_spec(fixture: &E2EFixture, spec: &SkillSpec) -> Result<PathBuf> {
+        let directory = fixture.skills_dirs["project"].join(&spec.metadata.id);
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join("SKILL.md"),
+            ms::core::spec_lens::compile_markdown(spec),
+        )?;
+        fs::write(
+            directory.join("skill.spec.json"),
+            serde_json::to_vec_pretty(spec)?,
+        )?;
+        Ok(directory)
+    }
+
+    fn command_spec(id: &str, block_type: BlockType, content: &str) -> SkillSpec {
+        let mut spec = SkillSpec::new(id, id);
+        spec.metadata.description = "Simulation workflow regression".into();
+        spec.sections.push(SkillSection {
+            id: "steps".into(),
+            title: "Steps".into(),
+            blocks: vec![SkillBlock {
+                id: format!("{id}-command"),
+                block_type,
+                content: content.into(),
+            }],
+        });
+        spec
+    }
+
+    fn stdout_from(report: &Value) -> String {
+        report["element_results"]
+            .as_array()
+            .expect("simulation elements")
+            .iter()
+            .filter_map(|element| element["stdout"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn simulation_runs_composed_commands_with_committed_scripts_and_fixture_guards() -> Result<()> {
+        let (mut fixture, guard) = fixture_with_guard("simulation_canonical_package")?;
+        let parent = command_spec(
+            "simulation-parent",
+            BlockType::Command,
+            "./scripts/parent-check.sh",
+        );
+        let parent_directory = write_spec(&fixture, &parent)?;
+        fs::create_dir_all(parent_directory.join("scripts"))?;
+        let parent_script = parent_directory.join("scripts/parent-check.sh");
+        fs::write(&parent_script, "#!/bin/sh\nprintf inherited-command\n")?;
+        fs::set_permissions(&parent_script, fs::Permissions::from_mode(0o755))?;
+        let mut child = command_spec(
+            "simulation-child",
+            BlockType::Command,
+            "::: if file:enabled.flag :::\nvalue=ready\nfor item in one two; do\n  printf '%s:%s\\n' \"$value\" \"$item\"\ndone\n./scripts/check.sh\n::: endif :::",
+        );
+        child.extends = Some(parent.metadata.id.clone());
+        child.sections[0].blocks.push(SkillBlock {
+            id: "disabled-command".into(),
+            block_type: BlockType::Command,
+            content: "::: if file:never-present.flag :::\nexit 97\n::: endif :::".into(),
+        });
+        let directory = write_spec(&fixture, &child)?;
+        fs::create_dir_all(directory.join("scripts"))?;
+        let script = directory.join("scripts/check.sh");
+        fs::write(&script, "#!/bin/sh\nprintf archived-script\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+        let output = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&output, "index canonical package");
+
+        // The simulation must not execute subsequently changed live sources,
+        // including companions referenced by inherited commands.
+        fs::write(&script, "#!/bin/sh\nexit 91\n")?;
+        fs::write(&parent_script, "#!/bin/sh\nexit 92\n")?;
+        let inputs = fixture.root.join("simulation-inputs");
+        fs::create_dir(&inputs)?;
+        fs::write(inputs.join("enabled.flag"), "")?;
+        let output = fixture.run_ms_with_env(
+            &[
+                "--robot", "simulate", "simulation-child", "--with-fixtures",
+                inputs.to_str().unwrap(),
+            ],
+            &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
+        );
+        fixture.assert_success(&output, "simulate composed canonical package");
+        let report = output.json();
+        assert_eq!(report["result"], "success", "{report}");
+        assert_eq!(report["element_results"].as_array().unwrap().len(), 2);
+        let stdout = stdout_from(&report);
+        for expected in ["inherited-command", "ready:one", "ready:two", "archived-script"] {
+            assert!(stdout.contains(expected), "{expected}: {report}");
+        }
+        assert!(
+            !report["fs_changes"]["created"].as_array().unwrap().iter()
+                .any(|path| path == "scripts/check.sh"),
+            "package setup is the baseline, not a simulated change: {report}"
+        );
+        assert!(!fixture.root.join("enabled.flag").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn simulation_rejects_conflicting_companions_before_running_commands() -> Result<()> {
+        let (mut fixture, guard) = fixture_with_guard("simulation_companion_conflict")?;
+        let parent = command_spec(
+            "conflict-parent",
+            BlockType::Command,
+            "./scripts/shared.sh",
+        );
+        let mut child = command_spec(
+            "conflict-child",
+            BlockType::Command,
+            "./scripts/shared.sh",
+        );
+        child.extends = Some(parent.metadata.id.clone());
+        for (spec, script) in [
+            (&parent, "#!/bin/sh\nprintf parent-version\n"),
+            (&child, "#!/bin/sh\nprintf child-version\n"),
+        ] {
+            let directory = write_spec(&fixture, spec)?;
+            fs::create_dir_all(directory.join("scripts"))?;
+            let path = directory.join("scripts/shared.sh");
+            fs::write(&path, script)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        }
+        let output = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&output, "index conflicting packages");
+        let output = fixture.run_ms_with_env(
+            &["--robot", "simulate", "conflict-child"],
+            &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
+        );
+        assert!(!output.success);
+        let response = output.json();
+        let error = response.to_string();
+        assert!(error.contains("scripts/shared.sh"), "{response}");
+        assert!(error.contains("conflict-parent"), "{response}");
+        assert!(error.contains("conflict-child"), "{response}");
+        assert!(!output.stdout.contains("parent-version"));
+        assert!(!output.stdout.contains("child-version"));
+        Ok(())
+    }
+
+    #[test]
+    fn simulation_failures_exit_nonzero_and_preserve_one_report_and_transcript() -> Result<()> {
+        let (mut fixture, guard) = fixture_with_guard("simulation_failure_report")?;
+        write_spec(
+            &fixture,
+            &command_spec("simulation-failure", BlockType::Command, "exit 7"),
+        )?;
+        let output = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&output, "index failing simulation");
+        let transcript = fixture.root.join("simulation-transcript.json");
+        let output = fixture.run_ms_with_env(
+            &[
+                "--robot", "simulate", "simulation-failure", "--record-transcript",
+                transcript.to_str().unwrap(),
+            ],
+            &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
+        );
+        assert!(!output.success, "{}", output.stdout);
+        let report = output.json();
+        assert_eq!(report["element_results"][0]["status"], "failed");
+        assert_eq!(report["element_results"][0]["exit_code"], 7);
+        assert!(report["result"]["failure"]["reason"].is_string());
+        let saved: Value = serde_json::from_slice(&fs::read(transcript)?)?;
+        assert_eq!(saved, report);
+        Ok(())
+    }
+
+    #[test]
+    fn simulation_cannot_succeed_when_every_element_is_skipped_or_time_is_exhausted() -> Result<()> {
+        let (mut fixture, guard) = fixture_with_guard("simulation_incomplete")?;
+        write_spec(
+            &fixture,
+            &command_spec(
+                "simulation-unsupported", BlockType::Code,
+                "~~~unknown-language\nnot executable\n~~~",
+            ),
+        )?;
+        write_spec(
+            &fixture,
+            &command_spec("simulation-expired", BlockType::Command, "printf must-not-run"),
+        )?;
+        let output = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&output, "index incomplete simulations");
+        let skipped = fixture.run_ms_with_env(
+            &["--robot", "simulate", "simulation-unsupported"],
+            &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
+        );
+        assert!(!skipped.success, "{}", skipped.stdout);
+        let report = skipped.json();
+        assert_eq!(report["element_results"][0]["status"], "skipped");
+        assert!(report["result"]["failure"]["reason"].as_str().unwrap().contains("no runnable"));
+
+        let expired = fixture.run_ms_with_env(
+            &["--robot", "simulate", "simulation-expired", "--timeout", "0ms"],
+            &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
+        );
+        assert!(!expired.success, "{}", expired.stdout);
+        let report = expired.json();
+        assert!(report["element_results"].as_array().unwrap().is_empty());
+        assert!(report["result"]["failure"]["reason"].as_str().unwrap().contains("timeout"));
+        Ok(())
+    }
+}

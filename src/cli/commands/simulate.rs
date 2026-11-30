@@ -8,7 +8,9 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_human, emit_json};
 use crate::error::{MsError, Result};
-use crate::simulation::{ElementStatus, SimulationConfig, SimulationEngine, SimulationReport};
+use crate::simulation::{
+    ElementStatus, SimulationConfig, SimulationEngine, SimulationReport, SimulationResult,
+};
 use crate::utils::format::truncate_string;
 
 #[derive(Args, Debug)]
@@ -70,11 +72,19 @@ pub fn run(ctx: &AppContext, args: &SimulateArgs) -> Result<()> {
     }
 
     if ctx.output_format != OutputFormat::Human {
-        return emit_json(&report);
+        emit_json(&report)?;
+    } else {
+        render_human(&report);
     }
-
-    render_human(&report);
-    Ok(())
+    match &report.result {
+        SimulationResult::Success => Ok(()),
+        SimulationResult::PartialSuccess { failed, .. } => Err(MsError::TestsFailed(format!(
+            "simulation failed for {failed} element(s)"
+        ))),
+        SimulationResult::Failure { reason } => Err(MsError::TestsFailed(format!(
+            "simulation failed: {reason}"
+        ))),
+    }
 }
 
 fn render_human(report: &SimulationReport) {
@@ -153,19 +163,43 @@ fn render_human(report: &SimulationReport) {
 
 fn parse_duration(raw: &str) -> Option<std::time::Duration> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let (digits, unit) = if let Some(value) = trimmed.strip_suffix("ms") {
+        (value, "ms")
+    } else if let Some(value) = trimmed.strip_suffix('s') {
+        (value, "s")
+    } else if let Some(value) = trimmed.strip_suffix('m') {
+        (value, "m")
+    } else {
+        (trimmed, "s")
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    let (value, suffix) = trimmed.chars().partition::<String, _>(char::is_ascii_digit);
-    let value: u64 = value.parse().ok()?;
-    match suffix.as_str() {
+    let value: u64 = digits.parse().ok()?;
+    match unit {
         "ms" => Some(std::time::Duration::from_millis(value)),
-        "s" | "" => Some(std::time::Duration::from_secs(value)),
-        "m" => Some(std::time::Duration::from_secs(value * 60)),
+        "s" => Some(std::time::Duration::from_secs(value)),
+        "m" => Some(std::time::Duration::from_secs(value.checked_mul(60)?)),
         _ => None,
     }
 }
 
 fn truncate_line(value: &str, max: usize) -> String {
     truncate_string(value, max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_duration;
+    use std::time::Duration;
+
+    #[test]
+    fn simulation_deadlines_reject_malformed_and_overflowing_values() {
+        assert_eq!(parse_duration("250ms"), Some(Duration::from_millis(250)));
+        assert_eq!(parse_duration("2m"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_duration("0s"), Some(Duration::ZERO));
+        for value in ["1s2", "s12", "-1s", "1.5s", "1 m", "18446744073709551615m"] {
+            assert!(parse_duration(value).is_none(), "{value}");
+        }
+    }
 }

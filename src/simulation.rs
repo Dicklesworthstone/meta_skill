@@ -3,7 +3,7 @@
 //! Executes runnable elements from skills in an isolated temp workspace and
 //! emits a structured report.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,10 +15,12 @@ use tempfile::TempDir;
 use walkdir::WalkDir;
 
 use crate::app::AppContext;
-use crate::core::skill::{BlockType, SkillSpec};
-use crate::core::spec_lens::parse_markdown;
+use crate::core::assets::AssetSnapshot;
+use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+use crate::core::skill::{BlockType, CompanionFile, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
+use crate::storage::git::GitArchive;
 use crate::storage::sqlite::SkillRecord;
 
 #[derive(Debug, Clone)]
@@ -155,20 +157,29 @@ impl<'a> SimulationEngine<'a> {
         config: SimulationConfig,
     ) -> Result<SimulationReport> {
         let skill = resolve_skill(self.ctx, skill_ref)?;
-        let spec = parse_markdown(&skill.body).map_err(|err| {
-            MsError::ValidationFailed(format!("failed to parse skill body: {err}"))
-        })?;
+        let repository = DbSkillRepository::with_archive(&self.ctx.db, &self.ctx.git);
+        let spec = repository
+            .get(&skill.id)?
+            .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
+        let resolved = resolve_full(&spec, &repository)?;
 
         let mut sandbox = SimulationSandbox::new(config.clone())?;
         if let Some(fixtures_path) = fixtures {
             sandbox.setup_fixtures(fixtures_path)?;
         }
+        let assets = composed_assets(&spec, &repository, &self.ctx.git)?;
+        sandbox.setup_assets(&assets)?;
 
         let started = chrono::Utc::now().to_rfc3339();
         let start_clock = Instant::now();
-        let mut warnings = Vec::new();
+        sandbox.deadline = start_clock.checked_add(config.total_timeout);
+        let mut warnings: Vec<String> = resolved
+            .warnings
+            .iter()
+            .map(|warning| format!("composition: {warning:?}"))
+            .collect();
         let mut issues = Vec::new();
-        let elements = extract_elements(&spec);
+        let elements = extract_elements(&resolved.spec, sandbox.workspace.path())?;
         if elements.is_empty() {
             warnings.push("no simulatable elements found".to_string());
         }
@@ -176,9 +187,12 @@ impl<'a> SimulationEngine<'a> {
         let mut results = Vec::new();
         let mut passed = 0usize;
         let mut failed = 0usize;
+        let mut timed_out = false;
 
         for element in elements {
-            if start_clock.elapsed() > config.total_timeout {
+            let remaining = config.total_timeout.saturating_sub(start_clock.elapsed());
+            if remaining.is_zero() {
+                timed_out = true;
                 issues.push(SimulationIssue {
                     severity: IssueSeverity::Error,
                     element: "overall".to_string(),
@@ -188,29 +202,48 @@ impl<'a> SimulationEngine<'a> {
                 break;
             }
 
-            let result = match element {
+            // A command can use only the time left in the whole simulation.
+            sandbox.config.command_timeout = config.command_timeout.min(remaining);
+            let element_start = Instant::now();
+            let label = match &element {
+                SimElement::Command { source, .. } => format!("Command from {source}"),
+                SimElement::CodeSnippet { language, source, .. } => {
+                    format!("Code ({language}) from {source}")
+                }
+                SimElement::Unsupported { language, source } => {
+                    format!("Code ({}) from {source}", language.as_deref().unwrap_or("unknown"))
+                }
+            };
+            let execution = match element {
                 SimElement::Command { command, source } => {
-                    self.run_command(&mut sandbox, &command, &source)?
+                    self.run_command(&mut sandbox, &command, &source)
                 }
                 SimElement::CodeSnippet {
                     language,
                     code,
                     source,
-                } => self.run_code(&mut sandbox, &language, &code, &source)?,
-                SimElement::Unsupported { language, source } => ElementResult {
-                    element: format!(
-                        "Code ({}) from {}",
-                        language.unwrap_or("unknown".to_string()),
-                        source
-                    ),
+                } => self.run_code(&mut sandbox, &language, &code, &source),
+                SimElement::Unsupported { .. } => Ok(ElementResult {
+                    element: label.clone(),
                     status: ElementStatus::Skipped,
                     duration_ms: 0,
                     stdout: None,
                     stderr: None,
                     exit_code: None,
                     note: Some("unsupported language".to_string()),
-                },
+                }),
             };
+            // Keep earlier results and a usable transcript when a command is
+            // refused, unavailable, or times out.
+            let result = execution.unwrap_or_else(|error| ElementResult {
+                element: label,
+                status: ElementStatus::Failed,
+                duration_ms: element_start.elapsed().as_millis() as u64,
+                stdout: None,
+                stderr: Some(error.to_string()),
+                exit_code: None,
+                note: None,
+            });
 
             match result.status {
                 ElementStatus::Passed => passed += 1,
@@ -233,12 +266,26 @@ impl<'a> SimulationEngine<'a> {
         }
 
         let fs_changes = sandbox.fs_changes()?;
-        let duration_ms = start_clock.elapsed().as_millis() as u64;
-        let result = if failed == 0 && !results.is_empty() {
-            SimulationResult::Success
-        } else if failed == 0 && results.is_empty() {
+        let elapsed = start_clock.elapsed();
+        let duration_ms = elapsed.as_millis() as u64;
+        if !timed_out && elapsed >= config.total_timeout {
+            timed_out = true;
+            issues.push(SimulationIssue {
+                severity: IssueSeverity::Error,
+                element: "overall".to_string(),
+                description: "simulation timeout exceeded".to_string(),
+                suggestion: Some("reduce number of elements or increase timeout".to_string()),
+            });
+        }
+        let result = if timed_out {
             SimulationResult::Failure {
-                reason: "no simulatable elements found".to_string(),
+                reason: "simulation timeout exceeded".to_string(),
+            }
+        } else if failed == 0 && passed > 0 {
+            SimulationResult::Success
+        } else if failed == 0 {
+            SimulationResult::Failure {
+                reason: "no runnable elements completed".to_string(),
             }
         } else if passed > 0 {
             SimulationResult::PartialSuccess { passed, failed }
@@ -337,46 +384,112 @@ fn resolve_skill(ctx: &AppContext, skill_ref: &str) -> Result<SkillRecord> {
     )))
 }
 
-fn extract_elements(spec: &SkillSpec) -> Vec<SimElement> {
-    let mut elements = Vec::new();
-    for section in &spec.sections {
-        for block in &section.blocks {
-            if block.block_type != BlockType::Code {
-                continue;
-            }
-            let (lang, content) = parse_code_block(&block.content);
-            if content.trim().is_empty() {
-                continue;
-            }
-            let source = section.title.clone();
-            match lang.as_deref().map(str::to_lowercase) {
-                Some(lang) if is_shell_lang(&lang) => {
-                    for cmd in extract_shell_commands(&content) {
-                        elements.push(SimElement::Command {
-                            command: cmd,
-                            source: source.clone(),
-                        });
+/// Include the archived companions of every source in the resolved composition.
+/// A shared path is safe only when both sources captured the same complete file.
+fn composed_assets(
+    root: &SkillSpec,
+    repository: &impl SkillRepository,
+    archive: &GitArchive,
+) -> Result<AssetSnapshot> {
+    let mut sources = vec![root.clone()];
+    let mut visited = HashSet::new();
+    let mut files: BTreeMap<String, (String, CompanionFile)> = BTreeMap::new();
+    while let Some(spec) = sources.pop() {
+        if !visited.insert(spec.metadata.id.clone()) {
+            continue;
+        }
+        if let Some(snapshot) = archive.read_committed_assets(&spec.metadata.id)? {
+            for file in snapshot.files {
+                // Archive snapshots validate UTF-8 paths before returning.
+                let path = file.path.to_string_lossy().into_owned();
+                if let Some((source, existing)) = files.get(&path) {
+                    if existing != &file {
+                        return Err(MsError::ValidationFailed(format!(
+                            "companion {path} conflicts between skills {source} and {}",
+                            spec.metadata.id
+                        )));
                     }
+                } else {
+                    files.insert(path, (spec.metadata.id.clone(), file));
                 }
-                Some(lang) if is_supported_code_lang(&lang) => {
-                    elements.push(SimElement::CodeSnippet {
-                        language: lang,
-                        code: content.clone(),
-                        source,
-                    });
-                }
-                None => elements.push(SimElement::Unsupported {
-                    language: None,
-                    source,
-                }),
-                Some(lang) => elements.push(SimElement::Unsupported {
-                    language: Some(lang),
-                    source,
-                }),
+            }
+        }
+        if let Some(parent) = &spec.extends {
+            sources.push(
+                repository
+                    .get(parent)?
+                    .ok_or_else(|| MsError::SkillNotFound(parent.clone()))?,
+            );
+        }
+        for include in &spec.includes {
+            // Missing includes are optional in canonical composition and are
+            // already represented in the resolver's warnings.
+            if let Some(included) = repository.get(&include.skill)? {
+                sources.push(included);
             }
         }
     }
-    elements
+
+    let snapshot = AssetSnapshot {
+        format_version: AssetSnapshot::FORMAT_VERSION,
+        files: files.into_values().map(|(_, file)| file).collect(),
+    };
+    // Enforce the same path, size, and count bounds on the combined package.
+    snapshot.validate()?;
+    Ok(snapshot)
+}
+
+fn extract_elements(spec: &SkillSpec, working_dir: &Path) -> Result<Vec<SimElement>> {
+    let mut elements = Vec::new();
+    for section in &spec.sections {
+        for block in &section.blocks {
+            if !matches!(block.block_type, BlockType::Code | BlockType::Command) {
+                continue;
+            }
+            let (content, condition, _) =
+                crate::core::slicing::extract_block_directives(&block.content);
+            if condition
+                .as_ref()
+                .is_some_and(|predicate| !predicate.evaluate(working_dir))
+            {
+                continue;
+            }
+            let mut blocks = parse_code_blocks(&content)?;
+            if blocks.is_empty() && !content.trim().is_empty() {
+                let language = (block.block_type == BlockType::Command)
+                    .then(|| "sh".to_string());
+                blocks.push((language, content));
+            }
+            for (language, body) in blocks {
+                if body.trim().is_empty() {
+                    continue;
+                }
+                let source = format!("{} [{}]", section.title, block.id);
+                match language.as_deref().map(str::to_lowercase) {
+                    Some(language) if is_shell_lang(&language) => {
+                        // A fence is one script. Splitting lines changes the
+                        // meaning of variables, loops, heredocs, and pipelines.
+                        let command = body;
+                        if command.lines().any(|line| {
+                            let line = line.trim();
+                            !line.is_empty() && !line.starts_with('#')
+                        }) {
+                            elements.push(SimElement::Command { command, source });
+                        }
+                    }
+                    Some(language) if is_supported_code_lang(&language) => {
+                        elements.push(SimElement::CodeSnippet {
+                            language,
+                            code: body,
+                            source,
+                        });
+                    }
+                    language => elements.push(SimElement::Unsupported { language, source }),
+                }
+            }
+        }
+    }
+    Ok(elements)
 }
 
 fn is_shell_lang(lang: &str) -> bool {
@@ -387,42 +500,36 @@ fn is_supported_code_lang(lang: &str) -> bool {
     matches!(lang, "python" | "py" | "javascript" | "js" | "rust" | "rs")
 }
 
-fn extract_shell_commands(content: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// Extract complete fenced snippets while leaving surrounding explanatory text
+/// out of executable code. Share fence recognition with canonical disclosure.
+fn parse_code_blocks(content: &str) -> Result<Vec<(Option<String>, String)>> {
+    let mut blocks = Vec::new();
+    let mut active = None;
+    let mut language = None;
+    let mut body = Vec::new();
     for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with('#') || trimmed.starts_with('$') {
-            continue;
-        }
-        out.push(trimmed.to_string());
-    }
-    out
-}
-
-fn parse_code_block(content: &str) -> (Option<String>, String) {
-    let mut lines = content.lines();
-    let first = lines.next().unwrap_or("");
-    if first.trim_start().starts_with("```") {
-        let lang = first.trim_start().trim_start_matches("```").trim();
-        let mut body: Vec<&str> = lines.collect();
-        if let Some(last) = body.last() {
-            if last.trim() == "```" {
-                body.pop();
+        if let Some(fence) = active {
+            if crate::core::slicing::code_fence_end(line, fence) {
+                blocks.push((language.take(), body.join("\n")));
+                body.clear();
+                active = None;
+            } else {
+                body.push(line);
             }
+        } else if let Some(fence) = crate::core::slicing::code_fence_start(line) {
+            language = line.trim_start()[fence.1..]
+                .split_whitespace()
+                .next()
+                .map(str::to_string);
+            active = Some(fence);
         }
-        let text = body.join("\n");
-        let language = if lang.is_empty() {
-            None
-        } else {
-            Some(lang.to_string())
-        };
-        return (language, text);
     }
-
-    (None, content.to_string())
+    if active.is_some() {
+        return Err(MsError::ValidationFailed(
+            "cannot simulate an unterminated code fence".to_string(),
+        ));
+    }
+    Ok(blocks)
 }
 
 struct SimulationSandbox {
@@ -430,6 +537,7 @@ struct SimulationSandbox {
     env: HashMap<String, String>,
     initial_state: FileSystemState,
     config: SimulationConfig,
+    deadline: Option<Instant>,
 }
 
 impl SimulationSandbox {
@@ -441,6 +549,7 @@ impl SimulationSandbox {
             env: HashMap::new(),
             initial_state: FileSystemState::empty(),
             config,
+            deadline: None,
         };
         sandbox.initial_state = sandbox.capture_fs_state()?;
         Ok(sandbox)
@@ -454,6 +563,37 @@ impl SimulationSandbox {
             )));
         }
         copy_dir_recursive(fixtures, self.workspace.path())?;
+        self.initial_state = self.capture_fs_state()?;
+        Ok(())
+    }
+
+    fn setup_assets(&mut self, assets: &AssetSnapshot) -> Result<()> {
+        let files = assets.decoded_files()?;
+        // Fixtures may supply project inputs, but must not replace the package
+        // being tested with a different script or reference.
+        for (relative, _) in &files {
+            if self.workspace.path().join(relative).exists() {
+                return Err(MsError::ValidationFailed(format!(
+                    "fixture conflicts with packaged companion {}",
+                    relative.display()
+                )));
+            }
+        }
+        for ((relative, bytes), metadata) in files.into_iter().zip(&assets.files) {
+            let path = self.workspace.path().join(relative);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if metadata.executable { 0o755 } else { 0o644 };
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+            }
+            #[cfg(not(unix))]
+            let _ = metadata;
+        }
         self.initial_state = self.capture_fs_state()?;
         Ok(())
     }
@@ -528,7 +668,23 @@ impl SimulationSandbox {
             command.env(key, value);
         }
 
-        let output = execute_with_timeout(&mut command, self.config.command_timeout)?;
+        // Safety evaluation happens before this method and may consume the
+        // remaining total budget. Never start a command after that deadline.
+        let timeout = self.deadline.map_or(self.config.command_timeout, |deadline| {
+            self.config
+                .command_timeout
+                .min(deadline.saturating_duration_since(Instant::now()))
+        });
+        if timeout.is_zero() {
+            return Err(MsError::Timeout(
+                "simulation timeout exceeded before command execution".to_string(),
+            ));
+        }
+        let output = execute_with_timeout(
+            &mut command,
+            timeout,
+            self.config.max_output_bytes,
+        )?;
         let stdout = truncate_output(&output.stdout, self.config.max_output_bytes);
         let stderr = truncate_output(&output.stderr, self.config.max_output_bytes);
 
@@ -628,61 +784,120 @@ fn extension_for_language(lang: &str) -> &'static str {
     }
 }
 
-fn execute_with_timeout(command: &mut Command, timeout: Duration) -> Result<std::process::Output> {
+fn execute_with_timeout(
+    command: &mut Command,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<std::process::Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn().map_err(|err| {
         MsError::Config(format!(
             "failed to execute command '{}': {err}",
             command_str(command)
         ))
     })?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| MsError::Config("failed to capture stdout for command".to_string()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| MsError::Config("failed to capture stderr for command".to_string()))?;
-
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut reader = stdout;
-        let _ = reader.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut reader = stderr;
-        let _ = reader.read_to_end(&mut buf);
-        buf
-    });
-
     let start = Instant::now();
+    let stdout = child.stdout.take().expect("stdout was piped");
+    let stderr = child.stderr.take().expect("stderr was piped");
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = stdout_tx.send(capture_bounded(stdout, max_output_bytes));
+    });
+    std::thread::spawn(move || {
+        let _ = stderr_tx.send(capture_bounded(stderr, max_output_bytes));
+    });
+
+    let timed_out = || {
+        MsError::Timeout(format!(
+            "command timed out after {}ms",
+            timeout.as_millis()
+        ))
+    };
     loop {
-        if let Some(status) = child
-            .try_wait()
-            .map_err(|err| MsError::Config(format!("failed to poll command: {err}")))?
-        {
-            let stdout = stdout_handle.join().unwrap_or_else(|_| Vec::new());
-            let stderr = stderr_handle.join().unwrap_or_else(|_| Vec::new());
-            return Ok(std::process::Output {
-                status,
-                stdout,
-                stderr,
-            });
+        if start.elapsed() >= timeout {
+            terminate_child(&mut child);
+            return Err(timed_out());
         }
-
-        if start.elapsed() > timeout {
-            let _ = child.kill();
-            return Err(MsError::Timeout(format!(
-                "command timed out after {}s",
-                timeout.as_secs()
-            )));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // A background descendant can keep either pipe open after its
+                // shell exits. Reading output must obey the same deadline.
+                let capture = || -> Result<std::process::Output> {
+                    let stdout = stdout_rx
+                        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+                        .map_err(|_| timed_out())??;
+                    let stderr = stderr_rx
+                        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+                        .map_err(|_| timed_out())??;
+                    Ok(std::process::Output { status, stdout, stderr })
+                };
+                let output = capture();
+                // A descendant may close both pipes and continue running after
+                // the shell exits. Clean up its group even on successful output.
+                terminate_child(&mut child);
+                return output;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                terminate_child(&mut child);
+                return Err(MsError::Config(format!("failed to poll command: {error}")));
+            }
         }
-
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(
+            Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())),
+        );
     }
+}
+
+/// Drain both pipes continuously while retaining only a bounded prefix plus one
+/// byte so the existing renderer can report truncation without unbounded memory.
+fn capture_bounded(mut reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let limit = max_bytes.saturating_add(1);
+    let mut retained = Vec::with_capacity(limit.min(8192));
+    let mut buffer = [0u8; 8192];
+    loop {
+        let count = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let keep = count.min(limit.saturating_sub(retained.len()));
+        retained.extend_from_slice(&buffer[..keep]);
+    }
+    Ok(retained)
+}
+
+/// Commands get their own process group on Unix. Stop remaining descendants
+/// when their shell finishes or times out, and reap the shell if needed.
+fn terminate_child(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let group = format!("-{}", child.id());
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &group])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn truncate_output(bytes: &[u8], max: usize) -> String {
@@ -717,7 +932,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         let entry = entry.map_err(|err| MsError::Config(format!("read fixtures entry: {err}")))?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() || (!file_type.is_dir() && !file_type.is_file()) {
+            return Err(MsError::ValidationFailed(format!(
+                "fixture must be a regular file or directory: {}",
+                src_path.display()
+            )));
+        }
+        if file_type.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
             std::fs::copy(&src_path, &dst_path).map_err(|err| {
@@ -738,42 +960,154 @@ fn hash_content(content: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::skill::{SkillBlock, SkillMetadata, SkillSection, SkillSpec};
+    use crate::core::skill::{SkillBlock, SkillSection};
+
+    fn runnable_spec(block_type: BlockType, content: &str) -> SkillSpec {
+        let mut spec = SkillSpec::new("test", "Test");
+        spec.sections.push(SkillSection {
+            id: "setup".to_string(),
+            title: "Setup".to_string(),
+            blocks: vec![SkillBlock {
+                id: "setup-block-1".to_string(),
+                block_type,
+                content: content.to_string(),
+            }],
+        });
+        spec
+    }
 
     #[test]
     fn parse_code_block_keeps_language_and_body() {
-        let input = "```bash\nls -la\n```";
-        let (lang, body) = parse_code_block(input);
-        assert_eq!(lang.as_deref(), Some("bash"));
-        assert_eq!(body.trim(), "ls -la");
+        let blocks = parse_code_blocks("```bash\nls -la\n```").unwrap();
+        assert_eq!(blocks, vec![(Some("bash".to_string()), "ls -la".to_string())]);
     }
 
     #[test]
     fn extract_elements_from_shell_block() {
-        let spec = SkillSpec {
-            format_version: SkillSpec::FORMAT_VERSION.to_string(),
-            metadata: SkillMetadata {
-                id: "test".to_string(),
-                name: "Test".to_string(),
-                ..Default::default()
-            },
-            sections: vec![SkillSection {
-                id: "setup".to_string(),
-                title: "Setup".to_string(),
-                blocks: vec![SkillBlock {
-                    id: "setup-block-1".to_string(),
-                    block_type: BlockType::Code,
-                    content: "```bash\n# comment\n$ echo skip\nls\n```".to_string(),
-                }],
-            }],
-            ..Default::default()
-        };
-
-        let elements = extract_elements(&spec);
+        let spec = runnable_spec(
+            BlockType::Code,
+            "```bash\n# comment\nvalue=ready\nfor item in one two; do\n  printf '%s:%s\\n' \"$value\" \"$item\"\ndone\ncat <<'EOF'\n$ keep me\nEOF\n```",
+        );
+        let dir = TempDir::new().unwrap();
+        let elements = extract_elements(&spec, dir.path()).unwrap();
         assert_eq!(elements.len(), 1);
         match &elements[0] {
-            SimElement::Command { command, .. } => assert_eq!(command, "ls"),
-            _ => panic!("expected command element"),
+            SimElement::Command { command, .. } => {
+                assert!(command.starts_with("# comment\nvalue=ready\nfor item"));
+                assert!(command.contains("\ndone\ncat <<'EOF'\n$ keep me\nEOF"));
+                assert!(command.contains("\"$value\" \"$item\""));
+            }
+            _ => panic!("expected one complete script"),
         }
+    }
+
+    #[test]
+    fn typed_commands_keep_separate_fences_and_respect_fixture_conditions() {
+        let spec = runnable_spec(
+            BlockType::Command,
+            "::: if file:enabled.flag :::\n````sh\nprintf '```literal```'\n````\n\nObserved context: this is prose.\n\n~~~bash\nprintf second\n~~~\n::: endif :::",
+        );
+        let dir = TempDir::new().unwrap();
+        assert!(extract_elements(&spec, dir.path()).unwrap().is_empty());
+        std::fs::write(dir.path().join("enabled.flag"), "").unwrap();
+        let elements = extract_elements(&spec, dir.path()).unwrap();
+        assert_eq!(elements.len(), 2);
+        match &elements[0] {
+            SimElement::Command { command, .. } => {
+                assert_eq!(command, "printf '```literal```'");
+            }
+            _ => panic!("expected first fenced command"),
+        }
+        match &elements[1] {
+            SimElement::Command { command, .. } => assert_eq!(command, "printf second"),
+            _ => panic!("expected second fenced command"),
+        }
+    }
+
+    #[test]
+    fn malformed_fences_are_rejected_before_execution() {
+        let spec = runnable_spec(BlockType::Command, "```sh\nprintf must-not-run");
+        let dir = TempDir::new().unwrap();
+        assert!(extract_elements(&spec, dir.path()).is_err());
+    }
+
+    #[test]
+    fn captured_output_is_bounded_while_the_pipe_is_drained() {
+        let mut input = std::io::Cursor::new(vec![b'x'; 100_000]);
+        let bytes = capture_bounded(&mut input, 8).unwrap();
+        assert_eq!(input.position(), 100_000);
+        assert_eq!(bytes.len(), 9);
+        assert_eq!(truncate_output(&bytes, 8), "xxxxxxxx...[truncated]");
+    }
+
+    #[test]
+    fn fixtures_cannot_replace_a_committed_companion() {
+        let package = TempDir::new().unwrap();
+        std::fs::create_dir(package.path().join("scripts")).unwrap();
+        std::fs::write(package.path().join("SKILL.md"), "# Package\n").unwrap();
+        std::fs::write(package.path().join("scripts/check.sh"), "printf original").unwrap();
+        let snapshot = crate::core::assets::discover(&package.path().join("SKILL.md")).unwrap();
+        let mut sandbox = SimulationSandbox::new(SimulationConfig::default()).unwrap();
+        sandbox.setup_fixtures(package.path()).unwrap();
+        let error = sandbox.setup_assets(&snapshot).unwrap_err().to_string();
+        assert!(error.contains("fixture conflicts with packaged companion"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_pipe_holders_cannot_escape_the_command_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5 & exit 0"]);
+        command.stdin(Stdio::null());
+        let start = Instant::now();
+        let error = execute_with_timeout(&mut command, Duration::from_millis(80), 1024)
+            .unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_commands_do_not_leave_background_writers_running() {
+        let dir = TempDir::new().unwrap();
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "(sleep 1; printf escaped > late-marker) >/dev/null 2>&1 & exit 0",
+        ]);
+        command.current_dir(dir.path()).stdin(Stdio::null());
+        let output = execute_with_timeout(&mut command, Duration::from_secs(3), 1024)
+            .unwrap();
+        assert!(output.status.success());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            !dir.path().join("late-marker").exists(),
+            "the completed command left a background writer in the workspace"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn noisy_commands_finish_with_bounded_stdout_and_complete_stderr() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf '%0100000d' 0; printf diagnosis >&2"]);
+        command.stdin(Stdio::null());
+        let output = execute_with_timeout(&mut command, Duration::from_secs(5), 16).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 17);
+        assert_eq!(output.stderr.as_slice(), b"diagnosis");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_symlinks_do_not_copy_external_files() {
+        let fixtures = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret = outside.path().join("private.txt");
+        std::fs::write(&secret, "must not be copied").unwrap();
+        std::os::unix::fs::symlink(&secret, fixtures.path().join("escaped.txt")).unwrap();
+        let mut sandbox = SimulationSandbox::new(SimulationConfig::default()).unwrap();
+        assert!(sandbox.setup_fixtures(fixtures.path()).is_err());
+        assert!(!sandbox.workspace.path().join("escaped.txt").exists());
     }
 }
