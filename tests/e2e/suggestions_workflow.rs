@@ -425,6 +425,557 @@ fn test_suggest_discovery_respects_filters_and_cooldowns() -> Result<()> {
 }
 
 #[test]
+fn test_suggest_requirements_downrank_incompatible_skills_and_block_auto_loading() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("suggest_requirement_eligibility");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let other_platform = if std::env::consts::OS == "windows" {
+        "linux"
+    } else {
+        "windows"
+    };
+    for (id, requirements, platforms) in [
+        ("compatible", "", "any"),
+        ("missing-env", "env:MS_TEST_REQUIRED_TOKEN_7B2DE71A", "any"),
+        (
+            "missing-tool",
+            "bin:ms-missing-required-tool-7b2de71a",
+            "any",
+        ),
+        ("wrong-platform", "", other_platform),
+        ("network-unknown", "network:required", "any"),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: A common development procedure\ntags: [eligibility]\nrequires: [{requirements}]\nplatforms: [{platforms}]\ncontext:\n  tools: [ms-optional-missing-tool-7b2de71a]\n---\n\n# {id}\n\n## Rules\n\nVerify the result before completing the task.\n"
+        ))?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index requirement fixture");
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "suggest",
+            "--no-bandit",
+            "--ignore-cooldowns",
+            "--limit",
+            "10",
+            "--discover",
+        ],
+        &[("MS_TEST_REQUIRED_TOKEN_7B2DE71A", "")],
+    );
+    fixture.assert_success(&output, "suggest with unavailable requirements");
+    let json = output.json();
+    let suggestions = json["suggestions"].as_array().expect("suggestions");
+    let item = |id: &str| {
+        suggestions
+            .iter()
+            .find(|item| item["skill_id"] == id)
+            .unwrap()
+    };
+    let compatible_score = item("compatible")["confidence"].as_f64().unwrap();
+    assert!(compatible_score > 0.0, "{json}");
+    for id in ["missing-env", "missing-tool", "wrong-platform"] {
+        let suggestion = item(id);
+        assert_eq!(suggestion["requirements"]["satisfied"], false, "{json}");
+        assert!(
+            (suggestion["confidence"].as_f64().unwrap() - 0.6 * compatible_score).abs() < 1e-5,
+            "{json}"
+        );
+        assert!(
+            suggestion["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "{json}"
+        );
+    }
+    assert_eq!(
+        item("compatible")["requirements"]["satisfied"],
+        true,
+        "{json}"
+    );
+    assert_eq!(
+        item("network-unknown")["requirements"]["satisfied"],
+        true,
+        "{json}"
+    );
+
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "suggest",
+            "--no-bandit",
+            "--ignore-cooldowns",
+            "--limit",
+            "10",
+            "--load",
+            "--top",
+            "5",
+            "--budget",
+            "3000",
+        ],
+        &[(
+            "MS_TEST_REQUIRED_TOKEN_7B2DE71A",
+            "present-but-never-disclosed",
+        )],
+    );
+    fixture.assert_success(&output, "auto-load only compatible suggestions");
+    let loaded_json = output.json();
+    let loaded: Vec<_> = loaded_json["loaded_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert!(loaded.contains(&"compatible"), "{loaded_json}");
+    assert!(loaded.contains(&"missing-env"), "{loaded_json}");
+    assert!(loaded.contains(&"network-unknown"), "{loaded_json}");
+    assert!(!loaded.contains(&"missing-tool"), "{loaded_json}");
+    assert!(!loaded.contains(&"wrong-platform"), "{loaded_json}");
+    assert!(!output.stdout.contains("present-but-never-disclosed"));
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("missing-tool")?, 0);
+    assert_eq!(db.count_skill_usage("wrong-platform")?, 0);
+    Ok(())
+}
+
+#[test]
+fn test_automatic_loading_uses_only_eligible_capability_providers() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("automatic_provider_eligibility");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for (id, tag, requires, provides) in [
+        ("task", "consumer", "shared-capability", ""),
+        ("transitive-task", "consumer", "broken-capability", ""),
+        ("good-provider", "provider", "", "shared-capability"),
+        ("hidden-provider", "provider", "", "shared-capability"),
+        ("deprecated-provider", "provider", "", "shared-capability"),
+        (
+            "broken-provider",
+            "provider",
+            "bin:ms-missing-required-tool-7b2de71a",
+            "shared-capability, broken-capability",
+        ),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: A development procedure\ntags: [{tag}]\nrequires: [{requires}]\nprovides: [{provides}]\n---\n\n# {id}\n\n## Rules\n\nVerify the {id} result.\n"
+        ))?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index providers");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("hidden-provider", "hidden")?;
+    db.update_skill_deprecation("deprecated-provider", true, Some("Replaced"))?;
+    drop(db);
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "--auto",
+        "--dry-run",
+        "--threshold",
+        "0",
+        "--pack",
+        "3000",
+    ]);
+    fixture.assert_success(&output, "automatic eligibility dry run");
+    let preview = output.json();
+    let ids: Vec<_> = preview["data"]["would_load"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "{preview}");
+    assert!(
+        ids.contains(&"task") && ids.contains(&"good-provider"),
+        "{preview}"
+    );
+
+    // The provider's tag does not match --domain, but the complete catalog must
+    // still satisfy and materialize the task's prerequisite.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "consumer",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--limit",
+        "10",
+        "--load",
+        "--top",
+        "2",
+        "--budget",
+        "3000",
+    ]);
+    fixture.assert_success(&output, "load compatible provider");
+    let json = output.json();
+    let loaded: Vec<_> = json["loaded_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(loaded, ["good-provider", "task"], "{json}");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in [
+        "hidden-provider",
+        "deprecated-provider",
+        "broken-provider",
+        "transitive-task",
+    ] {
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            0,
+            "{id} was tracked despite being ineligible"
+        );
+    }
+    db.set_user_preference("good-provider", "hidden")?;
+    drop(db);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "consumer",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--limit",
+        "10",
+        "--load",
+        "--top",
+        "2",
+    ]);
+    fixture.assert_success(&output, "suggest after final provider is hidden");
+    let json = output.json();
+    assert!(
+        json["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["requirements"]["satisfied"] == false),
+        "{json}"
+    );
+    assert!(json.get("loaded_skills").is_none(), "{json}");
+
+    // A manual request remains possible; hiding only suppresses automation.
+    let output = fixture.run_ms(&["--robot", "load", "hidden-provider", "--no-track"]);
+    fixture.assert_success(&output, "explicitly load a hidden skill");
+    Ok(())
+}
+
+#[test]
+fn test_automatic_inherited_dependency_does_not_fall_back_to_a_binary() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("automatic_inherited_known_requirement");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    assert!(
+        ms::core::skill::resolve_tool("git").is_some(),
+        "git must be available for this regression"
+    );
+    for (id, declarations) in [
+        ("git", ""),
+        ("parent", "requires: [git]"),
+        ("derived", "extends: parent"),
+        (
+            "tool-only",
+            "requires: [bin:git, env:PATH, network:required]",
+        ),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: A development procedure\n{declarations}\n---\n\n# {id}\n\n## Rules\n\nVerify the {id} result.\n"
+        ))?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index inherited requirements");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("git", "hidden")?;
+    drop(db);
+
+    // Inherited requirements must be assessed before ranking, and an unavailable
+    // catalog skill must never be replaced by the same-named executable.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--limit",
+        "10",
+        "--load",
+        "--top",
+        "1",
+        "--budget",
+        "3000",
+    ]);
+    fixture.assert_success(
+        &output,
+        "load the valid candidate and explain the inherited requirement",
+    );
+    let suggestions = output.json();
+    let derived = suggestions["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["skill_id"] == "derived")
+        .expect("incompatible derived skill remains discoverable");
+    assert_eq!(derived["requirements"]["satisfied"], false, "{suggestions}");
+    assert!(
+        derived["reason"].as_str().unwrap().contains("git"),
+        "{suggestions}"
+    );
+    let suggested_loads: Vec<_> = suggestions["loaded_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(suggested_loads, ["tool-only"], "{suggestions}");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "--auto",
+        "--threshold",
+        "0",
+        "--pack",
+        "3000",
+    ]);
+    fixture.assert_success(&output, "automatically load applicable skills");
+    let json = output.json();
+    let loaded: Vec<_> = json["data"]["loaded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(loaded, ["tool-only"], "{json}");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["git", "parent", "derived"] {
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            0,
+            "{id} was tracked despite its unavailable dependency"
+        );
+    }
+    assert_eq!(db.count_skill_usage("tool-only")?, 2);
+    Ok(())
+}
+
+#[test]
+fn test_automatic_loading_prunes_inherited_provider_failures_before_choosing_alternatives()
+-> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("automatic_inherited_provider_alternative");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for (id, tag, declarations) in [
+        (
+            "parent",
+            "provider",
+            "requires: [env:MS_TEST_PROVIDER_TOKEN_7B2DE71A]",
+        ),
+        (
+            "inherited-provider",
+            "provider",
+            "extends: parent\nprovides: [shared-capability]",
+        ),
+        (
+            "good-provider",
+            "provider",
+            "requires: [bin:git, env:PATH, network:required]\nprovides: [shared-capability]",
+        ),
+        ("task", "consumer", "requires: [shared-capability]"),
+        ("direct-task", "consumer", "requires: [inherited-provider]"),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: A development procedure\ntags: [{tag}]\n{declarations}\n---\n\n# {id}\n\n## Rules\n\nVerify the {id} result.\n"
+        ))?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index inherited providers");
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "suggest",
+            "--domain",
+            "consumer",
+            "--no-bandit",
+            "--ignore-cooldowns",
+            "--limit",
+            "10",
+            "--load",
+            "--top",
+            "2",
+            "--budget",
+            "3000",
+        ],
+        &[("MS_TEST_PROVIDER_TOKEN_7B2DE71A", "")],
+    );
+    fixture.assert_success(&output, "load the viable provider alternative");
+    let json = output.json();
+    let loaded: Vec<_> = json["loaded_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(loaded, ["good-provider", "task"], "{json}");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["parent", "inherited-provider", "direct-task"] {
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            0,
+            "{id} should fail before usage tracking"
+        );
+    }
+    assert_eq!(db.count_skill_usage("good-provider")?, 1);
+    assert_eq!(db.count_skill_usage("task")?, 1);
+    Ok(())
+}
+
+#[test]
+fn test_inherited_capability_with_overridden_requirements_is_eligible_before_selection()
+-> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("automatic_inherited_capability_override");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for (id, tag, declarations) in [
+        (
+            "parent",
+            "provider",
+            "requires: [bin:ms-missing-required-tool-7b2de71a]\nprovides: [shared-capability]",
+        ),
+        ("child", "provider", "extends: parent\nrequires: [env:PATH]"),
+        ("consumer", "consumer", "requires: [shared-capability]"),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: A development procedure\ntags: [{tag}]\n{declarations}\n---\n\n# {id}\n\n## Rules\n\nVerify the {id} result.\n"
+        ))?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index inherited capability override");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "consumer",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--limit",
+        "1",
+        "--load",
+        "--top",
+        "1",
+        "--budget",
+        "3000",
+    ]);
+    fixture.assert_success(
+        &output,
+        "select the consumer using its viable inherited provider",
+    );
+    let json = output.json();
+    assert_eq!(json["suggestions"][0]["skill_id"], "consumer", "{json}");
+    assert_eq!(
+        json["suggestions"][0]["requirements"]["satisfied"], true,
+        "{json}"
+    );
+    let loaded: Vec<_> = json["loaded_skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(loaded, ["child", "consumer"], "{json}");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "--auto",
+        "--dry-run",
+        "--threshold",
+        "0",
+        "--max-skills",
+        "10",
+        "--pack",
+        "3000",
+    ]);
+    fixture.assert_success(&output, "preview effective initial automatic eligibility");
+    let preview = output.json();
+    let ids: Vec<_> = preview["data"]["would_load"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 2, "{preview}");
+    assert!(
+        ids.contains(&"child") && ids.contains(&"consumer"),
+        "{preview}"
+    );
+
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("parent")?, 0);
+    assert_eq!(db.count_skill_usage("child")?, 1);
+    assert_eq!(db.count_skill_usage("consumer")?, 1);
+    Ok(())
+}
+
+#[test]
+fn test_suggestion_requirements_include_providers_beyond_the_first_catalog_page() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_suggest_fixture("suggest_requirement_provider_pagination")?;
+    fixture.create_skill("consumer", "---\nid: consumer\nname: Consumer\ndescription: Domain-specific procedure\ntags: [catalog-consumer]\nrequires: [tail-capability]\n---\n\n# Consumer\n\n## Rules\n\nUse the required procedure.\n")?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index consumer");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    let template = db.get_skill("git-workflow")?.expect("provider template");
+    db.with_transaction(|db| {
+        for index in 0..250 {
+            let mut skill = template.clone();
+            skill.id = format!("noise-{index:04}");
+            skill.name = format!("Other candidate {index}");
+            skill.modified_at = "2099-01-01T00:00:00Z".to_string();
+            db.upsert_skill(&skill)?;
+        }
+        let mut provider = template.clone();
+        provider.id = "zz-required-provider".to_string();
+        provider.name = "Required Provider".to_string();
+        provider.metadata_json =
+            r#"{"tags":["separate-domain"],"provides":["tail-capability"]}"#.to_string();
+        provider.modified_at = "2000-01-01T00:00:00Z".to_string();
+        db.upsert_skill(&provider)
+    })?;
+    drop(db);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "catalog-consumer",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--limit",
+        "1",
+    ]);
+    fixture.assert_success(&output, "suggest with provider beyond first page");
+    let json = output.json();
+    let suggestions = json["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1, "{json}");
+    assert_eq!(suggestions[0]["skill_id"], "consumer", "{json}");
+    assert_eq!(suggestions[0]["requirements"]["satisfied"], true, "{json}");
+    Ok(())
+}
+
+#[test]
 fn test_suggest_zero_and_tiny_budgets_do_not_load_or_track_skills() -> Result<()> {
     use ms::storage::sqlite::Database;
 

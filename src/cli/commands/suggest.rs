@@ -16,6 +16,7 @@ use crate::context::{
     ContextCapture, ContextFingerprint, DetectedProject, RelevanceScorer, ScoringWeights,
 };
 use crate::core::SkillMetadata;
+use crate::core::requirements::SkillRequirementReport;
 use crate::error::{MsError, Result};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
@@ -100,6 +101,7 @@ pub struct Suggestion {
     pub is_discovery: bool,
     pub is_favorite: bool,
     pub tags: Vec<String>,
+    pub requirements: SkillRequirementReport,
 }
 
 /// Score breakdown for explanation mode.
@@ -289,6 +291,9 @@ pub(crate) fn recommend(
     }
     let favorites = preference_ids(ctx, "favorite")?;
     let hidden = preference_ids(ctx, "hidden")?;
+    let catalog = super::load::prepare_requirement_catalog(ctx, all_skills, &hidden)?;
+    let all_skills = catalog.skills;
+    let requirement_reports = catalog.reports;
     let scoring_context = suggestion_context(&collected_context, &capture, &user_history);
 
     // Register all skills with the bandit
@@ -353,6 +358,7 @@ pub(crate) fn recommend(
                 is_discovery: rec.components.pull_count < 5,
                 is_favorite,
                 tags,
+                requirements: requirement_reports.get(&rec.skill_id)?.clone(),
             })
         })
         .collect();
@@ -373,6 +379,13 @@ pub(crate) fn recommend(
             let personal_boost = frequency * 0.3 + recency * 0.2;
             suggestion.breakdown.personal_boost += personal_boost;
             suggestion.score = (suggestion.score + personal_boost).clamp(0.0, 1.0);
+        }
+    }
+    // Keep incompatible skills discoverable with an actionable explanation,
+    // while applying the plan's penalty to the complete score before selection.
+    for suggestion in &mut suggestions {
+        if !suggestion.requirements.satisfied {
+            suggestion.score *= 0.6;
         }
     }
     sort_suggestions(&mut suggestions);
@@ -535,7 +548,7 @@ pub(crate) fn recommend(
     ))
 }
 
-fn list_suggestion_skills(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
+pub(super) fn list_suggestion_skills(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
     let mut skills = Vec::new();
     loop {
         let batch = ctx.db.list_skills(200, skills.len())?;
@@ -632,10 +645,7 @@ fn suggestion_scorer(weights: &SignalWeights) -> RelevanceScorer {
 }
 
 fn suggestion_metadata(skill: &SkillRecord, context: &WorkingContext) -> SkillMetadata {
-    let mut metadata: SkillMetadata =
-        serde_json::from_str(&skill.metadata_json).unwrap_or_default();
-    metadata.id.clone_from(&skill.id);
-    metadata.name.clone_from(&skill.name);
+    let mut metadata = super::load::skill_record_to_metadata(skill);
     // Ordinary language tags remain useful even when a skill predates explicit
     // context annotations. An explicit project-type declaration takes precedence.
     if metadata.context.project_types.is_empty() {
@@ -733,14 +743,22 @@ fn auto_load_suggestions(
         .unwrap_or(ctx.config.disclosure.token_budget as usize);
     let mut remaining_budget = total_budget;
     let mut loaded = Vec::new();
+    // Inherited requirements or disclosure budgets can reject a candidate after
+    // ranking. Count successful root loads so a later candidate can fill its slot.
+    let mut loaded_roots = 0;
 
-    for suggestion in suggestions.iter().take(args.top) {
-        if remaining_budget == 0 {
+    for suggestion in suggestions
+        .iter()
+        .filter(|suggestion| suggestion.requirements.satisfied)
+    {
+        if loaded_roots >= args.top || remaining_budget == 0 {
             break;
         }
         let load_args = LoadArgs {
             skill: Some(suggestion.skill_id.clone()),
-            auto: false,
+            // The internal loader uses this to enforce automatic eligibility
+            // for the effective skill and its prerequisite providers as well.
+            auto: true,
             no_track: false,
             threshold: None,
             max_skills: None,
@@ -762,6 +780,7 @@ fn auto_load_suggestions(
         // Validate the full root + prerequisite budget before recording a load,
         // evaluating all conditions in the same project used for recommendation.
         if let Ok(result) = load_skill_in_dir(ctx, &load_args, &suggestion.skill_id, working_dir) {
+            loaded_roots += 1;
             remaining_budget = remaining_budget.saturating_sub(result.total_token_count());
             for dependency in result.dependencies {
                 loaded.push(LoadedSuggestionSkill {
@@ -831,6 +850,7 @@ fn build_recommendation(
             is_discovery: false,
             tags: s.tags.clone(),
             breakdown,
+            requirements: Some(s.requirements.clone()),
         });
     }
 
@@ -845,6 +865,9 @@ fn build_recommendation(
 
         // Discovery-specific reason
         reason_parts.push(format!("under-explored ({} uses)", s.breakdown.pull_count));
+        if !s.requirements.satisfied {
+            reason_parts.push(s.requirements.summary());
+        }
 
         // Calculate percentage breakdown if --explain flag is used
         let breakdown = if args.explain {
@@ -862,6 +885,7 @@ fn build_recommendation(
             is_discovery: true,
             tags: s.tags.clone(),
             breakdown,
+            requirements: Some(s.requirements.clone()),
         });
     }
 
@@ -909,6 +933,9 @@ fn build_suggestion_reason(s: &Suggestion) -> Option<String> {
     // Historical usage
     if s.breakdown.pull_count > 10 {
         reasons.push(format!("{} prior uses", s.breakdown.pull_count));
+    }
+    if !s.requirements.satisfied {
+        reasons.push(s.requirements.summary());
     }
 
     if reasons.is_empty() {
@@ -1149,6 +1176,12 @@ mod tests {
             is_discovery: false,
             is_favorite,
             tags: vec![],
+            requirements: SkillRequirementReport {
+                skill_id: "test-skill".to_string(),
+                skill_name: "Test Skill".to_string(),
+                satisfied: true,
+                checks: vec![],
+            },
         }
     }
 
@@ -1276,6 +1309,7 @@ mod tests {
             is_discovery: discovery,
             tags: vec!["cli".to_string(), "rust".to_string()],
             breakdown: None,
+            requirements: None,
         }
     }
 

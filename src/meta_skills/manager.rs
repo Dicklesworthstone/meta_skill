@@ -463,8 +463,10 @@ impl<'a> MetaSkillManager<'a> {
         skill_id: &str,
         previously_loaded: &HashSet<(String, String)>,
     ) -> std::result::Result<Vec<&'s SkillSlice>, String> {
-        let by_id: HashMap<&str, &SkillSlice> =
-            slices.iter().map(|slice| (slice.id.as_str(), slice)).collect();
+        let by_id: HashMap<&str, &SkillSlice> = slices
+            .iter()
+            .map(|slice| (slice.id.as_str(), slice))
+            .collect();
         let root = by_id
             .get(root_id)
             .ok_or_else(|| format!("missing slice '{root_id}'"))?;

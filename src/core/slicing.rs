@@ -153,9 +153,7 @@ pub fn validate_block_directives(raw: &str) -> crate::error::Result<()> {
                 .and_then(|value| value.strip_suffix(":::"))
                 .map(str::trim)
                 .ok_or_else(|| {
-                    MsError::ValidationFailed(
-                        "conditional directives must end with ':::'".into(),
-                    )
+                    MsError::ValidationFailed("conditional directives must end with ':::'".into())
                 })?;
             let operand = inner[command.len()..].trim();
 
@@ -385,7 +383,6 @@ fn estimate_tokens(content: &str) -> usize {
 mod tests {
     use super::*;
     use crate::core::skill::{SkillMetadata, SkillSection};
-
 
     #[test]
     fn test_rejects_ambiguous_or_malformed_canonical_scopes() {

@@ -337,6 +337,82 @@ mod tool_checks {
     }
 
     #[test]
+    fn test_suggestion_requirement_checks_never_execute_the_tool() -> Result<()> {
+        let skill = skill_with_frontmatter("requires: [\"bin:planted\"]");
+        let mut bench = Bench::new("suggest_tool_presence_only", &skill)?;
+        bench.plant(&bench.tools.join("planted"))?;
+        let (gate, path) = (bench.gate("allow")?, bench.tools_on_path());
+
+        let output = bench.ms(
+            &["--robot", "suggest", "--no-bandit", "--ignore-cooldowns"],
+            &gate,
+            &path,
+        );
+        bench
+            .fixture
+            .assert_success(&output, "suggest with required tool");
+        let json = output.json();
+        assert_eq!(
+            json["suggestions"][0]["requirements"]["satisfied"], true,
+            "{json}"
+        );
+        assert!(
+            !bench.tool_ran(),
+            "recommendation assessment must only check presence, even when a version probe would be allowed"
+        );
+
+        let output = bench.ms(
+            &[
+                "--robot",
+                "suggest",
+                "--no-bandit",
+                "--ignore-cooldowns",
+                "--load",
+                "--top",
+                "1",
+                "--budget",
+                "1024",
+            ],
+            &gate,
+            &path,
+        );
+        bench
+            .fixture
+            .assert_success(&output, "automatically load the suggested skill");
+        let json = output.json();
+        assert_eq!(json["loaded_skills"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["loaded_skills"][0]["skill_id"], "tool-check", "{json}");
+        assert!(
+            !bench.tool_ran(),
+            "suggest --load must not execute a required tool during final diagnostics"
+        );
+
+        let output = bench.ms(
+            &["--robot", "load", "--auto", "--threshold", "0", "--full"],
+            &gate,
+            &path,
+        );
+        bench
+            .fixture
+            .assert_success(&output, "automatically load the applicable skill");
+        let json = output.json();
+        assert_eq!(
+            json["data"]["loaded"].as_array().unwrap().len(),
+            1,
+            "{json}"
+        );
+        assert_eq!(
+            json["data"]["loaded"][0]["skill_id"], "tool-check",
+            "{json}"
+        );
+        assert!(
+            !bench.tool_ran(),
+            "load --auto must not execute a required tool during final diagnostics"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_bin_requirement_is_met_without_running_when_the_gate_refuses() -> Result<()> {
         let skill = skill_with_frontmatter("requires: [\"bin:planted\"]");
         let mut bench = Bench::new("tool_requires_refused", &skill)?;
@@ -1447,7 +1523,6 @@ fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Re
     Ok(())
 }
 
-
 mod meta_source_resolution {
     use super::{E2EFixture, Result};
     use ms::core::overlay::{OverlayModification, SkillOverlay};
@@ -1531,7 +1606,10 @@ mod meta_source_resolution {
         let output = fixture.init();
         fixture.assert_success(&output, "init");
 
-        let parent = source_spec("kit-parent", &[("inherited-rule", "ORIGINAL_PARENT_GUIDANCE")]);
+        let parent = source_spec(
+            "kit-parent",
+            &[("inherited-rule", "ORIGINAL_PARENT_GUIDANCE")],
+        );
         let included = source_spec(
             "kit-included",
             &[(
@@ -1563,13 +1641,7 @@ mod meta_source_resolution {
         index_spec(&mut fixture, &parent)?;
         index_spec(&mut fixture, &included)?;
         index_spec(&mut fixture, &child)?;
-        let inactive = fixture.run_ms(&[
-            "--robot",
-            "load",
-            "kit-child",
-            "--full",
-            "--no-track",
-        ]);
+        let inactive = fixture.run_ms(&["--robot", "load", "kit-child", "--full", "--no-track"]);
         fixture.assert_success(&inactive, "load an inactive prefixed include");
         let inactive = inactive.json();
         let inactive_content = inactive["data"]["content"].as_str().unwrap();
@@ -1648,13 +1720,7 @@ mod meta_source_resolution {
                 .any(|warning| warning.as_str().unwrap().contains("broken.json"))
         );
 
-        let ordinary = fixture.run_ms(&[
-            "--robot",
-            "load",
-            "kit-child",
-            "--full",
-            "--no-track",
-        ]);
+        let ordinary = fixture.run_ms(&["--robot", "load", "kit-child", "--full", "--no-track"]);
         fixture.assert_success(&ordinary, "load the same source directly");
         let ordinary = ordinary.json();
         let ordinary_content = ordinary["data"]["content"].as_str().unwrap();
@@ -1669,7 +1735,6 @@ mod meta_source_resolution {
         assert!(ordinary_content.contains("[Included] INCLUDED_GUIDANCE"));
         Ok(())
     }
-
 
     #[test]
     fn test_canonical_index_rejects_malformed_conditional_scopes() -> Result<()> {
@@ -1772,9 +1837,11 @@ mod meta_source_resolution {
         ] {
             write_overlay(&fixture, body)?;
             for target in ["overlay-source", "resolution-kit"] {
-                let output =
-                    fixture.run_ms(&["--robot", "load", target, "--full", "--no-track"]);
-                assert!(!output.success, "malformed effective scope loaded: {target}");
+                let output = fixture.run_ms(&["--robot", "load", target, "--full", "--no-track"]);
+                assert!(
+                    !output.success,
+                    "malformed effective scope loaded: {target}"
+                );
                 fixture.assert_output_contains(&output, diagnostic);
                 assert!(!output.stdout.contains("MUST_NOT_ESCAPE"));
             }
@@ -1806,7 +1873,12 @@ mod meta_source_resolution {
             let output = fixture.run_ms(&["--robot", "load", target, "--full", "--no-track"]);
             fixture.assert_success(&output, "keep directive-shaped fenced examples literal");
             let result = output.json();
-            assert!(result["data"]["content"].as_str().unwrap().contains(literal));
+            assert!(
+                result["data"]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains(literal)
+            );
         }
         Ok(())
     }
@@ -1852,7 +1924,9 @@ mod meta_source_resolution {
         let result = output.json();
         let content = result["data"]["content"].as_str().unwrap();
         let base = content.find("BASE_GUIDANCE").expect("base prerequisite");
-        let middle = content.find("MIDDLE_GUIDANCE").expect("middle prerequisite");
+        let middle = content
+            .find("MIDDLE_GUIDANCE")
+            .expect("middle prerequisite");
         let step = content.find("FINAL_GUIDANCE").expect("selected slice");
         assert!(base < middle && middle < step, "{content}");
         assert_eq!(content.matches("BASE_GUIDANCE").count(), 1);

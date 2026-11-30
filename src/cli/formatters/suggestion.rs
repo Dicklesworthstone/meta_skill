@@ -4,6 +4,7 @@ use console::style;
 use serde::Serialize;
 
 use crate::cli::output::{Formattable, OutputFormat};
+use crate::core::requirements::SkillRequirementReport;
 
 /// Percentage breakdown of signal contributions to a suggestion score
 #[derive(Debug, Clone, Default, Serialize)]
@@ -81,6 +82,8 @@ pub struct SuggestionItem {
     pub tags: Vec<String>,
     /// Percentage breakdown of score components (for --explain)
     pub breakdown: Option<ScorePercentageBreakdown>,
+    /// Hard requirements and their availability in the current environment.
+    pub requirements: Option<SkillRequirementReport>,
 }
 
 /// Context information for suggestions
@@ -140,6 +143,8 @@ struct SuggestionJson {
     tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     breakdown: Option<ScorePercentageBreakdown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requirements: Option<SkillRequirementReport>,
 }
 
 /// Serializable suggestion response for JSON output
@@ -204,6 +209,7 @@ impl SuggestionOutput {
             is_discovery: item.is_discovery,
             tags: item.tags.clone(),
             breakdown: item.breakdown.clone(),
+            requirements: item.requirements.clone(),
         }
     }
 
@@ -453,6 +459,7 @@ mod tests {
             is_discovery: false,
             tags: vec!["git".to_string(), "vcs".to_string()],
             breakdown: None,
+            requirements: None,
         }
     }
 

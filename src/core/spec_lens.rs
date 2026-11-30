@@ -223,10 +223,7 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
 
         // Fenced preamble examples are body content, not the H1's description.
         // Enter code mode below before any following directive-shaped lines.
-        if !in_code_block
-            && conditional_lines.is_empty()
-            && code_fence_start(line).is_some()
-        {
+        if !in_code_block && conditional_lines.is_empty() && code_fence_start(line).is_some() {
             in_description = false;
         }
 
@@ -629,7 +626,10 @@ mod tests {
         let guarded = &slices[1];
         assert!(guarded.condition.is_some());
         for expected in ["GATED_FIRST", "GATED_SECOND", "GATED_CODE", "GATED_LAST"] {
-            assert!(guarded.content.contains(expected), "{expected} escaped its scope");
+            assert!(
+                guarded.content.contains(expected),
+                "{expected} escaped its scope"
+            );
         }
         assert!(!guarded.content.contains("::: if"));
         assert!(!guarded.content.contains("::: endif"));
@@ -658,7 +658,10 @@ mod tests {
             let reparsed = parse_markdown(&compiled).unwrap();
             let slices = crate::core::slicing::SkillSlicer::slice(&reparsed).slices;
             assert_eq!(slices.len(), 1);
-            assert_eq!(slices[0].condition.as_ref().unwrap().expr, "file:enabled.flag");
+            assert_eq!(
+                slices[0].condition.as_ref().unwrap().expr,
+                "file:enabled.flag"
+            );
             assert_eq!(slices[0].content, "echo guarded");
             assert_eq!(compile_markdown(&reparsed), compiled);
         }
@@ -704,7 +707,10 @@ mod tests {
         assert!(slices[0].content.contains("::: if file:missing.flag :::"));
         assert!(slices[0].content.contains("LITERAL_EXAMPLE"));
         let compiled = compile_markdown(&spec);
-        assert_eq!(compile_markdown(&parse_markdown(&compiled).unwrap()), compiled);
+        assert_eq!(
+            compile_markdown(&parse_markdown(&compiled).unwrap()),
+            compiled
+        );
     }
 
     #[test]
@@ -719,11 +725,21 @@ mod tests {
             let spec = parse_markdown(&md).unwrap();
             let slices = crate::core::slicing::SkillSlicer::slice(&spec).slices;
             assert_eq!(slices.len(), 1);
-            assert_eq!(slices[0].condition.as_ref().unwrap().expr, "file:enabled.flag");
-            assert!(slices[0].content.contains("::: if file:example-only.flag :::"));
+            assert_eq!(
+                slices[0].condition.as_ref().unwrap().expr,
+                "file:enabled.flag"
+            );
+            assert!(
+                slices[0]
+                    .content
+                    .contains("::: if file:example-only.flag :::")
+            );
             assert!(slices[0].content.contains("::: endif :::"));
             let compiled = compile_markdown(&spec);
-            assert_eq!(compile_markdown(&parse_markdown(&compiled).unwrap()), compiled);
+            assert_eq!(
+                compile_markdown(&parse_markdown(&compiled).unwrap()),
+                compiled
+            );
         }
     }
 

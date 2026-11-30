@@ -1,11 +1,12 @@
 //! Environment and skill requirement checks
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::skill::{
-    SkillSpec, ToolVersionProbe, is_plain_tool_name, probe_tool_version, resolve_tool,
+    SkillMetadata, SkillSpec, ToolVersionProbe, is_plain_tool_name, probe_tool_version,
+    resolve_tool,
 };
 use crate::core::slicing::extract_block_directives;
 use crate::error::Result;
@@ -27,6 +28,250 @@ pub struct SkillRequirementReport {
     pub skill_name: String,
     pub satisfied: bool,
     pub checks: Vec<RequirementCheck>,
+}
+
+impl SkillRequirementReport {
+    /// Explain only unmet hard requirements; context hints are not prerequisites.
+    pub fn summary(&self) -> String {
+        self.checks
+            .iter()
+            .filter(|check| check.required && !check.satisfied)
+            .map(|check| check.message.clone().unwrap_or_else(|| check.name.clone()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Check metadata without executing programs named by a skill or probing the network.
+/// Tool presence results are shared across all candidates in a recommendation request.
+#[derive(Default)]
+pub(crate) struct MetadataRequirementChecker {
+    tools: HashMap<String, (bool, String)>,
+}
+
+impl MetadataRequirementChecker {
+    pub(crate) fn check(
+        &mut self,
+        metadata: &SkillMetadata,
+        available: &HashSet<String>,
+    ) -> SkillRequirementReport {
+        self.check_with_known(metadata, available, available)
+    }
+
+    fn check_with_known(
+        &mut self,
+        metadata: &SkillMetadata,
+        available: &HashSet<String>,
+        known: &HashSet<String>,
+    ) -> SkillRequirementReport {
+        let checks = metadata_requirement_checks(metadata, available, known, |name| {
+            self.tools
+                .entry(name.to_string())
+                .or_insert_with(|| check_binary_presence(name))
+                .clone()
+        });
+        requirement_report(metadata, checks)
+    }
+}
+
+/// Environment declarations do not name skill dependency edges.
+pub(crate) fn is_environment_requirement(requirement: &str) -> bool {
+    ["bin:", "tool:", "env:", "network:"]
+        .iter()
+        .any(|prefix| requirement.trim().starts_with(prefix))
+}
+
+/// Assess the complete catalog, withdrawing unusable providers until stable.
+/// This prevents a skill with a missing tool (or a hidden/deprecated provider)
+/// from making a downstream capability appear available for automatic loading.
+pub(crate) fn check_catalog_requirements(
+    skills: &[SkillMetadata],
+    excluded: &HashSet<String>,
+    known_names: &HashSet<String>,
+) -> HashMap<String, SkillRequirementReport> {
+    let names_for = |allowed: &HashSet<&str>| -> HashSet<String> {
+        skills
+            .iter()
+            .filter(|skill| allowed.contains(skill.id.as_str()))
+            .flat_map(|skill| {
+                std::iter::once(skill.id.clone()).chain(skill.provides.iter().cloned())
+            })
+            .collect()
+    };
+    let all_ids: HashSet<_> = skills.iter().map(|skill| skill.id.as_str()).collect();
+    // Keep names from raw records even if resolution replaces their metadata or
+    // fails. An unavailable catalog name must never become a binary fallback.
+    let mut known = known_names.clone();
+    known.extend(names_for(&all_ids));
+    let mut usable: HashSet<_> = all_ids
+        .into_iter()
+        .filter(|id| !excluded.contains(*id))
+        .collect();
+    let mut checker = MetadataRequirementChecker::default();
+
+    loop {
+        let available = names_for(&usable);
+        let unusable: Vec<_> = skills
+            .iter()
+            .filter(|skill| usable.contains(skill.id.as_str()))
+            .filter(|skill| {
+                !checker
+                    .check_with_known(skill, &available, &known)
+                    .satisfied
+            })
+            .map(|skill| skill.id.as_str())
+            .collect();
+        if unusable.is_empty() {
+            return skills
+                .iter()
+                .filter(|skill| !excluded.contains(&skill.id))
+                .map(|skill| {
+                    (
+                        skill.id.clone(),
+                        checker.check_with_known(skill, &available, &known),
+                    )
+                })
+                .collect();
+        }
+        for id in unusable {
+            usable.remove(id);
+        }
+    }
+}
+
+fn requirement_report(
+    metadata: &SkillMetadata,
+    checks: Vec<RequirementCheck>,
+) -> SkillRequirementReport {
+    SkillRequirementReport {
+        skill_id: metadata.id.clone(),
+        skill_name: metadata.name.clone(),
+        satisfied: checks
+            .iter()
+            .filter(|check| check.required)
+            .all(|check| check.satisfied),
+        checks,
+    }
+}
+
+fn metadata_requirement_checks(
+    metadata: &SkillMetadata,
+    available: &HashSet<String>,
+    known: &HashSet<String>,
+    mut check_tool: impl FnMut(&str) -> (bool, String),
+) -> Vec<RequirementCheck> {
+    let mut checks = Vec::new();
+    for requirement in &metadata.requires {
+        let requirement = requirement.trim();
+        if requirement.is_empty() {
+            continue;
+        }
+        let (name, category, satisfied, message) = if let Some(tool) = requirement
+            .strip_prefix("bin:")
+            .or_else(|| requirement.strip_prefix("tool:"))
+        {
+            let tool = tool.trim();
+            let (satisfied, message) = check_tool(tool);
+            (format!("tool:{tool}"), "tool", satisfied, message)
+        } else if let Some(var) = requirement.strip_prefix("env:") {
+            let var = var.trim();
+            let satisfied = std::env::var_os(var).is_some_and(|value| !value.is_empty());
+            (
+                format!("env:{var}"),
+                "env",
+                satisfied,
+                format!(
+                    "Environment variable {var} is {}set",
+                    if satisfied { "" } else { "not " }
+                ),
+            )
+        } else if let Some(network) = requirement.strip_prefix("network:") {
+            // The caller has no measured network state. Unknown availability
+            // must not be mistaken for a missing skill/capability or for offline.
+            let recognized = matches!(network.trim(), "required" | "prefer_offline" | "offline_ok");
+            (
+                requirement.to_string(),
+                "network",
+                recognized,
+                if recognized {
+                    "Network availability is unknown (not probed)".to_string()
+                } else {
+                    format!("Unknown network requirement '{requirement}'")
+                },
+            )
+        } else if available.contains(requirement) {
+            (
+                requirement.to_string(),
+                "skill_or_capability",
+                true,
+                format!("Skill or capability '{requirement}' is available"),
+            )
+        } else {
+            let (tool_present, tool_message) = if known.contains(requirement) {
+                (false, String::new())
+            } else {
+                check_tool(requirement)
+            };
+            (
+                requirement.to_string(),
+                if tool_present {
+                    "tool"
+                } else {
+                    "skill_or_capability"
+                },
+                tool_present,
+                if tool_present {
+                    tool_message
+                } else {
+                    format!("Required skill, capability, or binary '{requirement}' is unavailable")
+                },
+            )
+        };
+        checks.push(RequirementCheck {
+            name,
+            category: category.to_string(),
+            required: true,
+            satisfied,
+            message: Some(message),
+        });
+    }
+    if !metadata.platforms.is_empty() {
+        let current = std::env::consts::OS;
+        checks.push(RequirementCheck {
+            name: format!("platform:{}", metadata.platforms.join(",")),
+            category: "platform".to_string(),
+            required: true,
+            satisfied: metadata
+                .platforms
+                .iter()
+                .any(|platform| platform_matches(platform, current)),
+            message: Some(format!(
+                "Required platform [{}]; current OS is '{current}'",
+                metadata.platforms.join(", ")
+            )),
+        });
+    }
+    checks
+}
+
+fn platform_matches(required: &str, current: &str) -> bool {
+    let required = required.trim().to_ascii_lowercase();
+    match required.as_str() {
+        "any" | "*" => true,
+        "darwin" | "macos" => current == "macos",
+        "win32" | "windows" => current == "windows",
+        _ => required == current,
+    }
+}
+
+fn check_binary_presence(bin: &str) -> (bool, String) {
+    if !is_plain_tool_name(bin) {
+        return (false, format!("'{bin}' is not a plain tool name"));
+    }
+    match resolve_tool(bin) {
+        Some(path) => (true, format!("Found at {}", path.display())),
+        None => (false, format!("'{bin}' not found on PATH")),
+    }
 }
 
 /// Check if core system tool requirements are met
@@ -60,71 +305,13 @@ pub fn check_skill_requirements(
     spec: &SkillSpec,
     available_skills_and_capabilities: &HashSet<String>,
 ) -> SkillRequirementReport {
-    let mut checks = Vec::new();
+    let mut checks = metadata_requirement_checks(
+        &spec.metadata,
+        available_skills_and_capabilities,
+        available_skills_and_capabilities,
+        check_binary,
+    );
     let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-
-    // 1. Check metadata.requires (can be skill IDs, capability names, bin:<tool>, or env:<VAR>)
-    for req in &spec.metadata.requires {
-        let req_trimmed = req.trim();
-        if req_trimmed.is_empty() {
-            continue;
-        }
-        if let Some(bin) = req_trimmed
-            .strip_prefix("bin:")
-            .or_else(|| req_trimmed.strip_prefix("tool:"))
-        {
-            let bin = bin.trim();
-            let (satisfied, msg) = check_binary(bin);
-            checks.push(RequirementCheck {
-                name: format!("tool:{bin}"),
-                category: "tool".to_string(),
-                required: true,
-                satisfied,
-                message: Some(msg),
-            });
-        } else if let Some(var) = req_trimmed.strip_prefix("env:") {
-            let var = var.trim();
-            let satisfied = std::env::var(var).is_ok_and(|v| !v.is_empty());
-            checks.push(RequirementCheck {
-                name: format!("env:{var}"),
-                category: "env".to_string(),
-                required: true,
-                satisfied,
-                message: Some(if satisfied {
-                    format!("Environment variable {var} is set")
-                } else {
-                    format!("Environment variable {var} is not set")
-                }),
-            });
-        } else if available_skills_and_capabilities.contains(req_trimmed) {
-            checks.push(RequirementCheck {
-                name: req_trimmed.to_string(),
-                category: "skill_or_capability".to_string(),
-                required: true,
-                satisfied: true,
-                message: Some(format!("Skill or capability '{req_trimmed}' is indexed")),
-            });
-        } else if resolve_tool(req_trimmed).is_some() {
-            let (_, msg) = check_binary(req_trimmed);
-            checks.push(RequirementCheck {
-                name: req_trimmed.to_string(),
-                category: "tool".to_string(),
-                required: true,
-                satisfied: true,
-                message: Some(msg),
-            });
-        } else {
-            checks.push(RequirementCheck {
-                name: req_trimmed.to_string(),
-                category: "skill_or_capability".to_string(),
-                required: true,
-                satisfied: false,
-                message: Some(format!(
-                    "Required skill, capability, or binary '{req_trimmed}' not found"
-                )),
-            });
-        }
-    }
 
     // 2. Check parent skill if `extends` is set
     if let Some(parent) = &spec.extends {
@@ -212,31 +399,6 @@ pub fn check_skill_requirements(
         })
         .collect();
 
-    // 5. Check platforms if specified
-    if !spec.metadata.platforms.is_empty() {
-        for p in &spec.metadata.platforms {
-            let platform = match p.to_lowercase().as_str() {
-                "linux" => crate::core::skill::Platform::Linux,
-                "macos" | "darwin" => crate::core::skill::Platform::Macos,
-                "windows" | "win32" => crate::core::skill::Platform::Windows,
-                _ => crate::core::skill::Platform::Any,
-            };
-            typed_reqs.platforms.push(platform);
-        }
-        let current_os = std::env::consts::OS.to_lowercase();
-        let satisfied = spec.metadata.platforms.iter().any(|p| {
-            let p_lower = p.to_lowercase();
-            p_lower == "any" || p_lower == "*" || p_lower == current_os
-        });
-        checks.push(RequirementCheck {
-            name: format!("platform:{}", spec.metadata.platforms.join(",")),
-            category: "platform".to_string(),
-            required: true,
-            satisfied,
-            message: Some(format!("Current OS is '{current_os}'")),
-        });
-    }
-
     // 6. Check conditional block predicates (optional context conditions)
     for section in &spec.sections {
         for block in &section.blocks {
@@ -257,14 +419,7 @@ pub fn check_skill_requirements(
         }
     }
 
-    let all_required_satisfied = checks.iter().filter(|c| c.required).all(|c| c.satisfied);
-
-    SkillRequirementReport {
-        skill_id: spec.metadata.id.clone(),
-        skill_name: spec.metadata.name.clone(),
-        satisfied: all_required_satisfied,
-        checks,
-    }
+    requirement_report(&spec.metadata, checks)
 }
 
 fn check_binary(bin: &str) -> (bool, String) {
@@ -325,5 +480,138 @@ mod tests {
         assert_eq!(report.checks.len(), 2);
         assert!(report.checks[0].satisfied);
         assert!(!report.checks[1].satisfied);
+    }
+
+    fn metadata(id: &str, requires: &[&str], provides: &[&str]) -> SkillMetadata {
+        SkillMetadata {
+            id: id.to_string(),
+            name: id.to_string(),
+            requires: requires.iter().map(|value| (*value).to_string()).collect(),
+            provides: provides.iter().map(|value| (*value).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn catalog_requirements_propagate_unavailable_providers_transitively() {
+        let skills = vec![
+            metadata("task", &["middle-capability"], &[]),
+            metadata("middle", &["base-capability"], &["middle-capability"]),
+            metadata(
+                "base",
+                &["bin:meta-skill-missing-required-tool-7b2de71a"],
+                &["base-capability"],
+            ),
+            metadata("independent", &[], &[]),
+        ];
+        let reports = check_catalog_requirements(&skills, &HashSet::new(), &HashSet::new());
+        assert!(!reports["base"].satisfied);
+        assert!(!reports["middle"].satisfied);
+        assert!(!reports["task"].satisfied);
+        assert!(reports["independent"].satisfied);
+        assert!(reports["task"].summary().contains("middle-capability"));
+    }
+
+    #[test]
+    fn catalog_requirements_accept_an_available_alternative_provider() {
+        let skills = vec![
+            metadata("task", &["shared-capability"], &[]),
+            metadata("excluded", &[], &["shared-capability"]),
+            metadata("available", &[], &["shared-capability"]),
+        ];
+        let mut excluded = HashSet::from(["excluded".to_string()]);
+        let reports = check_catalog_requirements(&skills, &excluded, &HashSet::new());
+        assert!(reports["task"].satisfied);
+        assert!(!reports.contains_key("excluded"));
+        excluded.insert("available".to_string());
+        let reports = check_catalog_requirements(&skills, &excluded, &HashSet::new());
+        assert!(!reports["task"].satisfied);
+    }
+
+    #[test]
+    fn an_excluded_skill_cannot_be_replaced_by_a_same_named_binary() {
+        let skills = vec![metadata("task", &["git"], &[]), metadata("git", &[], &[])];
+        let reports = check_catalog_requirements(
+            &skills,
+            &HashSet::from(["git".to_string()]),
+            &HashSet::new(),
+        );
+        assert!(!reports["task"].satisfied);
+        assert_eq!(reports["task"].checks[0].category, "skill_or_capability");
+    }
+
+    #[test]
+    fn raw_catalog_names_cannot_become_binary_fallbacks_after_resolution() {
+        let skills = vec![metadata("task", &["git"], &[])];
+        let reports = check_catalog_requirements(
+            &skills,
+            &HashSet::new(),
+            &HashSet::from(["git".to_string()]),
+        );
+        assert!(!reports["task"].satisfied);
+        assert_eq!(reports["task"].checks[0].category, "skill_or_capability");
+    }
+
+    #[test]
+    fn network_declarations_and_context_tools_do_not_create_missing_capabilities() {
+        let mut skill = metadata(
+            "network",
+            &["network:required", "network:prefer_offline"],
+            &[],
+        );
+        skill
+            .context
+            .tools
+            .push("meta-skill-optional-missing-tool-7b2de71a".to_string());
+        let report = MetadataRequirementChecker::default().check(&skill, &HashSet::new());
+        assert!(report.satisfied);
+        assert_eq!(report.checks.len(), 2);
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| check.category == "network")
+        );
+        assert!(
+            report.checks[0]
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("unknown")
+        );
+        assert!(is_environment_requirement(" tool:git "));
+        assert!(is_environment_requirement("env:ACCESS_KEY"));
+        assert!(!is_environment_requirement("git-workflow"));
+    }
+
+    #[test]
+    fn platform_matching_normalizes_aliases_without_accepting_unknown_platforms() {
+        for (required, current) in [
+            ("Darwin", "macos"),
+            (" macOS ", "macos"),
+            ("win32", "windows"),
+            ("WINDOWS", "windows"),
+            ("Linux", "linux"),
+            ("any", "linux"),
+            ("*", "macos"),
+        ] {
+            assert!(
+                platform_matches(required, current),
+                "{required} should match {current}"
+            );
+        }
+        assert!(!platform_matches("darwin", "linux"));
+        assert!(!platform_matches("unknown", "linux"));
+    }
+
+    #[test]
+    fn explicit_tool_requirements_cannot_be_satisfied_by_a_skill_named_like_the_tool() {
+        let skill = metadata("task", &["bin:../planted", "tool:../planted"], &[]);
+        let available =
+            HashSet::from(["bin:../planted".to_string(), "tool:../planted".to_string()]);
+        let report = MetadataRequirementChecker::default().check(&skill, &available);
+        assert!(!report.satisfied);
+        assert!(report.checks.iter().all(|check| !check.satisfied));
+        assert!(report.summary().contains("not a plain tool name"));
     }
 }

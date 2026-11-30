@@ -21,6 +21,10 @@ use crate::core::disclosure::{
 use crate::core::pack_contracts::{
     PackContractPreset, custom_contracts_path, find_custom_contract,
 };
+use crate::core::requirements::{
+    MetadataRequirementChecker, RequirementCheck, SkillRequirementReport,
+    check_catalog_requirements, is_environment_requirement,
+};
 use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 use crate::core::skill::{PackContract, SkillAssets, SkillMetadata};
 use crate::error::{MsError, Result};
@@ -342,7 +346,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                         "total_tokens": 0,
                         "threshold": threshold,
                         "max_skills": max_skills,
-                        "message": "No eligible skills indexed"
+                        "message": "No eligible skills to auto-load"
                     }
                 });
                 match ctx.output_format {
@@ -358,7 +362,9 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
                 }
             }
             _ => {
-                println!("No eligible skills indexed. Run 'ms list' to inspect the catalog.");
+                println!(
+                    "No eligible skills to auto-load. Index skills or inspect requirements with 'ms suggest --explain'."
+                );
             }
         }
         return Ok(());
@@ -734,73 +740,102 @@ fn summarize_context(collected: &CollectedContext) -> ContextSummary {
     }
 }
 
-/// Read the complete catalog, excluding skills ineligible for automatic selection.
+/// Get automatically loadable metadata from the complete catalog.
 fn get_all_skill_metadata(
     ctx: &AppContext,
     hidden: &HashSet<String>,
 ) -> Result<Vec<SkillMetadata>> {
-    let mut all_skills = Vec::new();
-    let mut offset = 0usize;
-    let limit = 200usize;
+    let skills = super::suggest::list_suggestion_skills(ctx)?;
+    let catalog = prepare_requirement_catalog(ctx, skills, hidden)?;
+    Ok(catalog
+        .skills
+        .iter()
+        .filter(|skill| {
+            catalog
+                .reports
+                .get(&skill.id)
+                .is_some_and(|report| report.satisfied)
+        })
+        .map(skill_record_to_metadata)
+        .collect())
+}
 
-    loop {
-        let batch = ctx.db.list_skills(limit, offset)?;
-        if batch.is_empty() {
-            break;
+/// Convert `SkillRecord` to `SkillMetadata`
+pub(super) fn skill_record_to_metadata(skill: &SkillRecord) -> SkillMetadata {
+    let mut metadata: SkillMetadata =
+        serde_json::from_str(&skill.metadata_json).unwrap_or_default();
+    metadata.id.clone_from(&skill.id);
+    metadata.name.clone_from(&skill.name);
+    metadata.version = skill.version.clone().unwrap_or_else(|| "0.1.0".to_string());
+    metadata.description.clone_from(&skill.description);
+    metadata
+}
+
+/// A request-local catalog with the same effective metadata used by disclosure.
+pub(super) struct PreparedRequirementCatalog {
+    pub skills: Vec<SkillRecord>,
+    pub reports: HashMap<String, SkillRequirementReport>,
+    pub known: HashSet<String>,
+}
+
+/// Resolve the whole catalog before assessing providers, independently of output
+/// limits or domains. Failed resolutions remain explainable recommendations but
+/// cannot satisfy another skill's prerequisites.
+pub(super) fn prepare_requirement_catalog(
+    ctx: &AppContext,
+    mut skills: Vec<SkillRecord>,
+    hidden: &HashSet<String>,
+) -> Result<PreparedRequirementCatalog> {
+    let mut known = HashSet::new();
+    let mut excluded = hidden.clone();
+    for skill in &skills {
+        known.insert(skill.id.clone());
+        known.extend(skill_record_to_metadata(skill).provides);
+        if skill.is_deprecated {
+            excluded.insert(skill.id.clone());
         }
-        offset += batch.len();
+    }
 
-        for skill in batch {
-            if !skill.is_deprecated && !hidden.contains(&skill.id) {
-                all_skills.push(skill_record_to_metadata(&skill));
+    let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut resolution_reports = HashMap::new();
+    for skill in &mut skills {
+        match effective_dependency_metadata(ctx, &repo, skill) {
+            Ok(metadata) => {
+                known.extend(metadata.provides.iter().cloned());
+                // These are local records, never writes to the indexed catalog.
+                skill.metadata_json = serde_json::to_string(&metadata)?;
+            }
+            Err(error) => {
+                if !excluded.contains(&skill.id) {
+                    resolution_reports.insert(
+                        skill.id.clone(),
+                        SkillRequirementReport {
+                            skill_id: skill.id.clone(),
+                            skill_name: skill.name.clone(),
+                            satisfied: false,
+                            checks: vec![RequirementCheck {
+                                name: format!("resolution:{}", skill.id),
+                                category: "resolution".to_string(),
+                                required: true,
+                                satisfied: false,
+                                message: Some(format!("Cannot resolve '{}': {error}", skill.id)),
+                            }],
+                        },
+                    );
+                }
+                excluded.insert(skill.id.clone());
             }
         }
     }
 
-    Ok(all_skills)
-}
-
-/// Convert `SkillRecord` to `SkillMetadata`
-fn skill_record_to_metadata(skill: &SkillRecord) -> SkillMetadata {
-    let meta_json: serde_json::Value =
-        serde_json::from_str(&skill.metadata_json).unwrap_or_default();
-
-    SkillMetadata {
-        id: skill.id.clone(),
-        name: skill.name.clone(),
-        version: skill.version.clone().unwrap_or_else(|| "0.1.0".to_string()),
-        description: skill.description.clone(),
-        tags: meta_json
-            .get("tags")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        requires: meta_json
-            .get("requires")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        provides: meta_json
-            .get("provides")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        context: serde_json::from_value(meta_json.get("context").cloned().unwrap_or_default())
-            .unwrap_or_default(),
-        ..Default::default()
-    }
+    let metadata: Vec<_> = skills.iter().map(skill_record_to_metadata).collect();
+    let mut reports = check_catalog_requirements(&metadata, &excluded, &known);
+    reports.extend(resolution_reports);
+    Ok(PreparedRequirementCatalog {
+        skills,
+        reports,
+        known,
+    })
 }
 
 fn context_summary_to_json(summary: &ContextSummary) -> serde_json::Value {
@@ -1116,7 +1151,7 @@ pub(crate) fn load_skill_in_dir(
 
     // Materialize the dependency plan before packing the root. Merely reporting
     // IDs as loaded leaves agents without the prerequisite instructions.
-    let (dependencies, dependency_warnings) = if matches!(args.deps, DepsMode::Off) {
+    let (dependencies, dependency_warnings) = if matches!(args.deps, DepsMode::Off) && !args.auto {
         (vec![], vec![])
     } else {
         load_dependencies(ctx, &skill, &spec.metadata, args, working_dir)?
@@ -1161,7 +1196,9 @@ pub(crate) fn load_skill_in_dir(
         warnings.push(msg);
     }
 
-    if !spec.metadata.requires.is_empty() || !spec.metadata.platforms.is_empty() {
+    // Automatic loads already passed strict, non-executing requirement checks.
+    // Keep version-probing diagnostics confined to explicit manual loads.
+    if !args.auto && (!spec.metadata.requires.is_empty() || !spec.metadata.platforms.is_empty()) {
         let mut available = HashSet::new();
         if let Ok(all_skills) = ctx.db.list_skills(1000, 0) {
             for rec in all_skills {
@@ -1706,9 +1743,65 @@ fn load_dependencies(
     args: &LoadArgs,
     working_dir: &Path,
 ) -> Result<(Vec<LoadResult>, Vec<String>)> {
-    let requires = metadata.requires.clone();
+    let mut requires: Vec<_> = metadata
+        .requires
+        .iter()
+        .filter(|requirement| !is_environment_requirement(requirement))
+        .map(|requirement| requirement.trim().to_string())
+        .filter(|requirement| !requirement.is_empty())
+        .collect();
 
-    if requires.is_empty() {
+    if requires.is_empty() && !args.auto {
+        return Ok((vec![], vec![]));
+    }
+
+    let DependencyIndexes {
+        skills: skill_index,
+        providers: provider_index,
+        known,
+    } = build_dependency_indexes(ctx, args.auto)?;
+    if args.auto {
+        let available: HashSet<_> = skill_index
+            .keys()
+            .chain(provider_index.keys())
+            .cloned()
+            .collect();
+        let unavailable: Vec<_> = requires
+            .iter()
+            .filter(|requirement| known.contains(*requirement) && !available.contains(*requirement))
+            .cloned()
+            .collect();
+        if !unavailable.is_empty() {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot automatically load '{}': required skills or capabilities are unavailable: {}",
+                skill.id,
+                unavailable.join(", ")
+            )));
+        }
+        // Recheck resolved/overlaid metadata as well as the catalog snapshot:
+        // inheritance may introduce requirements absent from the raw record.
+        let report = MetadataRequirementChecker::default().check(metadata, &available);
+        if !report.satisfied {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot automatically load '{}': {}",
+                skill.id,
+                report.summary()
+            )));
+        }
+        if !skill_index.contains_key(&skill.id) {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{}' is hidden, deprecated, or has unmet requirements for automatic loading",
+                skill.id
+            )));
+        }
+    }
+    // A bare executable is an environment requirement only when no catalog
+    // skill or capability claims its name. Preserve excluded names so an
+    // inherited dependency cannot silently fall back to an unrelated binary.
+    requires.retain(|requirement| {
+        known.contains(requirement) || crate::core::skill::resolve_tool(requirement).is_none()
+    });
+    if requires.is_empty() || matches!(args.deps, DepsMode::Off) {
         return Ok((vec![], vec![]));
     }
 
@@ -1723,9 +1816,6 @@ fn load_dependencies(
 
     graph.add_skill(skill.id.clone(), requires.clone(), provides);
 
-    let (skill_index, provider_index) = build_dependency_indexes(ctx)?;
-    let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
-
     // Resolve required capabilities using provides mappings (transitive).
     let mut seen_caps = HashSet::new();
     let mut queue: VecDeque<String> = requires.into_iter().collect();
@@ -1737,7 +1827,9 @@ fn load_dependencies(
 
         // Direct skill-id match (capability equals skill id).
         if let Some(dep_skill) = skill_index.get(&cap) {
-            add_dependency_node(ctx, &repo, &mut graph, dep_skill, &cap, &mut queue)?;
+            add_dependency_node(
+                ctx, &mut graph, dep_skill, &cap, &mut queue, &known, args.auto,
+            )?;
             continue;
         }
 
@@ -1745,7 +1837,9 @@ fn load_dependencies(
         if let Some(provider_ids) = provider_index.get(&cap) {
             for provider_id in provider_ids {
                 if let Some(dep_skill) = skill_index.get(provider_id) {
-                    add_dependency_node(ctx, &repo, &mut graph, dep_skill, &cap, &mut queue)?;
+                    add_dependency_node(
+                        ctx, &mut graph, dep_skill, &cap, &mut queue, &known, args.auto,
+                    )?;
                 }
             }
         }
@@ -1792,12 +1886,19 @@ fn load_dependencies(
         cycles.dedup();
         warnings.push(format!("Dependency cycles detected: {}", cycles.join("; ")));
     }
+    if args.auto && plan.has_issues() {
+        return Err(MsError::ValidationFailed(format!(
+            "cannot automatically load '{}': {}",
+            skill.id,
+            warnings.join("; ")
+        )));
+    }
 
     let mut dependencies = Vec::new();
     for planned in plan.ordered.iter().filter(|p| p.skill_id != skill.id) {
         let mut dep_args = args.clone();
         dep_args.skill = Some(planned.skill_id.clone());
-        dep_args.auto = false;
+        dep_args.auto = args.auto;
         dep_args.deps = DepsMode::Off;
         dep_args.no_track = true;
         dep_args.pack = None;
@@ -1839,20 +1940,36 @@ fn meta_list(meta: &serde_json::Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn build_dependency_indexes(
-    ctx: &AppContext,
-) -> Result<(HashMap<String, SkillRecord>, HashMap<String, Vec<String>>)> {
-    let mut all_skills = Vec::new();
-    let mut offset = 0usize;
-    let limit = 200usize;
-    loop {
-        let batch = ctx.db.list_skills(limit, offset)?;
-        if batch.is_empty() {
-            break;
+struct DependencyIndexes {
+    skills: HashMap<String, SkillRecord>,
+    providers: HashMap<String, Vec<String>>,
+    /// Includes excluded records so their names remain skill/capability references.
+    known: HashSet<String>,
+}
+
+fn build_dependency_indexes(ctx: &AppContext, automatic: bool) -> Result<DependencyIndexes> {
+    let all_skills = super::suggest::list_suggestion_skills(ctx)?;
+    let (all_skills, known) = if automatic {
+        let hidden = super::suggest::preference_ids(ctx, "hidden")?;
+        let PreparedRequirementCatalog {
+            mut skills,
+            reports,
+            known,
+        } = prepare_requirement_catalog(ctx, all_skills, &hidden)?;
+        skills.retain(|skill| {
+            reports
+                .get(&skill.id)
+                .is_some_and(|report| report.satisfied)
+        });
+        (skills, known)
+    } else {
+        let mut known = HashSet::new();
+        for skill in &all_skills {
+            known.insert(skill.id.clone());
+            known.extend(skill_record_to_metadata(skill).provides);
         }
-        offset += batch.len();
-        all_skills.extend(batch);
-    }
+        (all_skills, known)
+    };
 
     let mut skill_index = HashMap::new();
     let mut provider_index: HashMap<String, Vec<String>> = HashMap::new();
@@ -1875,24 +1992,21 @@ fn build_dependency_indexes(
         providers.sort();
         providers.dedup();
     }
-    Ok((skill_index, provider_index))
+    Ok(DependencyIndexes {
+        skills: skill_index,
+        providers: provider_index,
+        known,
+    })
 }
 
-fn add_dependency_node(
+fn effective_dependency_metadata(
     ctx: &AppContext,
     repo: &DbSkillRepository<'_>,
-    graph: &mut DependencyGraph,
     skill: &SkillRecord,
-    fallback_capability: &str,
-    queue: &mut VecDeque<String>,
-) -> Result<()> {
-    if graph.get_node(&skill.id).is_some() {
-        return Ok(());
-    }
-
+) -> Result<SkillMetadata> {
     // Build the graph from the same effective metadata that disclosure uses.
     // A derived skill can inherit prerequisites even when its raw DB arrays
-    // are empty. Resolve only selected dependencies, not every indexed skill.
+    // are empty.
     let spec = repo
         .get(&skill.id)?
         .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
@@ -1904,7 +2018,30 @@ fn add_dependency_node(
         &overlay_ctx,
     );
     crate::core::validation::validate_conditional_blocks(&spec)?;
-    let mut provides = spec.metadata.provides;
+    Ok(spec.metadata)
+}
+
+fn add_dependency_node(
+    ctx: &AppContext,
+    graph: &mut DependencyGraph,
+    skill: &SkillRecord,
+    fallback_capability: &str,
+    queue: &mut VecDeque<String>,
+    known: &HashSet<String>,
+    metadata_is_effective: bool,
+) -> Result<()> {
+    if graph.get_node(&skill.id).is_some() {
+        return Ok(());
+    }
+    let metadata = if metadata_is_effective {
+        // Automatic indexes already resolved this record; use the same snapshot
+        // for graph edges instead of resolving it a second time.
+        skill_record_to_metadata(skill)
+    } else {
+        let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+        effective_dependency_metadata(ctx, &repo, skill)?
+    };
+    let mut provides = metadata.provides;
     if provides.is_empty() {
         provides.push(fallback_capability.to_string());
     }
@@ -1912,7 +2049,16 @@ fn add_dependency_node(
         provides.push(skill.id.clone());
     }
 
-    let requires = spec.metadata.requires;
+    let requires: Vec<_> = metadata
+        .requires
+        .into_iter()
+        .filter(|requirement| !is_environment_requirement(requirement))
+        .map(|requirement| requirement.trim().to_string())
+        .filter(|requirement| !requirement.is_empty())
+        .filter(|requirement| {
+            known.contains(requirement) || crate::core::skill::resolve_tool(requirement).is_none()
+        })
+        .collect();
 
     for required in &requires {
         queue.push_back(required.clone());

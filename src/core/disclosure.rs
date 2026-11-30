@@ -835,11 +835,19 @@ mod tests {
             let visible = disclose_in_dir(&spec, &assets, &plan, enabled.path()).unwrap();
             let hidden = disclose_in_dir(&spec, &assets, &plan, disabled.path()).unwrap();
             assert!(
-                visible.body.as_deref().unwrap_or("").contains("PROJECT_ONLY_CONTENT"),
+                visible
+                    .body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("PROJECT_ONLY_CONTENT"),
                 "{plan:?}"
             );
             assert!(
-                !hidden.body.as_deref().unwrap_or("").contains("PROJECT_ONLY_CONTENT"),
+                !hidden
+                    .body
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("PROJECT_ONLY_CONTENT"),
                 "{plan:?}"
             );
         }
@@ -881,7 +889,12 @@ mod tests {
         std::fs::write(gate, "").unwrap();
         let full = disclose_level(&spec, &assets, DisclosureLevel::Full);
         let body = full.body.unwrap();
-        for expected in ["GATED_FIRST", "GATED_SECOND", "GATED_CODE", "ALWAYS_VISIBLE"] {
+        for expected in [
+            "GATED_FIRST",
+            "GATED_SECOND",
+            "GATED_CODE",
+            "ALWAYS_VISIBLE",
+        ] {
             assert!(body.contains(expected), "{body}");
         }
         let overview = disclose_level(&spec, &assets, DisclosureLevel::Overview);

@@ -1877,6 +1877,7 @@ fn suggestion_tool_item(
         "score": suggestion.confidence,
         "is_discovery": suggestion.is_discovery,
         "tags": suggestion.tags,
+        "requirements": suggestion.requirements,
     });
     if explain {
         item["explanation"] = serde_json::json!(
