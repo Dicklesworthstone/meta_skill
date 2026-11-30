@@ -201,9 +201,6 @@ fn test_suggest_cold_start() -> Result<()> {
 fn test_suggest_context_aware() -> Result<()> {
     let mut fixture = setup_suggest_fixture("suggest_context_aware")?;
 
-    fixture.log_step("checkpoint:suggest:setup");
-
-    // Create a Rust project context in the temp directory
     fixture.log_step("Create Rust project context files");
     let cargo_toml = r#"[package]
 name = "test-project"
@@ -217,54 +214,327 @@ edition = "2021"
         "fn main() { println!(\"hello\"); }",
     )?;
 
-    fixture.log_step("checkpoint:suggest:context_analyze");
-
-    fixture.log_step("Run suggest with Rust project context");
     let cwd = fixture.root.display().to_string();
     let output = fixture.run_ms(&[
         "--robot",
         "suggest",
         "--cwd",
         &cwd,
+        "--no-bandit",
+        "--limit",
+        "2",
+        "--explain",
         "--ignore-cooldowns",
         "--reset-bandit",
         "--reset-cooldowns",
     ]);
     fixture.assert_success(&output, "suggest context-aware");
 
-    fixture.log_step("checkpoint:suggest:post_suggest");
-
     let json = output.json();
-    let suggestions = json
-        .get("suggestions")
-        .or_else(|| json.get("items"))
-        .and_then(|v| v.as_array());
-
-    if let Some(items) = suggestions {
-        println!(
-            "[VERIFY] Context-aware returned {} suggestions",
-            items.len()
+    let items = json["suggestions"].as_array().expect("suggestions array");
+    assert_eq!(items.len(), 2);
+    for item in items {
+        assert!(
+            matches!(
+                item["skill_id"].as_str(),
+                Some("rust-error-handling" | "rust-testing-patterns")
+            ),
+            "Cold-start suggestions must favor the Rust context over alphabetically earlier unrelated skills: {json}"
         );
+        assert!(item["breakdown"]["context_pct"].as_f64().unwrap() > 0.0);
+    }
+    assert_eq!(json["context"]["cwd"], cwd);
+    Ok(())
+}
 
-        // Log each suggestion for inspection
-        for (i, item) in items.iter().enumerate() {
-            let id = item
-                .get("skill_id")
-                .or_else(|| item.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
-            let score = item
-                .get("confidence")
-                .or_else(|| item.get("score"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            println!("[VERIFY] Suggestion {}: id={}, score={:.3}", i, id, score);
+#[test]
+fn test_suggest_changes_with_project_context_without_history() -> Result<()> {
+    let mut fixture = setup_suggest_fixture("suggest_project_context_switch")?;
+    // A plain language tag must also be useful before explicit context tags or
+    // usage history exist. Its ID sorts after every original fixture skill.
+    fixture.create_skill(
+        "zz-python",
+        "---\nid: zz-python\nname: Python Patterns\ndescription: Python application conventions\ntags: [python]\n---\n\n# Python Patterns\n\n## Rules\n\n- Use context managers for resources.\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index Python skill");
+    let python_dir = fixture.root.join("python-project");
+    std::fs::create_dir_all(&python_dir)?;
+    std::fs::write(
+        python_dir.join("pyproject.toml"),
+        "[project]\nname = \"example\"\n",
+    )?;
+    let cwd = python_dir.display().to_string();
+    for _ in 0..2 {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--cwd",
+            &cwd,
+            "--no-bandit",
+            "--limit",
+            "1",
+            "--ignore-cooldowns",
+            "--reset-bandit",
+            "--explain",
+        ]);
+        fixture.assert_success(&output, "suggest in Python project");
+        let json = output.json();
+        assert_eq!(json["suggestions"][0]["skill_id"], "zz-python", "{json}");
+        assert_eq!(json["context"]["cwd"], cwd);
+        assert!(
+            json["suggestions"][0]["breakdown"]["context_pct"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_suggest_domain_finds_eligible_skill_beyond_first_catalog_page() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_suggest_fixture("suggest_full_catalog_domain")?;
+    // Populate the real registry in a single transaction. The wanted skill is
+    // older than 1000 unrelated records and sorts last in deterministic ranking.
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    let template = db
+        .get_skill("git-workflow")?
+        .expect("indexed fixture skill");
+    db.with_transaction(|db| {
+        for index in 0..1001 {
+            let mut skill = template.clone();
+            skill.id = format!("a-unrelated-{index:04}");
+            skill.name = format!("Unrelated {index}");
+            skill.modified_at = "2099-01-01T00:00:00Z".to_string();
+            db.upsert_skill(&skill)?;
         }
+        let mut wanted = template.clone();
+        wanted.id = "zz-wanted".to_string();
+        wanted.name = "Specialized topic".to_string();
+        wanted.description = "Domain-specific workflow".to_string();
+        wanted.metadata_json = r#"{"tags":["needle-domain"]}"#.to_string();
+        wanted.modified_at = "2000-01-01T00:00:00Z".to_string();
+        db.upsert_skill(&wanted)
+    })?;
+    drop(db);
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "needle-domain",
+        "--no-bandit",
+        "--limit",
+        "1",
+        "--ignore-cooldowns",
+        "--discover",
+    ]);
+    fixture.assert_success(&output, "suggest beyond first page");
+    let json = output.json();
+    let suggestions = json["suggestions"].as_array().expect("suggestions array");
+    assert_eq!(suggestions.len(), 1, "{json}");
+    assert_eq!(suggestions[0]["skill_id"], "zz-wanted", "{json}");
+    assert!(
+        json["discovery_suggestions"].as_array().unwrap().is_empty(),
+        "Discovery must honor the same domain: {json}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_suggest_discovery_respects_filters_and_cooldowns() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_suggest_fixture("suggest_discovery_filters")?;
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("git-workflow", "hidden")?;
+    db.update_skill_deprecation("debug-techniques", true, Some("Replaced"))?;
+    drop(db);
+
+    let args = [
+        "--robot",
+        "suggest",
+        "--no-bandit",
+        "--domain",
+        "rust",
+        "--limit",
+        "1",
+        "--discover",
+    ];
+    let output = fixture.run_ms(&args);
+    fixture.assert_success(&output, "first discovery suggestions");
+    let first = output.json();
+    let main = first["suggestions"].as_array().expect("suggestions array");
+    let discovery = first["discovery_suggestions"]
+        .as_array()
+        .expect("discovery array");
+    assert_eq!(main.len(), 1, "{first}");
+    assert_eq!(discovery.len(), 1, "{first}");
+    assert_ne!(main[0]["skill_id"], discovery[0]["skill_id"]);
+    for item in main.iter().chain(discovery.iter()) {
+        assert!(
+            item["skill_id"].as_str().unwrap().starts_with("rust-"),
+            "{first}"
+        );
     }
 
-    fixture.log_step("checkpoint:suggest:teardown");
-    fixture.checkpoint("suggest_context_done");
+    let output = fixture.run_ms(&args);
+    fixture.assert_success(&output, "discovery suggestions on cooldown");
+    let second = output.json();
+    assert_eq!(
+        first["context"]["fingerprint"],
+        second["context"]["fingerprint"]
+    );
+    assert!(
+        second["suggestions"].as_array().unwrap().is_empty(),
+        "{second}"
+    );
+    assert!(
+        second["discovery_suggestions"].as_array().unwrap().is_empty(),
+        "Discovery must not bypass cooldowns: {second}"
+    );
 
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--no-bandit",
+        "--limit",
+        "10",
+        "--discover",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&output, "suggest with hidden and deprecated skills");
+    let json = output.json();
+    let ids: Vec<_> = json["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(json["discovery_suggestions"].as_array().unwrap())
+        .map(|item| item["skill_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "{json}");
+    assert!(!ids.contains(&"git-workflow"), "{json}");
+    assert!(!ids.contains(&"debug-techniques"), "{json}");
+    Ok(())
+}
+
+#[test]
+fn test_suggest_zero_and_tiny_budgets_do_not_load_or_track_skills() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_suggest_fixture("suggest_tiny_budget")?;
+    for budget in ["0", "1"] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--no-bandit",
+            "--ignore-cooldowns",
+            "--budget",
+            budget,
+            "--discover",
+        ]);
+        fixture.assert_success(&output, "suggest with tiny budget");
+        let json = output.json();
+        assert!(json["suggestions"].as_array().unwrap().is_empty(), "{json}");
+        assert!(
+            json["discovery_suggestions"].as_array().unwrap().is_empty(),
+            "{json}"
+        );
+
+        let output = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--no-bandit",
+            "--ignore-cooldowns",
+            "--load",
+            "--budget",
+            budget,
+        ]);
+        fixture.assert_success(&output, "auto-load with tiny budget");
+        let json = output.json();
+        assert!(
+            json.get("loaded_skills").is_none()
+                || json["loaded_skills"].as_array().unwrap().is_empty(),
+            "Nothing fits, so no skill may be reported loaded: {json}"
+        );
+    }
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in [
+        "rust-error-handling",
+        "rust-testing-patterns",
+        "git-workflow",
+        "debug-techniques",
+        "performance-optimization",
+    ] {
+        assert_eq!(db.count_skill_usage(id)?, 0, "Rejected skill {id} was tracked");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_suggest_auto_load_includes_prerequisites_in_shared_budget() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_suggest_fixture("suggest_dependency_budget")?;
+    fixture.create_skill(
+        "composed-task",
+        "---\nname: Composed Task\ndescription: A task with prerequisites\ntags: [composed]\nrequires: [git-workflow]\n---\n\n# Composed Task\n\n## Rules\n\n- Apply the prerequisite workflow before changing files.\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index dependent skill");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "composed",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--load",
+        "--budget",
+        "1000",
+    ]);
+    fixture.assert_success(&output, "auto-load dependent skill");
+    let json = output.json();
+    let loaded = json["loaded_skills"].as_array().expect("loaded skills");
+    assert_eq!(loaded.len(), 2, "{json}");
+    assert_eq!(loaded[0]["skill_id"], "git-workflow", "{json}");
+    assert_eq!(loaded[1]["skill_id"], "composed-task", "{json}");
+    assert!(
+        loaded[0]["content"].as_str().unwrap().contains("## Rules"),
+        "The prerequisite overview must accompany the root: {json}"
+    );
+    let total: u64 = loaded
+        .iter()
+        .map(|skill| skill["token_count"].as_u64().unwrap())
+        .sum();
+    assert!(total <= 1000, "{json}");
+
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("git-workflow")?, 1);
+    assert_eq!(db.count_skill_usage("composed-task")?, 1);
+    drop(db);
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "composed",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--load",
+        "--budget",
+        "1",
+    ]);
+    fixture.assert_success(&output, "reject dependent skill outside budget");
+    let json = output.json();
+    assert!(json.get("loaded_skills").is_none(), "{json}");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("git-workflow")?, 1);
+    assert_eq!(db.count_skill_usage("composed-task")?, 1);
     Ok(())
 }
 
