@@ -556,16 +556,11 @@ fn parse_install_layer(layer: &str) -> Result<crate::core::SkillLayer> {
 }
 
 fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
-    // Checked first, because the install below writes to the archive
     let target_layer = parse_install_layer(&args.layer)?;
-
-    // Acquire lock to prevent concurrent modifications
+    ctx.require_writable_search()?;
     let _lock = GlobalLock::acquire(&ctx.ms_root)?;
 
-    // Parse the source using the new ParsedSource
     let parsed = ParsedSource::parse(&args.source)?;
-
-    // Override tag and asset from args if provided
     let source = match parsed.source {
         InstallSource::GitHub { repo, tag, asset } => InstallSource::GitHub {
             repo,
@@ -577,57 +572,51 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
         },
         other => other,
     };
-
-    // Download or read the bundle bytes
-    let bytes = match &source {
-        InstallSource::File { path } => {
-            let local_path = PathBuf::from(path);
-            if !local_path.exists() {
-                return Err(MsError::ValidationFailed(format!(
-                    "bundle source not found: {}",
-                    local_path.display()
-                )));
-            }
-            std::fs::read(&local_path)
-                .map_err(|err| MsError::Config(format!("read {}: {err}", local_path.display())))?
-        }
-        InstallSource::Url { url } => download_url(url, args.token.clone())?,
-        InstallSource::GitHub { repo, tag, asset } => {
-            let download =
-                download_bundle(repo, tag.as_deref(), asset.as_deref(), args.token.clone())?;
-            download.bytes
-        }
-    };
-
-    let package = crate::bundler::package::BundlePackage::from_bytes(&bytes)?;
-    package.verify()?;
-    let bundle_id = package.manifest.bundle.id.clone();
-    let bundle_version = package.manifest.bundle.version.clone();
-    let checksum = package.manifest.checksum.clone();
-
+    let candidate = fetch_bundle_candidate(source, args.token.clone())?;
+    verify_candidate(ctx, args.no_verify, &candidate.package)?;
     let only = normalize_skill_list(&args.skills);
-    validate_selected_skills(&package, &only)?;
-    for skill in &package.manifest.skills {
-        if only.is_empty() || only.contains(&skill.name) {
-            bundle_skill_entries(&package, skill)?;
-        }
+    validate_candidate_skills(&candidate.package, &only)?;
+
+    let registry = BundleRegistry::open(ctx.git.root())?;
+    let existing = registry.get(&candidate.package.manifest.bundle.id).cloned();
+    if existing.is_some() && !args.force {
+        return Err(MsError::ValidationFailed(format!(
+            "bundle {} is already installed; use --force to reinstall or ms bundle remove first",
+            candidate.package.manifest.bundle.id
+        )));
     }
 
-    // Check if already installed
-    let mut registry = BundleRegistry::open(ctx.git.root())?;
-    if registry.is_installed(&bundle_id) {
-        if !args.force {
-            return Err(MsError::ValidationFailed(format!(
-                "bundle {bundle_id} is already installed; use --force to reinstall or ms bundle remove first"
-            )));
-        }
-        // Reinstall through the validated update path so a rejected replacement
-        // cannot first erase the installed package or its registry entry.
-        let existing = registry.get(&bundle_id).cloned().ok_or_else(|| {
-            MsError::NotFound(format!("bundle {bundle_id} disappeared from registry"))
-        })?;
+    // Resolve and verify the entire dependency graph before writing a skill.
+    // Missing, incompatible, cyclic, or untrusted prerequisites cannot leave
+    // the root registered as a successful installation.
+    let mut dependencies = plan_bundle_dependencies(
+        ctx,
+        &candidate,
+        &registry,
+        args.token.clone(),
+        args.no_verify,
+    )?;
+    preflight_bundle_plan(
+        ctx,
+        &registry,
+        &candidate,
+        existing.as_ref(),
+        &only,
+        &dependencies,
+        args.token.clone(),
+        args.no_verify,
+    )?;
+    install_dependencies(
+        ctx,
+        &mut dependencies,
+        target_layer,
+        args.token.clone(),
+        args.no_verify,
+    )?;
+
+    let report = if let Some(existing) = existing {
         let update_args = BundleUpdateArgs {
-            bundle_id: Some(bundle_id.clone()),
+            bundle_id: Some(existing.id.clone()),
             check: false,
             all: false,
             dry_run: false,
@@ -635,23 +624,6 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
             token: args.token.clone(),
             no_verify: args.no_verify,
         };
-        verify_bundle(ctx, &update_args, &package)?;
-        let installed_ids: Vec<_> = package
-            .manifest
-            .skills
-            .iter()
-            .filter(|skill| only.is_empty() || only.contains(&skill.name))
-            .map(|skill| skill.name.clone())
-            .collect();
-        let skipped = package
-            .manifest
-            .skills
-            .iter()
-            .filter(|skill| !installed_ids.contains(&skill.name))
-            .map(|skill| skill.name.clone())
-            .collect();
-        let signature_verified = !args.no_verify && !package.manifest.signatures.is_empty();
-        let candidate = UpdateCandidate { package, source };
         apply_bundle_update(
             ctx,
             &update_args,
@@ -660,81 +632,649 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
             Some(target_layer),
             &only,
         )?;
-        let report = InstallReport {
-            bundle_id,
-            installed: installed_ids,
+        let installed: Vec<_> = candidate
+            .package
+            .manifest
+            .skills
+            .iter()
+            .filter(|skill| only.is_empty() || only.contains(&skill.name))
+            .map(|skill| skill.name.clone())
+            .collect();
+        let skipped = candidate
+            .package
+            .manifest
+            .skills
+            .iter()
+            .filter(|skill| !installed.contains(&skill.name))
+            .map(|skill| skill.name.clone())
+            .collect();
+        InstallReport {
+            bundle_id: candidate.package.manifest.bundle.id.clone(),
+            installed,
             skipped,
             blobs_written: 0,
-            signature_verified,
-        };
-        if ctx.output_format != OutputFormat::Human {
-            return emit_json(&report);
+            signature_verified: !args.no_verify
+                && !candidate.package.manifest.signatures.is_empty(),
         }
-        print_install_report(&report);
-        return Ok(());
-    }
+    } else {
+        install_new_bundle(ctx, &candidate, &only, target_layer, args.no_verify)?
+    };
 
-    // Install with verification
-    let report = if args.no_verify {
-        let options = crate::bundler::InstallOptions::<
-            crate::bundler::manifest::NoopSignatureVerifier,
-        >::allow_unsigned();
-        crate::bundler::install_with_options(&package, ctx.git.root(), &only, &options)?
-    } else if package.manifest.signatures.is_empty() {
-        // Unsigned bundle: allow but warn (development/testing scenario)
-        if ctx.output_format == OutputFormat::Human {
+    emit_install_result(ctx, &report, &dependencies.reports)
+}
+
+fn install_new_bundle(
+    ctx: &AppContext,
+    candidate: &UpdateCandidate,
+    only: &[String],
+    target_layer: crate::core::SkillLayer,
+    no_verify: bool,
+) -> Result<InstallReport> {
+    let package = &candidate.package;
+    let report = if no_verify || package.manifest.signatures.is_empty() {
+        if !no_verify && ctx.output_format == OutputFormat::Human {
             eprintln!(
-                "Warning: Installing unsigned bundle '{}'. \
-                 Use signed bundles for production deployments.",
+                "Warning: Installing unsigned bundle '{}'. Use signed bundles for production deployments.",
                 package.manifest.bundle.id
             );
         }
         let options = crate::bundler::InstallOptions::<
             crate::bundler::manifest::NoopSignatureVerifier,
         >::allow_unsigned();
-        crate::bundler::install_with_options(&package, ctx.git.root(), &only, &options)?
+        crate::bundler::install_with_options(package, ctx.git.root(), only, &options)?
     } else {
-        // Signed bundle: verify against trusted Ed25519 keys in <ms_root>/trusted_keys
-        use crate::bundler::manifest::SignatureVerifier;
         let verifier = load_trusted_verifier(&ctx.ms_root, None)?;
-        let has_trusted = package
-            .manifest
-            .signatures
-            .iter()
-            .any(|sig| verifier.is_trusted(&sig.key_id));
-        if !has_trusted {
-            return Err(MsError::ValidationFailed(format!(
-                "Bundle '{}' is signed, but no matching trusted key was found in {}. \
-                 Use --no-verify to install unsigned/untrusted bundles, or add the signer's public key to trusted_keys.",
-                package.manifest.bundle.id,
-                ctx.ms_root.join("trusted_keys").display()
-            )));
-        }
         let options = crate::bundler::InstallOptions::with_verifier(&verifier);
-        crate::bundler::install_with_options(&package, ctx.git.root(), &only, &options)?
+        crate::bundler::install_with_options(package, ctx.git.root(), only, &options)?
     };
 
-    persist_bundle_skills(ctx, &package, &report.installed, Some(target_layer))?;
-
-    // Register the installation
-    let installed = InstalledBundle {
-        id: bundle_id,
-        version: bundle_version,
-        source,
+    persist_bundle_skills(ctx, package, &report.installed, Some(target_layer))?;
+    // Reopen after prerequisite installs so saving the root cannot overwrite
+    // registry entries created earlier in the same operation.
+    BundleRegistry::open(ctx.git.root())?.register(InstalledBundle {
+        id: package.manifest.bundle.id.clone(),
+        version: package.manifest.bundle.version.clone(),
+        source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
         skills: report.installed.clone(),
         selected_skills_only: !only.is_empty(),
-        skill_paths: registered_skill_paths(&package, &report.installed),
-        checksum,
-    };
-    registry.register(installed)?;
+        skill_paths: registered_skill_paths(package, &report.installed),
+        checksum: package.manifest.checksum.clone(),
+        dependencies: package.manifest.dependencies.clone(),
+        dependency_base: Some(candidate.dependency_base.clone()),
+    })?;
+    Ok(report)
+}
 
+fn emit_install_result(
+    ctx: &AppContext,
+    report: &InstallReport,
+    dependencies: &[DependencyReport],
+) -> Result<()> {
     if ctx.output_format != OutputFormat::Human {
-        return emit_json(&report);
+        let mut payload = serde_json::to_value(report)?;
+        payload["dependencies"] = serde_json::to_value(dependencies)?;
+        return emit_json(&payload);
+    }
+    print_install_report(report);
+    print_dependency_report(dependencies);
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct DependencyReport {
+    bundle_id: String,
+    version: Option<String>,
+    required_by: String,
+    action: &'static str,
+    applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+struct PlannedDependency {
+    candidate: UpdateCandidate,
+    installed: Option<InstalledBundle>,
+}
+
+#[derive(Default)]
+struct DependencyPlan {
+    pending: Vec<PlannedDependency>,
+    reports: Vec<DependencyReport>,
+}
+
+struct DependencyPlanner<'a> {
+    ctx: &'a AppContext,
+    registry: &'a BundleRegistry,
+    token: Option<String>,
+    no_verify: bool,
+    versions: HashMap<String, Version>,
+    visiting: Vec<String>,
+    plan: DependencyPlan,
+}
+
+fn bundle_version(id: &str, version: &str) -> Result<Version> {
+    Version::parse(version)
+        .map_err(|err| MsError::ValidationFailed(format!("invalid version for bundle {id}: {err}")))
+}
+
+fn dependency_requirement(
+    dependency: &crate::bundler::BundleDependency,
+) -> Result<semver::VersionReq> {
+    semver::VersionReq::parse(&dependency.version).map_err(|err| {
+        MsError::ValidationFailed(format!(
+            "invalid version requirement for dependency {}: {err}",
+            dependency.id
+        ))
+    })
+}
+
+fn installed_bundle_complete(ctx: &AppContext, installed: &InstalledBundle) -> Result<bool> {
+    use crate::core::resolution::SkillRepository;
+    // Legacy registrations did not record or install prerequisites. Re-read their
+    // source through normal verification instead of assuming an empty graph.
+    if installed.dependency_base.is_none()
+        || installed.selected_skills_only
+        || installed.skills.is_empty()
+    {
+        return Ok(false);
+    }
+    let repository = crate::core::resolution::DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    for id in &installed.skills {
+        if repository.get(id)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+impl DependencyPlanner<'_> {
+    fn visit_dependencies(
+        &mut self,
+        dependencies: &[crate::bundler::BundleDependency],
+        source: &InstallSource,
+        required_by: &str,
+    ) -> Result<()> {
+        let mut ordered: Vec<_> = dependencies.iter().collect();
+        ordered.sort_by(|left, right| left.id.cmp(&right.id));
+        for dependency in ordered {
+            self.visit_dependency(dependency, source, required_by)?;
+        }
+        Ok(())
     }
 
-    print_install_report(&report);
+    fn visit_dependency(
+        &mut self,
+        dependency: &crate::bundler::BundleDependency,
+        source: &InstallSource,
+        required_by: &str,
+    ) -> Result<()> {
+        let requirement = dependency_requirement(dependency)?;
+        let installed = self.registry.get(&dependency.id).cloned();
+
+        // Optional prerequisites are opt-in: retain compatible existing ones,
+        // and report absence/incompatibility without downloading or replacing them.
+        if dependency.optional {
+            let compatible = match &installed {
+                Some(installed) => {
+                    requirement.matches(&bundle_version(&installed.id, &installed.version)?)
+                        && installed_bundle_complete(self.ctx, installed)?
+                }
+                None => false,
+            };
+            self.plan.reports.push(DependencyReport {
+                bundle_id: dependency.id.clone(),
+                version: installed.as_ref().map(|bundle| bundle.version.clone()),
+                required_by: required_by.to_string(),
+                action: if compatible {
+                    "available_optional"
+                } else {
+                    "skipped_optional"
+                },
+                applied: false,
+                reason: (!compatible).then(|| {
+                    format!(
+                        "optional dependency is absent, incomplete, or does not match {}",
+                        dependency.version
+                    )
+                }),
+            });
+            return Ok(());
+        }
+
+        if let Some(start) = self.visiting.iter().position(|id| id == &dependency.id) {
+            let mut cycle = self.visiting[start..].to_vec();
+            cycle.push(dependency.id.clone());
+            return Err(MsError::ValidationFailed(format!(
+                "bundle dependency cycle: {}",
+                cycle.join(" -> ")
+            )));
+        }
+        if let Some(version) = self.versions.get(&dependency.id) {
+            if !requirement.matches(version) {
+                return Err(MsError::ValidationFailed(format!(
+                    "dependency {} resolves to {version}, but {required_by} requires {}",
+                    dependency.id, dependency.version
+                )));
+            }
+            return Ok(());
+        }
+        if self.visiting.len() >= 64 || self.versions.len() >= 256 {
+            return Err(MsError::ValidationFailed(
+                "bundle dependency graph exceeds 64 levels or 256 bundles".into(),
+            ));
+        }
+
+        if let Some(installed) = &installed {
+            let version = bundle_version(&installed.id, &installed.version)?;
+            if requirement.matches(&version) && installed_bundle_complete(self.ctx, installed)? {
+                self.versions.insert(installed.id.clone(), version);
+                self.visiting.push(installed.id.clone());
+                let base = installed
+                    .dependency_base
+                    .as_ref()
+                    .unwrap_or(&installed.source);
+                self.visit_dependencies(&installed.dependencies, base, &installed.id)?;
+                self.visiting.pop();
+                self.plan.reports.push(DependencyReport {
+                    bundle_id: installed.id.clone(),
+                    version: Some(installed.version.clone()),
+                    required_by: required_by.to_string(),
+                    action: "already_installed",
+                    applied: false,
+                    reason: None,
+                });
+                return Ok(());
+            }
+        }
+
+        let dependency_source = if let Some(locator) = &dependency.source {
+            source.resolve_dependency(locator)?
+        } else if let Some(installed) = &installed {
+            installed.source.clone()
+        } else if dependency.id.starts_with("github:") || dependency.id.contains('/') {
+            let locator = if dependency.id.starts_with("github:") {
+                dependency.id.clone()
+            } else {
+                format!("github:{}", dependency.id)
+            };
+            ParsedSource::parse(&locator)?.source
+        } else {
+            return Err(MsError::ValidationFailed(format!(
+                "required bundle {} ({}) for {required_by} is not installed and has no source; add dependencies.source to its manifest",
+                dependency.id, dependency.version
+            )));
+        };
+        let candidate = fetch_bundle_candidate(dependency_source, self.token.clone())?;
+        verify_candidate(self.ctx, self.no_verify, &candidate.package)?;
+        let info = &candidate.package.manifest.bundle;
+        if info.id != dependency.id {
+            return Err(MsError::ValidationFailed(format!(
+                "dependency bundle id mismatch: {required_by} requires {}, source provided {}",
+                dependency.id, info.id
+            )));
+        }
+        let version = bundle_version(&info.id, &info.version)?;
+        if !requirement.matches(&version) {
+            return Err(MsError::ValidationFailed(format!(
+                "dependency {} source provides {version}, but {required_by} requires {}",
+                dependency.id, dependency.version
+            )));
+        }
+        validate_candidate_skills(&candidate.package, &[])?;
+        self.versions.insert(info.id.clone(), version);
+        self.visiting.push(info.id.clone());
+        self.visit_dependencies(
+            &candidate.package.manifest.dependencies,
+            &candidate.dependency_base,
+            &info.id,
+        )?;
+        self.visiting.pop();
+        self.plan.reports.push(DependencyReport {
+            bundle_id: info.id.clone(),
+            version: Some(info.version.clone()),
+            required_by: required_by.to_string(),
+            action: if installed.is_some() {
+                "update"
+            } else {
+                "install"
+            },
+            applied: false,
+            reason: None,
+        });
+        self.plan.pending.push(PlannedDependency {
+            candidate,
+            installed,
+        });
+        Ok(())
+    }
+}
+
+fn plan_bundle_dependencies(
+    ctx: &AppContext,
+    root: &UpdateCandidate,
+    registry: &BundleRegistry,
+    token: Option<String>,
+    no_verify: bool,
+) -> Result<DependencyPlan> {
+    let info = &root.package.manifest.bundle;
+    let mut planner = DependencyPlanner {
+        ctx,
+        registry,
+        token,
+        no_verify,
+        versions: HashMap::from([(info.id.clone(), bundle_version(&info.id, &info.version)?)]),
+        visiting: vec![info.id.clone()],
+        plan: DependencyPlan::default(),
+    };
+    planner.visit_dependencies(
+        &root.package.manifest.dependencies,
+        &root.dependency_base,
+        &info.id,
+    )?;
+
+    // Check the final graph, so updating a prerequisite cannot silently break
+    // another installed bundle. Bundles replaced in this plan use their new requirements.
+    let mut changed = HashMap::from([(info.id.clone(), bundle_version(&info.id, &info.version)?)]);
+    for pending in &planner.plan.pending {
+        let info = &pending.candidate.package.manifest.bundle;
+        changed.insert(info.id.clone(), bundle_version(&info.id, &info.version)?);
+    }
+    for installed in registry.list() {
+        if changed.contains_key(&installed.id) {
+            continue;
+        }
+        for dependency in &installed.dependencies {
+            if dependency.optional {
+                continue;
+            }
+            if let Some(version) = changed.get(&dependency.id) {
+                if !dependency_requirement(dependency)?.matches(version) {
+                    return Err(MsError::ValidationFailed(format!(
+                        "cannot install {} {version}: installed bundle {} requires {}",
+                        dependency.id, installed.id, dependency.version
+                    )));
+                }
+            }
+        }
+    }
+    Ok(planner.plan)
+}
+
+fn validate_candidate_skills(package: &BundlePackage, selected: &[String]) -> Result<()> {
+    validate_selected_skills(package, selected)?;
+    for skill in &package.manifest.skills {
+        if selected.is_empty() || selected.contains(&skill.name) {
+            bundle_skill_entries(package, skill)?;
+        }
+    }
     Ok(())
+}
+
+fn dependency_update_options(
+    token: Option<String>,
+    no_verify: bool,
+    dry_run: bool,
+) -> BundleUpdateArgs {
+    BundleUpdateArgs {
+        bundle_id: None,
+        check: false,
+        all: false,
+        dry_run,
+        // A root --force is not permission to overwrite another bundle's local edits.
+        force: false,
+        token,
+        no_verify,
+    }
+}
+
+fn preflight_bundle_plan(
+    ctx: &AppContext,
+    registry: &BundleRegistry,
+    root: &UpdateCandidate,
+    installed: Option<&InstalledBundle>,
+    selected: &[String],
+    dependencies: &DependencyPlan,
+    token: Option<String>,
+    no_verify: bool,
+) -> Result<()> {
+    let mut owners = HashMap::new();
+    let mut destinations = installed_bundle_destinations(ctx, registry)?;
+    validate_bundle_destinations(
+        ctx,
+        registry,
+        root,
+        installed,
+        selected,
+        &mut owners,
+        &mut destinations,
+    )?;
+    for dependency in &dependencies.pending {
+        validate_bundle_destinations(
+            ctx,
+            registry,
+            &dependency.candidate,
+            dependency.installed.as_ref(),
+            &[],
+            &mut owners,
+            &mut destinations,
+        )?;
+        if let Some(installed) = &dependency.installed {
+            let preview = apply_bundle_update(
+                ctx,
+                &dependency_update_options(token.clone(), no_verify, true),
+                installed,
+                &dependency.candidate,
+                None,
+                &[],
+            )?;
+            if !preview.conflicts.is_empty() {
+                return Err(MsError::ValidationFailed(format!(
+                    "dependency {} has local modifications; update it explicitly before installing dependent bundles",
+                    installed.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reserve existing directories even when an incoming child directory does not
+/// exist yet. Protect both bundled targets and standalone archived/indexed skills.
+fn installed_bundle_destinations(
+    ctx: &AppContext,
+    registry: &BundleRegistry,
+) -> Result<Vec<(PathBuf, String, String)>> {
+    let mut destinations = Vec::new();
+    let mut bundled = HashSet::new();
+    for bundle in registry.list() {
+        for id in &bundle.skills {
+            let canonical = ctx.git.skill_path(id).ok_or_else(|| {
+                MsError::ValidationFailed(format!("invalid installed skill id: {id}"))
+            })?;
+            destinations.push((canonical, bundle.id.clone(), id.clone()));
+            if let Some(path) = bundle.skill_paths.get(id) {
+                destinations.push((
+                    resolve_bundle_target(ctx.git.root(), path, id)?,
+                    bundle.id.clone(),
+                    id.clone(),
+                ));
+            }
+            bundled.insert(id.clone());
+        }
+    }
+
+    let mut standalone: HashSet<String> = ctx.git.list_skill_ids()?.into_iter().collect();
+    let mut offset = 0;
+    loop {
+        let skills = ctx.db.list_skills(200, offset)?;
+        let count = skills.len();
+        standalone.extend(skills.into_iter().map(|skill| skill.id));
+        if count < 200 {
+            break;
+        }
+        offset += count;
+    }
+    for id in standalone {
+        if bundled.contains(&id) {
+            continue;
+        }
+        if let Some(path) = ctx.git.skill_path(&id) {
+            destinations.push((path, "<standalone>".into(), id));
+        }
+    }
+    Ok(destinations)
+}
+
+fn validate_bundle_destinations(
+    ctx: &AppContext,
+    registry: &BundleRegistry,
+    candidate: &UpdateCandidate,
+    installed: Option<&InstalledBundle>,
+    selected: &[String],
+    owners: &mut HashMap<String, String>,
+    destinations: &mut Vec<(PathBuf, String, String)>,
+) -> Result<()> {
+    let bundle_id = &candidate.package.manifest.bundle.id;
+    validate_candidate_skills(&candidate.package, selected)?;
+    for skill in &candidate.package.manifest.skills {
+        if !selected.is_empty() && !selected.contains(&skill.name) {
+            continue;
+        }
+        if let Some(owner) = owners.insert(skill.name.clone(), bundle_id.clone()) {
+            return Err(MsError::ValidationFailed(format!(
+                "skill {} is supplied by both bundles {owner} and {bundle_id}",
+                skill.name
+            )));
+        }
+        if let Some(owner) = registry
+            .list()
+            .find(|bundle| bundle.id != *bundle_id && bundle.skills.contains(&skill.name))
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "skill {} already belongs to bundle {}; bundle {bundle_id} cannot replace it",
+                skill.name, owner.id
+            )));
+        }
+        let owned = installed.is_some_and(|bundle| bundle.skills.contains(&skill.name));
+        if !owned && (ctx.db.get_skill(&skill.name)?.is_some() || ctx.git.skill_exists(&skill.name))
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "skill {} already exists outside bundle {bundle_id}; refusing to overwrite it",
+                skill.name
+            )));
+        }
+        // These directories belong to the archive, even when the requested
+        // child does not exist. Normalize components and case for portable bundles.
+        let mut components = skill
+            .path
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => {
+                    Some(part.to_string_lossy().to_ascii_lowercase())
+                }
+                _ => None,
+            });
+        let reserved = match components.next().as_deref() {
+            Some(".git" | "bundles" | "builds" | "tombstones") => true,
+            Some("skills") => components.next().as_deref() == Some("by-source"),
+            _ => false,
+        };
+        if reserved {
+            return Err(MsError::ValidationFailed(format!(
+                "bundle {bundle_id} targets a reserved archive directory: {}",
+                skill.path.display()
+            )));
+        }
+        let target = resolve_bundle_target(ctx.git.root(), &skill.path, &skill.name)?;
+        crate::security::path_policy::deny_symlink_escape(&target, ctx.git.root())?;
+        let canonical = ctx.git.skill_path(&skill.name).ok_or_else(|| {
+            MsError::ValidationFailed(format!("invalid skill id: {}", skill.name))
+        })?;
+        let previous = installed
+            .and_then(|bundle| bundle.skill_paths.get(&skill.name))
+            .map(|path| resolve_bundle_target(ctx.git.root(), path, &skill.name))
+            .transpose()?;
+        if target.exists()
+            && !(owned && (target == canonical || previous.as_ref() == Some(&target)))
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "bundle {bundle_id} would overwrite an unowned directory: {}",
+                target.display()
+            )));
+        }
+        for path in [target, canonical] {
+            for (other, other_bundle, other_skill) in destinations.iter() {
+                if other_bundle == bundle_id && other_skill == &skill.name && path == *other {
+                    continue;
+                }
+                if path.starts_with(other) || other.starts_with(&path) {
+                    return Err(MsError::ValidationFailed(format!(
+                        "bundle destinations overlap: {bundle_id}/{} and {other_bundle}/{other_skill}",
+                        skill.name
+                    )));
+                }
+            }
+            destinations.push((path, bundle_id.clone(), skill.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn install_dependencies(
+    ctx: &AppContext,
+    plan: &mut DependencyPlan,
+    layer: crate::core::SkillLayer,
+    token: Option<String>,
+    no_verify: bool,
+) -> Result<()> {
+    for dependency in &plan.pending {
+        let id = &dependency.candidate.package.manifest.bundle.id;
+        if let Some(installed) = &dependency.installed {
+            let applied = apply_bundle_update(
+                ctx,
+                &dependency_update_options(token.clone(), no_verify, false),
+                installed,
+                &dependency.candidate,
+                None,
+                &[],
+            )?;
+            if !applied.applied {
+                return Err(MsError::ValidationFailed(format!(
+                    "dependency {id} was not updated; dependent bundle was not installed"
+                )));
+            }
+        } else {
+            install_new_bundle(ctx, &dependency.candidate, &[], layer, no_verify)?;
+        }
+        if let Some(report) = plan
+            .reports
+            .iter_mut()
+            .find(|report| report.bundle_id == *id && matches!(report.action, "install" | "update"))
+        {
+            report.applied = true;
+        }
+    }
+    Ok(())
+}
+
+fn print_dependency_report(reports: &[DependencyReport]) {
+    if !reports.is_empty() {
+        println!("Dependencies:");
+        for report in reports {
+            println!(
+                "  - {} {}: {}{}",
+                report.bundle_id,
+                report.version.as_deref().unwrap_or(""),
+                report.action,
+                report
+                    .reason
+                    .as_ref()
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default()
+            );
+        }
+    }
 }
 
 /// Import the validated incoming bytes, preserving canonical block IDs, evidence,
@@ -863,6 +1403,26 @@ fn run_remove(ctx: &AppContext, args: &BundleRemoveArgs) -> Result<()> {
         )));
     }
 
+    let mut required_by: Vec<_> = registry
+        .list()
+        .filter(|bundle| {
+            bundle.id != args.bundle_id
+                && bundle
+                    .dependencies
+                    .iter()
+                    .any(|dependency| !dependency.optional && dependency.id == args.bundle_id)
+        })
+        .map(|bundle| bundle.id.clone())
+        .collect();
+    required_by.sort();
+    if !required_by.is_empty() {
+        return Err(MsError::ValidationFailed(format!(
+            "cannot remove bundle {}: required by {}; remove those bundles first",
+            args.bundle_id,
+            required_by.join(", ")
+        )));
+    }
+
     if !args.force && ctx.output_format == OutputFormat::Human {
         eprintln!("About to remove bundle: {}", args.bundle_id);
         if let Some(ref inst) = installed {
@@ -952,6 +1512,8 @@ struct BundleUpdateItem {
     update_available: bool,
     applied: bool,
     source: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dependencies: Vec<DependencyReport>,
     conflicts: Vec<BundleConflictSummary>,
     skipped_reason: Option<String>,
     error: Option<String>,
@@ -1013,7 +1575,13 @@ fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
     let mut updates = Vec::new();
     let default_check = !args.check && !args.dry_run && !args.all && args.bundle_id.is_none();
 
-    for installed in targets {
+    for previous in targets {
+        // A preceding update may already have upgraded this bundle as a dependency.
+        let current_registry = BundleRegistry::open(ctx.git.root())?;
+        let installed = current_registry
+            .get(&previous.id)
+            .cloned()
+            .unwrap_or(previous);
         let item = match fetch_update_candidate(ctx, args, &installed) {
             Ok(candidate) => build_update_item(ctx, args, &installed, candidate, default_check)?,
             Err(err) => BundleUpdateItem {
@@ -1023,6 +1591,7 @@ fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
                 update_available: false,
                 applied: false,
                 source: installed.source.to_string(),
+                dependencies: Vec::new(),
                 conflicts: Vec::new(),
                 skipped_reason: None,
                 error: Some(err.to_string()),
@@ -1045,7 +1614,36 @@ fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
 
 struct UpdateCandidate {
     package: BundlePackage,
+    /// Original selector, so an unpinned GitHub install continues following releases.
     source: InstallSource,
+    /// Resolved release/file location used to interpret relative dependency sources.
+    dependency_base: InstallSource,
+}
+
+fn fetch_bundle_candidate(source: InstallSource, token: Option<String>) -> Result<UpdateCandidate> {
+    let (bytes, dependency_base) = match &source {
+        InstallSource::GitHub { repo, tag, asset } => {
+            let download = download_bundle(repo, tag.as_deref(), asset.as_deref(), token)?;
+            let base = InstallSource::GitHub {
+                repo: download.repo,
+                tag: Some(download.tag),
+                asset: Some(download.asset_name),
+            };
+            (download.bytes, base)
+        }
+        InstallSource::Url { url } => (download_url(url, token)?, source.clone()),
+        InstallSource::File { path } => (
+            std::fs::read(path)
+                .map_err(|err| MsError::Config(format!("read bundle {path}: {err}")))?,
+            source.clone(),
+        ),
+    };
+    let package = BundlePackage::from_bytes(&bytes)?;
+    Ok(UpdateCandidate {
+        package,
+        source,
+        dependency_base,
+    })
 }
 
 fn fetch_update_candidate(
@@ -1053,50 +1651,38 @@ fn fetch_update_candidate(
     args: &BundleUpdateArgs,
     installed: &InstalledBundle,
 ) -> Result<UpdateCandidate> {
-    let bytes = match &installed.source {
-        InstallSource::GitHub { repo, tag, asset } => {
-            download_bundle(repo, tag.as_deref(), asset.as_deref(), args.token.clone())?.bytes
-        }
-        InstallSource::Url { url } => download_url(url, args.token.clone())?,
-        InstallSource::File { path } => std::fs::read(path)
-            .map_err(|err| MsError::Config(format!("read bundle {path}: {err}")))?,
-    };
-
-    let package = BundlePackage::from_bytes(&bytes)?;
-    if package.manifest.bundle.id != installed.id {
+    let candidate = fetch_bundle_candidate(installed.source.clone(), args.token.clone())?;
+    if candidate.package.manifest.bundle.id != installed.id {
         return Err(MsError::ValidationFailed(format!(
             "bundle id mismatch: expected {}, got {}",
-            installed.id, package.manifest.bundle.id
+            installed.id, candidate.package.manifest.bundle.id
         )));
     }
-    verify_bundle(ctx, args, &package)?;
-    // Keep the user's release selector. The resolved tag and asset belong to
-    // this download and can both change the next time we check for updates.
-    Ok(UpdateCandidate {
-        package,
-        source: installed.source.clone(),
-    })
+    verify_bundle(ctx, args, &candidate.package)?;
+    Ok(candidate)
+}
+
+fn verify_candidate(ctx: &AppContext, no_verify: bool, package: &BundlePackage) -> Result<()> {
+    package.verify()?;
+    if no_verify || package.manifest.signatures.is_empty() {
+        return Ok(());
+    }
+    let verifier = load_trusted_verifier(&ctx.ms_root, None)?;
+    package.verify_signatures(&verifier)
 }
 
 fn verify_bundle(ctx: &AppContext, args: &BundleUpdateArgs, package: &BundlePackage) -> Result<()> {
-    package.verify()?;
-
-    if args.no_verify {
-        return Ok(());
+    verify_candidate(ctx, args.no_verify, package)?;
+    if !args.no_verify
+        && package.manifest.signatures.is_empty()
+        && ctx.output_format == OutputFormat::Human
+    {
+        eprintln!(
+            "Warning: Updating with unsigned bundle '{}'. Use signed bundles for production.",
+            package.manifest.bundle.id
+        );
     }
-
-    if package.manifest.signatures.is_empty() {
-        if ctx.output_format == OutputFormat::Human {
-            eprintln!(
-                "Warning: Updating with unsigned bundle '{}'. Use signed bundles for production.",
-                package.manifest.bundle.id
-            );
-        }
-        return Ok(());
-    }
-
-    let verifier = load_trusted_verifier(&ctx.ms_root, None)?;
-    package.verify_signatures(&verifier)
+    Ok(())
 }
 
 fn build_update_item(
@@ -1116,19 +1702,14 @@ fn build_update_item(
         update_available,
         applied: false,
         source: installed.source.to_string(),
+        dependencies: Vec::new(),
         conflicts: Vec::new(),
         skipped_reason: None,
         error: None,
     };
 
-    let check_only = args.check || default_check;
     if !update_available {
         item.available_version = None;
-        return Ok(item);
-    }
-
-    if check_only {
-        item.skipped_reason = Some("check_only".to_string());
         return Ok(item);
     }
 
@@ -1137,10 +1718,65 @@ fn build_update_item(
     } else {
         &[]
     };
+    let registry = BundleRegistry::open(ctx.git.root())?;
+    let mut dependencies = plan_bundle_dependencies(
+        ctx,
+        &candidate,
+        &registry,
+        args.token.clone(),
+        args.no_verify,
+    )?;
+    preflight_bundle_plan(
+        ctx,
+        &registry,
+        &candidate,
+        Some(installed),
+        selection,
+        &dependencies,
+        args.token.clone(),
+        args.no_verify,
+    )?;
+
+    // Check the root's conflicts before materializing any prerequisites. The
+    // same read-only plan powers --check and --dry-run.
+    let preview_args = BundleUpdateArgs {
+        bundle_id: Some(installed.id.clone()),
+        check: false,
+        all: false,
+        dry_run: true,
+        force: args.force,
+        token: args.token.clone(),
+        no_verify: args.no_verify,
+    };
+    let preview = apply_bundle_update(ctx, &preview_args, installed, &candidate, None, selection)?;
+    if (!preview.conflicts.is_empty() && !args.force) || args.check || args.dry_run || default_check
+    {
+        item.conflicts = preview.conflicts;
+        item.skipped_reason = preview.skipped_reason;
+        item.dependencies = dependencies.reports;
+        return Ok(item);
+    }
+
+    ctx.require_writable_search()?;
+    let mut dependency_layer = crate::core::SkillLayer::Project;
+    for id in &installed.skills {
+        if let Some(record) = ctx.db.get_skill(id)? {
+            dependency_layer = parse_install_layer(&record.source_layer)?;
+            break;
+        }
+    }
+    install_dependencies(
+        ctx,
+        &mut dependencies,
+        dependency_layer,
+        args.token.clone(),
+        args.no_verify,
+    )?;
     let apply_result = apply_bundle_update(ctx, args, installed, &candidate, None, selection)?;
     item.applied = apply_result.applied;
     item.conflicts = apply_result.conflicts;
     item.skipped_reason = apply_result.skipped_reason;
+    item.dependencies = dependencies.reports;
     Ok(item)
 }
 
@@ -1319,6 +1955,8 @@ fn apply_bundle_update(
         skill_paths,
         selected_skills_only: installed.selected_skills_only && !only_skills.is_empty(),
         checksum: candidate.package.manifest.checksum.clone(),
+        dependencies: candidate.package.manifest.dependencies.clone(),
+        dependency_base: Some(candidate.dependency_base.clone()),
     };
     BundleRegistry::open(ctx.git.root())?.register(installed)?;
 
@@ -1611,6 +2249,7 @@ fn print_update_summary(updates: &[BundleUpdateItem]) {
         if let Some(ref error) = update.error {
             println!("  error: {error}");
         }
+        print_dependency_report(&update.dependencies);
     }
 }
 

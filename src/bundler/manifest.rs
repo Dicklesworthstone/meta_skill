@@ -55,6 +55,10 @@ pub struct BundleDependency {
     pub version: String,
     #[serde(default)]
     pub optional: bool,
+    /// Where to obtain this bundle when no compatible full installation exists.
+    /// Relative paths are resolved beside the declaring bundle, not the current directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -167,6 +171,9 @@ impl BundleManifest {
                 )));
             }
             validate_semver_req("dependencies.version", &dep.version)?;
+            if let Some(source) = &dep.source {
+                validate_required("dependencies.source", source)?;
+            }
         }
 
         if let Some(checksum) = self.checksum.as_ref() {
@@ -608,6 +615,28 @@ checksum = "sha256:abc123"
     }
 
     #[test]
+    fn dependency_sources_roundtrip_and_reject_empty_values() {
+        let mut manifest = BundleManifest::from_toml_str(SAMPLE_TOML).unwrap();
+        assert!(manifest.dependencies[0].source.is_none());
+        manifest.dependencies[0].source = Some("../core-utils.msb".into());
+        manifest.validate().unwrap();
+        let toml = manifest.to_toml_string().unwrap();
+        let reparsed = BundleManifest::from_toml_str(&toml).unwrap();
+        assert_eq!(
+            reparsed.dependencies[0].source.as_deref(),
+            Some("../core-utils.msb")
+        );
+        manifest.dependencies[0].source = Some("  ".into());
+        assert!(
+            manifest
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("dependencies.source")
+        );
+    }
+
+    #[test]
     fn yaml_roundtrip_parsing() {
         let manifest = BundleManifest::from_toml_str(SAMPLE_TOML).unwrap();
         let yaml = manifest.to_yaml_string().unwrap();
@@ -642,6 +671,7 @@ checksum = "sha256:abc123"
             id: "bad-dep".to_string(),
             version: "nope".to_string(),
             optional: false,
+            source: None,
         });
         let err = manifest.validate().unwrap_err();
         assert!(err.to_string().contains("dependencies.version"));

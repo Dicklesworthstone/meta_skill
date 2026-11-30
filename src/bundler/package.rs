@@ -629,6 +629,7 @@ mod tests {
                 id: "dep".to_string(),
                 version: "^1.0".to_string(),
                 optional: true,
+                source: None,
             }],
             checksum: None,
             signatures: vec![],
@@ -671,6 +672,7 @@ mod tests {
                 id: "dep".to_string(),
                 version: "^1.0".to_string(),
                 optional: true,
+                source: None,
             }],
             checksum: None,
             signatures: vec![],
@@ -771,6 +773,22 @@ mod tests {
         let mut verifier = Ed25519Verifier::new();
         verifier.add_key(signer.key_id(), signer.public_key().to_vec());
         parsed.verify_signatures(&verifier).unwrap();
+
+        // Dependency locations are signed metadata, not an unsigned download hint.
+        let mut redirected = parsed;
+        redirected.manifest.dependencies.push(BundleDependency {
+            id: "injected-dependency".into(),
+            version: "^1".into(),
+            optional: false,
+            source: Some("https://example.com/replacement.msb".into()),
+        });
+        assert!(
+            redirected
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("checksum")
+        );
     }
 
     #[test]

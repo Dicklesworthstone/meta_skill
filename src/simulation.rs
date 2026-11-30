@@ -207,11 +207,16 @@ impl<'a> SimulationEngine<'a> {
             let element_start = Instant::now();
             let label = match &element {
                 SimElement::Command { source, .. } => format!("Command from {source}"),
-                SimElement::CodeSnippet { language, source, .. } => {
+                SimElement::CodeSnippet {
+                    language, source, ..
+                } => {
                     format!("Code ({language}) from {source}")
                 }
                 SimElement::Unsupported { language, source } => {
-                    format!("Code ({}) from {source}", language.as_deref().unwrap_or("unknown"))
+                    format!(
+                        "Code ({}) from {source}",
+                        language.as_deref().unwrap_or("unknown")
+                    )
                 }
             };
             let execution = match element {
@@ -456,8 +461,7 @@ fn extract_elements(spec: &SkillSpec, working_dir: &Path) -> Result<Vec<SimEleme
             }
             let mut blocks = parse_code_blocks(&content)?;
             if blocks.is_empty() && !content.trim().is_empty() {
-                let language = (block.block_type == BlockType::Command)
-                    .then(|| "sh".to_string());
+                let language = (block.block_type == BlockType::Command).then(|| "sh".to_string());
                 blocks.push((language, content));
             }
             for (language, body) in blocks {
@@ -670,21 +674,19 @@ impl SimulationSandbox {
 
         // Safety evaluation happens before this method and may consume the
         // remaining total budget. Never start a command after that deadline.
-        let timeout = self.deadline.map_or(self.config.command_timeout, |deadline| {
-            self.config
-                .command_timeout
-                .min(deadline.saturating_duration_since(Instant::now()))
-        });
+        let timeout = self
+            .deadline
+            .map_or(self.config.command_timeout, |deadline| {
+                self.config
+                    .command_timeout
+                    .min(deadline.saturating_duration_since(Instant::now()))
+            });
         if timeout.is_zero() {
             return Err(MsError::Timeout(
                 "simulation timeout exceeded before command execution".to_string(),
             ));
         }
-        let output = execute_with_timeout(
-            &mut command,
-            timeout,
-            self.config.max_output_bytes,
-        )?;
+        let output = execute_with_timeout(&mut command, timeout, self.config.max_output_bytes)?;
         let stdout = truncate_output(&output.stdout, self.config.max_output_bytes);
         let stderr = truncate_output(&output.stderr, self.config.max_output_bytes);
 
@@ -813,12 +815,8 @@ fn execute_with_timeout(
         let _ = stderr_tx.send(capture_bounded(stderr, max_output_bytes));
     });
 
-    let timed_out = || {
-        MsError::Timeout(format!(
-            "command timed out after {}ms",
-            timeout.as_millis()
-        ))
-    };
+    let timed_out =
+        || MsError::Timeout(format!("command timed out after {}ms", timeout.as_millis()));
     loop {
         if start.elapsed() >= timeout {
             terminate_child(&mut child);
@@ -835,7 +833,11 @@ fn execute_with_timeout(
                     let stderr = stderr_rx
                         .recv_timeout(timeout.saturating_sub(start.elapsed()))
                         .map_err(|_| timed_out())??;
-                    Ok(std::process::Output { status, stdout, stderr })
+                    Ok(std::process::Output {
+                        status,
+                        stdout,
+                        stderr,
+                    })
                 };
                 let output = capture();
                 // A descendant may close both pipes and continue running after
@@ -849,9 +851,7 @@ fn execute_with_timeout(
                 return Err(MsError::Config(format!("failed to poll command: {error}")));
             }
         }
-        std::thread::sleep(
-            Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())),
-        );
+        std::thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())));
     }
 }
 
@@ -979,7 +979,10 @@ mod tests {
     #[test]
     fn parse_code_block_keeps_language_and_body() {
         let blocks = parse_code_blocks("```bash\nls -la\n```").unwrap();
-        assert_eq!(blocks, vec![(Some("bash".to_string()), "ls -la".to_string())]);
+        assert_eq!(
+            blocks,
+            vec![(Some("bash".to_string()), "ls -la".to_string())]
+        );
     }
 
     #[test]
@@ -1060,8 +1063,8 @@ mod tests {
         command.args(["-c", "sleep 5 & exit 0"]);
         command.stdin(Stdio::null());
         let start = Instant::now();
-        let error = execute_with_timeout(&mut command, Duration::from_millis(80), 1024)
-            .unwrap_err();
+        let error =
+            execute_with_timeout(&mut command, Duration::from_millis(80), 1024).unwrap_err();
         assert!(matches!(error, MsError::Timeout(_)), "{error}");
         assert!(start.elapsed() < Duration::from_secs(3));
     }
@@ -1076,8 +1079,7 @@ mod tests {
             "(sleep 1; printf escaped > late-marker) >/dev/null 2>&1 & exit 0",
         ]);
         command.current_dir(dir.path()).stdin(Stdio::null());
-        let output = execute_with_timeout(&mut command, Duration::from_secs(3), 1024)
-            .unwrap();
+        let output = execute_with_timeout(&mut command, Duration::from_secs(3), 1024).unwrap();
         assert!(output.status.success());
         std::thread::sleep(Duration::from_millis(1200));
         assert!(

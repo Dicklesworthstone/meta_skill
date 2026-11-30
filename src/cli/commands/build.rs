@@ -761,7 +761,10 @@ impl CmBuildContext {
                     decision: None,
                 })
                 .collect(),
-            self.anti_patterns.iter().map(CmSeedPitfall::content).collect(),
+            self.anti_patterns
+                .iter()
+                .map(CmSeedPitfall::content)
+                .collect(),
         )
     }
 
@@ -804,23 +807,33 @@ impl CmBuildContext {
     }
 
     /// Link only items actually present in the reviewed/published specification.
-    fn provenance(&self, spec: &crate::core::SkillSpec, queries_used: &[String]) -> serde_json::Value {
-        let blocks: Vec<_> = spec.sections.iter().flat_map(|section| &section.blocks).collect();
+    fn provenance(
+        &self,
+        spec: &crate::core::SkillSpec,
+        queries_used: &[String],
+    ) -> serde_json::Value {
+        let blocks: Vec<_> = spec
+            .sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .collect();
         let rules: Vec<_> = self
             .seed_rules
             .iter()
             .filter(|seed| blocks.iter().any(|block| block.id == seed.block_id()))
-            .map(|seed| json!({
-                "block_id": seed.block_id(),
-                "cm_rule_id": seed.rule.id,
-                "content_sha256": seed.content_sha256,
-                "confidence": seed.rule.confidence,
-                "maturity": seed.rule.maturity,
-                "helpful_count": seed.rule.helpful_count,
-                "harmful_count": seed.rule.harmful_count,
-                "validation": "cm_validate_reported_valid",
-                "cass_evidence": false,
-            }))
+            .map(|seed| {
+                json!({
+                    "block_id": seed.block_id(),
+                    "cm_rule_id": seed.rule.id,
+                    "content_sha256": seed.content_sha256,
+                    "confidence": seed.rule.confidence,
+                    "maturity": seed.rule.maturity,
+                    "helpful_count": seed.rule.helpful_count,
+                    "harmful_count": seed.rule.harmful_count,
+                    "validation": "cm_validate_reported_valid",
+                    "cass_evidence": false,
+                })
+            })
             .collect();
         let pitfalls: Vec<_> = self
             .anti_patterns
@@ -829,14 +842,16 @@ impl CmBuildContext {
                 blocks
                     .iter()
                     .find(|block| block.content == seed.content())
-                    .map(|block| json!({
-                        "block_id": block.id,
-                        "cm_antipattern_id": seed.pattern.id,
-                        "content_sha256": seed.content_sha256,
-                        "reported_severity": seed.pattern.severity,
-                        "validation": "external_advisory",
-                        "cass_evidence": false,
-                    }))
+                    .map(|block| {
+                        json!({
+                            "block_id": block.id,
+                            "cm_antipattern_id": seed.pattern.id,
+                            "content_sha256": seed.content_sha256,
+                            "reported_severity": seed.pattern.severity,
+                            "validation": "external_advisory",
+                            "cass_evidence": false,
+                        })
+                    })
             })
             .collect();
         json!({
@@ -864,7 +879,10 @@ impl CmSeedRule {
             self.rule.harmful_count,
         );
         if let Some(scope) = &self.rule.scope {
-            content.push_str(&format!("\n\nApplies within CM scope:\n{}", cm_quote(scope)));
+            content.push_str(&format!(
+                "\n\nApplies within CM scope:\n{}",
+                cm_quote(scope)
+            ));
         }
         content
     }
@@ -882,7 +900,10 @@ impl CmSeedPitfall {
             cm_quote(&self.pattern.content),
         );
         if !self.pattern.reason.trim().is_empty() {
-            content.push_str(&format!("\n\nCM rationale:\n{}", cm_quote(&self.pattern.reason)));
+            content.push_str(&format!(
+                "\n\nCM rationale:\n{}",
+                cm_quote(&self.pattern.reason)
+            ));
         }
         if !self.pattern.severity.trim().is_empty() {
             content.push_str(&format!(
@@ -895,10 +916,15 @@ impl CmSeedPitfall {
 }
 
 fn cm_exclusion(fields: &[&str], args: &BuildArgs) -> Option<&'static str> {
-    if fields.iter().any(|text| crate::security::contains_injection_patterns(text)) {
+    if fields
+        .iter()
+        .any(|text| crate::security::contains_injection_patterns(text))
+    {
         Some("injection")
     } else if !args.no_injection_filter
-        && fields.iter().any(|text| crate::security::contains_sensitive_data(text))
+        && fields
+            .iter()
+            .any(|text| crate::security::contains_sensitive_data(text))
     {
         Some("sensitive")
     } else {
@@ -912,12 +938,20 @@ fn cm_digest(content: &str) -> String {
 }
 
 fn cm_normalized(content: &str) -> String {
-    content.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+    content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Quoting keeps imported directive-shaped text from becoming skill control syntax.
 fn cm_quote(content: &str) -> String {
-    content.lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n")
+    content
+        .lines()
+        .map(|line| format!("> {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn extend_with_cm_queries(
@@ -939,7 +973,9 @@ fn extend_with_cm_queries(
                     used.push(suggested.clone());
                 }
                 Err(_) => {
-                    tracing::warn!("CM-suggested CASS query failed; retaining other search results");
+                    tracing::warn!(
+                        "CM-suggested CASS query failed; retaining other search results"
+                    );
                 }
             }
         }
@@ -1750,10 +1786,8 @@ fn run_guided_wizard(
                     }
                 }
                 wizard.set_session_results(matches);
-                wizard = wizard.with_checkpoint_store(
-                    ctx.ms_root.clone(),
-                    serde_json::to_value(&settings)?,
-                )?;
+                wizard = wizard
+                    .with_checkpoint_store(ctx.ms_root.clone(), serde_json::to_value(&settings)?)?;
             }
         }
         let transformer = build_transformer(settings.client(ctx)?, &settings.options)?;
@@ -3621,17 +3655,31 @@ mod tests {
                 Ok(!content.starts_with("Rejected"))
             }
         });
-        assert_eq!(validated.len(), 3, "excluded inputs must not reach cm validate");
+        assert_eq!(
+            validated.len(),
+            3,
+            "excluded inputs must not reach cm validate"
+        );
         assert_eq!(context.seed_rules.len(), 1);
         assert_eq!(context.anti_patterns.len(), 1);
-        assert_eq!(context.suggested_queries, [
-            "broader errors", "fallback recovery", "exception causes"
-        ]);
+        assert_eq!(
+            context.suggested_queries,
+            ["broader errors", "fallback recovery", "exception causes"]
+        );
         for reason in [
-            "duplicate_rule", "low_confidence", "harmful_feedback",
-            "validation_rejected", "validation_unavailable", "injection", "sensitive", "query_limit"
+            "duplicate_rule",
+            "low_confidence",
+            "harmful_feedback",
+            "validation_rejected",
+            "validation_unavailable",
+            "injection",
+            "sensitive",
+            "query_limit",
         ] {
-            assert!(context.excluded.get(reason).copied().unwrap_or_default() > 0, "{reason}");
+            assert!(
+                context.excluded.get(reason).copied().unwrap_or_default() > 0,
+                "{reason}"
+            );
         }
         let snapshot = serde_json::to_string(&context).unwrap();
         assert!(!snapshot.contains(SECRET));
@@ -3673,7 +3721,8 @@ mod tests {
                  "reason":format!("The exposed password was {SECRET}.")}
             ],
             "suggestedCassQueries": [format!("password={SECRET}"), INJECTION]
-        })).unwrap();
+        }))
+        .unwrap();
         let mut args = cm_build_args();
         args.no_injection_filter = true;
         let redacted = CmBuildContext::prepare(response.clone(), &args, |_| Ok(true));
@@ -3683,7 +3732,10 @@ mod tests {
         let serialized = serde_json::to_string(&redacted).unwrap();
         assert!(!serialized.contains(SECRET));
         assert!(!serialized.contains(INJECTION));
-        assert_eq!(redacted.seed_rules[0].content_sha256, cm_digest(&format!("Use password={SECRET}")));
+        assert_eq!(
+            redacted.seed_rules[0].content_sha256,
+            cm_digest(&format!("Use password={SECRET}"))
+        );
 
         args.no_antipatterns = true;
         args.no_redact = true;
@@ -3691,7 +3743,11 @@ mod tests {
         assert!(overridden.anti_patterns.is_empty());
         assert_eq!(overridden.seed_rules.len(), 1);
         assert!(overridden.seed_rules[0].rule.content.contains(SECRET));
-        assert!(!serde_json::to_string(&overridden).unwrap().contains(INJECTION));
+        assert!(
+            !serde_json::to_string(&overridden)
+                .unwrap()
+                .contains(INJECTION)
+        );
         overridden.validate_options(&args).unwrap();
         args.with_cm = false;
         assert!(overridden.validate_options(&args).is_err());
@@ -3714,7 +3770,8 @@ mod tests {
                     "id":"review-this-warning", "content":"Avoid silently dropping failed writes.",
                     "reason":"The caller needs to retry.", "severity":"warning"
                 }]
-            })).unwrap(),
+            }))
+            .unwrap(),
             &args,
             |_| Ok(true),
         );
@@ -3722,24 +3779,43 @@ mod tests {
             id: "actual-cass-source".into(),
             path: "/sessions/source.jsonl".into(),
             messages: vec![SessionMessage {
-                index: 3, role: "assistant".into(), content: "Inspect the failing write.".into(),
-                tool_calls: Vec::new(), tool_results: Vec::new(),
+                index: 3,
+                role: "assistant".into(),
+                content: "Inspect the failing write.".into(),
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
             }],
             metadata: Default::default(),
             content_hash: "source-hash".into(),
         };
         let quality = QualityScorer::with_defaults().score(&source);
-        let mut wizard = context.seed_wizard(BrennerWizard::new("recover writes", BrennerConfig::default()));
-        wizard.confirm_sessions(vec![SelectedSession {
-            match_data: SessionMatch {
-                session_id: source.id.clone(), path: source.path.clone(), score: 1.0,
-                snippet: None, content_hash: None, project: None, timestamp: None,
-            },
-            session: source, quality, confirmed: true,
-        }]).unwrap();
+        let mut wizard = context.seed_wizard(BrennerWizard::new(
+            "recover writes",
+            BrennerConfig::default(),
+        ));
+        wizard
+            .confirm_sessions(vec![SelectedSession {
+                match_data: SessionMatch {
+                    session_id: source.id.clone(),
+                    path: source.path.clone(),
+                    score: 1.0,
+                    snippet: None,
+                    content_hash: None,
+                    project: None,
+                    timestamp: None,
+                },
+                session: source,
+                quality,
+                confirmed: true,
+            }])
+            .unwrap();
         wizard.finish_extraction().unwrap();
         match wizard.state() {
-            WizardState::ThirdAlternativeGuard { moves, flagged_indices, .. } => {
+            WizardState::ThirdAlternativeGuard {
+                moves,
+                flagged_indices,
+                ..
+            } => {
                 assert_eq!(flagged_indices, &[0]);
                 assert!(!moves[0].reviewed);
                 assert!(moves[0].decision.is_none());
@@ -3752,17 +3828,29 @@ mod tests {
         wizard.finish_guard().unwrap();
         match wizard.state() {
             WizardState::SkillFormalization { draft, .. } => {
-                assert!(draft.rules.is_empty(), "skipping review must not accept a CM seed");
+                assert!(
+                    draft.rules.is_empty(),
+                    "skipping review must not accept a CM seed"
+                );
                 assert_eq!(draft.avoid_when.len(), 1);
             }
             state => panic!("expected canonical draft, got {state:?}"),
         }
 
         let mut needs_evidence = context.seed_wizard(BrennerWizard::resume(
-            checkpoint.clone(), BrennerConfig::default(),
+            checkpoint.clone(),
+            BrennerConfig::default(),
         ));
-        needs_evidence.review_move(MoveDecision::NeedsEvidence).unwrap();
-        assert!(needs_evidence.uncertainty_queue().unwrap().list(None).is_empty());
+        needs_evidence
+            .review_move(MoveDecision::NeedsEvidence)
+            .unwrap();
+        assert!(
+            needs_evidence
+                .uncertainty_queue()
+                .unwrap()
+                .list(None)
+                .is_empty()
+        );
         needs_evidence.finish_guard().unwrap();
         match needs_evidence.state() {
             WizardState::SkillFormalization { draft, .. } => {
@@ -3772,7 +3860,8 @@ mod tests {
             state => panic!("expected calibration draft, got {state:?}"),
         }
 
-        let mut resumed = context.seed_wizard(BrennerWizard::resume(checkpoint, BrennerConfig::default()));
+        let mut resumed =
+            context.seed_wizard(BrennerWizard::resume(checkpoint, BrennerConfig::default()));
         resumed.review_move(MoveDecision::Accept).unwrap();
         resumed.finish_guard().unwrap();
         resumed.start_test().unwrap();
@@ -3784,8 +3873,13 @@ mod tests {
                 assert_eq!(evidence.coverage.total_rules, 1);
                 assert_eq!(evidence.coverage.rules_with_evidence, 0);
                 let spec = draft.to_spec();
-                assert!(crate::core::spec_lens::compile_markdown(&spec).contains("CM pitfall advisory"));
-                assert_eq!(context.provenance(&spec, &[])["rules"][0]["cm_rule_id"], "review-this-rule");
+                assert!(
+                    crate::core::spec_lens::compile_markdown(&spec).contains("CM pitfall advisory")
+                );
+                assert_eq!(
+                    context.provenance(&spec, &[])["rules"][0]["cm_rule_id"],
+                    "review-this-rule"
+                );
             }
             state => panic!("expected materialization draft, got {state:?}"),
         }

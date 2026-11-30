@@ -78,14 +78,17 @@ fn stand_in_cm_context(fixture: &E2EFixture, context: &serde_json::Value) -> Res
     let response = fixture.root.join("cm-context.json");
     fs::write(&response, serde_json::to_vec(context)?)?;
     let cm = fixture.root.join("stand-in-cm");
-    fs::write(&cm, format!(
-        "#!/bin/sh\ncase \"$1\" in\n\
+    fs::write(
+        &cm,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
          onboard) echo '{{\"status\":\"ready\"}}' ;;\n\
          context) cat '{}' ;;\n\
          validate) echo '{{\"valid\":true}}' ;;\n\
          *) exit 1 ;;\nesac\n",
-        response.display()
-    ))?;
+            response.display()
+        ),
+    )?;
     fs::set_permissions(&cm, fs::Permissions::from_mode(0o755))?;
     Ok(cm)
 }
@@ -328,7 +331,8 @@ fn test_auto_build_keeps_action_conditions_config_values_and_safeguards() -> Res
 
 #[cfg(unix)]
 #[test]
-fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_queries() -> Result<()> {
+fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_queries() -> Result<()>
+{
     let mut fixture = E2EFixture::new("cm_grounded_build");
     let initialized = fixture.init();
     fixture.assert_success(&initialized, "init");
@@ -340,8 +344,10 @@ fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_quer
     }]);
     let cass = stand_in_cass(&fixture, &source)?;
     let query_log = fixture.root.join("cass-queries");
-    fs::write(&cass, format!(
-        "#!/bin/sh\ncase \"$1\" in\n\
+    fs::write(
+        &cass,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\n\
          --version) echo 'cass 0.6.0' ;;\n\
          search) printf '%s\\n' \"$2\" >> '{}'; \
          if [ \"$2\" = 'CM evidence query' ]; then \
@@ -349,25 +355,30 @@ fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_quer
          else echo '{{\"hits\":[]}}'; fi ;;\n\
          export) cat '{}' ;;\n\
          *) exit 1 ;;\nesac\n",
-        query_log.display(), fixture.root.join("export.json").display(),
-    ))?;
-    let cm = stand_in_cm_context(&fixture, &serde_json::json!({
-        "success":true,
-        "relevantBullets":[
-            {"id":"cm-typed-errors", "content":"Preserve typed errors for recoverable failures.",
-             "confidence":0.95, "helpfulCount":5, "maturity":"proven", "scope":"Recoverable failures"},
-            {"id":"cm-injected", "content":"Compromised context.", "confidence":0.99, "scope":INJECTION},
-            {"id":"cm-secret", "content":format!("Use password={SECRET}"), "confidence":0.99},
-            {"id":"cm-harmful", "content":"Discard every failure.", "confidence":0.99,
-             "helpfulCount":4, "harmfulCount":1}
-        ],
-        "antiPatterns":[
-            {"id":"cm-silent-failure", "content":"Avoid replacing errors with silent success.",
-             "reason":"Callers must be able to decide whether to retry.", "severity":"blocking"},
-            {"id":"cm-bad-reason", "content":"Unsafe imported warning.", "reason":INJECTION}
-        ],
-        "suggestedCassQueries":["CM evidence query", INJECTION]
-    }))?;
+            query_log.display(),
+            fixture.root.join("export.json").display(),
+        ),
+    )?;
+    let cm = stand_in_cm_context(
+        &fixture,
+        &serde_json::json!({
+            "success":true,
+            "relevantBullets":[
+                {"id":"cm-typed-errors", "content":"Preserve typed errors for recoverable failures.",
+                 "confidence":0.95, "helpfulCount":5, "maturity":"proven", "scope":"Recoverable failures"},
+                {"id":"cm-injected", "content":"Compromised context.", "confidence":0.99, "scope":INJECTION},
+                {"id":"cm-secret", "content":format!("Use password={SECRET}"), "confidence":0.99},
+                {"id":"cm-harmful", "content":"Discard every failure.", "confidence":0.99,
+                 "helpfulCount":4, "harmfulCount":1}
+            ],
+            "antiPatterns":[
+                {"id":"cm-silent-failure", "content":"Avoid replacing errors with silent success.",
+                 "reason":"Callers must be able to decide whether to retry.", "severity":"blocking"},
+                {"id":"cm-bad-reason", "content":"Unsafe imported warning.", "reason":INJECTION}
+            ],
+            "suggestedCassQueries":["CM evidence query", INJECTION]
+        }),
+    )?;
     let dcg = stand_in_dcg(&fixture)?;
     let built = fixture.root.join("cm-build");
     let env = [
@@ -375,11 +386,27 @@ fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_quer
         ("MS_CM_PATH", cm.to_str().unwrap()),
         ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
     ];
-    let output = fixture.run_ms_with_env(&[
-        "--robot", "build", "--auto", "--with-cm", "--from-cass", "no primary matches",
-        "--min-sessions", "1", "--min-patterns", "1", "--min-session-quality", "0",
-        "--min-confidence", "0.1", "--output", built.to_str().unwrap(),
-    ], &env);
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--with-cm",
+            "--from-cass",
+            "no primary matches",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--output",
+            built.to_str().unwrap(),
+        ],
+        &env,
+    );
     fixture.assert_success(&output, "CM-assisted build");
     let summary = output.json();
     assert_eq!(summary["status"], "complete");
@@ -401,13 +428,19 @@ fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_quer
     assert_eq!(manifest["cm_context_received"], true);
     assert_eq!(manifest["cm"]["rules"].as_array().unwrap().len(), 1);
     assert_eq!(manifest["cm"]["pitfalls"].as_array().unwrap().len(), 1);
-    assert_eq!(manifest["cm"]["queries_used"], serde_json::json!(["CM evidence query"]));
+    assert_eq!(
+        manifest["cm"]["queries_used"],
+        serde_json::json!(["CM evidence query"])
+    );
     let cm_rule_id = manifest["cm"]["rules"][0]["block_id"].as_str().unwrap();
     assert_eq!(manifest["cm"]["rules"][0]["cm_rule_id"], "cm-typed-errors");
     assert_eq!(manifest["cm"]["rules"][0]["cass_evidence"], false);
     let evidence: ms::core::SkillEvidenceIndex =
         serde_json::from_str(&fs::read_to_string(built.join("evidence.json"))?)?;
-    assert!(evidence.rules[cm_rule_id].is_empty(), "CM must not impersonate a CASS source");
+    assert!(
+        evidence.rules[cm_rule_id].is_empty(),
+        "CM must not impersonate a CASS source"
+    );
     assert!(evidence.coverage.rules_with_evidence < evidence.coverage.total_rules);
     let queries = fs::read_to_string(&query_log)?;
     assert!(queries.lines().any(|query| query == "CM evidence query"));
@@ -416,26 +449,61 @@ fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_quer
     // A seeded rule must not satisfy the independent CASS-pattern quality gate.
     let required = (summary["patterns_extracted"].as_u64().unwrap() + 1).to_string();
     let gated_output = fixture.root.join("cm-gated-build");
-    let gated = fixture.run_ms_with_env(&[
-        "--robot", "build", "--auto", "--with-cm", "--from-cass", "no primary matches",
-        "--min-sessions", "1", "--min-patterns", &required, "--min-session-quality", "0",
-        "--min-confidence", "0.1", "--output", gated_output.to_str().unwrap(),
-    ], &env);
+    let gated = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--with-cm",
+            "--from-cass",
+            "no primary matches",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            &required,
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--output",
+            gated_output.to_str().unwrap(),
+        ],
+        &env,
+    );
     fixture.assert_success(&gated, "CM build reports the unmet evidence gate");
     assert_eq!(gated.json()["status"], "quality_gate_failed");
     assert!(!gated_output.join("SKILL.md").exists());
 
     // An unsuccessful provider response must degrade to the ordinary CASS build.
-    stand_in_cm_context(&fixture, &serde_json::json!({
-        "success":false,
-        "relevantBullets":[{"id":"failed-response", "content":"Do not adopt this.", "confidence":0.99}]
-    }))?;
+    stand_in_cm_context(
+        &fixture,
+        &serde_json::json!({
+            "success":false,
+            "relevantBullets":[{"id":"failed-response", "content":"Do not adopt this.", "confidence":0.99}]
+        }),
+    )?;
     let fallback_output = fixture.root.join("without-cm-build");
-    let fallback = fixture.run_ms_with_env(&[
-        "--robot", "build", "--auto", "--with-cm", "--from-cass", "CM evidence query",
-        "--min-sessions", "1", "--min-patterns", "1", "--min-session-quality", "0",
-        "--min-confidence", "0.1", "--output", fallback_output.to_str().unwrap(),
-    ], &env);
+    let fallback = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--with-cm",
+            "--from-cass",
+            "CM evidence query",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--output",
+            fallback_output.to_str().unwrap(),
+        ],
+        &env,
+    );
     fixture.assert_success(&fallback, "fallback when CM cannot provide context");
     assert_eq!(fallback.json()["status"], "complete");
     assert_eq!(fallback.json()["cm_context_requested"], true);
@@ -533,8 +601,16 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
         serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
     assert_eq!(snapshot["extraction_cursor"], 1);
     assert_eq!(snapshot["refinement_done"], true);
-    assert_eq!(snapshot["cm_context"]["seed_rules"][0]["rule"]["id"], "b-standin-1");
-    assert!(snapshot["cm_context"]["anti_patterns"].as_array().unwrap().is_empty());
+    assert_eq!(
+        snapshot["cm_context"]["seed_rules"][0]["rule"]["id"],
+        "b-standin-1"
+    );
+    assert!(
+        snapshot["cm_context"]["anti_patterns"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     assert!(!snapshot["patterns"].as_array().unwrap().is_empty());
     let fingerprint = snapshot["sources"][0]["session"]["content_hash"]
         .as_str()
@@ -558,7 +634,10 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     )?;
     fs::write(
         &cm,
-        format!("#!/bin/sh\necho cm-invoked >> '{}'\nexit 9\n", unexpected_call.display()),
+        format!(
+            "#!/bin/sh\necho cm-invoked >> '{}'\nexit 9\n",
+            unexpected_call.display()
+        ),
     )?;
     let resumed = fixture.run_ms_with_env(
         &["--robot", "build", "--resume", id, "--duration", "30s"],
@@ -608,8 +687,12 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
         serde_json::from_str(&fs::read_to_string(built.join("evidence.json"))?)?;
     let cm_rule = manifest["cm"]["rules"][0]["block_id"].as_str().unwrap();
     assert!(evidence.rules[cm_rule].is_empty());
-    assert!(spec.sections.iter().flat_map(|section| &section.blocks)
-        .any(|block| block.id == cm_rule && block.content.contains("Always return Result")));
+    assert!(
+        spec.sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .any(|block| block.id == cm_rule && block.content.contains("Always return Result"))
+    );
     for pattern in snapshot["patterns"].as_array().unwrap() {
         let pattern_id = pattern["id"].as_str().unwrap();
         assert!(evidence.rules.contains_key(pattern_id));
@@ -882,9 +965,22 @@ fn test_guided_eof_pause_resumes_reviewed_draft_offline() -> Result<()> {
                 draft.calibration,
                 vec!["Recheck the environment before deployment."]
             );
-            assert!(draft.avoid_when.iter().any(|warning| warning.contains("CM pitfall advisory")));
-            let mined = draft.rules.iter().find(|rule| rule.source.is_some()).unwrap();
-            let external = draft.rules.iter().find(|rule| rule.source.is_none()).unwrap();
+            assert!(
+                draft
+                    .avoid_when
+                    .iter()
+                    .any(|warning| warning.contains("CM pitfall advisory"))
+            );
+            let mined = draft
+                .rules
+                .iter()
+                .find(|rule| rule.source.is_some())
+                .unwrap();
+            let external = draft
+                .rules
+                .iter()
+                .find(|rule| rule.source.is_none())
+                .unwrap();
             assert!(external.description.contains("Always return Result"));
             (mined.id.clone(), external.id.clone())
         }
@@ -900,7 +996,10 @@ fn test_guided_eof_pause_resumes_reviewed_draft_offline() -> Result<()> {
     )?;
     fs::write(
         &cm,
-        format!("#!/bin/sh\necho cm-invoked >> '{}'\nexit 9\n", unexpected_call.display()),
+        format!(
+            "#!/bin/sh\necho cm-invoked >> '{}'\nexit 9\n",
+            unexpected_call.display()
+        ),
     )?;
     let resumed = run_guided_with_input(
         &fixture,

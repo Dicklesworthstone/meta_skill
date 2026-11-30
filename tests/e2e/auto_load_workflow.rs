@@ -862,16 +862,11 @@ fn test_auto_load_multi_language() -> Result<()> {
     Ok(())
 }
 
-
 // =============================================================================
 // TEST: AUTOMATIC SELECTION PREFERENCES, LIMITS, AND OBSERVED FEEDBACK
 // =============================================================================
 
-fn create_auto_candidate(
-    fixture: &mut E2EFixture,
-    id: &str,
-    parent: Option<&str>,
-) -> Result<()> {
+fn create_auto_candidate(fixture: &mut E2EFixture, id: &str, parent: Option<&str>) -> Result<()> {
     let extends = parent.map_or_else(String::new, |parent| format!("extends: {parent}\n"));
     fixture.create_skill(
         id,
@@ -1017,7 +1012,10 @@ fn test_auto_load_config_env_and_cli_overrides() -> Result<()> {
         ],
     );
     fixture.assert_success(&cli_override, "CLI selection overrides environment");
-    assert_eq!(auto_selected_ids(&cli_override.json(), "would_load").len(), 3);
+    assert_eq!(
+        auto_selected_ids(&cli_override.json(), "would_load").len(),
+        3
+    );
     assert_eq!(cli_override.json()["data"]["max_skills"], 3);
     assert_eq!(cli_override.json()["data"]["threshold"], 0.0);
 
@@ -1125,10 +1123,7 @@ fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()
             .any(|suggestion| suggestion.skill_id == "observed-rust")
     );
 
-    let loaded = fixture.run_ms_with_env(
-        &["--robot", "load", "--auto", "--threshold", "0"],
-        &env,
-    );
+    let loaded = fixture.run_ms_with_env(&["--robot", "load", "--auto", "--threshold", "0"], &env);
     fixture.assert_success(&loaded, "automatically disclose a pending suggestion");
     assert_eq!(
         auto_selected_ids(&loaded.json(), "loaded"),
@@ -1163,8 +1158,7 @@ fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()
     let history_before = fs::read(&history_path)?;
     #[cfg(target_os = "linux")]
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&history_before)?
-            ["skill_load_counts"]["observed-rust"],
+        serde_json::from_slice::<serde_json::Value>(&history_before)?["skill_load_counts"]["observed-rust"],
         1
     );
     let db_path = fixture.ms_root.join("ms.db");
@@ -1190,10 +1184,7 @@ fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()
 
     let disabled = fixture.run_ms(&["--robot", "config", "auto_load.learning_enabled", "false"]);
     fixture.assert_success(&disabled, "disable automatic learning");
-    let loaded = fixture.run_ms_with_env(
-        &["--robot", "load", "--auto", "--threshold", "0"],
-        &env,
-    );
+    let loaded = fixture.run_ms_with_env(&["--robot", "load", "--auto", "--threshold", "0"], &env);
     fixture.assert_success(&loaded, "record usage without automatic learning");
     assert_eq!(fs::read(&bandit_path)?, bandit_before);
     #[cfg(target_os = "linux")]

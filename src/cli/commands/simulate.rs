@@ -81,9 +81,9 @@ pub fn run(ctx: &AppContext, args: &SimulateArgs) -> Result<()> {
         SimulationResult::PartialSuccess { failed, .. } => Err(MsError::TestsFailed(format!(
             "simulation failed for {failed} element(s)"
         ))),
-        SimulationResult::Failure { reason } => Err(MsError::TestsFailed(format!(
-            "simulation failed: {reason}"
-        ))),
+        SimulationResult::Failure { reason } => {
+            Err(MsError::TestsFailed(format!("simulation failed: {reason}")))
+        }
     }
 }
 

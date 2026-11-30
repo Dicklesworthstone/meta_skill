@@ -377,7 +377,8 @@ mod tests {
                     "helpfulCount":7,
                 }],
                 "suggestedCassQueries":["idempotent recovery"],
-            })).unwrap(),
+            }))
+            .unwrap(),
             &options,
             |_| Ok(true),
         );
@@ -485,7 +486,10 @@ mod tests {
         assert_eq!(restored.cm_queries_used, ["idempotent recovery"]);
         let cm = restored.cm_context.as_ref().unwrap();
         assert_eq!(cm.seed_rules[0].rule.id, "cm-idempotent");
-        assert_eq!(cm.seed_rules[0].rule.content, "Keep service writes idempotent.");
+        assert_eq!(
+            cm.seed_rules[0].rule.content,
+            "Keep service writes idempotent."
+        );
         assert_eq!(cm.seed_rules[0].rule.helpful_count, 7);
     }
 
@@ -493,7 +497,13 @@ mod tests {
     fn cm_replay_requires_saved_inputs_and_original_options() {
         let mut saved = extracted_snapshot();
         saved.cm_context = None;
-        assert!(saved.validate().unwrap_err().to_string().contains("unsaved CM query"));
+        assert!(
+            saved
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("unsaved CM query")
+        );
         let mut saved = extracted_snapshot();
         saved.options.with_cm = false;
         assert!(saved.validate().is_err());
@@ -503,12 +513,17 @@ mod tests {
         let payload = serde_json::to_string(&legacy).unwrap();
         let mut old = Checkpoint::new(&legacy.session_id, "build");
         old.phase = legacy.phase.to_string();
-        old.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(payload.as_bytes())));
+        old.set_state(
+            CHECKSUM_KEY,
+            hex::encode(Sha256::digest(payload.as_bytes())),
+        );
         old.set_state(SNAPSHOT_KEY, payload);
-        assert!(AutoBuildCheckpoint::restore(&old)
-            .unwrap_err()
-            .to_string()
-            .contains("unsupported checkpoint"));
+        assert!(
+            AutoBuildCheckpoint::restore(&old)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported checkpoint")
+        );
     }
 
     #[test]

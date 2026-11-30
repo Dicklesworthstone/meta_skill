@@ -368,9 +368,8 @@ impl Config {
             self.auto_load.threshold = value;
         }
         if let Some(value) = env_u64("MS_AUTO_LOAD_MAX_SKILLS")? {
-            let limit = usize::try_from(value).map_err(|_| {
-                MsError::Config("MS_AUTO_LOAD_MAX_SKILLS is too large".to_string())
-            })?;
+            let limit = usize::try_from(value)
+                .map_err(|_| MsError::Config("MS_AUTO_LOAD_MAX_SKILLS is too large".to_string()))?;
             if limit == 0 {
                 return Err(MsError::Config(
                     "MS_AUTO_LOAD_MAX_SKILLS must be greater than zero".to_string(),

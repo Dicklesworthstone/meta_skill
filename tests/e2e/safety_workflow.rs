@@ -745,7 +745,6 @@ fn test_safety_workflow_complete() -> Result<()> {
     Ok(())
 }
 
-
 /// A simulation must execute the committed canonical package and report its
 /// actual outcome, including failure in robot mode.
 #[cfg(unix)]
@@ -852,7 +851,10 @@ mod simulation_steps {
         fs::write(inputs.join("enabled.flag"), "")?;
         let output = fixture.run_ms_with_env(
             &[
-                "--robot", "simulate", "simulation-child", "--with-fixtures",
+                "--robot",
+                "simulate",
+                "simulation-child",
+                "--with-fixtures",
                 inputs.to_str().unwrap(),
             ],
             &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
@@ -862,11 +864,19 @@ mod simulation_steps {
         assert_eq!(report["result"], "success", "{report}");
         assert_eq!(report["element_results"].as_array().unwrap().len(), 2);
         let stdout = stdout_from(&report);
-        for expected in ["inherited-command", "ready:one", "ready:two", "archived-script"] {
+        for expected in [
+            "inherited-command",
+            "ready:one",
+            "ready:two",
+            "archived-script",
+        ] {
             assert!(stdout.contains(expected), "{expected}: {report}");
         }
         assert!(
-            !report["fs_changes"]["created"].as_array().unwrap().iter()
+            !report["fs_changes"]["created"]
+                .as_array()
+                .unwrap()
+                .iter()
                 .any(|path| path == "scripts/check.sh"),
             "package setup is the baseline, not a simulated change: {report}"
         );
@@ -877,16 +887,8 @@ mod simulation_steps {
     #[test]
     fn simulation_rejects_conflicting_companions_before_running_commands() -> Result<()> {
         let (mut fixture, guard) = fixture_with_guard("simulation_companion_conflict")?;
-        let parent = command_spec(
-            "conflict-parent",
-            BlockType::Command,
-            "./scripts/shared.sh",
-        );
-        let mut child = command_spec(
-            "conflict-child",
-            BlockType::Command,
-            "./scripts/shared.sh",
-        );
+        let parent = command_spec("conflict-parent", BlockType::Command, "./scripts/shared.sh");
+        let mut child = command_spec("conflict-child", BlockType::Command, "./scripts/shared.sh");
         child.extends = Some(parent.metadata.id.clone());
         for (spec, script) in [
             (&parent, "#!/bin/sh\nprintf parent-version\n"),
@@ -927,7 +929,10 @@ mod simulation_steps {
         let transcript = fixture.root.join("simulation-transcript.json");
         let output = fixture.run_ms_with_env(
             &[
-                "--robot", "simulate", "simulation-failure", "--record-transcript",
+                "--robot",
+                "simulate",
+                "simulation-failure",
+                "--record-transcript",
                 transcript.to_str().unwrap(),
             ],
             &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
@@ -943,18 +948,24 @@ mod simulation_steps {
     }
 
     #[test]
-    fn simulation_cannot_succeed_when_every_element_is_skipped_or_time_is_exhausted() -> Result<()> {
+    fn simulation_cannot_succeed_when_every_element_is_skipped_or_time_is_exhausted() -> Result<()>
+    {
         let (mut fixture, guard) = fixture_with_guard("simulation_incomplete")?;
         write_spec(
             &fixture,
             &command_spec(
-                "simulation-unsupported", BlockType::Code,
+                "simulation-unsupported",
+                BlockType::Code,
                 "~~~unknown-language\nnot executable\n~~~",
             ),
         )?;
         write_spec(
             &fixture,
-            &command_spec("simulation-expired", BlockType::Command, "printf must-not-run"),
+            &command_spec(
+                "simulation-expired",
+                BlockType::Command,
+                "printf must-not-run",
+            ),
         )?;
         let output = fixture.run_ms(&["--robot", "index"]);
         fixture.assert_success(&output, "index incomplete simulations");
@@ -965,16 +976,32 @@ mod simulation_steps {
         assert!(!skipped.success, "{}", skipped.stdout);
         let report = skipped.json();
         assert_eq!(report["element_results"][0]["status"], "skipped");
-        assert!(report["result"]["failure"]["reason"].as_str().unwrap().contains("no runnable"));
+        assert!(
+            report["result"]["failure"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no runnable")
+        );
 
         let expired = fixture.run_ms_with_env(
-            &["--robot", "simulate", "simulation-expired", "--timeout", "0ms"],
+            &[
+                "--robot",
+                "simulate",
+                "simulation-expired",
+                "--timeout",
+                "0ms",
+            ],
             &[("MS_SAFETY_DCG_BIN", guard.to_str().unwrap())],
         );
         assert!(!expired.success, "{}", expired.stdout);
         let report = expired.json();
         assert!(report["element_results"].as_array().unwrap().is_empty());
-        assert!(report["result"]["failure"]["reason"].as_str().unwrap().contains("timeout"));
+        assert!(
+            report["result"]["failure"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("timeout")
+        );
         Ok(())
     }
 }

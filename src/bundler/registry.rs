@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::bundler::manifest::BundleDependency;
 use crate::error::{MsError, Result};
 
 /// Information about an installed bundle.
@@ -23,6 +24,12 @@ pub struct InstalledBundle {
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub skill_paths: HashMap<String, PathBuf>,
     pub checksum: Option<String>,
+    /// Declared prerequisites are retained for offline reuse and safe updates/removal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<BundleDependency>,
+    /// Exact download location for relative prerequisites, separate from the update selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dependency_base: Option<InstallSource>,
 }
 
 /// Source from which a bundle was installed.
@@ -40,6 +47,115 @@ pub enum InstallSource {
     Url {
         url: String,
     },
+}
+
+impl InstallSource {
+    /// Resolve a manifest dependency without consulting the caller's current directory.
+    /// GitHub-relative .msb names select another asset from the same release.
+    pub fn resolve_dependency(&self, locator: &str) -> Result<Self> {
+        let locator = locator.trim();
+        if locator.is_empty() {
+            return Err(MsError::ValidationFailed("empty dependency source".into()));
+        }
+        if locator.starts_with("http://") || locator.starts_with("https://") {
+            return Ok(Self::Url {
+                url: locator.to_string(),
+            });
+        }
+        if locator.starts_with("github:") {
+            return Ok(ParsedSource::parse(locator)?.source);
+        }
+        if locator.starts_with("file:") || locator.contains("://") {
+            return Err(MsError::ValidationFailed(format!(
+                "unsupported dependency source: {locator}; use a path, HTTP URL, or github:owner/repo"
+            )));
+        }
+
+        let path = Path::new(locator);
+        let relative_asset = locator
+            .split(['?', '#'])
+            .next()
+            .is_some_and(|path| path.ends_with(".msb"));
+        let file_like = path.is_absolute()
+            || locator.starts_with("./")
+            || locator.starts_with("../")
+            || locator.starts_with('~')
+            || !locator.contains('/')
+            || relative_asset;
+        if !file_like {
+            // An explicit prefix avoids the top-level parser's local-existence
+            // heuristic, which would make a manifest depend on the process cwd.
+            return Ok(ParsedSource::parse(&format!("github:{locator}"))?.source);
+        }
+
+        match self {
+            Self::File { path: parent } => {
+                let path = ParsedSource::expand_path(locator);
+                let path = if path.is_absolute() {
+                    path
+                } else {
+                    Path::new(parent)
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(path)
+                };
+                Ok(Self::File {
+                    path: std::path::absolute(path)?.to_string_lossy().into_owned(),
+                })
+            }
+            Self::Url { url } => {
+                if locator.starts_with('~') || locator.contains('\\') {
+                    return Err(MsError::ValidationFailed(
+                        "remote bundles cannot reference local dependency files".into(),
+                    ));
+                }
+                let base = reqwest::Url::parse(url).map_err(|err| {
+                    MsError::ValidationFailed(format!("invalid bundle URL: {err}"))
+                })?;
+                let joined = base.join(locator).map_err(|err| {
+                    MsError::ValidationFailed(format!("invalid dependency URL: {err}"))
+                })?;
+                if !matches!(joined.scheme(), "http" | "https") {
+                    return Err(MsError::ValidationFailed(
+                        "remote dependencies require HTTP or HTTPS".into(),
+                    ));
+                }
+                Ok(Self::Url {
+                    url: joined.to_string(),
+                })
+            }
+            Self::GitHub { repo, tag, .. } => {
+                if path.is_absolute()
+                    || locator.starts_with('~')
+                    || locator.contains('\\')
+                    || path.components().any(|component| {
+                        matches!(
+                            component,
+                            std::path::Component::ParentDir
+                                | std::path::Component::RootDir
+                                | std::path::Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(MsError::ValidationFailed(
+                        "GitHub dependency assets must be relative; host-local files are not allowed".into(),
+                    ));
+                }
+                let asset: PathBuf = path
+                    .components()
+                    .filter(|component| !matches!(component, std::path::Component::CurDir))
+                    .collect();
+                if asset.as_os_str().is_empty() {
+                    return Err(MsError::ValidationFailed("empty dependency asset".into()));
+                }
+                Ok(Self::GitHub {
+                    repo: repo.clone(),
+                    tag: tag.clone(),
+                    asset: Some(asset.to_string_lossy().into_owned()),
+                })
+            }
+        }
+    }
 }
 
 impl std::fmt::Display for InstallSource {
@@ -286,6 +402,86 @@ impl BundleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_dependency_sources_are_relative_to_the_parent_bundle() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("releases/root.msb");
+        let source = InstallSource::File {
+            path: parent.to_string_lossy().into_owned(),
+        };
+        match source.resolve_dependency("dependencies/base.msb").unwrap() {
+            InstallSource::File { path } => {
+                assert_eq!(
+                    PathBuf::from(path),
+                    directory.path().join("releases/dependencies/base.msb")
+                );
+            }
+            other => panic!("expected local dependency, got {other:?}"),
+        }
+        match source.resolve_dependency("other/project@v2").unwrap() {
+            InstallSource::GitHub { repo, tag, .. } => {
+                assert_eq!(repo, "other/project");
+                assert_eq!(tag.as_deref(), Some("v2"));
+            }
+            other => panic!("expected explicit repository, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn remote_dependency_sources_cannot_access_local_files() {
+        let url = InstallSource::Url {
+            url: "https://example.com/releases/root.msb".into(),
+        };
+        match url.resolve_dependency("../shared/base.msb").unwrap() {
+            InstallSource::Url { url } => assert_eq!(url, "https://example.com/shared/base.msb"),
+            other => panic!("expected URL dependency, got {other:?}"),
+        }
+        match url
+            .resolve_dependency("nested/base.msb?download=1")
+            .unwrap()
+        {
+            InstallSource::Url { url } => {
+                assert_eq!(
+                    url,
+                    "https://example.com/releases/nested/base.msb?download=1"
+                );
+            }
+            other => panic!("expected relative URL with query, got {other:?}"),
+        }
+        assert!(url.resolve_dependency("~/private.msb").is_err());
+        assert!(url.resolve_dependency("file:///private.msb").is_err());
+        let release = InstallSource::GitHub {
+            repo: "owner/project".into(),
+            tag: Some("v1.2.3".into()),
+            asset: Some("root.msb".into()),
+        };
+        match release.resolve_dependency("./base.msb").unwrap() {
+            InstallSource::GitHub { repo, tag, asset } => {
+                assert_eq!(repo, "owner/project");
+                assert_eq!(tag.as_deref(), Some("v1.2.3"));
+                assert_eq!(asset.as_deref(), Some("base.msb"));
+            }
+            other => panic!("expected release asset, got {other:?}"),
+        }
+        assert!(release.resolve_dependency("/private.msb").is_err());
+        assert!(release.resolve_dependency("../private.msb").is_err());
+    }
+
+    #[test]
+    fn legacy_registry_entries_default_to_no_dependency_metadata() {
+        let installed: InstalledBundle = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "version": "1.0.0",
+            "source": { "type": "file", "path": "/legacy.msb" },
+            "installed_at": "2026-01-01T00:00:00Z",
+            "skills": ["legacy-skill"],
+            "checksum": null
+        }))
+        .unwrap();
+        assert!(installed.dependencies.is_empty());
+        assert!(installed.dependency_base.is_none());
+    }
 
     #[test]
     fn parse_github_prefix() {
