@@ -210,10 +210,7 @@ impl BrennerSkillDraft {
             .collect::<String>()
             .trim_matches('-')
             .to_string();
-        let mut spec = SkillSpec::new(
-            if id.is_empty() { "guided-skill" } else { &id },
-            &self.name,
-        );
+        let mut spec = SkillSpec::new(if id.is_empty() { "guided-skill" } else { &id }, &self.name);
         spec.metadata.version = "0.1.0".into();
         spec.metadata.description = self.description.clone();
         spec.metadata.tags = vec!["brenner-mined".into()];
@@ -404,7 +401,11 @@ impl TestResults {
         let mut report = format!(
             "Canonical skill validation: {}\nIsolated BM25 retrieval: {retrieval}\n\
              These checks do not execute the skill or measure ranking against your catalog.",
-            if self.validation_passed { "PASSED" } else { "FAILED" }
+            if self.validation_passed {
+                "PASSED"
+            } else {
+                "FAILED"
+            }
         );
         for issue in &self.issues {
             report.push_str(&format!("\n- {issue}"));
@@ -485,7 +486,9 @@ fn materialization_test(draft: &BrennerSkillDraft, topic: &str) -> TestResults {
 
     if let Err(error) = materialization_retrieval(&spec, &markdown, draft, topic, &mut results) {
         results.validation_passed = false;
-        results.issues.push(format!("Search indexing failed: {error}"));
+        results
+            .issues
+            .push(format!("Search indexing failed: {error}"));
     }
     results
 }
@@ -499,7 +502,10 @@ fn materialization_retrieval(
 ) -> Result<()> {
     let mut queries = Vec::new();
     for text in std::iter::once(topic).chain(
-        draft.examples.iter().map(|example| example.context.as_str()),
+        draft
+            .examples
+            .iter()
+            .map(|example| example.context.as_str()),
     ) {
         // Quote natural-language terms so punctuation and words such as AND
         // cannot accidentally turn a topic into query syntax.
@@ -1918,7 +1924,10 @@ mod tests {
         let draft = materialization_draft();
         let spec = draft.to_spec();
         assert_eq!(spec.sections[0].blocks[0].id, "reviewed-staging-rule");
-        assert_eq!(generate_skill_md(&draft), crate::core::spec_lens::compile_markdown(&spec));
+        assert_eq!(
+            generate_skill_md(&draft),
+            crate::core::spec_lens::compile_markdown(&spec)
+        );
         let reparsed = crate::core::spec_lens::parse_markdown(&generate_skill_md(&draft)).unwrap();
         assert_eq!(reparsed.metadata.id, "deployment-checks");
         assert_eq!(reparsed.metadata.tags, ["brenner-mined"]);

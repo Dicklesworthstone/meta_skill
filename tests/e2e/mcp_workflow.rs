@@ -549,7 +549,12 @@ fn test_mcp_stdio_notifications_execute_once_without_responses() -> Result<()> {
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
 
-    for method in ["ping", "tools/list", "resources/list", "unknown/notification"] {
+    for method in [
+        "ping",
+        "tools/list",
+        "resources/list",
+        "unknown/notification",
+    ] {
         client.notify(method, json!({}))?;
         let response = client.request("ping", json!({}))?;
         assert_eq!(response.json["id"], response.request_id, "{}", response.raw);
@@ -569,7 +574,10 @@ fn test_mcp_stdio_notifications_execute_once_without_responses() -> Result<()> {
     let records = db.list_skill_feedback(Some("rust-error-handling"), 10, 0)?;
     assert_eq!(records.len(), 1, "notification must execute exactly once");
     assert_eq!(records[0].feedback_type, "positive");
-    assert_eq!(records[0].rating, None, "boolean feedback is not a star rating");
+    assert_eq!(
+        records[0].rating, None,
+        "boolean feedback is not a star rating"
+    );
     Ok(())
 }
 
@@ -579,7 +587,12 @@ fn test_mcp_tcp_notifications_and_null_request_ids() -> Result<()> {
     let server = TcpMcpServer::spawn(&fixture)?;
     let mut client = server.connect()?;
 
-    for method in ["ping", "tools/list", "resources/list", "unknown/notification"] {
+    for method in [
+        "ping",
+        "tools/list",
+        "resources/list",
+        "unknown/notification",
+    ] {
         client.send(&json!({"jsonrpc": "2.0", "method": method}))?;
         assert!(client.request("ping", json!({}))?.is_success());
     }
@@ -601,7 +614,10 @@ fn test_mcp_tcp_notifications_and_null_request_ids() -> Result<()> {
     let records = db.list_skill_feedback(Some("rust-error-handling"), 10, 0)?;
     assert_eq!(records.len(), 1, "notification must execute exactly once");
     assert_eq!(records[0].feedback_type, "negative");
-    assert_eq!(records[0].rating, None, "boolean feedback is not a star rating");
+    assert_eq!(
+        records[0].rating, None,
+        "boolean feedback is not a star rating"
+    );
 
     client.send(&json!({"jsonrpc": "2.0", "method": "ping", "id": null}))?;
     let response = client.read_response()?;
@@ -649,8 +665,16 @@ fn verify_mcp_store_replacement(
     let unpublished_index = fixture.root.join("unpublished-index");
     std::fs::rename(&index, &unpublished_index)?;
     let missing_index = request("tools/call", feedback.clone())?;
-    assert_eq!(missing_index.error_code(), Some(-32603), "{}", missing_index.raw);
-    assert!(!index.exists(), "must not initialize an empty replacement index");
+    assert_eq!(
+        missing_index.error_code(),
+        Some(-32603),
+        "{}",
+        missing_index.raw
+    );
+    assert!(
+        !index.exists(),
+        "must not initialize an empty replacement index"
+    );
     std::fs::rename(&unpublished_index, &index)?;
 
     // Existing but unreadable replacement files also keep the gate closed.
@@ -693,7 +717,9 @@ fn test_mcp_stdio_blocks_orphaned_store_access_and_recovers() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_stdio_store_recovery")?;
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
-    verify_mcp_store_replacement(&mut fixture, |method, params| client.request(method, params))
+    verify_mcp_store_replacement(&mut fixture, |method, params| {
+        client.request(method, params)
+    })
 }
 
 #[cfg(unix)]
@@ -703,7 +729,9 @@ fn test_mcp_tcp_blocks_orphaned_store_access_and_recovers() -> Result<()> {
     let server = TcpMcpServer::spawn(&fixture)?;
     let mut client = server.connect()?;
     assert!(client.request("initialize", json!({}))?.is_success());
-    verify_mcp_store_replacement(&mut fixture, |method, params| client.request(method, params))
+    verify_mcp_store_replacement(&mut fixture, |method, params| {
+        client.request(method, params)
+    })
 }
 
 #[test]

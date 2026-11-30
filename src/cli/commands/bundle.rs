@@ -305,7 +305,7 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
             crate::security::path_policy::deny_symlink_escape(&skill_dir, &root)?;
             let markdown_path = skill_dir.join("SKILL.md");
             let markdown = std::fs::read_to_string(&markdown_path)?;
-            let (spec, _) = super::index::read_skill_package(&markdown_path, &markdown)?;
+            let (spec, _) = crate::core::validation::read_skill_package(&markdown_path, &markdown)?;
             if spec.metadata.id != skill_id {
                 return Err(MsError::ValidationFailed(format!(
                     "bundle skill {skill_id} declares a different canonical id: {}",
@@ -780,7 +780,7 @@ fn persist_bundle_skills(
         })?;
         // An omitted sidecar in a replacement must not inherit a stale file
         // from a previous install, nor observe an unrelated recovered write.
-        let (spec, evidence) = super::index::parse_skill_package(
+        let (spec, evidence) = crate::core::validation::parse_skill_package(
             &bundled.path.join("SKILL.md"),
             markdown,
             bundle_entry_text(&incoming, "skill.spec.json")?,
@@ -1384,7 +1384,7 @@ fn validate_bundle_skill_entries(
     let markdown = bundle_entry_text(entries, "SKILL.md")?.ok_or_else(|| {
         MsError::ValidationFailed(format!("bundle skill {} has no SKILL.md", skill.name))
     })?;
-    let (spec, _) = super::index::parse_skill_package(
+    let (spec, _) = crate::core::validation::parse_skill_package(
         &skill.path.join("SKILL.md"),
         markdown,
         bundle_entry_text(entries, "skill.spec.json")?,

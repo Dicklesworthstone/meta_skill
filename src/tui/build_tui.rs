@@ -871,12 +871,12 @@ impl BuildTui {
                     Text::from("No eligible source message")
                 }
             }
-            WizardState::MaterializationTest { test_results, .. } => Text::from(
-                test_results.as_ref().map_or_else(
+            WizardState::MaterializationTest { test_results, .. } => {
+                Text::from(test_results.as_ref().map_or_else(
                     || "Materialization checks have not run.".to_string(),
                     |results| results.report(),
-                ),
-            ),
+                ))
+            }
             WizardState::SkillFormalization { draft, .. } => {
                 if let Some(rule) = draft.rules.get(idx) {
                     let mut lines: Vec<Line<'static>> = vec![
@@ -1501,5 +1501,4 @@ mod tests {
         assert!(report.contains("quasar"));
         assert!(report.contains("0/1 passed"));
     }
-
 }

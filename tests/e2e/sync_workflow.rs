@@ -1612,6 +1612,11 @@ fn test_sync_holds_cloud_deletions_when_a_skill_cannot_be_read() -> Result<()> {
 #[cfg(unix)]
 mod ru_repositories {
     use super::*;
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     const GITHUB_TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
@@ -1679,6 +1684,65 @@ mod ru_repositories {
             Ok(path)
         }
 
+        /// A canonical package whose rule identity cannot survive markdown reparsing.
+        fn write_canonical_package(&self) -> Result<(PathBuf, SkillSpec, SkillEvidenceIndex)> {
+            let rule_id = "reviewed-deploy-rule";
+            let excerpt = "Run the captured deployment check before publishing.";
+            let mut spec = SkillSpec::new("repo-notes", "Repo Notes");
+            spec.metadata.description = "Reviewed repository deployment guidance".to_string();
+            spec.metadata.tags = vec!["deployment".to_string()];
+            spec.sections.push(SkillSection {
+                id: "reviewed-guidance".to_string(),
+                title: "Rules".to_string(),
+                blocks: vec![SkillBlock {
+                    id: rule_id.to_string(),
+                    block_type: BlockType::Rule,
+                    content: excerpt.to_string(),
+                }],
+            });
+            let evidence = SkillEvidenceIndex {
+                rules: std::collections::BTreeMap::from([(
+                    rule_id.to_string(),
+                    vec![EvidenceRef {
+                        session_id: "ru-source-session".to_string(),
+                        message_range: (4, 4),
+                        snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                        excerpt: Some(excerpt.to_string()),
+                        level: EvidenceLevel::Excerpt,
+                        confidence: 0.9,
+                    }],
+                )]),
+                coverage: EvidenceCoverage {
+                    total_rules: 1,
+                    rules_with_evidence: 1,
+                    avg_confidence: 0.9,
+                },
+            };
+            let skill_path =
+                self.write_skill("notes", ms::core::spec_lens::compile_markdown(&spec))?;
+            let directory = skill_path.parent().unwrap();
+            fs::write(
+                directory.join("skill.spec.json"),
+                serde_json::to_vec(&spec)?,
+            )?;
+            fs::write(
+                directory.join("evidence.json"),
+                serde_json::to_vec(&evidence)?,
+            )?;
+            fs::create_dir_all(directory.join("scripts"))?;
+            fs::create_dir_all(directory.join("assets"))?;
+            fs::write(
+                directory.join("scripts/check.sh"),
+                "echo portable-package\n",
+            )?;
+            fs::set_permissions(
+                directory.join("scripts/check.sh"),
+                fs::Permissions::from_mode(0o755),
+            )?;
+            fs::write(directory.join("assets/sample.bin"), [0, 255, 128, 1])?;
+            Ok((skill_path, spec, evidence))
+        }
+
         /// Sync and return the errors the report carries.
         fn sync(&mut self, flags: &[&str]) -> Vec<String> {
             let mut args = vec!["--robot", "sync", "repos"];
@@ -1738,6 +1802,78 @@ mod ru_repositories {
         assert_eq!(
             commit_count, 1,
             "sync_ru must write directly at Base layer without a second Project->Base rewrite commit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_preserves_complete_canonical_package_in_first_commit() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_complete_canonical")?;
+        let (source, spec, evidence) = ru.write_canonical_package()?;
+
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+        assert_eq!(ru.reindex["success"], true, "{}", ru.reindex);
+        let archive_dir = local_spec(&ru.fixture, "repo-notes")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let committed_spec: Value =
+            serde_json::from_slice(&fs::read(archive_dir.join("skill.spec.json"))?)?;
+        let committed_evidence: Value =
+            serde_json::from_slice(&fs::read(archive_dir.join("evidence.json"))?)?;
+        assert_eq!(committed_spec, serde_json::to_value(&spec)?);
+        assert_eq!(committed_evidence, serde_json::to_value(&evidence)?);
+        let assets: ms::core::assets::AssetSnapshot =
+            serde_json::from_slice(&fs::read(archive_dir.join("assets.json"))?)?;
+        assert_eq!(
+            assets.decoded_files()?,
+            vec![
+                (PathBuf::from("assets/sample.bin"), vec![0, 255, 128, 1]),
+                (
+                    PathBuf::from("scripts/check.sh"),
+                    b"echo portable-package\n".to_vec(),
+                ),
+            ]
+        );
+        assert!(
+            assets
+                .files
+                .iter()
+                .any(|file| { file.path == PathBuf::from("scripts/check.sh") && file.executable }),
+            "executable companion metadata must survive RU import"
+        );
+
+        let archive = git2::Repository::open(ru.fixture.ms_root.join("archive"))?;
+        let mut commits = archive.revwalk()?;
+        commits.push_head()?;
+        assert_eq!(
+            commits.count(),
+            1,
+            "RU must publish the complete package before reindex, without a lossy first commit"
+        );
+
+        // Complete disclosure uses the captured package, even if live files change.
+        fs::write(
+            source.parent().unwrap().join("scripts/check.sh"),
+            "echo unpublished-live-file\n",
+        )?;
+        let output = run_in_home(
+            &mut ru.fixture,
+            &["--robot", "load", "repo-notes", "--complete", "--no-track"],
+            &[],
+        );
+        ru.fixture
+            .assert_success(&output, "load captured RU package");
+        assert!(
+            output.json()["data"]["assets"]["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| {
+                    file["path"] == "scripts/check.sh"
+                        && file["content"] == "echo portable-package\n"
+                        && file["executable"] == true
+                })
         );
         Ok(())
     }
@@ -1806,6 +1942,158 @@ mod ru_repositories {
             state.pending_search_updates.is_empty(),
             "successful refresh must acknowledge the imported skill"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_invalid_sidecars_leave_published_package_unchanged() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_invalid_sidecars")?;
+        let (source, spec, evidence) = ru.write_canonical_package()?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+        let source_dir = source.parent().unwrap();
+        let archive_dir = local_spec(&ru.fixture, "repo-notes")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let archive = git2::Repository::open(ru.fixture.ms_root.join("archive"))?;
+        let original_head = archive.head()?.target();
+        let package_files = [
+            "SKILL.md",
+            "skill.spec.json",
+            "evidence.json",
+            "assets.json",
+        ];
+        let original_bytes: Vec<_> = package_files
+            .iter()
+            .map(|file| fs::read(archive_dir.join(file)))
+            .collect::<std::io::Result<_>>()?;
+        let (original_record, original_origin) = {
+            let db = ms::storage::Database::open_readonly(ru.fixture.ms_root.join("ms.db"))?;
+            (
+                db.get_skill("repo-notes")?.expect("indexed RU package"),
+                db.get_skill_origin("repo-notes")?,
+            )
+        };
+
+        let valid_spec = serde_json::to_string(&spec)?;
+        let valid_evidence = serde_json::to_string(&evidence)?;
+        let valid_markdown = ms::core::spec_lens::compile_markdown(&spec);
+        let mut changed = spec.clone();
+        changed.metadata.description = "Unreviewed replacement".to_string();
+        let changed_markdown = ms::core::spec_lens::compile_markdown(&changed);
+        let mut invalid_evidence = evidence.clone();
+        invalid_evidence
+            .rules
+            .get_mut("reviewed-deploy-rule")
+            .unwrap()[0]
+            .snippet_hash = "not-the-excerpt-hash".to_string();
+        let invalid_evidence = serde_json::to_string(&invalid_evidence)?;
+        for (reason, spec_json, markdown, evidence_json) in [
+            (
+                "invalid skill.spec.json",
+                "{ broken json",
+                changed_markdown.as_str(),
+                valid_evidence.as_str(),
+            ),
+            (
+                "does not compile to SKILL.md",
+                valid_spec.as_str(),
+                changed_markdown.as_str(),
+                valid_evidence.as_str(),
+            ),
+            (
+                "excerpt hash mismatch",
+                valid_spec.as_str(),
+                valid_markdown.as_str(),
+                invalid_evidence.as_str(),
+            ),
+        ] {
+            fs::write(&source, markdown)?;
+            fs::write(source_dir.join("skill.spec.json"), spec_json)?;
+            fs::write(source_dir.join("evidence.json"), evidence_json)?;
+            fs::write(source_dir.join("scripts/check.sh"), "echo unreviewed\n")?;
+            let errors = ru.sync(&["--force"]);
+            assert!(
+                errors.iter().any(|error| {
+                    error.contains(source.to_str().unwrap()) && error.contains(reason)
+                }),
+                "the prepass must reject {reason}: {errors:?}"
+            );
+            ru.assert_reindex_refused(&source, reason);
+            assert_eq!(archive.head()?.target(), original_head, "{reason}");
+            for (file, bytes) in package_files.iter().zip(&original_bytes) {
+                assert_eq!(
+                    fs::read(archive_dir.join(file))?,
+                    *bytes,
+                    "{reason}: {file}"
+                );
+            }
+            let db = ms::storage::Database::open_readonly(ru.fixture.ms_root.join("ms.db"))?;
+            let record = db.get_skill("repo-notes")?.expect("retained RU package");
+            assert_eq!(
+                record.source_layer, original_record.source_layer,
+                "{reason}"
+            );
+            assert_eq!(
+                record.content_hash, original_record.content_hash,
+                "{reason}"
+            );
+            assert_eq!(record.assets_json, original_record.assets_json, "{reason}");
+            assert_eq!(
+                db.get_skill_origin("repo-notes")?,
+                original_origin,
+                "{reason}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_ru_sync_replacement_without_optional_files_retires_old_package_data() -> Result<()> {
+        let mut ru = RuRemote::new("ru_sync_retire_optional_files")?;
+        let (source, mut spec, _) = ru.write_canonical_package()?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+
+        // Simulate a repository revision that retains a canonical spec but no
+        // longer ships evidence or companion files.
+        let previous_revision = TempDir::new()?;
+        fs::rename(
+            source.parent().unwrap(),
+            previous_revision.path().join("notes"),
+        )?;
+        spec.sections[0].blocks[0].id = "replacement-rule".to_string();
+        spec.sections[0].blocks[0].content = "Use the revised deployment instructions.".to_string();
+        let source = ru.write_skill("notes", ms::core::spec_lens::compile_markdown(&spec))?;
+        fs::write(
+            source.parent().unwrap().join("skill.spec.json"),
+            serde_json::to_vec(&spec)?,
+        )?;
+        assert_eq!(ru.sync(&[]), Vec::<String>::new());
+        assert_eq!(ru.reindex["success"], true, "{}", ru.reindex);
+
+        let archive = ms::storage::GitArchive::open(ru.fixture.ms_root.join("archive"))?;
+        let evidence = archive
+            .read_committed_evidence("repo-notes")?
+            .expect("replacement evidence coverage");
+        assert!(
+            evidence.rules.is_empty(),
+            "old evidence must not survive a replacement"
+        );
+        assert_eq!(evidence.coverage.total_rules, 1);
+        assert_eq!(evidence.coverage.rules_with_evidence, 0);
+        let assets = archive
+            .read_committed_assets("repo-notes")?
+            .expect("authoritative empty companion snapshot");
+        assert!(
+            assets.files.is_empty(),
+            "old companions must not survive a replacement"
+        );
+        let db = ms::storage::Database::open_readonly(ru.fixture.ms_root.join("ms.db"))?;
+        let record = db.get_skill("repo-notes")?.expect("replacement skill");
+        let metadata: ms::core::skill::SkillAssets = serde_json::from_str(&record.assets_json)?;
+        assert!(metadata.files.is_empty() && metadata.scripts.is_empty());
+        assert!(db.skill_came_from("repo-notes", &source)?);
+        assert_eq!(record.source_layer, "base");
         Ok(())
     }
 

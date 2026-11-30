@@ -1058,7 +1058,8 @@ fn maybe_reopen_stores(
     }
     if !current.db_present() {
         return Err(MsError::Config(
-            "MCP backing store is being replaced; retry after the database is available".to_string(),
+            "MCP backing store is being replaced; retry after the database is available"
+                .to_string(),
         ));
     }
     // The general open helpers initialize missing stores. During recovery that
@@ -1079,7 +1080,8 @@ fn maybe_reopen_stores(
             *opened = current;
             if ctx.store_identity() != *opened {
                 return Err(MsError::Config(
-                    "MCP backing store changed again during recovery; retry the request".to_string(),
+                    "MCP backing store changed again during recovery; retry the request"
+                        .to_string(),
                 ));
             }
             if debug {
@@ -1092,7 +1094,9 @@ fn maybe_reopen_stores(
         Err(error) => {
             warn!("MCP: backing store changed on disk but reopen failed (will retry): {error}");
             if debug {
-                eprintln!("[ms-mcp] reopen after store change failed (retry next request): {error}");
+                eprintln!(
+                    "[ms-mcp] reopen after store change failed (retry next request): {error}"
+                );
             }
             Err(error)
         }
@@ -1103,12 +1107,7 @@ fn maybe_reopen_stores(
 /// touching storage. An explicit null ID is a request, not an absent ID.
 fn parse_request(line: &str) -> std::result::Result<JsonRpcRequest, JsonRpcResponse> {
     let value: Value = serde_json::from_str(line).map_err(|error| {
-        JsonRpcResponse::error(
-            None,
-            PARSE_ERROR,
-            format!("Parse error: {error}"),
-            None,
-        )
+        JsonRpcResponse::error(None, PARSE_ERROR, format!("Parse error: {error}"), None)
     })?;
     let id = value.get("id").cloned();
     if !value.is_object()
@@ -1194,11 +1193,7 @@ fn handle_request(
     // All valid notifications execute once but emit no envelope, including
     // known methods and failed tool calls. Otherwise the unsolicited response
     // can be mistaken for the next request's response on either transport.
-    if notification {
-        None
-    } else {
-        response
-    }
+    if notification { None } else { response }
 }
 
 fn handle_initialize(id: Option<Value>, _params: &Value) -> JsonRpcResponse {
@@ -2270,8 +2265,7 @@ mod tests {
     fn test_parse_request_distinguishes_notifications_and_null_ids() {
         let notification = parse_request(r#"{"jsonrpc":"2.0","method":"ping"}"#).unwrap();
         assert!(notification.id.is_none());
-        let null_id =
-            parse_request(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap();
+        let null_id = parse_request(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#).unwrap();
         assert_eq!(null_id.id, Some(Value::Null));
         for id in [serde_json::json!(17), serde_json::json!("request-17")] {
             let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
@@ -2299,8 +2293,7 @@ mod tests {
         ] {
             let response = parse_request(&invalid.to_string()).unwrap_err();
             assert_eq!(response.error.as_ref().unwrap().code, INVALID_REQUEST);
-            let encoded: Value =
-                serde_json::from_str(&serialize_response_safe(&response)).unwrap();
+            let encoded: Value = serde_json::from_str(&serialize_response_safe(&response)).unwrap();
             assert_eq!(encoded.get("id"), Some(&Value::Null));
         }
     }

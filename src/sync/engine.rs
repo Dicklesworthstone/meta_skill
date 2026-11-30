@@ -427,18 +427,20 @@ impl SyncEngine {
         }
     }
 
-    /// Discover and index `SKILL.md` files under the given RU repository paths. A repository
-    /// is someone else's content, so a file that can't be read, leaves its repository or
-    /// would replace a skill from another source is reported and left out. `force` allows
-    /// the replacement.
+    /// Discover and index complete skill packages under the given RU repository paths.
+    /// Invalid packages and replacements of another source are reported and left out.
+    /// Force permits a replacement but never bypasses package validation.
     pub fn index_ru_repo_paths(
         &mut self,
         repo_paths: &[PathBuf],
         force: bool,
     ) -> Result<RuIndexReport> {
+        // Keep source ownership checks, publication, and origin recording under
+        // the same lock; write_skill_packages expects its caller to hold it.
+        let _lock = GlobalLock::acquire(&self.ms_root)?;
         let tx_mgr = TxManager::new(self.db.clone(), self.git.clone(), self.ms_root.clone())?;
         let mut report = RuIndexReport::default();
-        let mut found: Vec<(SkillSpec, &Path, PathBuf)> = Vec::new();
+        let mut found: Vec<(SkillPackage, &Path, PathBuf)> = Vec::new();
         for root in repo_paths {
             if !root.exists() {
                 continue;
@@ -459,37 +461,52 @@ impl SyncEngine {
                 {
                     continue;
                 }
-                let spec = self
-                    .read_ru_skill(path, root, force, &mut report.problems)
-                    .and_then(|spec| {
-                        if found
-                            .iter()
-                            .any(|(other, ..)| other.metadata.id == spec.metadata.id)
-                        {
-                            return Err(MsError::ValidationFailed(format!(
-                                "another SKILL.md in this sync also has id {}",
-                                spec.metadata.id
-                            )));
-                        }
-                        Ok(spec)
-                    });
-                match spec {
-                    Ok(spec) => found.push((spec, root.as_path(), path.to_path_buf())),
+                let package =
+                    self.read_ru_skill(path, root, force, &mut report.problems)
+                        .and_then(|package| {
+                            if found.iter().any(|(other, ..)| {
+                                other.spec.metadata.id == package.spec.metadata.id
+                            }) {
+                                return Err(MsError::ValidationFailed(format!(
+                                    "another SKILL.md in this sync also has id {}",
+                                    package.spec.metadata.id
+                                )));
+                            }
+                            Ok(package)
+                        });
+                match package {
+                    Ok(package) => found.push((package, root.as_path(), path.to_path_buf())),
                     Err(err) => report.problems.push(format!("{}: {err}", path.display())),
                 }
             }
         }
 
-        let specs: Vec<SkillSpec> = found.iter().map(|(spec, ..)| spec.clone()).collect();
-        self.queue_search_refresh(specs.iter().map(|spec| spec.metadata.id.clone()))?;
-        tx_mgr.write_skills_batch_with_layer(&specs, crate::core::SkillLayer::Base)?;
-        for (spec, root, path) in found {
+        self.queue_search_refresh(
+            found
+                .iter()
+                .map(|(package, ..)| package.spec.metadata.id.clone()),
+        )?;
+        {
+            let packages: Vec<_> = found
+                .iter()
+                .map(|(package, ..)| {
+                    (
+                        &package.spec,
+                        SkillLayer::Base,
+                        Some(&package.evidence),
+                        Some(&package.assets),
+                    )
+                })
+                .collect();
+            tx_mgr.write_skill_packages(&packages)?;
+        }
+        for (package, root, path) in found {
             self.db.record_skill_origin(
-                &spec.metadata.id,
+                &package.spec.metadata.id,
                 &path.to_string_lossy(),
                 &root.to_string_lossy(),
             )?;
-            report.indexed.push(spec.metadata.id);
+            report.indexed.push(package.spec.metadata.id);
         }
         Ok(report)
     }
@@ -500,7 +517,7 @@ impl SyncEngine {
         root: &Path,
         force: bool,
         problems: &mut Vec<String>,
-    ) -> Result<SkillSpec> {
+    ) -> Result<SkillPackage> {
         crate::security::path_policy::deny_symlink_escape(path, root)?;
         let raw = std::fs::read_to_string(path)?;
         if contains_secrets(&raw) {
@@ -510,10 +527,10 @@ impl SyncEngine {
                 path.display()
             ));
         }
-        if let Some(err) = crate::core::spec_lens::frontmatter_error(&raw) {
-            return Err(MsError::ValidationFailed(format!("frontmatter: {err}")));
-        }
-        let mut spec = crate::core::spec_lens::parse_markdown(&raw)?;
+
+        // A malformed or stale sidecar must fail here, before the RU prepass
+        // can replace a previously valid package with a markdown-only version.
+        let (mut spec, evidence) = crate::core::validation::read_skill_package(path, &raw)?;
         if spec.metadata.id.is_empty() {
             if let Some(dir_name) = path.parent().and_then(|p| p.file_name()) {
                 spec.metadata.id = dir_name.to_string_lossy().to_string();
@@ -525,12 +542,33 @@ impl SyncEngine {
                 "no skill id in the file or its directory name".to_string(),
             ));
         }
+        if self.git.skill_path(id).is_none() {
+            return Err(MsError::ValidationFailed(format!(
+                "skill {id} is not a valid archive path component"
+            )));
+        }
         if !force && self.git.skill_exists(id) && !self.db.skill_came_from(id, path)? {
             return Err(MsError::ValidationFailed(format!(
                 "skill {id} already exists from another source; pass --force to replace it"
             )));
         }
-        Ok(spec)
+
+        let assets = crate::core::assets::discover(path)?;
+        let evidence = evidence.unwrap_or_else(|| {
+            let mut index = SkillEvidenceIndex::default();
+            index.coverage.total_rules = spec
+                .sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .filter(|block| block.block_type == BlockType::Rule)
+                .count();
+            index
+        });
+        Ok(SkillPackage {
+            spec,
+            evidence,
+            assets,
+        })
     }
 
     fn sync_jfp_cloud(
