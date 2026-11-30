@@ -35,7 +35,9 @@ use crate::core::recovery::{Checkpoint, atomic_write};
 mod checkpoint;
 use crate::error::{MsError, Result};
 use crate::tui::build_tui::run_build_tui_with_wizard;
-use checkpoint::{AutoBuildCheckpoint, BuildCandidate, PreparedBuild, QualifiedSource};
+use checkpoint::{
+    AutoBuildCheckpoint, BuildCandidate, CounterexampleSource, PreparedBuild, QualifiedSource,
+};
 
 // =============================================================================
 // BuildSession State Machine
@@ -2011,6 +2013,21 @@ fn redact_build_spec(spec: &mut crate::core::SkillSpec) {
     }
 }
 
+/// Marks and external memory are inputs too: filter before storing them in a checkpoint.
+fn safe_build_text(text: &str, args: &BuildArgs) -> Option<String> {
+    if crate::security::contains_injection_patterns(text)
+        || (!args.no_injection_filter && crate::security::contains_sensitive_data(text))
+    {
+        return None;
+    }
+    let text = if args.no_redact {
+        text.to_string()
+    } else {
+        crate::security::secret_scanner::redact_secrets(text)
+    };
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// Run automatic build (no user interaction).
 fn run_auto(
     ctx: &AppContext,
@@ -2212,6 +2229,13 @@ fn run_auto_session(
             &mut matches,
         );
         let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
+        saved.excluded_positive_sources = marks
+            .iter()
+            .filter(|mark| mark.mark_type == "anti_pattern")
+            .map(|mark| mark.session_id.clone())
+            .collect();
+        saved.excluded_positive_sources.sort();
+        saved.excluded_positive_sources.dedup();
         let mut seen = std::collections::HashSet::new();
         for mut matched in matches {
             if !seen.insert(matched.session_id.clone()) {
@@ -2219,15 +2243,36 @@ fn run_auto_session(
             }
             let mark = marks
                 .iter()
-                .find(|mark| {
+                .filter(|mark| {
                     [matched.session_id.as_str(), matched.path.as_str()]
                         .contains(&mark.session_id.as_str())
                 })
-                .map(|mark| mark.mark_type.clone());
+                // Marks can exist under both the ID and its path. A negative mark
+                // must not be hidden by an earlier exemplary mark under the other key.
+                .min_by_key(|mark| mark.mark_type != "anti_pattern");
             // Search snippets are not needed to replay a fetch, and may contain raw secrets.
             matched.snippet = None;
-            saved.candidates.push(BuildCandidate { matched, mark });
+            saved.candidates.push(BuildCandidate {
+                matched,
+                mark: mark.map(|mark| mark.mark_type.clone()),
+                mark_reason: mark
+                    .and_then(|mark| mark.reason.as_deref())
+                    .and_then(|reason| safe_build_text(reason, &args)),
+                mark_topics: mark
+                    .map(|mark| {
+                        mark.topics
+                            .iter()
+                            .filter_map(|topic| safe_build_text(topic, &args))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
         }
+        // Keep CASS relevance order within each group, but don't let the positive quota
+        // consume unmarked sessions before an explicitly exemplary result is considered.
+        saved
+            .candidates
+            .sort_by_key(|candidate| candidate.mark.as_deref() != Some("exemplary"));
         if saved.candidates.is_empty() {
             save_auto_failure(ctx, session, saved, "No matching sessions found")?;
             if let Some(tracker) = &tracker {
@@ -2249,16 +2294,49 @@ fn run_auto_session(
         if ctx.output_format == OutputFormat::Human {
             println!("\nPhase 2: Filtering and caching source sessions...");
         }
-        while saved.quality_cursor < saved.candidates.len() && saved.sources.len() < args.sessions {
+        while saved.quality_cursor < saved.candidates.len() {
             if session.is_timed_out() {
                 return output_auto_timeout(ctx, session, saved);
             }
             let candidate = saved.candidates[saved.quality_cursor].clone();
             if candidate.mark.as_deref() == Some("anti_pattern") {
-                saved
-                    .skipped_sessions
-                    .push((candidate.matched.session_id, 0.0));
-            } else {
+                if !args.no_antipatterns {
+                    let client = cass_client.as_ref().expect("quality client");
+                    let source = match client.get_session(&candidate.matched.path) {
+                        Ok(source) => source,
+                        Err(error) => {
+                            session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                            return Err(error);
+                        }
+                    };
+                    let already_saved = saved
+                        .sources
+                        .iter()
+                        .any(|prior| prior.session.id == source.id)
+                        || saved
+                            .counterexamples
+                            .iter()
+                            .any(|prior| prior.session.id == source.id);
+                    if !already_saved {
+                        // Failed sessions need not pass a success-oriented quality gate.
+                        // They are cached under the same taint/redaction policy, but never
+                        // contribute positive commands, session counts, or pattern counts.
+                        let clean = crate::cass::mining::without_tainted_messages(
+                            &source,
+                            args.no_injection_filter,
+                        );
+                        let cached = if args.no_redact {
+                            clean
+                        } else {
+                            crate::cass::mining::with_secrets_redacted(&clean)
+                        };
+                        saved.counterexamples.push(CounterexampleSource {
+                            candidate_id: candidate.matched.session_id,
+                            session: cached,
+                        });
+                    }
+                }
+            } else if saved.sources.len() < args.sessions {
                 let client = cass_client.as_ref().expect("quality client");
                 let mut source = match client.get_session(&candidate.matched.path) {
                     Ok(source) => source,
@@ -2275,7 +2353,11 @@ fn run_auto_session(
                 let already_saved = saved
                     .sources
                     .iter()
-                    .any(|prior| prior.session.id == source.id);
+                    .any(|prior| prior.session.id == source.id)
+                    || saved
+                        .counterexamples
+                        .iter()
+                        .any(|prior| prior.session.id == source.id);
                 if !already_saved {
                     let mut quality = match ctx.db.get_session_quality(&source.id) {
                         Ok(Some(cached)) if cached.content_hash == source.content_hash => {
@@ -2410,7 +2492,8 @@ fn run_auto_session(
         if let Some(top) = simple.first() {
             let draft = crate::cass::synthesis::synthesize_skill(&simple)?;
             let transformer =
-                build_transformer(cass_client.take().expect("extraction client"), &args)?;
+                build_transformer(cass_client.take().expect("extraction client"), &args)?
+                    .with_excluded_sessions(saved.excluded_positive_sources.iter().cloned());
             let instance = crate::cass::SpecificInstance {
                 id: top.id.clone(),
                 content: top.content.clone(),
@@ -2493,6 +2576,9 @@ fn run_auto_session(
         for source in &saved.sources {
             cache.update(&source.session.id, &source.session.content_hash)?;
         }
+        for source in &saved.counterexamples {
+            cache.update(&source.session.id, &source.session.content_hash)?;
+        }
     }
     session.phase = BuildPhase::Complete;
     session.phase_progress = 1.0;
@@ -2554,6 +2640,148 @@ fn persist_auto_uncertainties(
         }
     }
     save_uncertainties(&path, &items)
+}
+
+/// Keep negative rules typed and source-linked instead of reparsing them as anonymous text.
+fn append_build_antipatterns(
+    spec: &mut crate::core::SkillSpec,
+    saved: &AutoBuildCheckpoint,
+) -> Result<std::collections::BTreeMap<String, Vec<crate::core::EvidenceRef>>> {
+    use sha2::{Digest, Sha256};
+
+    let sources: Vec<_> = saved
+        .sources
+        .iter()
+        .map(|source| source.session.clone())
+        .chain(
+            saved
+                .counterexamples
+                .iter()
+                .map(|source| source.session.clone()),
+        )
+        .collect();
+    let antipatterns = crate::antipatterns::mine_anti_patterns(
+        &sources,
+        &crate::antipatterns::DefaultDetector::default(),
+    )?;
+    let mut section = crate::core::SkillSection {
+        id: "avoid".to_string(),
+        title: "Avoid / When NOT to use".to_string(),
+        blocks: Vec::new(),
+    };
+    let mut evidence = std::collections::BTreeMap::new();
+    for antipattern in antipatterns {
+        let rendered =
+            crate::antipatterns::format_anti_patterns(std::slice::from_ref(&antipattern));
+        let Some(formatted) = rendered.patterns.first() else {
+            continue;
+        };
+        let content = formatted.to_markdown();
+        let id = format!(
+            "pitfall-{}",
+            hex::encode(Sha256::digest(content.as_bytes()))
+        );
+        let refs = evidence.entry(id.clone()).or_insert_with(Vec::new);
+        for item in &antipattern.evidence {
+            let Some(source) = sources.iter().find(|source| source.id == item.session_id.0) else {
+                continue;
+            };
+            let indices: Vec<_> = item
+                .incident
+                .message_indices
+                .iter()
+                .copied()
+                .filter(|index| *index < source.messages.len())
+                .collect();
+            let (Some(first), Some(last)) = (indices.iter().min(), indices.iter().max()) else {
+                continue;
+            };
+            let excerpt = source.messages[*first..=*last]
+                .iter()
+                .map(|message| message.content.as_str())
+                .filter(|content| !content.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            refs.push(crate::core::EvidenceRef {
+                session_id: source.id.clone(),
+                message_range: (*first as u32, *last as u32),
+                snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                level: if excerpt.is_empty() {
+                    crate::core::EvidenceLevel::Pointer
+                } else {
+                    crate::core::EvidenceLevel::Excerpt
+                },
+                excerpt: (!excerpt.is_empty()).then_some(excerpt),
+                confidence: antipattern.confidence,
+            });
+        }
+        if !section.blocks.iter().any(|block| block.id == id) {
+            section.blocks.push(crate::core::SkillBlock {
+                id,
+                block_type: crate::core::BlockType::Pitfall,
+                content,
+            });
+        }
+    }
+    for source in &saved.counterexamples {
+        let candidate = saved
+            .candidates
+            .iter()
+            .find(|candidate| candidate.matched.session_id == source.candidate_id)
+            .expect("validated counterexample candidate");
+        // The annotation is an explicit user warning, not an invented transcript excerpt
+        // or a claim that the user supplied a corrected approach.
+        let formatted = crate::antipatterns::FormattedAntiPattern {
+            rule: candidate.mark_reason.as_ref().map_or_else(
+                || "AVOID repeating the approach in this marked session".to_string(),
+                |reason| format!("AVOID: {reason}"),
+            ),
+            severity: crate::antipatterns::AntiPatternSeverity::Advisory,
+            conditions: Vec::new(),
+            rationale: format!("Session {} was explicitly marked as an anti-pattern.", source.session.id),
+            instead: "Check the recommended rules against this counterexample and verify a corrected approach before reuse.".to_string(),
+            evidence_summary: "1 marked source session; review the source before generalizing".to_string(),
+            example: None,
+        };
+        let mut content = formatted.to_markdown();
+        if !candidate.mark_topics.is_empty() {
+            content.push_str(&format!(
+                "**Topics**: {}\n",
+                candidate
+                    .mark_topics
+                    .join(", ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ));
+        }
+        let id = format!(
+            "marked-pitfall-{}",
+            hex::encode(Sha256::digest(source.candidate_id.as_bytes()))
+        );
+        let refs = if source.session.messages.is_empty() {
+            Vec::new()
+        } else {
+            vec![crate::core::EvidenceRef {
+                session_id: source.session.id.clone(),
+                message_range: (0, (source.session.messages.len() - 1) as u32),
+                snippet_hash: source.session.content_hash.clone(),
+                level: crate::core::EvidenceLevel::Pointer,
+                excerpt: None,
+                confidence: 0.5,
+            }]
+        };
+        evidence.insert(id.clone(), refs);
+        section.blocks.push(crate::core::SkillBlock {
+            id,
+            block_type: crate::core::BlockType::Pitfall,
+            content,
+        });
+    }
+    if !section.blocks.is_empty() {
+        spec.sections.push(section);
+    }
+    Ok(evidence)
 }
 
 fn prepare_auto_build(
@@ -2629,31 +2857,11 @@ fn prepare_auto_build(
     }
 
     let mut antipattern_error = None;
+    let mut antipattern_evidence = std::collections::BTreeMap::new();
     if !args.no_antipatterns {
-        // These cached sessions were taint-filtered before checkpoint redaction.
-        let sources: Vec<_> = saved
-            .sources
-            .iter()
-            .map(|source| source.session.clone())
-            .collect();
-        match crate::antipatterns::mine_anti_patterns(
-            &sources,
-            &crate::antipatterns::DefaultDetector::default(),
-        ) {
-            Ok(mut antipatterns) => {
-                for antipattern in &mut antipatterns {
-                    crate::antipatterns::link_to_pattern(
-                        antipattern,
-                        crate::antipatterns::PatternId::new(&skill_id),
-                    );
-                }
-                let section = crate::antipatterns::format_anti_patterns(&antipatterns);
-                if !section.is_empty() {
-                    let supplemental =
-                        crate::core::spec_lens::parse_markdown(&section.to_markdown())?;
-                    spec.sections.extend(supplemental.sections);
-                }
-            }
+        // Cached sources and their explicit marks were filtered before checkpointing.
+        match append_build_antipatterns(&mut spec, saved) {
+            Ok(evidence) => antipattern_evidence = evidence,
             Err(error) => {
                 tracing::warn!(error = %error, "anti-pattern mining failed during ms build");
                 antipattern_error = Some(error.to_string());
@@ -2668,8 +2876,6 @@ fn prepare_auto_build(
     let markdown = crate::core::spec_lens::compile_markdown(&spec);
 
     let mut rules = std::collections::BTreeMap::new();
-    let mut total_confidence = 0.0_f32;
-    let mut ref_count = 0_usize;
     for pattern in patterns {
         let mut references = Vec::new();
         for evidence in &pattern.evidence {
@@ -2691,8 +2897,6 @@ fn prepare_auto_build(
                 excerpt.as_deref().unwrap_or(&pattern.id).as_bytes(),
             ));
             let confidence = (pattern.confidence * evidence.relevance.max(0.5)).clamp(0.0, 1.0);
-            total_confidence += confidence;
-            ref_count += 1;
             references.push(crate::core::EvidenceRef {
                 session_id: evidence.session_id.clone(),
                 message_range: (first, last),
@@ -2715,7 +2919,14 @@ fn prepare_auto_build(
             rules.entry(seed.block_id()).or_default();
         }
     }
+    rules.extend(antipattern_evidence);
     let total_rules = rules.len();
+    let total_confidence: f32 = rules
+        .values()
+        .flatten()
+        .map(|reference| reference.confidence)
+        .sum();
+    let ref_count = rules.values().map(Vec::len).sum::<usize>();
     let rules_with_evidence = rules
         .values()
         .filter(|references| !references.is_empty())
@@ -2749,6 +2960,10 @@ fn prepare_auto_build(
             "id": source.session.id,
             "content_hash": source.session.content_hash,
             "quality_score": source.quality.score,
+        })).collect::<Vec<_>>(),
+        "counterexample_sessions": saved.counterexamples.iter().map(|source| json!({
+            "id": source.session.id,
+            "content_hash": source.session.content_hash,
         })).collect::<Vec<_>>(),
         "session_phases": saved.sources.iter().map(|source| &source.phase_summary).collect::<Vec<_>>(),
         "patterns_extracted": patterns.len(),
@@ -2861,6 +3076,7 @@ fn output_auto_complete(
                 "session_id": session.session_id,
                 "query": session.query,
                 "sessions_used": saved.sources.len(),
+                "counterexample_sessions_used": saved.counterexamples.len(),
                 "patterns_extracted": saved.filtered_patterns.len(),
                 "progress": session.overall_progress(),
                 "elapsed_ms": session.elapsed().as_millis(),

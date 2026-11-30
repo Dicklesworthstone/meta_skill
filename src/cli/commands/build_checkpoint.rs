@@ -15,8 +15,8 @@ use crate::cass::{CassClient, Session, SessionMatch, SessionQuality};
 use crate::core::recovery::Checkpoint;
 use crate::error::{MsError, Result};
 
-const SCHEMA_VERSION: u32 = 2;
-const ALGORITHM_VERSION: &str = "cass-auto-v3";
+const SCHEMA_VERSION: u32 = 3;
+const ALGORITHM_VERSION: &str = "cass-auto-v4";
 const SNAPSHOT_KEY: &str = "auto_build_snapshot";
 const CHECKSUM_KEY: &str = "auto_build_sha256";
 
@@ -25,6 +25,8 @@ const CHECKSUM_KEY: &str = "auto_build_sha256";
 pub(super) struct BuildCandidate {
     pub matched: SessionMatch,
     pub mark: Option<String>,
+    pub mark_reason: Option<String>,
+    pub mark_topics: Vec<String>,
 }
 
 /// Patterns are extracted before the cached session is redacted. This retains the original
@@ -37,6 +39,14 @@ pub(super) struct QualifiedSource {
     pub quality: SessionQuality,
     pub patterns: Vec<ExtractedPattern>,
     pub phase_summary: serde_json::Value,
+}
+
+/// Explicitly marked failures are evidence for pitfalls, never positive training inputs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CounterexampleSource {
+    pub candidate_id: String,
+    pub session: Session,
 }
 
 /// Exact publication bytes make retrying an interrupted write independent of CASS and time.
@@ -67,9 +77,11 @@ pub(super) struct AutoBuildCheckpoint {
     pub since_cutoff: Option<chrono::DateTime<chrono::Utc>>,
     pub cm_context: Option<CmBuildContext>,
     pub cm_queries_used: Vec<String>,
+    pub excluded_positive_sources: Vec<String>,
     pub candidates: Vec<BuildCandidate>,
     pub quality_cursor: usize,
     pub sources: Vec<QualifiedSource>,
+    pub counterexamples: Vec<CounterexampleSource>,
     pub skipped_sessions: Vec<(String, f32)>,
     pub extraction_cursor: usize,
     pub patterns: Vec<ExtractedPattern>,
@@ -112,9 +124,11 @@ impl AutoBuildCheckpoint {
             since_cutoff,
             cm_context,
             cm_queries_used: Vec::new(),
+            excluded_positive_sources: Vec::new(),
             candidates: Vec::new(),
             quality_cursor: 0,
             sources: Vec::new(),
+            counterexamples: Vec::new(),
             skipped_sessions: Vec::new(),
             extraction_cursor: 0,
             patterns: Vec::new(),
@@ -225,9 +239,10 @@ impl AutoBuildCheckpoint {
             ));
         }
         if self.quality_cursor > self.candidates.len()
-            || self.sources.len() > self.quality_cursor
+            || self.sources.len() + self.counterexamples.len() > self.quality_cursor
             || self.sources.len() > self.options.sessions
             || self.extraction_cursor > self.sources.len()
+            || (self.options.no_antipatterns && !self.counterexamples.is_empty())
         {
             return Err(invalid("checkpoint cursors do not match the saved inputs"));
         }
@@ -248,15 +263,37 @@ impl AutoBuildCheckpoint {
                 || !source_ids.insert(source.session.id.as_str())
                 || !self.candidates[..self.quality_cursor]
                     .iter()
-                    .any(|candidate| candidate.matched.session_id == source.candidate_id)
+                    .any(|candidate| {
+                        candidate.matched.session_id == source.candidate_id
+                            && candidate.mark.as_deref() != Some("anti_pattern")
+                    })
             {
                 return Err(invalid(
                     "checkpoint source identities do not match processed candidates",
                 ));
             }
         }
+        for source in &self.counterexamples {
+            if source.session.id.is_empty()
+                || source.session.content_hash.is_empty()
+                || !source_ids.insert(source.session.id.as_str())
+                || !self.candidates[..self.quality_cursor]
+                    .iter()
+                    .any(|candidate| {
+                        candidate.matched.session_id == source.candidate_id
+                            && candidate.mark.as_deref() == Some("anti_pattern")
+                    })
+            {
+                return Err(invalid(
+                    "checkpoint counterexamples do not match processed marked candidates",
+                ));
+            }
+        }
         if self.phase == BuildPhase::SearchSessions
-            && (!self.candidates.is_empty() || self.quality_cursor != 0 || !self.sources.is_empty())
+            && (!self.candidates.is_empty()
+                || self.quality_cursor != 0
+                || !self.sources.is_empty()
+                || !self.counterexamples.is_empty())
         {
             return Err(invalid(
                 "search checkpoint already contains processed inputs",
@@ -268,9 +305,7 @@ impl AutoBuildCheckpoint {
                 | BuildPhase::FilterPatterns
                 | BuildPhase::Synthesize
                 | BuildPhase::Complete
-        ) && (self.sources.is_empty()
-            || (self.quality_cursor != self.candidates.len()
-                && self.sources.len() < self.options.sessions))
+        ) && (self.sources.is_empty() || self.quality_cursor != self.candidates.len())
         {
             return Err(invalid(
                 "checkpoint skipped unfinished session quality filtering",
@@ -421,6 +456,8 @@ mod tests {
                 timestamp: None,
             },
             mark: Some("exemplary".into()),
+            mark_reason: Some("Verified deployment workflow".into()),
+            mark_topics: vec!["deployment".into()],
         });
         saved.quality_cursor = 1;
         saved.sources.push(QualifiedSource {
@@ -483,6 +520,14 @@ mod tests {
         assert_eq!(restored.patterns[0].evidence[0].message_indices, vec![2, 4]);
         assert_eq!(restored.patterns[0].taint_label, Some(TaintLabel::Redacted));
         assert_eq!(restored.refinement_note, saved.refinement_note);
+        assert_eq!(
+            restored.candidates[0].mark_reason,
+            saved.candidates[0].mark_reason
+        );
+        assert_eq!(
+            restored.candidates[0].mark_topics,
+            saved.candidates[0].mark_topics
+        );
         assert_eq!(restored.cm_queries_used, ["idempotent recovery"]);
         let cm = restored.cm_context.as_ref().unwrap();
         assert_eq!(cm.seed_rules[0].rule.id, "cm-idempotent");
@@ -491,6 +536,51 @@ mod tests {
             "Keep service writes idempotent."
         );
         assert_eq!(cm.seed_rules[0].rule.helpful_count, 7);
+    }
+
+    #[test]
+    fn counterexample_checkpoints_preserve_marks_and_reject_positive_contamination() {
+        let mut saved = extracted_snapshot();
+        saved.options.no_antipatterns = false;
+        let mut candidate = saved.candidates[0].clone();
+        candidate.matched.session_id = "failure-candidate".into();
+        candidate.matched.path = "/sessions/failed.jsonl".into();
+        candidate.mark = Some("anti_pattern".into());
+        candidate.mark_reason = Some("Skipping rollout verification".into());
+        saved.candidates.push(candidate);
+        // Reaching the positive session quota must not skip the remaining marked failure.
+        assert!(saved.validate().is_err());
+        saved.quality_cursor = 2;
+        let mut source = saved.sources[0].session.clone();
+        source.id = "failure-source".into();
+        source.path = "/sessions/failed.jsonl".into();
+        saved.counterexamples.push(CounterexampleSource {
+            candidate_id: "failure-candidate".into(),
+            session: source,
+        });
+        saved.excluded_positive_sources = vec!["failure-candidate".into()];
+        let restored = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+        assert_eq!(restored.sources.len(), 1);
+        assert_eq!(restored.counterexamples.len(), 1);
+        assert_eq!(
+            restored.candidates[1].mark_reason.as_deref(),
+            Some("Skipping rollout verification")
+        );
+        assert_eq!(
+            restored.excluded_positive_sources,
+            saved.excluded_positive_sources
+        );
+        saved.counterexamples[0].session.id = saved.sources[0].session.id.clone();
+        assert!(
+            saved.validate().is_err(),
+            "one session cannot be both positive and negative"
+        );
+        saved.counterexamples[0].session.id = "failure-source".into();
+        saved.candidates[1].mark = None;
+        assert!(
+            saved.validate().is_err(),
+            "a counterexample must retain its explicit mark"
+        );
     }
 
     #[test]

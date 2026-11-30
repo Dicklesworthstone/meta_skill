@@ -4,7 +4,7 @@
 //! This is the core intellectual innovation: extracting universal patterns
 //! ("inner truths") from specific instances while avoiding over-generalization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -546,6 +546,7 @@ pub struct SpecificToGeneralTransformer {
     uncertainty_queue: Box<dyn UncertaintyQueueSink>,
     refiner: Option<Box<dyn GeneralizationRefiner>>,
     config: TransformerConfig,
+    excluded_sessions: HashSet<String>,
 }
 
 impl SpecificToGeneralTransformer {
@@ -558,6 +559,7 @@ impl SpecificToGeneralTransformer {
             uncertainty_queue: Box::new(NullUncertaintyQueue),
             refiner: None,
             config,
+            excluded_sessions: HashSet::new(),
         }
     }
 
@@ -569,6 +571,7 @@ impl SpecificToGeneralTransformer {
             uncertainty_queue: Box::new(NullUncertaintyQueue),
             refiner: None,
             config,
+            excluded_sessions: HashSet::new(),
         }
     }
 
@@ -581,6 +584,12 @@ impl SpecificToGeneralTransformer {
     /// Set the LLM refiner
     pub fn with_refiner(mut self, refiner: Box<dyn GeneralizationRefiner>) -> Self {
         self.refiner = Some(refiner);
+        self
+    }
+
+    /// Keep explicitly marked failures out of the positive similarity search too.
+    pub fn with_excluded_sessions(mut self, sessions: impl IntoIterator<Item = String>) -> Self {
+        self.excluded_sessions = sessions.into_iter().collect();
         self
     }
 
@@ -864,6 +873,11 @@ impl SpecificToGeneralTransformer {
         m: SessionMatch,
         pattern: &StructuralPattern,
     ) -> Option<ClusteredInstance> {
+        if self.excluded_sessions.contains(&m.session_id)
+            || self.excluded_sessions.contains(&m.path)
+        {
+            return None;
+        }
         let content = m.snippet.unwrap_or_default();
         if content.is_empty() {
             return None;
@@ -1265,6 +1279,42 @@ mod tests {
             distance_to_centroid: 0.0,
             embedding,
         }
+    }
+
+    #[test]
+    fn marked_failures_are_not_positive_generalization_examples() {
+        let transformer = SpecificToGeneralTransformer::new(CassClient::with_binary("cass"))
+            .with_excluded_sessions(["bad-id".to_string(), "/sessions/bad-path.jsonl".to_string()]);
+        let structure = transformer
+            .extract_structure(&make_test_instance(
+                "seed",
+                "test the service before deployment",
+            ))
+            .unwrap();
+        let matched = |id: &str, path: &str| SessionMatch {
+            session_id: id.to_string(),
+            path: path.to_string(),
+            score: 1.0,
+            snippet: Some("test the service before deployment".to_string()),
+            content_hash: None,
+            project: None,
+            timestamp: None,
+        };
+        assert!(
+            transformer
+                .session_match_to_instance(matched("bad-id", "/other.jsonl"), &structure)
+                .is_none()
+        );
+        assert!(
+            transformer
+                .session_match_to_instance(matched("other", "/sessions/bad-path.jsonl"), &structure)
+                .is_none()
+        );
+        assert!(
+            transformer
+                .session_match_to_instance(matched("good", "/sessions/good.jsonl"), &structure)
+                .is_some()
+        );
     }
 
     #[test]
