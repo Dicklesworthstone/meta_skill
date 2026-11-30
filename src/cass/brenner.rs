@@ -871,60 +871,35 @@ impl BrennerWizard {
             _ => return Err(MsError::Config("Not in guard state".into())),
         };
 
-        // Filter to accepted moves
-        let accepted_moves: Vec<CognitiveMove> = moves
-            .into_iter()
-            .filter(|m| {
-                matches!(
-                    m.decision,
-                    Some(MoveDecision::Accept | MoveDecision::NeedsEvidence) | None
-                )
-            })
-            .collect();
-
-        // Build initial skill draft
-        let draft = self.build_skill_draft(&accepted_moves);
-
-        self.state = WizardState::SkillFormalization {
-            moves: accepted_moves,
-            draft,
-        };
+        let draft = self.build_skill_draft(&moves);
+        self.state = WizardState::SkillFormalization { moves, draft };
         self.checkpoint.update(self.state.clone());
         Ok(())
     }
 
     /// Build a skill draft from moves
     fn build_skill_draft(&self, moves: &[CognitiveMove]) -> BrennerSkillDraft {
-        let rules: Vec<SkillRule> = moves
-            .iter()
-            .filter(|m| {
-                matches!(
-                    m.tag,
-                    CognitiveMoveTag::InnerTruth
-                        | CognitiveMoveTag::MaterializationInstinct
-                        | CognitiveMoveTag::HypothesisSlate
-                )
-            })
-            .map(|m| SkillRule {
-                id: m.id.clone(),
-                description: m.description.clone(),
-                evidence: vec![m.evidence.excerpt.clone()],
-                source: RuleSource::from_move(&m.evidence),
-                confidence: m.confidence,
-            })
-            .collect();
-
-        let avoid_when: Vec<String> = moves
-            .iter()
-            .filter(|m| matches!(m.decision, Some(MoveDecision::Flagged { .. })))
-            .map(|m| {
-                if let Some(MoveDecision::Flagged { reason }) = &m.decision {
-                    format!("{}: {}", m.description, reason)
-                } else {
-                    m.description.clone()
+        let mut rules = Vec::new();
+        let mut avoid_when = Vec::new();
+        let mut calibration = Vec::new();
+        for mov in moves {
+            match &mov.decision {
+                Some(MoveDecision::Accept) => rules.push(SkillRule {
+                    id: mov.id.clone(),
+                    description: mov.description.clone(),
+                    evidence: vec![mov.evidence.excerpt.clone()],
+                    source: RuleSource::from_move(&mov.evidence),
+                    confidence: mov.confidence,
+                }),
+                Some(MoveDecision::Flagged { reason }) => {
+                    avoid_when.push(format!("{}: {reason}", mov.description));
                 }
-            })
-            .collect();
+                Some(MoveDecision::NeedsEvidence) => {
+                    calibration.push(format!("Needs more evidence: {}", mov.description));
+                }
+                Some(MoveDecision::Reject) | None => {}
+            }
+        }
 
         BrennerSkillDraft {
             name: self
@@ -938,7 +913,7 @@ impl BrennerWizard {
             rules,
             examples: Vec::new(),
             avoid_when,
-            calibration: Vec::new(),
+            calibration,
             validation: None,
         }
     }
@@ -1676,6 +1651,61 @@ mod tests {
         assert!(md.contains("Test Skill"));
         assert!(md.contains("rule-1"));
         assert!(md.contains("Avoid When"));
+    }
+
+    #[test]
+    fn formalization_preserves_review_decisions_across_cognitive_tags() {
+        let mut wizard = BrennerWizard::new("review", BrennerConfig::default());
+        let make_move = |id: &str, tag, decision| CognitiveMove {
+            id: id.to_string(),
+            tag,
+            description: id.to_string(),
+            evidence: MoveEvidence {
+                session_id: "source".into(),
+                message_indices: vec![5],
+                excerpt: "Source excerpt".into(),
+                notes: None,
+            },
+            confidence: 0.7,
+            reviewed: true,
+            decision,
+        };
+        let mut moves: Vec<_> = CognitiveMoveTag::all()
+            .iter()
+            .map(|&tag| make_move(&format!("{tag:?}"), tag, Some(MoveDecision::Accept)))
+            .collect();
+        let tag = CognitiveMoveTag::InnerTruth;
+        moves.extend([
+            make_move(
+                "Flagged move",
+                tag,
+                Some(MoveDecision::Flagged {
+                    reason: "Only works offline".into(),
+                }),
+            ),
+            make_move("Tentative move", tag, Some(MoveDecision::NeedsEvidence)),
+            make_move("Rejected move", tag, Some(MoveDecision::Reject)),
+            make_move("Skipped move", tag, None),
+        ]);
+        wizard.state = WizardState::ThirdAlternativeGuard {
+            moves,
+            flagged_indices: vec![],
+            current_idx: 0,
+        };
+        wizard.finish_guard().unwrap();
+        let WizardState::SkillFormalization { draft, .. } = wizard.state() else {
+            panic!("expected a draft");
+        };
+        let expected: Vec<_> = CognitiveMoveTag::all()
+            .iter()
+            .map(|tag| format!("{tag:?}"))
+            .collect();
+        assert_eq!(
+            draft.rules.iter().map(|rule| rule.id.clone()).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(draft.avoid_when, ["Flagged move: Only works offline"]);
+        assert_eq!(draft.calibration, ["Needs more evidence: Tentative move"]);
     }
 
     #[test]
