@@ -1372,6 +1372,51 @@ fn test_dependency_content_preserves_inherited_requirements_transitively() -> Re
 }
 
 #[test]
+fn manual_load_finds_inherited_capability_providers() -> Result<()> {
+    let mut fixture = setup_dependency_content_fixture("effective_provider_catalog")?;
+    fixture.create_skill(
+        "specialized",
+        "---\nid: specialized\nname: Specialized\ndescription: Derived procedure\nextends: procedure\n---\n\n# Specialized\n\n## Additional steps\n\nSPECIALIZED_PAYLOAD\n",
+    )?;
+    fixture.create_skill(
+        "consumer",
+        "---\nid: consumer\nname: Consumer\ndescription: Requires a capability\nrequires: [procedure-capability]\n---\n\n# Consumer\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index inherited capability");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load all providers of an inherited capability");
+    let result = output.json();
+    let dependencies = result["data"]["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 3);
+    // Both providers inherit or declare the same foundation prerequisite.
+    assert_eq!(dependencies[0]["skill_id"], "foundation");
+    let specialized = dependencies
+        .iter()
+        .find(|dep| dep["skill_id"] == "specialized")
+        .unwrap();
+    assert!(
+        specialized["content"]
+            .as_str()
+            .unwrap()
+            .contains("SPECIALIZED_PAYLOAD")
+    );
+    assert!(
+        dependencies
+            .iter()
+            .any(|dep| dep["skill_id"] == "procedure")
+    );
+    Ok(())
+}
+
+#[test]
 fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Result<()> {
     use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
 

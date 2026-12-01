@@ -292,8 +292,8 @@ pub(crate) fn recommend(
     let favorites = preference_ids(ctx, "favorite")?;
     let hidden = preference_ids(ctx, "hidden")?;
     let catalog = super::load::prepare_requirement_catalog(ctx, all_skills, &hidden)?;
-    let all_skills = catalog.skills;
-    let requirement_reports = catalog.reports;
+    let all_skills = &catalog.skills;
+    let requirement_reports = &catalog.reports;
     let scoring_context = suggestion_context(&collected_context, &capture, &user_history);
 
     // Register all skills with the bandit
@@ -530,7 +530,9 @@ pub(crate) fn recommend(
 
     // 15c. Auto-load top suggested skills if --load is requested
     let loaded_skills = if args.load {
-        auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd)
+        let indexes =
+            super::load::DependencyIndexes::new(catalog.eligible_metadata(), catalog.known);
+        auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd, &indexes)
     } else {
         Vec::new()
     };
@@ -735,8 +737,9 @@ fn auto_load_suggestions(
     args: &SuggestArgs,
     suggestions: &[Suggestion],
     working_dir: &std::path::Path,
+    indexes: &super::load::DependencyIndexes,
 ) -> Vec<LoadedSuggestionSkill> {
-    use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill_in_dir};
+    use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill_with_indexes};
 
     let total_budget = args
         .budget
@@ -779,7 +782,13 @@ fn auto_load_suggestions(
         };
         // Validate the full root + prerequisite budget before recording a load,
         // evaluating all conditions in the same project used for recommendation.
-        if let Ok(result) = load_skill_in_dir(ctx, &load_args, &suggestion.skill_id, working_dir) {
+        if let Ok(result) = load_skill_with_indexes(
+            ctx,
+            &load_args,
+            &suggestion.skill_id,
+            working_dir,
+            Some(indexes),
+        ) {
             loaded_roots += 1;
             remaining_budget = remaining_budget.saturating_sub(result.total_token_count());
             for dependency in result.dependencies {
