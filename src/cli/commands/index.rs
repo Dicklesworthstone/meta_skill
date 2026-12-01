@@ -1,6 +1,7 @@
 //! ms index - Index skills from configured paths
 
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -124,7 +125,10 @@ pub fn run_into(
     })?;
 
     // Collect paths to index
-    let roots = collect_index_paths(ctx, args)?;
+    let mut roots = collect_index_paths(ctx, args)?;
+    // A symlinked package can be reachable from several roots. Discover its
+    // highest-priority origin first, before deduplicating the physical path.
+    roots.sort_by_key(|root| layer_priority(&ctx.config.layers, root.layer));
 
     if roots.is_empty() {
         let payload = serde_json::json!({
@@ -248,30 +252,59 @@ fn watch_and_reindex(ctx: &AppContext, roots: &[SkillRoot], args: &IndexArgs) ->
     Ok(())
 }
 
+fn parse_layer(name: &str) -> Option<SkillLayer> {
+    match name.to_ascii_lowercase().as_str() {
+        "base" | "community" | "system" => Some(SkillLayer::Base),
+        "org" | "global" => Some(SkillLayer::Org),
+        "project" => Some(SkillLayer::Project),
+        "user" | "local" => Some(SkillLayer::User),
+        _ => None,
+    }
+}
+
+/// Smaller keys win. Existing configs omit the personal (user) override
+/// from the priority list, so it retains first place unless explicitly ordered.
+fn layer_priority(config: &crate::config::LayersConfig, layer: SkillLayer) -> (u8, usize) {
+    if let Some(index) = config
+        .priority
+        .iter()
+        .position(|name| parse_layer(name) == Some(layer))
+    {
+        return (1, index);
+    }
+    if layer == SkillLayer::User {
+        return (0, 0);
+    }
+    (2, SkillLayer::User as usize - layer as usize)
+}
+
 fn infer_skill_layer(path: &std::path::Path, config: &crate::config::Config) -> SkillLayer {
-    for p in &config.skill_paths.local {
-        if path.starts_with(expand_path(p)) {
-            return SkillLayer::User;
-        }
-    }
-    for p in &config.skill_paths.project {
-        if path.starts_with(expand_path(p)) {
-            return if config.layers.project_overrides {
-                SkillLayer::Project
-            } else {
-                SkillLayer::Org
-            };
-        }
-    }
-    for p in &config.skill_paths.global {
-        if path.starts_with(expand_path(p)) {
-            return SkillLayer::Org;
-        }
-    }
-    for p in &config.skill_paths.community {
-        if path.starts_with(expand_path(p)) {
-            return SkillLayer::Base;
-        }
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let path = absolute(path);
+    let project = if config.layers.project_overrides {
+        SkillLayer::Project
+    } else {
+        SkillLayer::Org
+    };
+    // A full scan visits roots in precedence order before deduplicating
+    // physical packages. Use that same order for overlapping explicit roots.
+    let buckets = [
+        (SkillLayer::User, &config.skill_paths.local),
+        (project, &config.skill_paths.project),
+        (SkillLayer::Org, &config.skill_paths.global),
+        (SkillLayer::Base, &config.skill_paths.community),
+    ];
+    if let Some(layer) = buckets
+        .into_iter()
+        .filter_map(|(layer, roots)| {
+            roots
+                .iter()
+                .any(|root| path.starts_with(absolute(&expand_path(root))))
+                .then_some(layer)
+        })
+        .min_by_key(|&layer| layer_priority(&config.layers, layer))
+    {
+        return layer;
     }
     if config.layers.project_overrides {
         SkillLayer::Project
@@ -363,7 +396,6 @@ fn collect_index_paths(ctx: &AppContext, args: &IndexArgs) -> Result<Vec<SkillRo
         }
     }
 
-    roots.sort_by_key(|root| root.layer);
     Ok(roots)
 }
 
@@ -654,7 +686,24 @@ struct PreparedSkill<'a> {
     was_deprecated: bool,
 }
 
+struct IndexCandidate<'a> {
+    canonical_path: PathBuf,
+    skill: &'a DiscoveredSkill,
+    spec: crate::core::SkillSpec,
+    evidence: Option<crate::core::SkillEvidenceIndex>,
+}
+
+impl IndexCandidate<'_> {
+    fn rank(&self, layers: &crate::config::LayersConfig) -> ((u8, usize), &Path) {
+        (
+            layer_priority(layers, self.skill.layer),
+            &self.canonical_path,
+        )
+    }
+}
+
 enum PrepareOutcome<'a> {
+    Shadowed,
     Unchanged {
         embedded: bool,
         mutated_db: bool,
@@ -691,26 +740,74 @@ fn run_index_pass(
         let _ = resolution_cache.load_from_db(ctx.db.conn());
     }
     let mut prepared: Vec<PreparedSkill<'_>> = Vec::new();
-    let mut seen_batch_ids: std::collections::HashMap<String, PathBuf> =
-        std::collections::HashMap::new();
-
+    // Resolve collisions before the unchanged fast path or any storage writes.
+    // Otherwise a lower-layer edit can overwrite an unchanged higher layer.
+    let mut winners: BTreeMap<String, IndexCandidate<'_>> = BTreeMap::new();
+    let mut scanned_paths = HashSet::new();
     for skill in skill_files {
-        if let Some(pb) = pb {
-            pb.set_message(format!(
-                "{}",
-                skill.path.file_name().unwrap_or_default().to_string_lossy()
-            ));
+        let candidate = match read_index_candidate(ctx, skill, args) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                if let Some(pb) = pb {
+                    pb.println(format!(
+                        "{} {} - {}",
+                        "✗".red(),
+                        skill.path.display(),
+                        error
+                    ));
+                    pb.inc(1);
+                }
+                errors.push((skill.path.display().to_string(), error.to_string()));
+                continue;
+            }
+        };
+        scanned_paths.insert(std::path::absolute(&skill.path)?);
+        let id = candidate.spec.metadata.id.clone();
+        if let Some(previous) = winners.get(&id) {
+            if args.from_ru && !args.force {
+                errors.push((
+                    skill.path.display().to_string(),
+                    format!(
+                        "skill {id} already exists from another source; pass --force to replace it"
+                    ),
+                ));
+                if let Some(pb) = pb {
+                    pb.inc(1);
+                }
+                continue;
+            }
+            if let Some(pb) = pb {
+                pb.inc(1);
+            }
+            if !args.from_ru
+                && previous.rank(&ctx.config.layers) <= candidate.rank(&ctx.config.layers)
+            {
+                continue;
+            }
         }
-
+        winners.insert(id, candidate);
+    }
+    let live_ids: HashSet<_> = winners.keys().cloned().collect();
+    for candidate in winners.into_values() {
+        let skill = candidate.skill;
+        if let Some(pb) = pb {
+            pb.set_message(skill.path.display().to_string());
+        }
         match prepare_skill_file(
             ctx,
             &tx_mgr,
             &resolution_cache,
             embedder,
-            skill,
+            candidate,
             args,
-            &mut seen_batch_ids,
+            &live_ids,
+            &scanned_paths,
         ) {
+            Ok(PrepareOutcome::Shadowed) => {
+                if let Some(pb) = pb {
+                    pb.inc(1);
+                }
+            }
             Ok(PrepareOutcome::Unchanged {
                 embedded: did_embed,
                 mutated_db: did_db,
@@ -798,6 +895,7 @@ fn run_index_pass(
                     &resolution_cache,
                     &item.spec.metadata.id,
                     &item.skill.path,
+                    &live_ids,
                 )?;
                 retired_counts.push(retired.len());
                 refresh_ids.extend(retired);
@@ -919,80 +1017,7 @@ fn discover_skill_files(roots: &[SkillRoot]) -> Vec<DiscoveredSkill> {
         }
     }
 
-    sort_skills_by_dependencies(&mut skill_files);
     skill_files
-}
-
-/// Sort discovered skills topologically so base/included skills are indexed
-/// into `GitArchive` before the child/composite skills that reference them.
-fn sort_skills_by_dependencies(skill_files: &mut Vec<DiscoveredSkill>) {
-    if skill_files.len() <= 1 {
-        return;
-    }
-
-    let n = skill_files.len();
-    let mut id_to_idx: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::with_capacity(n);
-    let mut deps_per_idx: Vec<Vec<String>> = vec![Vec::new(); n];
-
-    for (idx, item) in skill_files.iter().enumerate() {
-        if let Ok(content) = std::fs::read_to_string(&item.path) {
-            if let Ok(spec) = parse_markdown(&content) {
-                if !spec.metadata.id.is_empty() {
-                    id_to_idx.entry(spec.metadata.id.clone()).or_insert(idx);
-                }
-                let mut deps = Vec::new();
-                if let Some(parent) = spec.extends {
-                    deps.push(parent);
-                }
-                for inc in spec.includes {
-                    deps.push(inc.skill);
-                }
-                deps_per_idx[idx] = deps;
-            }
-        }
-    }
-
-    // DFS post-order visits dependencies before dependents; cycle-safe via state tracking.
-    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = visited
-    let mut order = Vec::with_capacity(n);
-
-    fn visit(
-        idx: usize,
-        deps_per_idx: &[Vec<String>],
-        id_to_idx: &std::collections::HashMap<String, usize>,
-        state: &mut [u8],
-        order: &mut Vec<usize>,
-    ) {
-        if state[idx] != 0 {
-            return;
-        }
-        state[idx] = 1;
-        for dep_id in &deps_per_idx[idx] {
-            if let Some(&dep_idx) = id_to_idx.get(dep_id) {
-                if state[dep_idx] == 0 {
-                    visit(dep_idx, deps_per_idx, id_to_idx, state, order);
-                }
-            }
-        }
-        state[idx] = 2;
-        order.push(idx);
-    }
-
-    for idx in 0..n {
-        if state[idx] == 0 {
-            visit(idx, &deps_per_idx, &id_to_idx, &mut state, &mut order);
-        }
-    }
-
-    if order.len() == n {
-        let mut old: Vec<Option<DiscoveredSkill>> = skill_files.drain(..).map(Some).collect();
-        for idx in order {
-            if let Some(skill) = old[idx].take() {
-                skill_files.push(skill);
-            }
-        }
-    }
 }
 
 /// Count files in the same directory tree as a `SKILL.md`, excluding the
@@ -1079,10 +1104,11 @@ fn reconcile_superseded_origin_skills(
     resolution_cache: &ResolutionCache,
     current_skill_id: &str,
     source_path: &std::path::Path,
+    live_ids: &HashSet<String>,
 ) -> Result<Vec<String>> {
     let mut retired = Vec::new();
     for old_id in ctx.db.find_skill_ids_by_origin_path(source_path)? {
-        if old_id == current_skill_id {
+        if old_id == current_skill_id || live_ids.contains(&old_id) {
             continue;
         }
         if ctx.git.skill_exists(&old_id) {
@@ -1097,16 +1123,11 @@ fn reconcile_superseded_origin_skills(
     Ok(retired)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn prepare_skill_file<'a>(
+fn read_index_candidate<'a>(
     ctx: &AppContext,
-    tx_mgr: &TxManager,
-    resolution_cache: &ResolutionCache,
-    embedder: Option<&dyn Embedder>,
     skill: &'a DiscoveredSkill,
     args: &IndexArgs,
-    seen_batch_ids: &mut std::collections::HashMap<String, PathBuf>,
-) -> Result<PrepareOutcome<'a>> {
+) -> Result<IndexCandidate<'a>> {
     if let Some(parent) = skill.path.parent() {
         crate::security::path_policy::deny_symlink_escape(&skill.path, parent)?;
     }
@@ -1131,8 +1152,6 @@ fn prepare_skill_file<'a>(
     }
 
     let (spec, evidence) = read_skill_package(&skill.path, &content)?;
-    // Capture once before the journal/commit. No later stage rereads live companions.
-    let assets = crate::core::assets::discover(&skill.path)?;
 
     if spec.metadata.id.trim().is_empty() {
         return Err(MsError::InvalidSkill(format!(
@@ -1147,29 +1166,70 @@ fn prepare_skill_file<'a>(
         )));
     }
 
-    if args.from_ru && !args.force {
-        if let Some(prev_path) = seen_batch_ids.get(&spec.metadata.id) {
-            if prev_path != &skill.path {
-                return Err(MsError::InvalidSkill(format!(
-                    "{}: skill {} already exists from another source; pass --force to replace it",
-                    skill.path.display(),
-                    spec.metadata.id
-                )));
-            }
-        }
-        if ctx.git.skill_exists(&spec.metadata.id)
-            && !ctx.db.skill_came_from(&spec.metadata.id, &skill.path)?
-        {
-            return Err(MsError::InvalidSkill(format!(
-                "{}: skill {} already exists from another source; pass --force to replace it",
-                skill.path.display(),
-                spec.metadata.id
-            )));
-        }
+    if args.from_ru
+        && !args.force
+        && ctx.git.skill_exists(&spec.metadata.id)
+        && !ctx.db.skill_came_from(&spec.metadata.id, &skill.path)?
+    {
+        return Err(MsError::InvalidSkill(format!(
+            "{}: skill {} already exists from another source; pass --force to replace it",
+            skill.path.display(),
+            spec.metadata.id
+        )));
     }
 
+    Ok(IndexCandidate {
+        canonical_path: skill.path.canonicalize()?,
+        skill,
+        spec,
+        evidence,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_skill_file<'a>(
+    ctx: &AppContext,
+    tx_mgr: &TxManager,
+    resolution_cache: &ResolutionCache,
+    embedder: Option<&dyn Embedder>,
+    candidate: IndexCandidate<'a>,
+    args: &IndexArgs,
+    live_ids: &HashSet<String>,
+    scanned_paths: &HashSet<PathBuf>,
+) -> Result<PrepareOutcome<'a>> {
+    let existing = ctx.db.get_skill(&candidate.spec.metadata.id)?;
+    // An explicit path limits discovery. Keep the full scan's owner if it
+    // still provides this ID, including when two packages share a layer.
+    if !args.paths.is_empty()
+        && !args.from_ru
+        && let Some(record) = &existing
+        && let Some(stored_layer) = parse_layer(&record.source_layer)
+        && layer_priority(&ctx.config.layers, stored_layer) <= candidate.rank(&ctx.config.layers).0
+        && let Some((origin, _)) = ctx.db.get_skill_origin(&record.id)?
+        && !scanned_paths.contains(Path::new(&origin))
+        && Path::new(&origin).try_exists()?
+    {
+        let canonical = Path::new(&origin).canonicalize()?;
+        let prior_rank = (
+            layer_priority(&ctx.config.layers, stored_layer),
+            canonical.as_path(),
+        );
+        if prior_rank < candidate.rank(&ctx.config.layers) {
+            let content = std::fs::read_to_string(&origin)?;
+            let (prior, _) = read_skill_package(Path::new(&origin), &content)?;
+            if prior.metadata.id == record.id {
+                return Ok(PrepareOutcome::Shadowed);
+            }
+        }
+    }
+    let IndexCandidate {
+        skill,
+        spec,
+        evidence,
+        ..
+    } = candidate;
+    let assets = crate::core::assets::discover(&skill.path)?;
     let new_hash = compute_spec_hash(&spec)?;
-    let existing = ctx.db.get_skill(&spec.metadata.id).ok().flatten();
     let was_deprecated = existing.as_ref().is_some_and(|s| s.is_deprecated);
 
     if !args.force {
@@ -1203,6 +1263,7 @@ fn prepare_skill_file<'a>(
                     resolution_cache,
                     &spec.metadata.id,
                     &skill.path,
+                    live_ids,
                 )?;
                 if !retired.is_empty() {
                     mutated_db = true;
@@ -1232,9 +1293,6 @@ fn prepare_skill_file<'a>(
                     }
                 }
 
-                seen_batch_ids
-                    .entry(spec.metadata.id.clone())
-                    .or_insert_with(|| skill.path.clone());
                 return Ok(PrepareOutcome::Unchanged {
                     embedded: did_embed,
                     mutated_db,
@@ -1245,9 +1303,6 @@ fn prepare_skill_file<'a>(
         }
     }
 
-    seen_batch_ids
-        .entry(spec.metadata.id.clone())
-        .or_insert_with(|| skill.path.clone());
     Ok(PrepareOutcome::Write(PreparedSkill {
         skill,
         spec,

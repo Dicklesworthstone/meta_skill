@@ -2,10 +2,6 @@
 //!
 //! Tests the behavior when the same skill exists in multiple layers
 //! and verifies the correct resolution based on layer priority.
-//!
-//! Note: Full multi-layer support is a future feature. These tests
-//! currently focus on project-layer behavior with placeholders for
-//! when multi-layer is fully implemented.
 
 use super::fixture::E2EFixture;
 use ms::error::Result;
@@ -144,64 +140,119 @@ Third skill for testing.
     Ok(())
 }
 
-/// Placeholder test for multi-layer priority (future feature).
+/// Reindexing a changed lower layer must preserve the higher-layer package
+/// across the archive, SQLite metadata, and lexical search.
 #[test]
-#[ignore = "Multi-layer priority not yet implemented"]
 fn test_layer_priority_resolution() -> Result<()> {
     let mut fixture = E2EFixture::new("layer_priority_resolution");
-
-    fixture.log_step("Initialize");
     let output = fixture.init();
     fixture.assert_success(&output, "init");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "skill_paths.global",
+        r#"["./global_skills"]"#,
+    ]);
+    fixture.assert_success(&output, "configure global skills");
 
-    // When multi-layer is implemented:
-    // 1. Create same skill in global and project layers
-    // 2. Index both layers
-    // 3. Verify project layer takes precedence
+    let package = |id: &str, marker: &str| {
+        format!("# {id}\n\n## Instructions\n\nUse the {marker} workflow.\n")
+    };
+    fixture.create_skill_in_layer("shared", &package("Shared", "basemarker"), "global")?;
+    fixture.create_skill_in_layer("shared", &package("Shared", "topmarker"), "project")?;
 
-    fixture.log_step("Create skill in global layer");
-    fixture.create_skill_in_layer(
-        "layered-skill",
-        r#"---
-name: Layered Skill (Global)
-description: Global version
-tags: [global]
----
+    let global_root = fixture.skills_dirs["global"].display().to_string();
+    for args in [
+        vec!["--robot", "index"],
+        vec!["--robot", "index", "./global_skills"],
+        vec!["--robot", "index", "--force", &global_root],
+        vec!["--robot", "index"],
+    ] {
+        let output = fixture.run_ms(&args);
+        fixture.assert_success(&output, "index layered packages");
+        assert_eq!(output.json()["status"], "ok");
 
-# Layered Skill - GLOBAL
+        let show = fixture.run_ms(&["--robot", "show", "--full", "shared"]);
+        fixture.assert_success(&show, "show effective package");
+        assert_eq!(show.json()["skill"]["layer"], "project");
+        assert!(show.stdout.contains("topmarker"));
+        let load = fixture.run_ms(&["--robot", "load", "--full", "shared"]);
+        fixture.assert_success(&load, "load effective package");
+        assert!(load.stdout.contains("topmarker"));
+        let search = fixture.run_ms(&["--robot", "search", "--search-type", "bm25", "topmarker"]);
+        fixture.assert_success(&search, "search effective package");
+        assert_eq!(search.json()["results"][0]["id"], "shared");
+        fixture.create_skill_in_layer("shared", &package("Shared", "updatedbase"), "global")?;
+    }
 
-Global version content.
-"#,
-        "global",
-    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "layers.priority",
+        r#"["global","project"]"#,
+    ]);
+    fixture.assert_success(&output, "give organization skills priority");
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "apply configured precedence");
+    let show = fixture.run_ms(&["--robot", "show", "--full", "shared"]);
+    fixture.assert_success(&show, "show configured override");
+    assert_eq!(show.json()["skill"]["layer"], "org");
+    assert!(show.stdout.contains("updatedbase"));
 
-    fixture.log_step("Create skill in project layer");
-    fixture.create_skill_in_layer(
-        "layered-skill",
-        r#"---
-name: Layered Skill (Project)
-description: Project version
-tags: [project]
----
+    let output = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "layers.priority",
+        r#"["project","global"]"#,
+    ]);
+    fixture.assert_success(&output, "restore project precedence");
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "restore project override");
 
-# Layered Skill - PROJECT
+    // Renaming the higher-layer skill must let the still-present lower layer
+    // take over its old ID without being retired by origin reconciliation.
+    fixture.create_skill_in_layer("shared", &package("Renamed", "topmarker"), "project")?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index renamed override");
+    assert_eq!(indexed.json()["status"], "ok");
+    let show = fixture.run_ms(&["--robot", "show", "--full", "shared"]);
+    fixture.assert_success(&show, "show promoted global package");
+    assert_eq!(show.json()["skill"]["layer"], "org");
+    assert!(show.stdout.contains("updatedbase"));
+    let search = fixture.run_ms(&["--robot", "search", "--search-type", "bm25", "topmarker"]);
+    fixture.assert_success(&search, "search renamed override");
+    assert_eq!(search.json()["results"][0]["id"], "renamed");
+    Ok(())
+}
 
-Project version content (should take precedence).
-"#,
-        "project",
-    )?;
+#[test]
+fn scoped_index_preserves_same_layer_owner_until_its_id_changes() -> Result<()> {
+    let mut fixture = E2EFixture::new("same_layer_scoped_index");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    fixture.create_skill("a", "# Shared\n\n## Instructions\n\nWinnercontent.\n")?;
+    fixture.create_skill("z", "# Shared\n\n## Instructions\n\nOthercontent.\n")?;
+    for args in [
+        vec!["--robot", "index"],
+        vec!["--robot", "index", "--force", "./skills/z"],
+    ] {
+        let indexed = fixture.run_ms(&args);
+        fixture.assert_success(&indexed, "index competing project packages");
+        assert_eq!(indexed.json()["status"], "ok");
+        let show = fixture.run_ms(&["--robot", "show", "--full", "shared"]);
+        fixture.assert_success(&show, "read winner");
+        assert!(show.stdout.contains("Winnercontent"));
+    }
 
-    // When implemented, index would see both and resolve priority
-    fixture.log_step("Index with multi-layer support");
-    let output = fixture.run_ms(&["--robot", "index"]);
-    fixture.assert_success(&output, "index");
-
-    // When implemented, load should return project version
-    fixture.log_step("Load layered skill");
-    let output = fixture.run_ms(&["--robot", "load", "layered-skill"]);
-    fixture.assert_success(&output, "load");
-    // fixture.assert_output_contains(&output, "PROJECT");
-
-    fixture.generate_report();
+    fixture.create_skill("a", "# Renamed\n\n## Instructions\n\nWinnercontent.\n")?;
+    let indexed = fixture.run_ms(&["--robot", "index", "./skills/z"]);
+    fixture.assert_success(
+        &indexed,
+        "promote fallback after the other source changed ID",
+    );
+    assert_eq!(indexed.json()["status"], "ok");
+    let show = fixture.run_ms(&["--robot", "show", "--full", "shared"]);
+    fixture.assert_success(&show, "read promoted fallback");
+    assert!(show.stdout.contains("Othercontent"));
     Ok(())
 }
