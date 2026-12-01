@@ -25,7 +25,10 @@ use crate::core::requirements::{
     MetadataRequirementChecker, RequirementCheck, SkillRequirementReport,
     check_catalog_requirements, is_environment_requirement,
 };
-use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+use crate::core::resolution::{
+    DbSkillRepository, ResolvedSkillReference, SkillRepository, resolve_full,
+    resolve_skill_reference,
+};
 use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::meta_skills::{
@@ -1099,7 +1102,8 @@ pub(super) fn load_skill_with_indexes(
     indexes: Option<&DependencyIndexes>,
 ) -> Result<LoadResult> {
     // Resolve skill by ID or alias
-    let skill = resolve_skill(ctx, skill_ref)?;
+    let reference = resolve_skill(ctx, skill_ref)?;
+    let skill = reference.skill;
 
     let contract = resolve_contract(ctx, args)?;
 
@@ -1261,11 +1265,13 @@ pub(super) fn load_skill_with_indexes(
         .map(|dependency| dependency.skill_id.clone())
         .collect();
 
-    let mut warnings: Vec<String> = resolved
-        .warnings
-        .iter()
-        .map(|w| format!("{:?}", w))
-        .collect();
+    let mut warnings = reference.warnings;
+    warnings.extend(
+        resolved
+            .warnings
+            .iter()
+            .map(|warning| format!("{warning:?}")),
+    );
     warnings.extend(dependency_warnings);
     for overlay_warning in &overlay_report.warnings {
         let msg = overlay_warning.to_string();
@@ -1343,22 +1349,9 @@ pub(super) fn load_skill_with_indexes(
     Ok(result)
 }
 
-fn resolve_skill(ctx: &AppContext, skill_ref: &str) -> Result<SkillRecord> {
-    // Try direct ID lookup
-    if let Some(skill) = ctx.db.get_skill(skill_ref)? {
-        return Ok(skill);
-    }
-
-    // Try alias resolution
-    if let Some(alias_result) = ctx.db.resolve_alias(skill_ref)? {
-        if let Some(skill) = ctx.db.get_skill(&alias_result.canonical_id)? {
-            return Ok(skill);
-        }
-    }
-
-    Err(MsError::SkillNotFound(format!(
-        "skill not found: {skill_ref}"
-    )))
+fn resolve_skill(ctx: &AppContext, skill_ref: &str) -> Result<ResolvedSkillReference> {
+    resolve_skill_reference(&ctx.db, skill_ref)?
+        .ok_or_else(|| MsError::SkillNotFound(format!("skill not found: {skill_ref}")))
 }
 
 // ==================== Meta-Skill Integration ====================

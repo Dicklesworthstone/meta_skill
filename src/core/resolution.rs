@@ -16,6 +16,142 @@ use crate::error::{MsError, Result};
 /// Maximum inheritance depth before warning
 pub const MAX_INHERITANCE_DEPTH: usize = 5;
 
+/// An indexed reference after aliases and deprecated replacements are resolved.
+#[derive(Debug, Clone)]
+pub struct ResolvedSkillReference {
+    /// The record to load. Active direct IDs always take priority over aliases.
+    pub skill: crate::storage::sqlite::SkillRecord,
+    /// Requested reference, intermediate aliases, and the final skill ID.
+    pub chain: Vec<String>,
+    /// Deprecations encountered along the chain, including the replacement ID.
+    pub warnings: Vec<String>,
+}
+
+/// Resolve an exact skill reference without fuzzy matching or dropping errors.
+///
+/// A retired skill's replacement takes precedence over its preserved record.
+/// Active direct IDs remain authoritative if an older database contains an
+/// alias collision. Unknown initial references return None; broken or cyclic
+/// alias chains are errors so callers cannot silently load unrelated content.
+pub fn resolve_skill_reference(
+    db: &crate::storage::Database,
+    reference: &str,
+) -> Result<Option<ResolvedSkillReference>> {
+    let mut current = reference.to_string();
+    let mut seen = HashSet::new();
+    let mut chain = Vec::new();
+    let mut deprecations: Vec<(String, String)> = Vec::new();
+
+    loop {
+        chain.push(current.clone());
+        if !seen.insert(current.clone()) {
+            return Err(MsError::ValidationFailed(format!(
+                "cyclic skill alias chain: {}",
+                chain.join(" -> ")
+            )));
+        }
+        let skill = db.get_skill(&current)?;
+        let deprecated = skill.as_ref().is_some_and(|skill| skill.is_deprecated);
+        if let Some(skill) = skill.as_ref().filter(|skill| skill.is_deprecated) {
+            let mut warning = format!("Skill '{}' is deprecated", skill.id);
+            if let Some(reason) = skill
+                .deprecation_reason
+                .as_deref()
+                .filter(|reason| !reason.trim().is_empty())
+            {
+                warning.push_str(&format!(": {reason}"));
+            }
+            deprecations.push((current.clone(), warning));
+        }
+        let alias = if skill.is_some() && !deprecated {
+            None
+        } else {
+            db.resolve_alias(&current)?
+        };
+        if let Some(alias) = alias {
+            if alias.alias_type == "deprecated" && !deprecated {
+                deprecations.push((current.clone(), format!("Alias '{current}' is deprecated")));
+            }
+            current = alias.canonical_id;
+            continue;
+        }
+        if let Some(skill) = skill {
+            if skill.content_hash == "pending" || skill.source_path == "pending" {
+                return Err(MsError::ValidationFailed(format!(
+                    "skill '{}' has not finished indexing; run ms index before loading it",
+                    skill.id
+                )));
+            }
+            let warnings = deprecations
+                .into_iter()
+                .map(|(id, warning)| {
+                    if id == skill.id {
+                        warning
+                    } else {
+                        format!("{warning}; using replacement '{}'", skill.id)
+                    }
+                })
+                .collect();
+            return Ok(Some(ResolvedSkillReference {
+                skill,
+                chain,
+                warnings,
+            }));
+        }
+        if chain.len() == 1 {
+            return Ok(None);
+        }
+        return Err(MsError::ValidationFailed(format!(
+            "dangling skill alias chain: {} (target '{}' is not indexed)",
+            chain.join(" -> "),
+            current
+        )));
+    }
+}
+
+/// Validate a user-created alias and return its active canonical destination.
+///
+/// Callers must hold the global writer lock through validation and insertion.
+/// Retirement transactions intentionally create aliases for deprecated IDs.
+/// Existing retirement mappings can be repaired, but new aliases cannot
+/// shadow skill IDs. Callers must preserve their deprecated alias type.
+pub fn validate_skill_alias(
+    db: &crate::storage::Database,
+    alias: &str,
+    target: &str,
+) -> Result<ResolvedSkillReference> {
+    if alias.trim().is_empty() || alias != alias.trim() || alias.chars().any(char::is_control) {
+        return Err(MsError::ValidationFailed(
+            "alias must be non-empty without surrounding whitespace or control characters".into(),
+        ));
+    }
+    if alias == target {
+        return Err(MsError::ValidationFailed(
+            "a skill alias cannot point to itself".into(),
+        ));
+    }
+    if let Some(skill) = db.get_skill(alias)? {
+        let existing_retirement = skill.is_deprecated
+            && db
+                .resolve_alias(alias)?
+                .is_some_and(|mapping| mapping.alias_type == "deprecated");
+        if !existing_retirement {
+            return Err(MsError::ValidationFailed(format!(
+                "alias '{alias}' conflicts with an existing skill ID"
+            )));
+        }
+    }
+    let resolved = resolve_skill_reference(db, target)?
+        .ok_or_else(|| MsError::SkillNotFound(format!("alias target '{target}' is not indexed")))?;
+    if resolved.skill.is_deprecated {
+        return Err(MsError::ValidationFailed(format!(
+            "alias target '{}' is deprecated without an active replacement",
+            resolved.skill.id
+        )));
+    }
+    Ok(resolved)
+}
+
 /// A trait for resolving skill references during inheritance resolution
 pub trait SkillRepository {
     /// Get a skill spec by ID
@@ -942,6 +1078,195 @@ pub fn get_inheritance_chain<R: SkillRepository + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn insert_reference_record(db: &crate::storage::Database, id: &str, retired: bool) {
+        let spec = SkillSpec::new(id, id);
+        db.upsert_skill_pending(&spec, crate::core::SkillLayer::Project, 1)
+            .unwrap();
+        db.finalize_skill_commit(id, "/fixture", "test-hash", "Stored content")
+            .unwrap();
+        if retired {
+            db.update_skill_deprecation(id, true, Some("Consolidated into a newer skill"))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn skill_reference_resolution_preserves_active_id_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path().join("test.db")).unwrap();
+        insert_reference_record(&db, "active", false);
+        insert_reference_record(&db, "other", false);
+        // Historical collisions must not shadow an active canonical record.
+        db.upsert_alias("active", "other", "alternate", "before")
+            .unwrap();
+        db.upsert_alias("shortcut", "active", "short", "before")
+            .unwrap();
+        let direct = resolve_skill_reference(&db, "active").unwrap().unwrap();
+        assert_eq!(direct.skill.id, "active");
+        assert_eq!(direct.chain, ["active"]);
+        assert!(direct.warnings.is_empty());
+        let alias = resolve_skill_reference(&db, "shortcut").unwrap().unwrap();
+        assert_eq!(alias.skill.id, "active");
+        assert_eq!(alias.chain, ["shortcut", "active"]);
+        assert!(alias.warnings.is_empty());
+        assert!(resolve_skill_reference(&db, "unknown").unwrap().is_none());
+    }
+
+    #[test]
+    fn skill_reference_resolution_follows_retirement_chains_and_keeps_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path().join("test.db")).unwrap();
+        insert_reference_record(&db, "current", false);
+        insert_reference_record(&db, "retired-one", true);
+        insert_reference_record(&db, "retired-two", true);
+        db.upsert_alias("retired-one", "retired-two", "deprecated", "before")
+            .unwrap();
+        db.upsert_alias("retired-two", "current", "deprecated", "before")
+            .unwrap();
+        db.upsert_alias("shortcut", "retired-one", "legacy", "before")
+            .unwrap();
+        let resolved = resolve_skill_reference(&db, "shortcut").unwrap().unwrap();
+        assert_eq!(resolved.skill.id, "current");
+        assert_eq!(
+            resolved.chain,
+            ["shortcut", "retired-one", "retired-two", "current"]
+        );
+        assert_eq!(resolved.warnings.len(), 2);
+        assert!(
+            resolved
+                .warnings
+                .iter()
+                .all(|warning| warning.contains("current") && warning.contains("deprecated"))
+        );
+        assert!(
+            resolved
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Consolidated"))
+        );
+        assert!(db.get_skill("retired-one").unwrap().unwrap().is_deprecated);
+        assert_eq!(
+            db.get_skill("retired-one").unwrap().unwrap().body,
+            "Stored content"
+        );
+
+        db.upsert_alias("old-name", "current", "deprecated", "before")
+            .unwrap();
+        let legacy = resolve_skill_reference(&db, "old-name").unwrap().unwrap();
+        assert_eq!(legacy.warnings.len(), 1);
+        assert!(legacy.warnings[0].contains("old-name") && legacy.warnings[0].contains("current"));
+    }
+
+    #[test]
+    fn skill_reference_resolution_distinguishes_retired_missing_and_cyclic_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path().join("test.db")).unwrap();
+        insert_reference_record(&db, "retired", true);
+        let retired = resolve_skill_reference(&db, "retired").unwrap().unwrap();
+        assert_eq!(retired.skill.id, "retired");
+        assert_eq!(retired.chain, ["retired"]);
+        assert_eq!(retired.warnings.len(), 1);
+
+        insert_reference_record(&db, "cycle-one", true);
+        insert_reference_record(&db, "cycle-two", true);
+        db.upsert_alias("cycle-one", "cycle-two", "deprecated", "before")
+            .unwrap();
+        db.upsert_alias("cycle-two", "cycle-one", "deprecated", "before")
+            .unwrap();
+        let cycle = resolve_skill_reference(&db, "cycle-one")
+            .unwrap_err()
+            .to_string();
+        assert!(cycle.contains("cyclic") && cycle.contains("cycle-one -> cycle-two -> cycle-one"));
+
+        // Simulate a legacy/corrupt catalog created without foreign-key checks.
+        db.conn().execute("PRAGMA foreign_keys = OFF").unwrap();
+        db.upsert_alias("broken", "missing-target", "legacy", "before")
+            .unwrap();
+        let missing = resolve_skill_reference(&db, "broken")
+            .unwrap_err()
+            .to_string();
+        assert!(missing.contains("dangling") && missing.contains("missing-target"));
+        assert!(
+            resolve_skill_reference(&db, "missing-target")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn alias_validation_canonicalizes_targets_and_rejects_new_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path().join("test.db")).unwrap();
+        insert_reference_record(&db, "active", false);
+        insert_reference_record(&db, "other", false);
+        insert_reference_record(&db, "retired", true);
+        db.upsert_alias("old-name", "active", "deprecated", "before")
+            .unwrap();
+        let target = validate_skill_alias(&db, "new-name", "old-name").unwrap();
+        assert_eq!(target.skill.id, "active");
+        assert_eq!(target.chain, ["old-name", "active"]);
+        assert!(validate_skill_alias(&db, "active", "other").is_err());
+        assert!(validate_skill_alias(&db, "retired", "active").is_err());
+        assert!(validate_skill_alias(&db, "self", "self").is_err());
+        assert!(validate_skill_alias(&db, "alias", "missing").is_err());
+        assert!(validate_skill_alias(&db, "alias", "retired").is_err());
+        for invalid in ["", " ", " padded ", "line\nbreak"] {
+            assert!(validate_skill_alias(&db, invalid, "active").is_err());
+        }
+        // An explicit assignment can retarget an ordinary alias.
+        db.upsert_alias("shortcut", "active", "short", "before")
+            .unwrap();
+        assert_eq!(
+            validate_skill_alias(&db, "shortcut", "other")
+                .unwrap()
+                .skill
+                .id,
+            "other"
+        );
+        // Validation itself never changes a mapping.
+        assert_eq!(
+            db.resolve_alias("shortcut").unwrap().unwrap().canonical_id,
+            "active"
+        );
+    }
+
+    #[test]
+    fn alias_validation_allows_explicit_repairs_to_existing_retirement_mappings() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path().join("test.db")).unwrap();
+        insert_reference_record(&db, "active", false);
+        insert_reference_record(&db, "retired-one", true);
+        insert_reference_record(&db, "retired-two", true);
+        db.upsert_alias("retired-one", "retired-two", "deprecated", "before")
+            .unwrap();
+        db.upsert_alias("retired-two", "retired-one", "deprecated", "before")
+            .unwrap();
+        let target = validate_skill_alias(&db, "retired-one", "active").unwrap();
+        assert_eq!(target.skill.id, "active");
+        assert!(validate_skill_alias(&db, "new-name", "retired-two").is_err());
+        db.upsert_alias("retired-one", &target.skill.id, "deprecated", "after")
+            .unwrap();
+        let repaired = resolve_skill_reference(&db, "retired-two")
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired.skill.id, "active");
+        assert_eq!(
+            db.resolve_alias("retired-one").unwrap().unwrap().alias_type,
+            "deprecated"
+        );
+
+        db.conn().execute("PRAGMA foreign_keys = OFF").unwrap();
+        db.upsert_alias("broken", "absent", "legacy", "before")
+            .unwrap();
+        assert_eq!(
+            validate_skill_alias(&db, "broken", "active")
+                .unwrap()
+                .skill
+                .id,
+            "active"
+        );
+    }
 
     /// A simple in-memory skill repository for testing
     struct TestRepository {

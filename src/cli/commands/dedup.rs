@@ -11,6 +11,7 @@ use crate::cli::output::OutputFormat;
 use crate::core::assets::AssetSnapshot;
 use crate::core::resolution::{
     DbSkillRepository, SkillRepository, collision_replacements, remap_block, resolve_full,
+    validate_skill_alias,
 };
 use crate::core::spec_lens::compile_markdown;
 use crate::core::{BlockType, SkillEvidenceIndex, SkillLayer, SkillSpec};
@@ -874,20 +875,22 @@ fn run_merge(ctx: &AppContext, args: &MergeArgs) -> Result<()> {
 }
 
 fn run_alias(ctx: &AppContext, args: &AliasArgs) -> Result<()> {
+    let _lock = GlobalLock::acquire(&ctx.ms_root)?;
     let db = ctx.db.as_ref();
-
-    // Verify canonical skill exists
-    let canonical = db.get_skill(&args.canonical)?;
-    let canonical = canonical.ok_or_else(|| {
-        crate::error::MsError::SkillNotFound(format!(
-            "canonical skill not found: {}",
-            args.canonical
-        ))
-    })?;
+    let resolved = validate_skill_alias(db, &args.alias, &args.canonical)?;
+    let canonical = resolved.skill;
+    let kind = if db
+        .get_skill(&args.alias)?
+        .is_some_and(|skill| skill.is_deprecated)
+    {
+        "deprecated"
+    } else {
+        "dedup_alias"
+    };
 
     // Create alias
     let created_at = chrono::Utc::now().to_rfc3339();
-    db.upsert_alias(&args.alias, &canonical.id, "dedup_alias", &created_at)?;
+    db.upsert_alias(&args.alias, &canonical.id, kind, &created_at)?;
 
     if ctx.output_format != OutputFormat::Human {
         let output = serde_json::json!({
@@ -898,11 +901,15 @@ fn run_alias(ctx: &AppContext, args: &AliasArgs) -> Result<()> {
                 "name": canonical.name,
             },
             "alias": args.alias,
+            "warnings": resolved.warnings,
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         println!("{}", "Alias created:".bold().green());
         println!("  {} -> {} ({})", args.alias, canonical.name, canonical.id);
+        for warning in &resolved.warnings {
+            eprintln!("warning: {warning}");
+        }
     }
 
     Ok(())

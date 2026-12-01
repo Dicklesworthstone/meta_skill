@@ -9,7 +9,9 @@ use colored::Colorize;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
+use crate::core::resolution::{resolve_skill_reference, validate_skill_alias};
 use crate::error::{MsError, Result};
+use crate::storage::GlobalLock;
 
 #[derive(Args, Debug)]
 pub struct AliasArgs {
@@ -110,22 +112,18 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
         )));
     }
 
-    // Check target skill exists
-    if ctx.db.get_skill(target)?.is_none() {
-        return Err(MsError::SkillNotFound(format!(
-            "Target skill '{target}' not found"
-        )));
-    }
-
-    // Check if alias already exists
-    if let Some(existing) = ctx.db.resolve_alias(alias)? {
-        if existing.canonical_id != target {
-            return Err(MsError::ValidationFailed(format!(
-                "Alias '{}' already exists pointing to '{}'",
-                alias, existing.canonical_id
-            )));
-        }
-    }
+    let _lock = GlobalLock::acquire(&ctx.ms_root)?;
+    let resolved = validate_skill_alias(&ctx.db, alias, target)?;
+    let target = &resolved.skill.id;
+    let kind = if ctx
+        .db
+        .get_skill(alias)?
+        .is_some_and(|skill| skill.is_deprecated)
+    {
+        "deprecated"
+    } else {
+        kind
+    };
 
     // Add the alias
     let created_at = chrono::Utc::now().to_rfc3339();
@@ -138,7 +136,8 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
                 "status": "ok",
                 "alias": alias,
                 "target": target,
-                "type": kind
+                "type": kind,
+                "warnings": resolved.warnings,
             })
         );
     } else {
@@ -149,12 +148,16 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
             target.cyan(),
             kind
         );
+        for warning in &resolved.warnings {
+            eprintln!("warning: {warning}");
+        }
     }
 
     Ok(())
 }
 
 fn remove_alias(ctx: &AppContext, alias: &str) -> Result<()> {
+    let _lock = GlobalLock::acquire(&ctx.ms_root)?;
     let removed = ctx.db.delete_alias(alias)?;
 
     if ctx.output_format != OutputFormat::Human {
@@ -176,7 +179,18 @@ fn remove_alias(ctx: &AppContext, alias: &str) -> Result<()> {
 }
 
 fn resolve_alias(ctx: &AppContext, alias: &str) -> Result<()> {
-    let resolution = ctx.db.resolve_alias(alias)?;
+    let resolution = resolve_skill_reference(&ctx.db, alias)?;
+    let alias_type = if resolution
+        .as_ref()
+        .is_some_and(|resolved| resolved.chain.len() > 1)
+    {
+        ctx.db
+            .resolve_alias(alias)?
+            .map(|mapping| mapping.alias_type)
+    } else {
+        None
+    };
+    let kind = alias_type.as_deref().unwrap_or("canonical");
 
     if ctx.output_format != OutputFormat::Human {
         if let Some(ref res) = resolution {
@@ -185,8 +199,10 @@ fn resolve_alias(ctx: &AppContext, alias: &str) -> Result<()> {
                 serde_json::json!({
                     "status": "ok",
                     "alias": alias,
-                    "canonical_id": res.canonical_id,
-                    "type": res.alias_type
+                    "canonical_id": res.skill.id,
+                    "type": kind,
+                    "chain": res.chain,
+                    "warnings": res.warnings,
                 })
             );
         } else {
@@ -199,19 +215,16 @@ fn resolve_alias(ctx: &AppContext, alias: &str) -> Result<()> {
             );
         }
     } else if let Some(res) = resolution {
-        println!(
-            "{} → {} ({})",
-            alias.cyan(),
-            res.canonical_id.green(),
-            res.alias_type.dimmed()
-        );
-    } else {
-        // Try as skill ID directly
-        if ctx.db.get_skill(alias)?.is_some() {
+        if res.chain.len() == 1 {
             println!("{} is a canonical skill ID (not an alias)", alias.cyan());
         } else {
-            println!("{} No skill or alias found for '{}'", "!".yellow(), alias);
+            println!("{} ({})", res.chain.join(" → ").cyan(), kind.dimmed());
         }
+        for warning in &res.warnings {
+            eprintln!("warning: {warning}");
+        }
+    } else {
+        println!("{} No skill or alias found for '{}'", "!".yellow(), alias);
     }
 
     Ok(())

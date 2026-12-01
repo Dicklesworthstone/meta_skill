@@ -291,6 +291,166 @@ fn test_dedup_alias() -> Result<()> {
 }
 
 #[test]
+fn merged_skill_references_load_the_replacement_and_attribute_its_usage() -> Result<()> {
+    let mut fixture = setup_dedup_fixture("dedup_replacement_load")?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "old-rust-shortcut",
+        "--target",
+        "rust-error-patterns",
+        "--kind",
+        "legacy",
+    ]);
+    fixture.assert_success(&output, "create an alias before merging");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "dedup",
+        "merge",
+        "rust-error-handling",
+        "rust-error-patterns",
+    ]);
+    fixture.assert_success(&output, "merge the complete duplicate packages");
+
+    for reference in ["rust-error-patterns", "old-rust-shortcut"] {
+        let output = fixture.run_ms(&["--robot", "load", reference, "--full"]);
+        fixture.assert_success(&output, "load the canonical replacement");
+        let json = output.json();
+        assert_eq!(json["data"]["skill_id"], "rust-error-handling", "{json}");
+        let content = json["data"]["content"].as_str().expect("merged content");
+        assert!(content.contains("Wrap errors with context"), "{content}");
+        assert!(
+            content.contains("Always add context when propagating errors"),
+            "{content}"
+        );
+        if reference == "rust-error-patterns" {
+            let warnings = json["warnings"].as_array().expect("resolution warnings");
+            assert!(
+                warnings.iter().any(|warning| {
+                    warning.as_str().is_some_and(|warning| {
+                        warning.contains("deprecated")
+                            && warning.contains("rust-error-patterns")
+                            && warning.contains("rust-error-handling")
+                    })
+                }),
+                "{json}"
+            );
+        }
+    }
+
+    let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+    let mut statement = connection
+        .prepare("SELECT skill_id, COUNT(*) FROM skill_usage GROUP BY skill_id")
+        .unwrap();
+    let usage: Vec<(String, u64)> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(usage, vec![("rust-error-handling".into(), 2)]);
+    let retired: bool = connection
+        .query_row(
+            "SELECT is_deprecated FROM skills WHERE id = 'rust-error-patterns'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(retired, "the old package remains preserved for history");
+    Ok(())
+}
+
+#[test]
+fn alias_commands_resolve_targets_and_reject_direct_id_collisions() -> Result<()> {
+    let mut fixture = setup_dedup_fixture("dedup_alias_canonical_targets")?;
+    for (alias, target) in [
+        ("rust-short", "rust-error-handling"),
+        ("nested-short", "rust-short"),
+    ] {
+        let output = fixture.run_ms(&["--robot", "alias", "add", alias, "--target", target]);
+        fixture.assert_success(&output, "resolve and flatten an alias target");
+        assert_eq!(output.json()["target"], "rust-error-handling");
+    }
+    let output = fixture.run_ms(&["--robot", "load", "nested-short", "--full", "--no-track"]);
+    fixture.assert_success(&output, "load a canonicalized alias");
+    assert_eq!(output.json()["data"]["skill_id"], "rust-error-handling");
+
+    // Explicit reassignment stays supported without an intermediate removal.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "rust-short",
+        "--target",
+        "go-testing",
+    ]);
+    fixture.assert_success(&output, "retarget an existing alias");
+    let output = fixture.run_ms(&["--robot", "load", "rust-short", "--full", "--no-track"]);
+    fixture.assert_success(&output, "load the new alias target");
+    assert_eq!(output.json()["data"]["skill_id"], "go-testing");
+
+    for args in [
+        vec![
+            "--robot",
+            "alias",
+            "add",
+            "rust-error-handling",
+            "--target",
+            "go-testing",
+        ],
+        vec![
+            "--robot",
+            "dedup",
+            "alias",
+            "go-testing",
+            "rust-error-handling",
+        ],
+        vec![
+            "--robot",
+            "alias",
+            "add",
+            "self-short",
+            "--target",
+            "self-short",
+        ],
+        vec!["--robot", "dedup", "alias", "go-testing", "go-testing"],
+        vec![
+            "--robot",
+            "alias",
+            "add",
+            "missing-short",
+            "--target",
+            "missing-target",
+        ],
+    ] {
+        let output = fixture.run_ms(&args);
+        assert!(
+            !output.success,
+            "invalid alias command unexpectedly succeeded: {args:?}"
+        );
+    }
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "the direct skill ID remains authoritative");
+    assert_eq!(output.json()["data"]["skill_id"], "rust-error-handling");
+    let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+    let aliases: u64 = connection
+        .query_row("SELECT COUNT(*) FROM skill_aliases", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        aliases, 2,
+        "invalid assignments must not change the alias table"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_dedup_scan_reporting() -> Result<()> {
     let mut fixture = setup_dedup_fixture("dedup_scan_reporting")?;
 
