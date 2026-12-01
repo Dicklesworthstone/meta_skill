@@ -1,7 +1,8 @@
 //! UBS (Ultimate Bug Scanner) integration.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Instant;
 
 use regex::Regex;
 use std::sync::LazyLock;
@@ -13,6 +14,7 @@ use crate::security::SafetyGate;
 pub struct UbsClient {
     ubs_path: PathBuf,
     safety: Option<SafetyGate>,
+    deadline: Option<Instant>,
 }
 
 impl UbsClient {
@@ -21,6 +23,7 @@ impl UbsClient {
         Self {
             ubs_path: ubs_path.unwrap_or_else(|| PathBuf::from("ubs")),
             safety: None,
+            deadline: None,
         }
     }
 
@@ -30,7 +33,15 @@ impl UbsClient {
         self
     }
 
+    /// Share the build's remaining budget across guard checks and scans.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
     pub fn check_files(&self, files: &[PathBuf]) -> Result<UbsResult> {
+        check_deadline(self.deadline)?;
         if files.is_empty() {
             return Ok(UbsResult::empty());
         }
@@ -39,7 +50,7 @@ impl UbsClient {
         for file in files {
             cmd.arg(file);
         }
-        run_ubs(cmd, self.safety.as_ref())
+        run_ubs(cmd, self.safety.as_ref(), self.deadline)
     }
 
     pub fn check_dir(&self, dir: &Path, only: Option<&str>) -> Result<UbsResult> {
@@ -48,7 +59,7 @@ impl UbsClient {
             cmd.arg(format!("--only={lang}"));
         }
         cmd.arg(dir);
-        run_ubs(cmd, self.safety.as_ref())
+        run_ubs(cmd, self.safety.as_ref(), self.deadline)
     }
 
     pub fn check_staged(&self, repo_root: &Path) -> Result<UbsResult> {
@@ -64,13 +75,12 @@ impl UbsClient {
             // Renames (R) report the new (existing) path, so they are safe to scan.
             .arg("--diff-filter=ACMR")
             .current_dir(repo_root);
-        if let Some(gate) = self.safety.as_ref() {
-            let command_str = command_string(&git_cmd);
-            gate.enforce(&command_str, None)?;
-        }
-        let output = git_cmd
-            .output()
-            .map_err(|err| MsError::Config(format!("git diff: {err}")))?;
+        let output = command_output(
+            &mut git_cmd,
+            self.safety.as_ref(),
+            self.deadline,
+            "git diff",
+        )?;
 
         if !output.status.success() {
             return Err(MsError::Config("git diff failed".to_string()));
@@ -78,6 +88,7 @@ impl UbsClient {
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let files = staged_files_from_diff_output(&stdout, repo_root);
+        check_deadline(self.deadline)?;
 
         if files.is_empty() {
             return Ok(UbsResult::empty());
@@ -144,18 +155,48 @@ pub enum UbsSeverity {
     Contextual,
 }
 
-fn run_ubs(mut cmd: Command, gate: Option<&SafetyGate>) -> Result<UbsResult> {
-    if let Some(gate) = gate {
-        let command_str = command_string(&cmd);
-        gate.enforce(&command_str, None)?;
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(MsError::Timeout(
+            "UBS operation exceeded the autonomous build duration".into(),
+        ));
     }
-    let output = cmd
-        .output()
-        .map_err(|err| MsError::Config(format!("run ubs: {err}")))?;
+    Ok(())
+}
+
+fn command_output(
+    cmd: &mut Command,
+    gate: Option<&SafetyGate>,
+    deadline: Option<Instant>,
+    operation: &str,
+) -> Result<Output> {
+    check_deadline(deadline)?;
+    if let Some(gate) = gate {
+        gate.enforce_until(&command_string(cmd), None, deadline)?;
+    }
+    check_deadline(deadline)?;
+    let output = if let Some(deadline) = deadline {
+        // Findings and diagnostics must remain complete, as with Command::output.
+        crate::utils::process::output_until(cmd, deadline, usize::MAX)?
+    } else {
+        cmd.output()
+            .map_err(|err| MsError::Config(format!("{operation}: {err}")))?
+    };
+    check_deadline(deadline)?;
+    Ok(output)
+}
+
+fn run_ubs(
+    mut cmd: Command,
+    gate: Option<&SafetyGate>,
+    deadline: Option<Instant>,
+) -> Result<UbsResult> {
+    let output = command_output(&mut cmd, gate, deadline, "run ubs")?;
     let exit_code = output.status.code().unwrap_or(1);
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     let findings = parse_findings(&stdout);
+    check_deadline(deadline)?;
     Ok(UbsResult {
         exit_code,
         stdout,
@@ -268,5 +309,81 @@ mod tests {
         let root = Path::new("/repo");
         assert!(staged_files_from_diff_output("", root).is_empty());
         assert!(staged_files_from_diff_output("\n\n", root).is_empty());
+    }
+
+    #[test]
+    fn expired_scans_never_report_clean_or_binary_unavailability() {
+        let client =
+            UbsClient::new(Some(PathBuf::from("/nonexistent/ubs"))).with_deadline(Instant::now());
+        assert!(matches!(client.check_files(&[]), Err(MsError::Timeout(_))));
+        assert!(matches!(
+            client.check_dir(Path::new("/nonexistent"), None),
+            Err(MsError::Timeout(_))
+        ));
+        assert!(matches!(
+            client.check_staged(Path::new("/nonexistent")),
+            Err(MsError::Timeout(_))
+        ));
+    }
+
+    #[test]
+    fn unavailable_scanner_remains_distinct_from_timeout() {
+        let client = UbsClient::new(Some(PathBuf::from("/nonexistent/meta-skill-ubs")))
+            .with_deadline(Instant::now() + std::time::Duration::from_secs(3));
+        let error = client
+            .check_files(&[PathBuf::from("example.rs")])
+            .unwrap_err();
+        assert!(matches!(error, MsError::Config(_)), "{error}");
+    }
+
+    #[cfg(unix)]
+    fn scripted_ubs(directory: &Path, script: &str) -> UbsClient {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("ubs");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        UbsClient::new(Some(path))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_and_inherited_pipes_obey_the_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = scripted_ubs(directory.path(), "#!/bin/sh\nsleep 5 &\nexit 0\n");
+        let start = Instant::now();
+        let error = client
+            .with_deadline(start + std::time::Duration::from_millis(80))
+            .check_files(&[PathBuf::from("example.rs")])
+            .unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadline_scans_preserve_findings_exit_code_and_diagnostics() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = scripted_ubs(
+            directory.path(),
+            "#!/bin/sh\nprintf '%s\\n' 'Critical' 'example.rs:4:2 - unchecked value' 'Suggested fix: validate the value'\nprintf 'scanner diagnostic' >&2\nexit 1\n",
+        );
+        let result = client
+            .with_deadline(Instant::now() + std::time::Duration::from_secs(3))
+            .check_dir(directory.path(), Some("rust"))
+            .unwrap();
+        assert!(!result.is_clean());
+        assert_eq!(result.exit_code, 1);
+        assert_eq!(result.stderr, "scanner diagnostic");
+        assert_eq!(result.findings.len(), 1);
+        let finding = &result.findings[0];
+        assert!(matches!(finding.severity, UbsSeverity::Critical));
+        assert_eq!(finding.file, PathBuf::from("example.rs"));
+        assert_eq!((finding.line, finding.column), (4, 2));
+        assert_eq!(finding.message, "unchecked value");
+        assert_eq!(
+            finding.suggested_fix.as_deref(),
+            Some("Suggested fix: validate the value")
+        );
     }
 }

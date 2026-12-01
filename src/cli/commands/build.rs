@@ -2294,7 +2294,7 @@ fn run_auto_session_inner(
     saved: &mut AutoBuildCheckpoint,
     tracker: Option<BeadsTracker>,
 ) -> Result<()> {
-    use crate::cass::mining::{extract_from_session, extract_from_session_unredacted};
+    use crate::cass::mining::{extract_from_session_unredacted_until, extract_from_session_until};
 
     saved.validate()?;
     let deadline = session.deadline()?;
@@ -2487,9 +2487,9 @@ fn run_auto_session_inner(
                         if exemplary || quality.passes_threshold(&quality_config) {
                             // Extract from the original input so redaction cannot erase taint.
                             let extracted = if args.no_redact {
-                                extract_from_session_unredacted(&source)
+                                extract_from_session_unredacted_until(&source, deadline)
                             } else {
-                                extract_from_session(&source)
+                                extract_from_session_until(&source, deadline)
                             };
                             let patterns = match extracted {
                                 Ok(patterns) => patterns,

@@ -5,12 +5,13 @@
 //! and synthesized skills.
 
 use std::io::Write;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tempfile::Builder;
 use tracing::warn;
 
-use crate::error::Result;
+use crate::error::{MsError, Result};
 use crate::quality::ubs::UbsClient;
 use crate::security::{
     SafetyGate, contains_injection_patterns, contains_sensitive_data, redact_secrets,
@@ -848,16 +849,47 @@ fn push_pattern_list(sections: &mut Vec<String>, heading: &str, items: &[String]
 /// finished file, so the session is redacted before any extractor reads it. The taint scan
 /// reads the original, because a generic redaction can swallow the keyword beside a secret.
 pub fn extract_from_session(session: &Session) -> Result<Vec<ExtractedPattern>> {
-    extract_labelled(&with_secrets_redacted(session), session)
+    extract_from_session_until(session, None)
 }
 
 /// [`extract_from_session`] without the redaction, for `ms build --no-redact`.
 pub fn extract_from_session_unredacted(session: &Session) -> Result<Vec<ExtractedPattern>> {
-    extract_labelled(session, session)
+    extract_from_session_unredacted_until(session, None)
+}
+
+/// Extract within one build-attempt budget, including optional code scanners.
+pub(crate) fn extract_from_session_until(
+    session: &Session,
+    deadline: Option<Instant>,
+) -> Result<Vec<ExtractedPattern>> {
+    check_extraction_deadline(deadline)?;
+    extract_labelled(&with_secrets_redacted(session), session, deadline)
+}
+
+/// Unredacted extraction with the same deadline as the rest of the build.
+pub(crate) fn extract_from_session_unredacted_until(
+    session: &Session,
+    deadline: Option<Instant>,
+) -> Result<Vec<ExtractedPattern>> {
+    extract_labelled(session, session, deadline)
+}
+
+fn check_extraction_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(MsError::Timeout(
+            "Pattern extraction exceeded the autonomous build duration".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Extract patterns from `session` and label them from the taint scan of `original`.
-fn extract_labelled(session: &Session, original: &Session) -> Result<Vec<ExtractedPattern>> {
+fn extract_labelled(
+    session: &Session,
+    original: &Session,
+    deadline: Option<Instant>,
+) -> Result<Vec<ExtractedPattern>> {
+    check_extraction_deadline(deadline)?;
     // ACIP pre-scan: identify messages with injection or sensitive content
     let tainted_indices = scan_for_tainted_messages(original);
 
@@ -873,7 +905,7 @@ fn extract_labelled(session: &Session, original: &Session) -> Result<Vec<Extract
     }
 
     // Extract code patterns from messages
-    let code_patterns = extract_code_patterns(session);
+    let code_patterns = extract_code_patterns(session, deadline)?;
     patterns.extend(code_patterns);
 
     // Extract workflow patterns from session phases
@@ -910,6 +942,7 @@ fn extract_labelled(session: &Session, original: &Session) -> Result<Vec<Extract
     let patterns = normalize_patterns(patterns);
     let patterns = deduplicate_patterns(patterns)?;
 
+    check_extraction_deadline(deadline)?;
     Ok(patterns)
 }
 
@@ -1198,21 +1231,42 @@ fn extract_command_patterns(session: &Session) -> Option<ExtractedPattern> {
 }
 
 /// Extract code patterns from session messages
-fn extract_code_patterns(session: &Session) -> Vec<ExtractedPattern> {
+fn extract_code_patterns(
+    session: &Session,
+    deadline: Option<Instant>,
+) -> Result<Vec<ExtractedPattern>> {
     let mut patterns = Vec::new();
-    let ubs_client = match SafetyGate::from_env() {
-        Ok(gate) => UbsClient::new(None).with_safety(gate),
-        Err(_) => UbsClient::new(None),
-    };
+    let mut ubs_client = None;
 
     for msg in &session.messages {
+        check_extraction_deadline(deadline)?;
         if msg.role == "assistant" {
             // Look for code blocks in content
             let code_blocks = extract_code_blocks(&msg.content);
             for (lang, code) in code_blocks {
+                check_extraction_deadline(deadline)?;
                 if code.len() > 50 {
-                    if !code_passes_ubs(&ubs_client, &lang, &code) {
-                        continue;
+                    if extension_for_language(&lang) != "txt" {
+                        // Sessions without scannable code need neither UBS nor
+                        // a guard probe. Initialize once when a block needs it.
+                        if ubs_client.is_none() {
+                            let mut client = match SafetyGate::from_env_until(deadline) {
+                                Ok(gate) => UbsClient::new(None).with_safety(gate),
+                                Err(error @ MsError::Timeout(_)) => return Err(error),
+                                Err(_) => UbsClient::new(None),
+                            };
+                            if let Some(deadline) = deadline {
+                                client = client.with_deadline(deadline);
+                            }
+                            ubs_client = Some(client);
+                        }
+                        if !code_passes_ubs(
+                            ubs_client.as_ref().expect("initialized code scanner"),
+                            &lang,
+                            &code,
+                        )? {
+                            continue;
+                        }
                     }
                     // Only significant code blocks
                     patterns.push(ExtractedPattern {
@@ -1245,7 +1299,8 @@ fn extract_code_patterns(session: &Session) -> Vec<ExtractedPattern> {
         }
     }
 
-    patterns
+    check_extraction_deadline(deadline)?;
+    Ok(patterns)
 }
 
 /// Extract workflow pattern from segmented session
@@ -2107,10 +2162,10 @@ fn merge_pattern_observations(
     Ok(merged)
 }
 
-fn code_passes_ubs(client: &UbsClient, language: &str, code: &str) -> bool {
+fn code_passes_ubs(client: &UbsClient, language: &str, code: &str) -> Result<bool> {
     let ext = extension_for_language(language);
     if ext == "txt" {
-        return true;
+        return Ok(true);
     }
 
     let suffix = format!(".{ext}");
@@ -2119,25 +2174,26 @@ fn code_passes_ubs(client: &UbsClient, language: &str, code: &str) -> bool {
             Ok(file) => file,
             Err(err) => {
                 warn!("ubs temp file error: {err}");
-                return true;
+                return Ok(true);
             }
         };
 
     if let Err(err) = temp.write_all(code.as_bytes()) {
         warn!("ubs temp write error: {err}");
-        return true;
+        return Ok(true);
     }
     if let Err(err) = temp.flush() {
         warn!("ubs temp flush error: {err}");
-        return true;
+        return Ok(true);
     }
 
     let path = temp.path().to_path_buf();
     match client.check_files(&[path]) {
-        Ok(result) => result.is_clean(),
+        Ok(result) => Ok(result.is_clean()),
+        Err(error @ MsError::Timeout(_)) => Err(error),
         Err(err) => {
             warn!("ubs check failed: {err}");
-            true
+            Ok(true)
         }
     }
 }
@@ -2365,6 +2421,54 @@ fn truncate(s: &str, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_extraction_is_not_an_empty_success() {
+        let session = Session {
+            id: "expired".into(),
+            path: "/sessions/expired.jsonl".into(),
+            messages: Vec::new(),
+            metadata: Default::default(),
+            content_hash: String::new(),
+        };
+        let deadline = Some(Instant::now());
+        assert!(matches!(
+            extract_from_session_until(&session, deadline),
+            Err(MsError::Timeout(_))
+        ));
+        assert!(matches!(
+            extract_from_session_unredacted_until(&session, deadline),
+            Err(MsError::Timeout(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scanner_timeout_is_not_optional_scanner_unavailability() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().unwrap();
+        let scanner = directory.path().join("ubs");
+        std::fs::write(&scanner, "#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&scanner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let client = UbsClient::new(Some(scanner.clone()))
+            .with_deadline(started + Duration::from_millis(150));
+        let code = "fn main() { let values = vec![1, 2, 3]; println!(\"{values:?}\"); }";
+        let error = code_passes_ubs(&client, "rust", code).unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let missing = UbsClient::new(Some(directory.path().join("missing-ubs")))
+            .with_deadline(Instant::now() + Duration::from_secs(3));
+        assert!(code_passes_ubs(&missing, "rust", code).unwrap());
+
+        std::fs::write(&scanner, "#!/bin/sh\nexit 1\n").unwrap();
+        let rejecting =
+            UbsClient::new(Some(scanner)).with_deadline(Instant::now() + Duration::from_secs(3));
+        assert!(!code_passes_ubs(&rejecting, "rust", code).unwrap());
+    }
 
     #[test]
     fn test_extract_code_blocks() {

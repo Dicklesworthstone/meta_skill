@@ -76,6 +76,15 @@ impl SafetyGate {
     }
 
     pub fn from_env() -> Result<Self> {
+        Self::from_env_until(None)
+    }
+
+    /// Resolve the environment's guard without allowing its version probe to
+    /// outlive the current extraction attempt.
+    pub fn from_env_until(deadline: Option<Instant>) -> Result<Self> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(MsError::Timeout("command deadline exceeded".into()));
+        }
         let ms_root = find_ms_root()?;
         let config = Config::load(None, &ms_root)?;
         let db_path = ms_root.join("ms.db");
@@ -94,7 +103,7 @@ impl SafetyGate {
             config.safety.dcg_packs.clone(),
             config.safety.dcg_explain_format.clone(),
         );
-        let dcg_version = guard.version();
+        let dcg_version = guard.version_until(deadline)?;
         Ok(Self {
             guard,
             dcg_version,
@@ -345,6 +354,12 @@ mod tests {
 
         assert!(status.dcg_version.is_none());
         assert!(status.packs.is_empty());
+    }
+
+    #[test]
+    fn expired_environment_guard_returns_timeout_before_optional_setup() {
+        let error = SafetyGate::from_env_until(Some(Instant::now())).unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
     }
 
     #[cfg(unix)]

@@ -111,13 +111,22 @@ echo '{"decision":"allow","reason":"stand-in test guard"}'
 
 #[cfg(unix)]
 #[test]
-fn test_auto_build_deadlines_preserve_discovery_and_export_for_resume() -> Result<()> {
+fn test_auto_build_deadlines_preserve_discovery_export_and_scanning_for_resume() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let mut fixture = E2EFixture::new("auto_build_deadline_resume");
     let initialized = fixture.init();
     fixture.assert_success(&initialized, "init");
+    fs::write(
+        fixture.root.join("source.json"),
+        serde_json::json!([{
+            "role":"assistant",
+            "content":"Always validate the workspace.\n```rust\nfn main() { let mut total = 0; for item in 0..10 { total += item; } println!(\"total={total}\"); }\n```",
+            "tool_calls":[{"id":"check","name":"Bash","arguments":{"command":"cargo test --workspace"}}],
+        }])
+        .to_string(),
+    )?;
     let cass = fixture.root.join("deadline-cass");
     fs::write(
         &cass,
@@ -132,16 +141,33 @@ case "$1" in
     else echo '{"hits":[]}'; fi ;;
   export)
     if [ "$(cat "$task_root/stall")" = export ]; then sleep 10; fi
-    echo '[{"role":"assistant","content":"Always validate the workspace.","tool_calls":[{"id":"check","name":"Bash","arguments":{"command":"cargo test --workspace"}}]}]' ;;
+    cat "$task_root/source.json" ;;
   *) exit 64 ;;
 esac
 "#,
     )?;
     fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+    let ubs = fixture.root.join("ubs");
+    fs::write(
+        &ubs,
+        r#"#!/bin/sh
+task_root=$(dirname "$0")
+printf '%s\n' "$1" >> "$task_root/scanner.log"
+if [ "$(cat "$task_root/stall")" = scanner ]; then sleep 10; fi
+exit 0
+"#,
+    )?;
+    fs::set_permissions(&ubs, fs::Permissions::from_mode(0o755))?;
+    let executable_path = format!(
+        "{}:{}",
+        fixture.root.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let dcg = stand_in_dcg(&fixture)?;
     let environment = [
         ("MS_CASS_PATH", cass.to_str().unwrap()),
         ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ("PATH", executable_path.as_str()),
     ];
     let built = fixture.root.join("deadline-skill");
     fs::create_dir_all(&built)?;
@@ -216,16 +242,45 @@ esac
         assert_eq!(cache.count()?, 0, "interrupted inputs must not be consumed");
     }
 
+    assert!(!fixture.root.join("scanner.log").exists());
+    fs::write(fixture.root.join("stall"), "scanner")?;
+    let started = Instant::now();
+    let stopped = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", &id, "--duration", "1s"],
+        &environment,
+    );
+    fixture.assert_success(&stopped, "scanner timeout leaves extraction pending");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(stopped.json()["status"], "timeout");
+    assert_eq!(stopped.json()["phase"], "quality_filter");
+    assert!(fixture.root.join("scanner.log").exists());
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path)?)?;
+    let snapshot: serde_json::Value =
+        serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
+    assert_eq!(snapshot["quality_cursor"], 0);
+    assert!(snapshot["sources"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(built.join("SKILL.md"))?, PREVIOUS);
+    {
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        assert_eq!(
+            cache.count()?,
+            0,
+            "a timed-out scan must not consume its source"
+        );
+    }
+
     fs::write(fixture.root.join("stall"), "none")?;
     let completed = fixture.run_ms_with_env(
         &["--robot", "build", "--resume", &id, "--duration", "10s"],
         &environment,
     );
-    fixture.assert_success(&completed, "resume the interrupted export");
+    fixture.assert_success(&completed, "resume the interrupted code scan");
     assert_eq!(completed.json()["status"], "complete");
     assert_eq!(completed.json()["session_id"], id);
     assert!(!checkpoint_path.exists());
     assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
+    assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("fn main()"));
     let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
     assert_eq!(cache.count()?, 1);
     Ok(())
