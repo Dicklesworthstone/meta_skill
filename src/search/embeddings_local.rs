@@ -75,15 +75,15 @@ impl LocalEmbedder {
 }
 
 impl Embedder for LocalEmbedder {
-    fn embed(&self, text: &str) -> Vec<f32> {
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
         if self.dims == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
 
         let tokens = tokenize(text);
         let mut embedding = vec![0.0; self.dims];
         if tokens.is_empty() {
-            return embedding;
+            return Ok(embedding);
         }
 
         for token in &tokens {
@@ -106,7 +106,7 @@ impl Embedder for LocalEmbedder {
         }
 
         l2_normalize(&mut embedding);
-        embedding
+        Ok(embedding)
     }
 
     fn dims(&self) -> usize {
@@ -142,9 +142,9 @@ mod tests {
     #[test]
     fn local_subword_embedder_produces_normalized_morphological_vectors() {
         let embedder = LocalEmbedder::with_subword(128);
-        let v1 = embedder.embed("refactoring rust modules");
-        let v2 = embedder.embed("refactor rust module");
-        let v3 = embedder.embed("kubernetes ingress controller");
+        let v1 = embedder.embed("refactoring rust modules").unwrap();
+        let v2 = embedder.embed("refactor rust module").unwrap();
+        let v3 = embedder.embed("kubernetes ingress controller").unwrap();
 
         let norm1: f32 = v1.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((norm1 - 1.0).abs() < 1e-3);

@@ -69,6 +69,8 @@ pub enum ErrorCode {
     SearchTimeout,
     /// E403: Search returned zero results
     SearchNoResults,
+    /// E404: Embedding backend failed or returned an invalid vector
+    EmbeddingFailed,
 
     // ========================================
     // Network errors (5xx)
@@ -194,6 +196,7 @@ impl ErrorCode {
             Self::SearchQueryInvalid => 401,
             Self::SearchTimeout => 402,
             Self::SearchNoResults => 403,
+            Self::EmbeddingFailed => 404,
 
             // Network errors (5xx)
             Self::NetworkUnreachable => 501,
@@ -305,6 +308,9 @@ impl ErrorCode {
             Self::SearchTimeout => "Try a simpler query or increase timeout with --timeout flag",
             Self::SearchNoResults => {
                 "Try broader search terms, or run `ms list` to see all available skills"
+            }
+            Self::EmbeddingFailed => {
+                "Check the embedding service, credentials, model and dimensions, then retry. Use `ms search --search-type bm25` for lexical search"
             }
 
             // Network errors
@@ -433,6 +439,7 @@ impl ErrorCode {
             | Self::SearchQueryInvalid
             | Self::SearchTimeout
             | Self::SearchNoResults
+            | Self::EmbeddingFailed
             | Self::NetworkUnreachable
             | Self::NetworkTimeout
             | Self::NetworkAuthFailed
@@ -518,6 +525,7 @@ impl ErrorCode {
             Self::SearchQueryInvalid,
             Self::SearchTimeout,
             Self::SearchNoResults,
+            Self::EmbeddingFailed,
             Self::NetworkUnreachable,
             Self::NetworkTimeout,
             Self::NetworkAuthFailed,

@@ -530,3 +530,129 @@ fn hybrid_search_applies_context_before_truncating() -> Result<()> {
     assert!(boost > 0.0 && (score - base - boost).abs() < 1e-6);
     Ok(())
 }
+
+#[test]
+fn embedding_outage_preserves_lexical_search_and_recovers_on_retry() -> Result<()> {
+    use httpmock::prelude::*;
+
+    const KEY_ENV: &str = "MS_SEARCH_EMBEDDING_TEST_KEY";
+    let env = [(KEY_ENV, "not-a-real-key"), ("NO_PROXY", "127.0.0.1")];
+    let mut fixture = setup_search_fixture("search_embedding_outage")?;
+    let server = MockServer::start();
+    let mut available = server.mock(|when, then| {
+        when.method(POST).path("/embeddings");
+        then.status(200).json_body(serde_json::json!({
+            "data": [{"embedding": [1, 0]}],
+        }));
+    });
+
+    let mut config: toml::Table = std::fs::read_to_string(&fixture.config_path)?
+        .parse()
+        .expect("fixture configuration");
+    let search = config["search"]
+        .as_table_mut()
+        .expect("search configuration");
+    search.insert("embedding_backend".to_string(), "api".into());
+    search.insert("embedding_dims".to_string(), 2_i64.into());
+    search.insert("api_endpoint".to_string(), server.url("/embeddings").into());
+    search.insert("api_model".to_string(), "test-model".into());
+    search.insert("api_key_env".to_string(), KEY_ENV.into());
+    std::fs::write(&fixture.config_path, config.to_string())?;
+    let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&indexed, "index with available embedding service");
+    assert_eq!(indexed.json()["embeddings"]["written"], 3);
+
+    fixture.log_step("Re-index repairs a zero vector even when its metadata says current");
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        let mut broken = db
+            .get_embedding("alpha-search")?
+            .expect("initial embedding");
+        broken.embedding = vec![0.0; broken.dims];
+        db.upsert_embedding(&broken)?;
+    }
+    let repaired = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&repaired, "repair invalid stored embedding");
+    assert_eq!(repaired.json()["embeddings"]["written"], 1);
+    available.delete();
+
+    fixture.log_step("Provider outage is an error for operations requiring vectors");
+    let mut unavailable = server.mock(|when, then| {
+        when.method(POST).path("/embeddings");
+        then.status(503).body("private provider diagnostics");
+    });
+    for args in [
+        vec![
+            "--robot",
+            "search",
+            "zebradrive",
+            "--search-type",
+            "semantic",
+        ],
+        vec!["--robot", "embed", "zebradrive"],
+        vec!["--robot", "dedup", "scan"],
+    ] {
+        let output = fixture.run_ms_with_env(&args, &env);
+        assert!(
+            !output.success,
+            "{args:?} must not report fabricated success"
+        );
+        let json = output.json();
+        assert_eq!(json["status"], "error");
+        let message = json["message"].as_str().expect("error message");
+        assert!(message.contains("Embedding failed") && message.contains("503"));
+        assert!(!message.contains("private provider diagnostics"));
+    }
+
+    fixture.log_step("Hybrid mode still returns lexical matches during the outage");
+    let fallback = fixture.run_ms_with_env(&["--robot", "search", "zebradrive", "--explain"], &env);
+    fixture.assert_success(&fallback, "hybrid lexical fallback");
+    let fallback = fallback.json();
+    assert_eq!(fallback["search_type"], "bm25");
+    assert_eq!(fallback["results"][0]["id"], "alpha-search");
+
+    fixture.log_step("Index keeps updated text searchable and retires its obsolete vector");
+    fixture.create_skill_in_layer(
+        "alpha-search",
+        &format!("{SKILL_ALPHA}\nFresh outagecanary instructions.\n"),
+        "project",
+    )?;
+    let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&indexed, "lexical indexing during embedding outage");
+    assert_eq!(indexed.json()["embeddings"]["written"], 0);
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        assert!(db.get_embedding("alpha-search")?.is_none());
+    }
+    let refreshed = fixture.run_ms_with_env(
+        &["--robot", "search", "outagecanary", "--search-type", "bm25"],
+        &env,
+    );
+    fixture.assert_success(&refreshed, "updated lexical content");
+    assert_eq!(refreshed.json()["results"][0]["id"], "alpha-search");
+
+    fixture.log_step("An unchanged re-index backfills vectors after the service recovers");
+    unavailable.delete();
+    let _recovered = server.mock(|when, then| {
+        when.method(POST).path("/embeddings");
+        then.status(200).json_body(serde_json::json!({
+            "data": [{"embedding": [1, 0]}],
+        }));
+    });
+    let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
+    fixture.assert_success(&indexed, "retry after embedding service recovery");
+    assert_eq!(indexed.json()["embeddings"]["written"], 1);
+    let semantic = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "search",
+            "outagecanary",
+            "--search-type",
+            "semantic",
+        ],
+        &env,
+    );
+    fixture.assert_success(&semantic, "semantic search after recovery");
+    assert!(!semantic.json()["results"].as_array().unwrap().is_empty());
+    Ok(())
+}

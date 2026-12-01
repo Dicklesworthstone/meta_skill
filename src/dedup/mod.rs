@@ -162,7 +162,7 @@ impl<'a> DeduplicationEngine<'a> {
 
         // Compute embedding for target skill
         let target_text = self.skill_to_text(skill);
-        let target_embedding = self.embedder.embed(&target_text);
+        let target_embedding = self.embedder.embed(&target_text)?;
 
         let mut matches = Vec::new();
 
@@ -174,7 +174,7 @@ impl<'a> DeduplicationEngine<'a> {
 
             // Compute semantic similarity
             let candidate_text = self.skill_to_text(candidate);
-            let candidate_embedding = self.embedder.embed(&candidate_text);
+            let candidate_embedding = self.embedder.embed(&candidate_text)?;
             let semantic_score = cosine_similarity(&target_embedding, &candidate_embedding);
 
             // Compute structural similarity
@@ -221,12 +221,15 @@ impl<'a> DeduplicationEngine<'a> {
     }
 
     /// Compare two specific skills and compute semantic + structural similarity
-    #[must_use]
-    pub fn compare_pair(&self, skill_a: &SkillRecord, skill_b: &SkillRecord) -> DuplicatePair {
+    pub fn compare_pair(
+        &self,
+        skill_a: &SkillRecord,
+        skill_b: &SkillRecord,
+    ) -> Result<DuplicatePair> {
         let text_a = self.skill_to_text(skill_a);
         let text_b = self.skill_to_text(skill_b);
-        let emb_a = self.embedder.embed(&text_a);
-        let emb_b = self.embedder.embed(&text_b);
+        let emb_a = self.embedder.embed(&text_a)?;
+        let emb_b = self.embedder.embed(&text_b)?;
         let semantic_score = cosine_similarity(&emb_a, &emb_b);
         let (structural_score, structural_details) =
             self.compute_structural_similarity(skill_a, skill_b);
@@ -240,7 +243,7 @@ impl<'a> DeduplicationEngine<'a> {
             .clamp(0.0, 1.0);
         let recommendation = self.recommend_action(similarity, &structural_details);
 
-        DuplicatePair {
+        Ok(DuplicatePair {
             skill_a_id: skill_a.id.clone(),
             skill_a_name: skill_a.name.clone(),
             skill_b_id: skill_b.id.clone(),
@@ -250,7 +253,7 @@ impl<'a> DeduplicationEngine<'a> {
             structural_score,
             structural_details,
             recommendation,
-        }
+        })
     }
 
     /// Scan all skills for duplicates
@@ -264,9 +267,11 @@ impl<'a> DeduplicationEngine<'a> {
             .iter()
             .map(|s| {
                 let text = self.skill_to_text(s);
-                (s.id.clone(), self.embedder.embed(&text))
+                self.embedder
+                    .embed(&text)
+                    .map(|embedding| (s.id.clone(), embedding))
             })
-            .collect();
+            .collect::<Result<_>>()?;
 
         for (i, skill_a) in all_skills.iter().enumerate() {
             for (j, skill_b) in all_skills.iter().enumerate() {

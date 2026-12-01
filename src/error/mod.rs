@@ -58,6 +58,9 @@ pub enum MsError {
     #[error("Query parse error: {0}")]
     QueryParse(String),
 
+    #[error("Embedding failed: {0}")]
+    EmbeddingFailed(String),
+
     #[error("CASS not available: {0}")]
     CassUnavailable(String),
 
@@ -155,6 +158,7 @@ impl MsError {
             Self::SearchIndexReadOnly(_) => ErrorCode::IndexBusy,
             Self::Json(_) | Self::Yaml(_) | Self::Serialization(_) => ErrorCode::SerializationError,
             Self::QueryParse(_) => ErrorCode::SearchQueryInvalid,
+            Self::EmbeddingFailed(_) => ErrorCode::EmbeddingFailed,
             Self::CassUnavailable(_) => ErrorCode::CassUnavailable,
             Self::CmUnavailable(_) => ErrorCode::CmUnavailable,
             Self::BeadsUnavailable(_) => ErrorCode::BeadsUnavailable,

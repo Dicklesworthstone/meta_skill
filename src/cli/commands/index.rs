@@ -501,6 +501,7 @@ fn embedding_is_current(
             existing.embedder_type == embedder.identity()
                 && existing.dims == embedder.dims()
                 && existing.content_hash.as_deref() == Some(content_hash)
+                && usable_embedding(&existing.embedding, embedder.dims())
         }
         Ok(None) => false,
         // An unreadable row is treated as missing so it gets rewritten.
@@ -508,10 +509,18 @@ fn embedding_is_current(
     }
 }
 
+fn usable_embedding(embedding: &[f32], dims: usize) -> bool {
+    if embedding.len() != dims {
+        return false;
+    }
+    let norm = crate::search::embeddings::dot_product(embedding, embedding);
+    norm.is_finite() && norm > 0.0
+}
+
 /// Embed the record the search index sees and persist it.
 ///
-/// Returns `Ok(false)` without storing a new vector when the backend produced
-/// no usable result (`ApiEmbedder` degrades to zeros on request failure).
+/// Returns `Ok(false)` without storing a new vector when the backend failed or
+/// produced no usable result. Lexical indexing can still complete.
 /// Retiring any old vector prevents stale ranking and leaves the skill eligible
 /// for backfill on the next run.
 fn store_skill_embedding(
@@ -523,15 +532,24 @@ fn store_skill_embedding(
     let mut embedding = if let Ok(Some(existing)) =
         ctx.db
             .get_embedding_by_hash(content_hash, embedder.identity(), embedder.dims())
+        && usable_embedding(&existing.embedding, embedder.dims())
     {
         existing.embedding
     } else {
-        embedder.embed(&skill_embedding_text(record))
+        match embedder.embed(&skill_embedding_text(record)) {
+            Ok(embedding) => embedding,
+            Err(err) => {
+                eprintln!(
+                    "warning: {}: embedding backend `{}` failed: {err}; skipping",
+                    record.id,
+                    embedder.name()
+                );
+                ctx.db.delete_embedding(&record.id)?;
+                return Ok(false);
+            }
+        }
     };
-    if embedding.len() != embedder.dims()
-        || embedding.iter().any(|value| !value.is_finite())
-        || embedding.iter().all(|v| *v == 0.0)
-    {
+    if !usable_embedding(&embedding, embedder.dims()) {
         eprintln!(
             "warning: {}: embedding backend `{}` returned no usable vector; skipping",
             record.id,

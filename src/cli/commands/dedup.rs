@@ -271,8 +271,8 @@ fn run_review(ctx: &AppContext, args: &ReviewArgs) -> Result<()> {
 
     let embedder = build_embedder(&ctx.config.search)?;
     let engine = DeduplicationEngine::new(DedupConfig::default(), embedder.as_ref());
-    let pair = engine.compare_pair(&skill_a, &skill_b);
-    let related_a = engine.find_duplicates(db, &skill_a).unwrap_or_default();
+    let pair = engine.compare_pair(&skill_a, &skill_b)?;
+    let related_a = engine.find_duplicates(db, &skill_a)?;
 
     if ctx.output_format != OutputFormat::Human {
         let output = serde_json::json!({

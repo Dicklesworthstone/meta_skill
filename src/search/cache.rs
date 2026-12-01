@@ -14,6 +14,8 @@ use std::sync::Mutex;
 
 use lru::LruCache;
 
+use crate::error::{MsError, Result};
+use crate::search::embeddings::{Embedder, dot_product};
 use crate::search::hybrid::HybridResult;
 
 /// Default cache size for query results (number of queries)
@@ -200,6 +202,32 @@ impl CacheLayer {
         }
     }
 
+    /// Cache only successful query embeddings, shared by retrieval modes.
+    /// Keeping the original vector prevents cache hits from changing rankings
+    /// merely because a prior request quantized the query.
+    pub fn embed_query(&self, embedder: &dyn Embedder, query: &str) -> Result<Vec<f32>> {
+        let key = format!("__query__:{}:{}", embedder.identity(), embedder.dims());
+        if let Some(embedding) = self.get_embedding(&key, query) {
+            let norm = dot_product(&embedding, &embedding);
+            if embedding.len() == embedder.dims() && norm.is_finite() && norm > 0.0 {
+                return Ok(embedding);
+            }
+        }
+        let embedding = embedder.embed(query)?;
+        let norm = dot_product(&embedding, &embedding);
+        if embedding.len() != embedder.dims() || !norm.is_finite() {
+            return Err(MsError::EmbeddingFailed(
+                "backend returned an invalid query vector".to_string(),
+            ));
+        }
+        // Tokenless local input legitimately produces zeros. It has no matches,
+        // but unlike an API failure it does not make the provider unavailable.
+        if norm > 0.0 {
+            self.put_embedding(&key, query, embedding.clone());
+        }
+        Ok(embedding)
+    }
+
     /// Get cached embedding for a skill.
     ///
     /// Returns None if not cached, hash mismatch, or cache is locked.
@@ -339,6 +367,68 @@ impl CacheLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_query_embedding_recovers_without_caching_remote_failure() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let mut failure = server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.status(503);
+        });
+        let embedder = crate::search::embeddings::ApiEmbedder::new(
+            server.url("/embeddings"),
+            "test-model".to_string(),
+            "not-a-real-key".to_string(),
+            2,
+        )
+        .unwrap();
+        let cache = CacheLayer::new();
+        let key = format!("__query__:{}:2", embedder.identity());
+        // Old or malformed cache entries must not hide provider failures.
+        cache.put_embedding(&key, "rust", vec![0.0, 0.0]);
+        assert!(matches!(
+            cache.embed_query(&embedder, "rust"),
+            Err(MsError::EmbeddingFailed(_))
+        ));
+        failure.assert();
+        failure.delete();
+
+        let success = server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.status(200).json_body(serde_json::json!({
+                "data": [{"embedding": [3, 4]}],
+            }));
+        });
+        let recovered = cache.embed_query(&embedder, "rust").unwrap();
+        assert!((recovered[0] - 0.6).abs() < 1e-6);
+        assert!((recovered[1] - 0.8).abs() < 1e-6);
+        assert_eq!(cache.embed_query(&embedder, "rust").unwrap(), recovered);
+        // Recovery contacts the service once; the next success is cached.
+        success.assert();
+    }
+
+    #[test]
+    fn test_query_embedding_recomputes_malformed_cache_and_separates_dimensions() {
+        let cache = CacheLayer::new();
+        let embedder = crate::search::embeddings::HashEmbedder::new(2);
+        let expected = embedder.embed("rust");
+        for invalid in [
+            vec![0.0, 0.0],
+            vec![1.0],
+            vec![f32::NAN, 1.0],
+            vec![f32::MAX, f32::MAX],
+        ] {
+            cache.put_embedding("__query__:hash:2", "rust", invalid);
+            assert_eq!(cache.embed_query(&embedder, "rust").unwrap(), expected);
+        }
+        let wider = crate::search::embeddings::HashEmbedder::new(4);
+        let wide = cache.embed_query(&wider, "rust").unwrap();
+        assert_eq!(wide.len(), 4);
+        assert_eq!(wide, wider.embed("rust"));
+        assert_eq!(cache.embed_query(&embedder, "rust").unwrap(), expected);
+    }
 
     #[test]
     fn test_query_cache_basic() {

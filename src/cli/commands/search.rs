@@ -305,16 +305,16 @@ fn search_hybrid(
             fetch_limit,
         )?;
 
-        let embedding_cache_key = format!("__query__:{}", embedder.identity());
-        let query_embedding = ctx
-            .cache
-            .get_embedding(&embedding_cache_key, &args.query)
-            .unwrap_or_else(|| {
-                let emb = embedder.embed(&args.query);
-                ctx.cache
-                    .put_embedding(&embedding_cache_key, &args.query, emb.clone());
-                emb
-            });
+        let query_embedding = match ctx.cache.embed_query(embedder.as_ref(), &args.query) {
+            Ok(embedding) => embedding,
+            Err(err) => {
+                // An available provider can still fail for this request. Do
+                // not cache its failure or a lexical-only result as hybrid:
+                // the next request must be able to recover automatically.
+                debug!(target: "search", error = %err, "semantic request failed; using BM25");
+                return search_bm25(ctx, args, filters, fetch_limit, cwd);
+            }
+        };
 
         // Load the embeddings that live in the query vector's space
         let mut vector_index = VectorIndex::new(embedder.dims());
@@ -470,21 +470,7 @@ fn search_semantic(
     cwd: Option<&std::path::Path>,
 ) -> Result<RankedSearch> {
     let embedder = build_embedder(&ctx.config.search)?;
-    let query_cache_key = format!("__query__:{}", embedder.identity());
-    let query_embedding = if let Some(q) = ctx
-        .cache
-        .get_embedding_quantized(&query_cache_key, &args.query)
-    {
-        crate::search::embeddings::dequantize_f16(&q)
-    } else {
-        let emb = embedder.embed(&args.query);
-        ctx.cache.put_embedding_quantized(
-            &query_cache_key,
-            &args.query,
-            crate::search::embeddings::quantize_f16(&emb),
-        );
-        emb
-    };
+    let query_embedding = ctx.cache.embed_query(embedder.as_ref(), &args.query)?;
 
     // Load the embeddings that live in the query vector's space
     let mut vector_index = VectorIndex::new(embedder.dims());

@@ -17,7 +17,9 @@ use crate::error::{MsError, Result};
 
 /// Pluggable embedding backend interface
 pub trait Embedder: Send + Sync {
-    fn embed(&self, text: &str) -> Vec<f32>;
+    /// Generate an embedding, preserving backend failures for the caller to
+    /// decide whether to abort or fall back to lexical retrieval.
+    fn embed(&self, text: &str) -> Result<Vec<f32>>;
     fn dims(&self) -> usize;
     fn name(&self) -> &str;
     /// The vector space this backend produces, stored with each embedding and
@@ -140,8 +142,8 @@ impl HashEmbedder {
 }
 
 impl Embedder for HashEmbedder {
-    fn embed(&self, text: &str) -> Vec<f32> {
-        Self::embed(self, text)
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        Ok(Self::embed(self, text))
     }
 
     fn dims(&self) -> usize {
@@ -193,6 +195,11 @@ impl ApiEmbedder {
         Ok(Self {
             client: reqwest::blocking::Client::builder()
                 .timeout(Duration::from_secs(30))
+                .user_agent(concat!(
+                    "meta_skill/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (+https://github.com/Dicklesworthstone/meta_skill)"
+                ))
                 .build()
                 .map_err(|e| MsError::Config(format!("failed to create HTTP client: {}", e)))?,
             identity: api_identity(&endpoint, &model),
@@ -232,60 +239,64 @@ impl ApiEmbedder {
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
-            .map_err(|e| format!("API request failed: {e}"))?;
+            .map_err(|e| format!("API request failed: {}", e.without_url()))?;
 
         if !response.status().is_success() {
             let status = response.status();
-            let text = response.text().unwrap_or_default();
-            // Handle rate limiting with exponential backoff hint
-            if status.as_u16() == 429 {
-                return Err(format!(
-                    "Rate limited by API (429). Try again later. Response: {text}"
-                ));
-            }
-            return Err(format!("API returned {status}: {text}"));
+            // Provider error bodies can echo request content or credentials.
+            // Report the status and recovery action without copying that data.
+            let hint = match status.as_u16() {
+                401 | 403 => "verify the configured embedding API credentials",
+                429 => "rate limited; retry after the service's rate limit resets",
+                _ => "check the embedding service and retry",
+            };
+            return Err(format!("API returned {status}; {hint}"));
         }
 
         let json: serde_json::Value = response
             .json()
-            .map_err(|e| format!("Failed to parse API response: {e}"))?;
+            .map_err(|e| format!("Failed to parse API response: {}", e.without_url()))?;
 
         // Parse OpenAI-style response: { "data": [{ "embedding": [...] }] }
-        let embedding = json["data"][0]["embedding"]
+        let values = json["data"][0]["embedding"]
             .as_array()
-            .ok_or_else(|| "Invalid response format: missing data[0].embedding".to_string())?
-            .iter()
-            .filter_map(|v| v.as_f64().map(|f| f as f32))
-            .collect::<Vec<f32>>();
+            .ok_or_else(|| "Invalid response format: missing data[0].embedding".to_string())?;
 
-        if embedding.len() != self.dims {
+        if values.len() != self.dims {
             return Err(format!(
                 "Embedding dimension mismatch: expected {}, got {}",
                 self.dims,
-                embedding.len()
+                values.len()
             ));
         }
 
+        let mut embedding = Vec::with_capacity(self.dims);
+        for (index, value) in values.iter().enumerate() {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("Embedding component {index} is not a number"))?
+                as f32;
+            if !number.is_finite() {
+                return Err(format!(
+                    "Embedding component {index} is outside the finite f32 range"
+                ));
+            }
+            embedding.push(number);
+        }
+        // Validate before normalization: a zero vector or an overflowing norm
+        // carries no similarity evidence and must never enter a query cache.
+        let norm = dot_product(&embedding, &embedding);
+        if !norm.is_finite() || norm <= 0.0 {
+            return Err("Embedding must have a finite, nonzero norm".to_string());
+        }
+        l2_normalize(&mut embedding);
         Ok(embedding)
     }
 }
 
 impl Embedder for ApiEmbedder {
-    fn embed(&self, text: &str) -> Vec<f32> {
-        match self.call_api(text) {
-            Ok(mut embedding) => {
-                // `VectorIndex::search` ranks by raw dot product, so every
-                // embedder must hand back unit vectors; API providers do not
-                // all guarantee that.
-                l2_normalize(&mut embedding);
-                embedding
-            }
-            Err(e) => {
-                eprintln!("API embedding error: {e}");
-                // Return zero vector on error (graceful degradation)
-                vec![0.0; self.dims]
-            }
-        }
+    fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        self.call_api(text).map_err(MsError::EmbeddingFailed)
     }
 
     fn dims(&self) -> usize {
@@ -337,7 +348,8 @@ impl VectorIndex {
 
     /// Insert or replace an embedding
     pub fn insert(&mut self, skill_id: impl Into<String>, embedding: Vec<f32>) -> bool {
-        if embedding.len() != self.dims {
+        let norm = dot_product(&embedding, &embedding);
+        if embedding.len() != self.dims || !norm.is_finite() || norm <= 0.0 {
             return false;
         }
         self.embeddings.insert(skill_id.into(), embedding);
@@ -350,12 +362,7 @@ impl VectorIndex {
         skill_id: impl Into<String>,
         quantized: &[half::f16],
     ) -> bool {
-        if quantized.len() != self.dims {
-            return false;
-        }
-        self.embeddings
-            .insert(skill_id.into(), dequantize_f16(quantized));
-        true
+        self.insert(skill_id, dequantize_f16(quantized))
     }
 
     /// Retrieve a stored embedding quantized to `half::f16`
@@ -372,7 +379,8 @@ impl VectorIndex {
     /// Cosine similarity search (expects embeddings to be L2 normalized)
     #[must_use]
     pub fn search(&self, query_embedding: &[f32], limit: usize) -> Vec<(String, f32)> {
-        if query_embedding.len() != self.dims {
+        let norm = dot_product(query_embedding, query_embedding);
+        if query_embedding.len() != self.dims || !norm.is_finite() || norm <= 0.0 {
             return Vec::new();
         }
 
@@ -598,6 +606,31 @@ mod tests {
     }
 
     #[test]
+    fn test_vector_index_rejects_unusable_vectors_and_queries() {
+        let mut index = VectorIndex::new(2);
+        assert!(index.insert("valid", vec![1.0, 0.0]));
+        for invalid in [
+            vec![0.0, 0.0],
+            vec![f32::NAN, 1.0],
+            vec![f32::INFINITY, 1.0],
+            vec![f32::MAX, f32::MAX],
+            vec![1.0],
+        ] {
+            assert!(!index.insert("invalid", invalid.clone()));
+            assert!(!index.insert_quantized("invalid", &quantize_f16(&invalid)));
+        }
+        for invalid_query in [
+            vec![0.0, 0.0],
+            vec![f32::NAN, 1.0],
+            vec![f32::MAX, f32::MAX],
+            vec![1.0],
+        ] {
+            assert!(index.search(&invalid_query, 20).is_empty());
+        }
+        assert_eq!(index.search(&[1.0, 0.0], 20), [("valid".to_string(), 1.0)]);
+    }
+
+    #[test]
     fn test_embedding_normalized_random_inputs() {
         let embedder = HashEmbedder::new(64);
         let mut seed = 0x1234_5678_9abc_def0u64;
@@ -712,5 +745,112 @@ mod tests {
     #[test]
     fn test_identity_defaults_to_the_backend_name() {
         assert_eq!(HashEmbedder::new(8).identity(), "hash");
+    }
+
+    #[test]
+    fn test_api_embedding_preserves_http_failure_without_echoing_response_body() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let failure = server.mock(|when, then| {
+            when.method(POST).path("/embeddings");
+            then.status(503).body("sensitive-provider-error-body");
+        });
+        let embedder = api(&server.url("/embeddings"), "test-model", "not-a-real-key");
+        let err = embedder.embed("rust error handling").unwrap_err();
+        assert!(matches!(err, MsError::EmbeddingFailed(_)));
+        assert!(err.to_string().contains("503"));
+        assert!(!err.to_string().contains("sensitive-provider-error-body"));
+        assert_eq!(err.code(), crate::error::ErrorCode::EmbeddingFailed);
+        assert!(err.code().is_recoverable());
+        failure.assert();
+    }
+
+    #[test]
+    fn test_api_embedding_rejects_malformed_or_unusable_response_vectors() {
+        use httpmock::prelude::*;
+        use serde_json::json;
+
+        let server = MockServer::start();
+        for (case, response, expected) in [
+            ("missing", json!({}), "data[0].embedding"),
+            (
+                "width",
+                json!({"data": [{"embedding": [1]}]}),
+                "dimension mismatch",
+            ),
+            (
+                "type",
+                json!({"data": [{"embedding": [1, "invalid"]}]}),
+                "not a number",
+            ),
+            // Filtering out null used to turn this wrong-width response into
+            // an apparently valid vector, silently shifting its coordinates.
+            (
+                "extra",
+                json!({"data": [{"embedding": [3, null, 4]}]}),
+                "dimension mismatch",
+            ),
+            (
+                "range",
+                json!({"data": [{"embedding": [1e100, 1]}]}),
+                "finite f32",
+            ),
+            (
+                "zero",
+                json!({"data": [{"embedding": [0, 0]}]}),
+                "nonzero norm",
+            ),
+            (
+                "overflow",
+                json!({"data": [{"embedding": [f32::MAX, f32::MAX]}]}),
+                "nonzero norm",
+            ),
+        ] {
+            let path = format!("/{case}");
+            let mock = server.mock(|when, then| {
+                when.method(POST).path(&path);
+                then.status(200).json_body(response);
+            });
+            let embedder = ApiEmbedder::new(
+                server.url(&path),
+                "test-model".to_string(),
+                "not-a-real-key".to_string(),
+                2,
+            )
+            .unwrap();
+            let err = embedder.embed("test query").unwrap_err();
+            assert!(err.to_string().contains(expected), "{case}: {err}");
+            assert_eq!(err.code(), crate::error::ErrorCode::EmbeddingFailed);
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn test_api_embedding_normalizes_a_valid_response() {
+        use httpmock::prelude::*;
+
+        let server = MockServer::start();
+        let success = server.mock(|when, then| {
+            when.method(POST)
+                .path("/embeddings")
+                .json_body(serde_json::json!({
+                    "model": "test-model", "input": "test query", "dimensions": 2,
+                }));
+            then.status(200).json_body(serde_json::json!({
+                "data": [{"embedding": [3, 4]}],
+            }));
+        });
+        let embedder = ApiEmbedder::new(
+            server.url("/embeddings"),
+            "test-model".to_string(),
+            "not-a-real-key".to_string(),
+            2,
+        )
+        .unwrap();
+        let vector = embedder.embed("test query").unwrap();
+        assert!((vector[0] - 0.6).abs() < 1e-6);
+        assert!((vector[1] - 0.8).abs() < 1e-6);
+        success.assert();
     }
 }
