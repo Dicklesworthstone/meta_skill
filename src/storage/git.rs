@@ -12,11 +12,14 @@ use crate::core::assets::{AssetSnapshot, MAX_ASSET_SNAPSHOT_BYTES};
 use crate::core::{SkillMetadata, SkillSpec, spec_lens::compile_with_lens};
 use crate::error::{MsError, Result};
 
+mod publication;
+
 /// Git archive for skill versioning and audit trail
 pub struct GitArchive {
     repo: Repository,
     root: PathBuf,
     signature: Signature<'static>,
+    write_unavailable_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +41,22 @@ impl GitArchive {
 
         Self::ensure_structure(&root)?;
 
+        // libgit2 reads this repository setting when opening its object database.
+        // Enable it before any blobs/trees/commits are created so a sealed
+        // canonical journal never depends on unsynced Git objects. Reading an
+        // existing archive remains possible when its configuration is locked
+        // or read-only; that handle must refuse writes until reopened.
+        let mut config = repo.config()?;
+        let write_unavailable_reason = if config.get_bool("core.fsyncObjectFiles").unwrap_or(false)
+        {
+            None
+        } else {
+            config
+                .set_bool("core.fsyncObjectFiles", true)
+                .err()
+                .map(|error| error.to_string())
+        };
+
         let signature = repo
             .signature()
             .or_else(|_| Signature::now("ms", "ms@localhost"))
@@ -47,7 +66,18 @@ impl GitArchive {
             repo,
             root,
             signature,
+            write_unavailable_reason,
         })
+    }
+
+    fn require_durable_writes(&self) -> Result<()> {
+        if let Some(reason) = &self.write_unavailable_reason {
+            return Err(MsError::TransactionFailed(format!(
+                "durable Git object writes are unavailable: {reason}; resolve the archive \
+                 configuration error and reopen it before writing canonical packages"
+            )));
+        }
+        Ok(())
     }
 
     /// Get a reference to the repository
@@ -372,68 +402,7 @@ impl GitArchive {
 
     /// Write a skill spec + compiled markdown into the archive and commit.
     pub fn write_skill(&self, spec: &SkillSpec) -> Result<SkillCommit> {
-        let skill_id = spec.metadata.id.trim();
-        if skill_id.is_empty() {
-            return Err(MsError::ValidationFailed(
-                "skill id must be non-empty".to_string(),
-            ));
-        }
-        // Prevent path traversal attacks
-        if skill_id.contains("..") || skill_id.contains('/') || skill_id.contains('\\') {
-            return Err(MsError::ValidationFailed(
-                "skill id must not contain path traversal sequences".to_string(),
-            ));
-        }
-
-        let skill_dir = self.root.join("skills/by-id").join(skill_id);
-        fs::create_dir_all(&skill_dir)?;
-        fs::create_dir_all(skill_dir.join("evidence"))?;
-        fs::create_dir_all(skill_dir.join("tests"))?;
-
-        let metadata_path = skill_dir.join("metadata.yaml");
-        let spec_path = skill_dir.join("skill.spec.json");
-        let lens_path = skill_dir.join("spec.lens.json");
-        let markdown_path = skill_dir.join("SKILL.md");
-        let evidence_path = skill_dir.join("evidence.json");
-        let slices_path = skill_dir.join("slices.json");
-        let usage_log_path = skill_dir.join("usage-log.jsonl");
-
-        let (compiled_markdown, lens_mapping) = compile_with_lens(spec)?;
-        let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
-        let evidence_index = self
-            .read_committed_evidence(skill_id)?
-            .unwrap_or_else(|| build_default_evidence_index(spec));
-
-        write_string(&metadata_path, &serde_yaml::to_string(&spec.metadata)?)?;
-        write_string(&spec_path, &serde_json::to_string_pretty(spec)?)?;
-        write_string(&markdown_path, &compiled_markdown)?;
-        write_string(&lens_path, &serde_json::to_string_pretty(&lens_mapping)?)?;
-        write_string(
-            &evidence_path,
-            &serde_json::to_string_pretty(&evidence_index)?,
-        )?;
-        write_string(&slices_path, &serde_json::to_string_pretty(&slice_index)?)?;
-        ensure_file(&usage_log_path)?;
-
-        let mut index = self.publication_index()?;
-        add_path(&mut index, &self.root, &metadata_path)?;
-        add_path(&mut index, &self.root, &spec_path)?;
-        add_path(&mut index, &self.root, &lens_path)?;
-        add_path(&mut index, &self.root, &markdown_path)?;
-        add_path(&mut index, &self.root, &evidence_path)?;
-        add_path(&mut index, &self.root, &slices_path)?;
-        add_path(&mut index, &self.root, &usage_log_path)?;
-        index.write()?;
-
-        let tree_id = index.write_tree()?;
-        let tree = self.repo.find_tree(tree_id)?;
-        let message = format!("Update skill {skill_id}");
-        let oid = commit_with_parents(&self.repo, &self.signature, &tree, &message)?;
-
-        Ok(SkillCommit {
-            oid: oid.to_string(),
-            message,
-        })
+        self.write_skill_packages(&[(spec, None, None)])
     }
 
     /// Write multiple skill specs + compiled markdown into the archive in a single commit.
@@ -454,8 +423,22 @@ impl GitArchive {
         self.write_skill_packages(&packages)
     }
 
+    /// Nonmutating startup probe. The caller acquires GlobalLock before replay.
+    pub fn has_pending_publications(root: &Path) -> Result<bool> {
+        publication::has_pending(root)
+    }
+
+    /// Recover canonical directory swaps before inspecting SQLite/Git 2PC state.
+    /// Caller must hold GlobalLock when coordinating concurrent writers.
+    pub fn recover_publications(&self) -> Result<usize> {
+        publication::recover(self)
+    }
+
     /// Atomically version canonical skills, provenance, and captured companions.
     /// None preserves an existing snapshot; Some(empty) records an empty package.
+    ///
+    /// Complete directories are prepared and synced before any live path changes.
+    /// The Git commit decides whether recovery completes or restores the originals.
     pub fn write_skill_packages(
         &self,
         skills: &[(
@@ -464,45 +447,101 @@ impl GitArchive {
             Option<&AssetSnapshot>,
         )],
     ) -> Result<SkillCommit> {
+        self.recover_publications()?;
+        let (publication, commit) = self.prepare_skill_packages(skills)?;
+        publication.publish()?;
+        publication.commit(&self.repo)?;
+        publication.finish(&self.repo)?;
+        Ok(commit)
+    }
+
+    fn prepare_skill_packages(
+        &self,
+        skills: &[(
+            &SkillSpec,
+            Option<&crate::core::SkillEvidenceIndex>,
+            Option<&AssetSnapshot>,
+        )],
+    ) -> Result<(publication::CanonicalPublication, SkillCommit)> {
+        self.require_durable_writes()?;
         if skills.is_empty() {
             return Err(MsError::ValidationFailed(
                 "cannot commit an empty skill batch".to_string(),
             ));
         }
-
+        let mut ids = HashSet::new();
         for (spec, _, assets) in skills {
             if let Some(snapshot) = assets {
                 snapshot.validate()?;
             }
-            let skill_id = spec.metadata.id.trim();
-            if skill_id.is_empty() {
+            let id = &spec.metadata.id;
+            if id.trim().is_empty() {
                 return Err(MsError::ValidationFailed(
-                    "skill id must be non-empty".to_string(),
+                    "skill id must be non-empty".into(),
                 ));
             }
-            if skill_id.contains("..") || skill_id.contains('/') || skill_id.contains('\\') {
+            if id.contains("..") || id.contains('/') || id.contains('\\') {
                 return Err(MsError::ValidationFailed(
-                    "skill id must not contain path traversal sequences".to_string(),
+                    "skill id must not contain path traversal sequences".into(),
                 ));
+            }
+            if self.skill_path(id).is_none() || !ids.insert(id) {
+                return Err(MsError::ValidationFailed(format!(
+                    "invalid or duplicate canonical skill ID: {id}"
+                )));
             }
         }
 
-        let mut index = self.publication_index()?;
+        let mut publication = publication::CanonicalPublication::new(self)?;
+        // A separate index ensures interrupted preparation cannot stage partial
+        // artifacts in the user's live repository index.
+        let mut index = git2::Index::open(&publication.index_path())?;
+        if let Some(parent) = publication.parent()? {
+            index.read_tree(&self.repo.find_commit(parent)?.tree()?)?;
+        }
         for (spec, evidence, assets) in skills {
-            let skill_id = spec.metadata.id.trim();
-            let skill_dir = self.root.join("skills/by-id").join(skill_id);
-            fs::create_dir_all(&skill_dir)?;
-            fs::create_dir_all(skill_dir.join("evidence"))?;
-            fs::create_dir_all(skill_dir.join("tests"))?;
-
-            let metadata_path = skill_dir.join("metadata.yaml");
-            let spec_path = skill_dir.join("skill.spec.json");
-            let lens_path = skill_dir.join("spec.lens.json");
-            let markdown_path = skill_dir.join("SKILL.md");
-            let evidence_path = skill_dir.join("evidence.json");
-            let assets_path = skill_dir.join("assets.json");
-            let slices_path = skill_dir.join("slices.json");
-            let usage_log_path = skill_dir.join("usage-log.jsonl");
+            let skill_id = &spec.metadata.id;
+            let skill_dir = publication.stage(self, skill_id)?;
+            let mut names = vec![
+                "metadata.yaml",
+                "skill.spec.json",
+                "spec.lens.json",
+                "SKILL.md",
+                "evidence.json",
+                "slices.json",
+                "usage-log.jsonl",
+            ];
+            let preserved_assets = if assets.is_none() {
+                self.read_committed_file(skill_id, "assets.json", Some(MAX_ASSET_SNAPSHOT_BYTES))?
+            } else {
+                None
+            };
+            if assets.is_some() || preserved_assets.is_some() {
+                names.push("assets.json");
+            }
+            for name in &names {
+                let path = skill_dir.join(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(meta) if !meta.is_file() => {
+                        return Err(MsError::ValidationFailed(format!(
+                            "canonical generated artifact is not a regular file: {skill_id}/{name}"
+                        )));
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            for name in ["evidence", "tests"] {
+                let path = skill_dir.join(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&path)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
 
             let (compiled_markdown, lens_mapping) = compile_with_lens(spec)?;
             let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
@@ -512,47 +551,81 @@ impl GitArchive {
                     .read_committed_evidence(skill_id)?
                     .unwrap_or_else(|| build_default_evidence_index(spec)),
             };
-
-            write_string(&metadata_path, &serde_yaml::to_string(&spec.metadata)?)?;
-            write_string(&spec_path, &serde_json::to_string_pretty(spec)?)?;
-            write_string(&markdown_path, &compiled_markdown)?;
-            write_string(&lens_path, &serde_json::to_string_pretty(&lens_mapping)?)?;
             write_string(
-                &evidence_path,
+                &skill_dir.join("metadata.yaml"),
+                &serde_yaml::to_string(&spec.metadata)?,
+            )?;
+            write_string(
+                &skill_dir.join("skill.spec.json"),
+                &serde_json::to_string_pretty(spec)?,
+            )?;
+            write_string(&skill_dir.join("SKILL.md"), &compiled_markdown)?;
+            write_string(
+                &skill_dir.join("spec.lens.json"),
+                &serde_json::to_string_pretty(&lens_mapping)?,
+            )?;
+            write_string(
+                &skill_dir.join("evidence.json"),
                 &serde_json::to_string_pretty(&evidence_index)?,
             )?;
-            write_string(&slices_path, &serde_json::to_string_pretty(&slice_index)?)?;
+            write_string(
+                &skill_dir.join("slices.json"),
+                &serde_json::to_string_pretty(&slice_index)?,
+            )?;
             if let Some(snapshot) = assets {
-                write_string(&assets_path, &serde_json::to_string_pretty(snapshot)?)?;
+                write_string(
+                    &skill_dir.join("assets.json"),
+                    &serde_json::to_string_pretty(snapshot)?,
+                )?;
+            } else if let Some(bytes) = preserved_assets {
+                // None preserves the committed snapshot, never an abandoned
+                // partial live sidecar from an earlier interrupted write.
+                fs::write(skill_dir.join("assets.json"), bytes)?;
             }
-            ensure_file(&usage_log_path)?;
-
-            add_path(&mut index, &self.root, &metadata_path)?;
-            add_path(&mut index, &self.root, &spec_path)?;
-            add_path(&mut index, &self.root, &lens_path)?;
-            add_path(&mut index, &self.root, &markdown_path)?;
-            add_path(&mut index, &self.root, &evidence_path)?;
-            if assets.is_some() {
-                add_path(&mut index, &self.root, &assets_path)?;
+            ensure_file(&skill_dir.join("usage-log.jsonl"))?;
+            for name in names {
+                if name == "assets.json" && assets.is_none() {
+                    continue;
+                }
+                add_prepared_path(
+                    &self.repo,
+                    &mut index,
+                    &skill_dir.join(name),
+                    &format!("skills/by-id/{skill_id}/{name}"),
+                )?;
             }
-            add_path(&mut index, &self.root, &slices_path)?;
-            add_path(&mut index, &self.root, &usage_log_path)?;
         }
-
         index.write()?;
-        let tree_id = index.write_tree()?;
+        let tree_id = index.write_tree_to(&self.repo)?;
         let tree = self.repo.find_tree(tree_id)?;
         let message = if skills.len() == 1 {
-            format!("Update skill {}", skills[0].0.metadata.id.trim())
+            format!("Update skill {}", skills[0].0.metadata.id)
         } else {
             format!("Update {} skills", skills.len())
         };
-        let oid = commit_with_parents(&self.repo, &self.signature, &tree, &message)?;
-
-        Ok(SkillCommit {
-            oid: oid.to_string(),
-            message,
-        })
+        let parents = publication
+            .parent()?
+            .map(|oid| self.repo.find_commit(oid))
+            .transpose()?;
+        let parent_refs: Vec<_> = parents.iter().collect();
+        // Creating the object does not decide the transaction. Only the later
+        // compare-and-swap of HEAD, after directory publication, commits it.
+        let oid = self.repo.commit(
+            None,
+            &self.signature,
+            &self.signature,
+            &message,
+            &tree,
+            &parent_refs,
+        )?;
+        publication.seal(oid)?;
+        Ok((
+            publication,
+            SkillCommit {
+                oid: oid.to_string(),
+                message,
+            },
+        ))
     }
 
     /// Read a skill spec from the archive.
@@ -579,6 +652,8 @@ impl GitArchive {
 
     /// Delete a skill directory and commit the removal.
     pub fn delete_skill(&self, skill_id: &str) -> Result<SkillCommit> {
+        self.require_durable_writes()?;
+        self.recover_publications()?;
         let skill_dir = self.skill_path(skill_id).ok_or_else(|| {
             MsError::ValidationFailed("skill id contains path traversal sequences".to_string())
         })?;
@@ -663,6 +738,41 @@ fn ensure_file(path: &Path) -> Result<()> {
     if !path.exists() {
         write_string(path, "")?;
     }
+    Ok(())
+}
+
+/// Add staged bytes under their canonical Git path, never their staging path.
+fn add_prepared_path(
+    repo: &Repository,
+    index: &mut git2::Index,
+    source: &Path,
+    canonical_path: &str,
+) -> Result<()> {
+    let bytes = fs::read(source)?;
+    #[cfg(unix)]
+    let executable = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(source)?.permissions().mode() & 0o111 != 0
+    };
+    #[cfg(not(unix))]
+    let executable = false;
+    let entry = git2::IndexEntry {
+        ctime: git2::IndexTime::new(0, 0),
+        mtime: git2::IndexTime::new(0, 0),
+        dev: 0,
+        ino: 0,
+        mode: if executable { 0o100755 } else { 0o100644 },
+        uid: 0,
+        gid: 0,
+        file_size: u32::try_from(bytes.len()).map_err(|_| {
+            MsError::ValidationFailed("canonical artifact is too large for Git".into())
+        })?,
+        id: repo.blob(&bytes)?,
+        flags: 0,
+        flags_extended: 0,
+        path: canonical_path.as_bytes().to_vec(),
+    };
+    index.add(&entry)?;
     Ok(())
 }
 
