@@ -716,7 +716,7 @@ fn parse_inline_tool_markers(content: &str, msg_index: usize) -> Vec<ToolCall> {
         let arguments = match (name_lower.as_str(), detail) {
             // A description is not command source. Only structured exports may
             // populate command/cmd for executable recipe extraction.
-            ("bash" | "shell" | "command" | "terminal" | "exec", Some(d)) => {
+            (name, Some(d)) if is_shell_tool(name) => {
                 serde_json::json!({ "description": d })
             }
             // File-oriented tools: the detail is a file path.
@@ -835,6 +835,27 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+}
+
+/// Shell tool names emitted by supported agents in CASS exports.
+pub(crate) fn is_shell_tool(name: &str) -> bool {
+    ["bash", "shell", "command", "terminal", "exec", "exec_command", "functions.exec_command"]
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+impl ToolCall {
+    /// Only structured invocation arguments are executable evidence. A display
+    /// description from an inline marker cannot reconstruct the original command.
+    pub(crate) fn shell_command(&self) -> Option<&str> {
+        if !is_shell_tool(&self.name) {
+            return None;
+        }
+        self.arguments
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| self.arguments.get("cmd").and_then(serde_json::Value::as_str))
+    }
 }
 
 /// Tool result within a message

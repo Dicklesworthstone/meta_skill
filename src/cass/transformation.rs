@@ -565,15 +565,7 @@ fn matching_command_recipe(
             continue;
         }
         for call in &msg.tool_calls {
-            if matches!(
-                call.name.to_ascii_lowercase().as_str(),
-                "bash" | "shell" | "command" | "terminal" | "exec"
-            ) && let Some(command) = call
-                .arguments
-                .get("command")
-                .or_else(|| call.arguments.get("cmd"))
-                .and_then(|value| value.as_str())
-            {
+            if let Some(command) = call.shell_command() {
                 calls.push((msg.index, command));
             }
         }
@@ -1516,7 +1508,7 @@ case "$1" in
             reversed) first='cargo doc'; second='cargo test' ;;
             discussion) echo '[{"role":"assistant","content":"cargo test then cargo doc"}]'; exit 0 ;;
         esac
-        printf '[{"role":"user","content":"project %s"},{"role":"assistant","tool_calls":[{"id":"1","name":"Bash","arguments":{"command":"%s"}}]},{"role":"assistant","tool_calls":[{"id":"2","name":"Bash","arguments":{"command":"%s"}}]}]' "$2" "$first" "$second"
+        printf '[{"role":"user","content":"project %s"},{"role":"assistant","tool_calls":[{"id":"1","name":"exec_command","arguments":{"cmd":"%s"}}]},{"role":"assistant","tool_calls":[{"id":"2","name":"functions.exec_command","arguments":{"cmd":"%s"}}]}]' "$2" "$first" "$second"
         ;;
     *) exit 1 ;;
 esac

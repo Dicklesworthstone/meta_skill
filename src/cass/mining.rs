@@ -373,8 +373,8 @@ fn classify_message_phase(msg: &super::client::SessionMessage) -> SessionPhase {
                 return SessionPhase::Change;
             }
             // Bash commands need deeper analysis
-            "bash" | "shell" | "command" | "terminal" | "exec" => {
-                if let Some(cmd) = tool.arguments.get("command").and_then(|v| v.as_str()) {
+            name if super::client::is_shell_tool(name) => {
+                if let Some(cmd) = tool.shell_command() {
                     return classify_bash_command(cmd);
                 }
             }
@@ -1161,22 +1161,7 @@ fn extract_command_patterns(session: &Session) -> Option<ExtractedPattern> {
 
     for msg in &session.messages {
         for tool_call in &msg.tool_calls {
-            let tool_name = tool_call.name.to_lowercase();
-            let is_command_tool = matches!(
-                tool_name.as_str(),
-                "bash" | "shell" | "command" | "terminal" | "exec"
-            );
-            if !is_command_tool {
-                continue;
-            }
-
-            let cmd = tool_call
-                .arguments
-                .get("command")
-                .and_then(|v| v.as_str())
-                .or_else(|| tool_call.arguments.get("cmd").and_then(|v| v.as_str()));
-
-            if let Some(cmd) = cmd {
+            if let Some(cmd) = tool_call.shell_command() {
                 commands.push(cmd.to_string());
                 evidence.push(EvidenceRef {
                     session_id: session.id.clone(),
@@ -1368,8 +1353,8 @@ fn collect_phase_actions(session: &Session, segment: &SessionSegment) -> Vec<Str
         if let Some(msg) = session.messages.get(idx) {
             for tool in &msg.tool_calls {
                 match tool.name.to_lowercase().as_str() {
-                    "bash" | "shell" | "command" | "terminal" | "exec" => {
-                        if let Some(cmd) = tool.arguments.get("command").and_then(|v| v.as_str()) {
+                    name if super::client::is_shell_tool(name) => {
+                        if let Some(cmd) = tool.shell_command() {
                             actions.push(format!("Run: {}", truncate(cmd, 50)));
                         }
                     }
@@ -1471,8 +1456,8 @@ fn extract_error_patterns(session: &Session) -> Vec<ExtractedPattern> {
                                 .push(format!("Fix in {}", path_basename(path)));
                         }
                     }
-                    "bash" | "shell" | "command" | "terminal" | "exec" => {
-                        if let Some(cmd) = tool.arguments.get("command").and_then(|v| v.as_str()) {
+                    name if super::client::is_shell_tool(name) => {
+                        if let Some(cmd) = tool.shell_command() {
                             if !classify_bash_command(cmd).eq(&SessionPhase::Reconnaissance) {
                                 err_ctx
                                     .resolution_steps
@@ -1850,10 +1835,7 @@ fn extract_tool_patterns(session: &Session) -> Vec<ExtractedPattern> {
     for msg in &session.messages {
         for tool in &msg.tool_calls {
             let name_lower = tool.name.to_lowercase();
-            if matches!(
-                name_lower.as_str(),
-                "bash" | "shell" | "command" | "terminal" | "exec"
-            ) {
+            if super::client::is_shell_tool(&name_lower) {
                 continue;
             }
             let entry = tool_stats
@@ -3340,6 +3322,31 @@ And more text.
             SessionPhase::Validation,
             "echo 'checking connection' should not be Validation"
         );
+    }
+
+    #[test]
+    fn codex_shell_calls_feed_command_and_workflow_mining() {
+        let mut session = one_message("", None, None);
+        let msg = &mut session.messages[0];
+        msg.tool_calls = [
+            ("exec_command", serde_json::json!({"cmd": "cargo test"})),
+            ("functions.exec_command", serde_json::json!({"cmd": "cargo doc"})),
+            ("functions.exec_command", serde_json::json!({"description": "release notes"})),
+            ("custom.exec_command", serde_json::json!({"cmd": "unrelated tool input"})),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| super::super::client::ToolCall {
+            id: i.to_string(), name: name.to_string(), arguments,
+        })
+        .collect();
+        assert_eq!(classify_message_phase(msg), SessionPhase::Validation);
+        let extracted = extract_command_patterns(&session).unwrap();
+        let PatternType::CommandPattern { commands, .. } = extracted.pattern_type else {
+            panic!("expected a command recipe")
+        };
+        assert_eq!(commands, ["cargo test", "cargo doc"]);
+        assert_eq!(extracted.evidence.len(), 2);
     }
 
     #[test]

@@ -350,23 +350,18 @@ fn has_code_changes(messages: &[SessionMessage]) -> bool {
                 || name_lower.contains("edit")
                 || name_lower.contains("create")
                 || name_lower.contains("modify")
-                || name_lower == "bash"
             {
-                // For bash, check if it's a git commit or write operation
-                if name_lower == "bash" {
-                    if let Some(cmd) = tool_call.arguments.get("command").and_then(|v| v.as_str()) {
-                        let cmd_lower = cmd.to_lowercase();
-                        if cmd_lower.contains("git commit")
-                            || cmd_lower.contains("git add")
-                            || cmd_lower.contains("echo")
-                            || cmd_lower.contains('>')
-                            || cmd_lower.contains("sed")
-                            || cmd_lower.contains("patch")
-                        {
-                            return true;
-                        }
-                    }
-                } else {
+                return true;
+            }
+            if let Some(cmd) = tool_call.shell_command() {
+                let cmd_lower = cmd.to_lowercase();
+                if cmd_lower.contains("git commit")
+                    || cmd_lower.contains("git add")
+                    || cmd_lower.contains("echo")
+                    || cmd_lower.contains('>')
+                    || cmd_lower.contains("sed")
+                    || cmd_lower.contains("patch")
+                {
                     return true;
                 }
             }
@@ -427,16 +422,14 @@ fn has_backtracking(messages: &[SessionMessage]) -> bool {
 
         // Check tool calls for revert patterns
         for tool_call in &msg.tool_calls {
-            if tool_call.name.to_lowercase() == "bash" {
-                if let Some(cmd) = tool_call.arguments.get("command").and_then(|v| v.as_str()) {
-                    let cmd_lower = cmd.to_lowercase();
-                    if cmd_lower.contains("git checkout")
-                        || cmd_lower.contains("git reset")
-                        || cmd_lower.contains("git revert")
-                        || cmd_lower.contains("git restore")
-                    {
-                        revert_count += 1;
-                    }
+            if let Some(cmd) = tool_call.shell_command() {
+                let cmd_lower = cmd.to_lowercase();
+                if cmd_lower.contains("git checkout")
+                    || cmd_lower.contains("git reset")
+                    || cmd_lower.contains("git revert")
+                    || cmd_lower.contains("git restore")
+                {
+                    revert_count += 1;
                 }
             }
         }
