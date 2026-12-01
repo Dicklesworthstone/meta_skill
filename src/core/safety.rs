@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -83,15 +84,44 @@ impl DcgGuard {
 
     #[must_use]
     pub fn version(&self) -> Option<String> {
-        let output = Command::new(&self.dcg_bin).arg("--version").output().ok()?;
+        self.version_until(None).ok().flatten()
+    }
+
+    /// Probe optional DCG availability without turning an expired build budget
+    /// into permission to skip the safety gate.
+    pub fn version_until(&self, deadline: Option<Instant>) -> Result<Option<String>> {
+        let mut command = Command::new(&self.dcg_bin);
+        command.arg("--version");
+        let output = match deadline {
+            Some(deadline) => {
+                crate::utils::process::output_until(&mut command, deadline, usize::MAX)
+            }
+            None => command.output().map_err(MsError::from),
+        };
+        let output = match output {
+            Ok(output) => output,
+            Err(error @ MsError::Timeout(_)) => return Err(error),
+            Err(_) => return Ok(None),
+        };
         if !output.status.success() {
-            return None;
+            return Ok(None);
         }
         let raw = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if raw.is_empty() { None } else { Some(raw) }
+        Ok(if raw.is_empty() { None } else { Some(raw) })
     }
 
     pub fn evaluate_command(&self, command: &str) -> Result<DcgDecision> {
+        self.evaluate_command_until(command, None)
+    }
+
+    pub fn evaluate_command_until(
+        &self,
+        command: &str,
+        deadline: Option<Instant>,
+    ) -> Result<DcgDecision> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(MsError::Timeout("command deadline exceeded".into()));
+        }
         if command.trim().is_empty() {
             return Ok(DcgDecision::allowed("empty command".to_string()));
         }
@@ -113,9 +143,12 @@ impl DcgGuard {
             cmd.env("DCG_PACKS", self.packs.join(","));
         }
 
-        let output = cmd
-            .output()
-            .map_err(|err| MsError::Config(format!("dcg explain failed: {err}")))?;
+        let output = match deadline {
+            Some(deadline) => crate::utils::process::output_until(&mut cmd, deadline, usize::MAX)?,
+            None => cmd
+                .output()
+                .map_err(|err| MsError::Config(format!("dcg explain failed: {err}")))?,
+        };
         if !output.status.success() {
             return Err(MsError::Config(format!(
                 "dcg explain failed: {}",
@@ -370,5 +403,60 @@ mod tests {
         assert!(!decision.allowed);
         assert_eq!(decision.tier, SafetyTier::Critical);
         assert!(decision.reason.contains("command too long"));
+    }
+
+    #[cfg(unix)]
+    fn scripted_guard(directory: &std::path::Path, script: &str) -> DcgGuard {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("dcg");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        DcgGuard::new(path, Vec::new(), "json".into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_version_probe_is_not_missing_dcg() {
+        let directory = tempfile::tempdir().unwrap();
+        let guard = scripted_guard(directory.path(), "#!/bin/sh\nsleep 5 &\nexit 0\n");
+        let start = Instant::now();
+        let error = guard
+            .version_until(Some(start + std::time::Duration::from_millis(80)))
+            .unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_missing_guard_still_has_no_version_before_the_deadline() {
+        let guard = DcgGuard::new(
+            PathBuf::from("/nonexistent/meta-skill-dcg"),
+            Vec::new(),
+            "json".into(),
+        );
+        assert!(
+            guard
+                .version_until(Some(Instant::now() + std::time::Duration::from_secs(1)))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dcg_decisions_are_parsed_before_the_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let guard = scripted_guard(
+            directory.path(),
+            "#!/bin/sh\nprintf '%s\\n' '{\"decision\":\"allow\"}'\n",
+        );
+        let decision = guard
+            .evaluate_command_until(
+                "cass search --robot",
+                Some(Instant::now() + std::time::Duration::from_secs(3)),
+            )
+            .unwrap();
+        assert!(decision.allowed);
     }
 }

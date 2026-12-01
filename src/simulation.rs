@@ -4,7 +4,6 @@
 //! emits a structured report.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +21,9 @@ use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
 use crate::storage::git::GitArchive;
 use crate::storage::sqlite::SkillRecord;
+#[cfg(test)]
+use crate::utils::process::capture_bounded;
+use crate::utils::process::output_until;
 
 #[derive(Debug, Clone)]
 pub struct SimulationConfig {
@@ -791,113 +793,15 @@ fn execute_with_timeout(
     timeout: Duration,
     max_output_bytes: usize,
 ) -> Result<std::process::Output> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    let mut child = command.spawn().map_err(|err| {
-        MsError::Config(format!(
-            "failed to execute command '{}': {err}",
-            command_str(command)
-        ))
-    })?;
-    let start = Instant::now();
-    let stdout = child.stdout.take().expect("stdout was piped");
-    let stderr = child.stderr.take().expect("stderr was piped");
-    let (stdout_tx, stdout_rx) = std::sync::mpsc::sync_channel(1);
-    let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = stdout_tx.send(capture_bounded(stdout, max_output_bytes));
-    });
-    std::thread::spawn(move || {
-        let _ = stderr_tx.send(capture_bounded(stderr, max_output_bytes));
-    });
-
-    let timed_out =
-        || MsError::Timeout(format!("command timed out after {}ms", timeout.as_millis()));
-    loop {
-        if start.elapsed() >= timeout {
-            terminate_child(&mut child);
-            return Err(timed_out());
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| MsError::Config("command timeout is too large".into()))?;
+    output_until(command, deadline, max_output_bytes).map_err(|error| match error {
+        MsError::Timeout(_) => {
+            MsError::Timeout(format!("command timed out after {}ms", timeout.as_millis()))
         }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                // A background descendant can keep either pipe open after its
-                // shell exits. Reading output must obey the same deadline.
-                let capture = || -> Result<std::process::Output> {
-                    let stdout = stdout_rx
-                        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-                        .map_err(|_| timed_out())??;
-                    let stderr = stderr_rx
-                        .recv_timeout(timeout.saturating_sub(start.elapsed()))
-                        .map_err(|_| timed_out())??;
-                    Ok(std::process::Output {
-                        status,
-                        stdout,
-                        stderr,
-                    })
-                };
-                let output = capture();
-                // A descendant may close both pipes and continue running after
-                // the shell exits. Clean up its group even on successful output.
-                terminate_child(&mut child);
-                return output;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                terminate_child(&mut child);
-                return Err(MsError::Config(format!("failed to poll command: {error}")));
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10).min(timeout.saturating_sub(start.elapsed())));
-    }
-}
-
-/// Drain both pipes continuously while retaining only a bounded prefix plus one
-/// byte so the existing renderer can report truncation without unbounded memory.
-fn capture_bounded(mut reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    let limit = max_bytes.saturating_add(1);
-    let mut retained = Vec::with_capacity(limit.min(8192));
-    let mut buffer = [0u8; 8192];
-    loop {
-        let count = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(count) => count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        };
-        let keep = count.min(limit.saturating_sub(retained.len()));
-        retained.extend_from_slice(&buffer[..keep]);
-    }
-    Ok(retained)
-}
-
-/// Commands get their own process group on Unix. Stop remaining descendants
-/// when their shell finishes or times out, and reap the shell if needed.
-fn terminate_child(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    {
-        let group = format!("-{}", child.id());
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &group])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+        other => other,
+    })
 }
 
 fn truncate_output(bytes: &[u8], max: usize) -> String {
@@ -911,16 +815,6 @@ fn truncate_output(bytes: &[u8], max: usize) -> String {
     } else {
         text
     }
-}
-
-fn command_str(command: &Command) -> String {
-    let mut out = String::new();
-    out.push_str(command.get_program().to_string_lossy().as_ref());
-    for arg in command.get_args() {
-        out.push(' ');
-        out.push_str(arg.to_string_lossy().as_ref());
-    }
-    out
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {

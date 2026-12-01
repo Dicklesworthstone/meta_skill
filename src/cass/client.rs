@@ -4,7 +4,8 @@
 //! Never runs bare cass - always uses --robot/--json for automation.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::Instant;
 
 use crate::storage::conn::{Connection, ConnectionExt};
 use fsqlite::compat::{OptionalExtension, RowExt};
@@ -37,6 +38,9 @@ pub struct CassClient {
 
     /// Optional safety gate for command execution
     safety: Option<SafetyGate>,
+
+    /// Shared deadline for one autonomous build attempt, including all probes.
+    deadline: Option<Instant>,
 }
 
 impl CassClient {
@@ -51,6 +55,7 @@ impl CassClient {
             data_dir: None,
             fingerprint_cache: None,
             safety: None,
+            deadline: None,
         }
     }
 
@@ -64,6 +69,7 @@ impl CassClient {
             data_dir: None,
             fingerprint_cache: None,
             safety: None,
+            deadline: None,
         }
     }
 
@@ -92,6 +98,7 @@ impl CassClient {
             data_dir: None,
             fingerprint_cache: None,
             safety: None,
+            deadline: None,
         };
         if let Ok(dir) = std::env::var("CASS_DATA_DIR") {
             if !dir.trim().is_empty() {
@@ -152,20 +159,33 @@ impl CassClient {
         self
     }
 
+    /// Bound every operation by the same absolute deadline, rather than giving
+    /// each search page, availability probe, or export a fresh time allowance.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
     /// Check if CASS is available and responsive
     pub fn is_available(&self) -> bool {
+        self.check_available().unwrap_or(false)
+    }
+
+    /// Preserve deadline expiration for callers that must distinguish an
+    /// interrupted scan from an unavailable binary or an exhausted search.
+    fn check_available(&self) -> Result<bool> {
+        self.check_deadline()?;
         if !self.enabled {
-            return false;
+            return Ok(false);
         }
         let mut cmd = Command::new(&self.cass_bin);
         cmd.arg("--version");
-        if let Some(gate) = self.safety.as_ref() {
-            let command_str = command_string(&cmd);
-            if gate.enforce(&command_str, None).is_err() {
-                return false;
-            }
+        match self.command_output(&mut cmd) {
+            Ok(output) => Ok(output.status.success()),
+            Err(error @ MsError::Timeout(_)) => Err(error),
+            Err(_) => Ok(false),
         }
-        cmd.output().map(|o| o.status.success()).unwrap_or(false)
     }
 
     /// Check whether a `SessionMatch` satisfies configured `session_pattern` and `since` filters.
@@ -216,12 +236,14 @@ impl CassClient {
         let results: CassSearchResults = serde_json::from_slice(&output)
             .map_err(|e| MsError::CassUnavailable(format!("Failed to parse search output: {e}")))?;
 
-        Ok(results
+        let matches = results
             .hits
             .into_iter()
             .map(normalize_match)
             .filter(|m| self.matches_filters(m))
-            .collect())
+            .collect();
+        self.check_deadline()?;
+        Ok(matches)
     }
 
     /// Fetch a full session by its file path.
@@ -242,8 +264,11 @@ impl CassClient {
             "json",
             "--include-tools",
         ])?;
-        session_from_export(session_path, &output)
-            .map_err(|e| MsError::CassUnavailable(format!("Failed to parse session export: {e}")))
+        let session = session_from_export(session_path, &output).map_err(|e| {
+            MsError::CassUnavailable(format!("Failed to parse session export: {e}"))
+        })?;
+        self.check_deadline()?;
+        Ok(session)
     }
 
     /// Resolve a stored evidence reference to an exported session.
@@ -277,6 +302,7 @@ impl CassClient {
             let returned = results.hits.len();
             hits_seen = hits_seen.saturating_add(returned);
             for hit in results.hits.into_iter().map(normalize_match) {
+                self.check_deadline()?;
                 if hit.session_id != session_ref && session_id_from_path(&hit.path) != session_ref {
                     continue;
                 }
@@ -287,6 +313,7 @@ impl CassClient {
                 }
                 source_path = Some(hit.path);
             }
+            self.check_deadline()?;
             let has_cursor_metadata = results
                 .metadata
                 .as_ref()
@@ -420,6 +447,7 @@ impl CassClient {
                 .and_then(|metadata| metadata.next_cursor)
                 .filter(|value| !value.is_empty());
             for mut matched in results.hits.into_iter().map(normalize_match) {
+                self.check_deadline()?;
                 if excluded_paths.contains(&matched.path)
                     || !self.matches_filters(&matched)
                     || !seen_paths.insert(matched.path.clone())
@@ -439,9 +467,11 @@ impl CassClient {
                 }
                 delta.push(matched);
                 if delta.len() == limit {
+                    self.check_deadline()?;
                     return Ok(delta);
                 }
             }
+            self.check_deadline()?;
             match next_cursor {
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
@@ -496,7 +526,7 @@ impl CassClient {
 
     /// Run a CASS command and return stdout
     fn run_command(&self, args: &[&str]) -> Result<Vec<u8>> {
-        if !self.is_available() {
+        if !self.check_available()? {
             return Err(MsError::CassUnavailable(
                 "CASS binary not found or not executable".into(),
             ));
@@ -510,12 +540,7 @@ impl CassClient {
             cmd.args(["--data-dir", &data_dir.to_string_lossy()]);
         }
 
-        if let Some(gate) = self.safety.as_ref() {
-            let command_str = command_string(&cmd);
-            gate.enforce(&command_str, None)?;
-        }
-
-        let output = cmd.output()?;
+        let output = self.command_output(&mut cmd)?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -526,6 +551,35 @@ impl CassClient {
         }
 
         Ok(output.stdout)
+    }
+
+    fn check_deadline(&self) -> Result<()> {
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Err(MsError::Timeout(
+                "CASS operation exceeded the autonomous build duration".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn command_output(&self, command: &mut Command) -> Result<Output> {
+        self.check_deadline()?;
+        if let Some(gate) = self.safety.as_ref() {
+            gate.enforce_until(&command_string(command), None, self.deadline)?;
+        }
+        self.check_deadline()?;
+        let output = if let Some(deadline) = self.deadline {
+            // CASS returns complete JSON documents. Preserve their full output;
+            // truncating a response would corrupt exports and fingerprints.
+            crate::utils::process::output_until(command, deadline, usize::MAX)?
+        } else {
+            command.output()?
+        };
+        self.check_deadline()?;
+        Ok(output)
     }
 }
 
@@ -1522,6 +1576,55 @@ esac
     fn test_incremental_scan_with_zero_limit_does_not_spawn_cass() {
         let client = CassClient::with_binary("/nonexistent/cass");
         assert!(client.incremental_sessions(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired_build_deadline_is_not_binary_unavailability_or_empty_search() {
+        let client = CassClient::with_binary("/nonexistent/cass").with_deadline(Instant::now());
+        assert!(matches!(client.search("*", 1), Err(MsError::Timeout(_))));
+        assert!(matches!(
+            client.incremental_sessions(1),
+            Err(MsError::Timeout(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_deadline_bounds_cass_probe_and_session_export() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let directory = tempdir().unwrap();
+        let binary = directory.path().join("slow-cass");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version)
+    if [ "$(cat "$task_root/stall")" = probe ]; then sleep 10; fi
+    echo 'cass 0.6.0' ;;
+  search) echo '{"hits":[],"_meta":{"next_cursor":null}}' ;;
+  export) sleep 10; echo '[]' ;;
+  *) exit 64 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for phase in ["probe", "export"] {
+            std::fs::write(directory.path().join("stall"), phase).unwrap();
+            let started = Instant::now();
+            let client = CassClient::with_binary(&binary)
+                .with_deadline(started + Duration::from_millis(150));
+            let error = if phase == "probe" {
+                client.incremental_sessions(1).unwrap_err()
+            } else {
+                client.get_session("/sessions/one.jsonl").unwrap_err()
+            };
+            assert!(matches!(error, MsError::Timeout(_)), "{phase}: {error}");
+            assert!(started.elapsed() < Duration::from_secs(3), "{phase}");
+        }
     }
 
     #[cfg(unix)]

@@ -354,6 +354,17 @@ impl BuildSession {
             }
         })
     }
+
+    /// One absolute deadline shared by all subprocesses in this attempt.
+    fn deadline(&self) -> Result<Option<Instant>> {
+        self.max_duration
+            .map(|duration| {
+                self.started_at.checked_add(duration).ok_or_else(|| {
+                    MsError::Config("--duration exceeds the supported clock range".into())
+                })
+            })
+            .transpose()
+    }
 }
 
 /// Parse a duration string like "4h", "30m", "2h30m", "1h15m30s".
@@ -980,6 +991,7 @@ fn extend_with_cm_queries(
                     matches.extend(found);
                     used.push(suggested.clone());
                 }
+                Err(error @ MsError::Timeout(_)) => return Err(error),
                 Err(error) if query == "*" => return Err(error),
                 Err(_) => {
                     tracing::warn!(
@@ -2266,9 +2278,26 @@ fn run_auto_session(
     saved: &mut AutoBuildCheckpoint,
     tracker: Option<BeadsTracker>,
 ) -> Result<()> {
+    match run_auto_session_inner(ctx, session, saved, tracker) {
+        Err(MsError::Timeout(_)) if session.is_timed_out() => {
+            // An interrupted search/export is unfinished work. Keep the exact
+            // phase and cursor so retrying cannot masquerade as an empty scan.
+            output_auto_timeout(ctx, session, saved)
+        }
+        result => result,
+    }
+}
+
+fn run_auto_session_inner(
+    ctx: &AppContext,
+    session: &mut BuildSession,
+    saved: &mut AutoBuildCheckpoint,
+    tracker: Option<BeadsTracker>,
+) -> Result<()> {
     use crate::cass::mining::{extract_from_session, extract_from_session_unredacted};
 
     saved.validate()?;
+    let deadline = session.deadline()?;
     let args = saved.options.clone();
     let query = args
         .from_cass
@@ -2279,9 +2308,12 @@ fn run_auto_session(
         BuildPhase::SearchSessions | BuildPhase::QualityFilter | BuildPhase::ExtractPatterns
     ) {
         let mut client = saved.cass_client()?;
+        if let Some(deadline) = deadline {
+            client = client.with_deadline(deadline);
+        }
         // Replay keeps the saved CASS inputs, while still enforcing the current
         // machine's configured command guard exactly as CassClient::from_context does.
-        let gate = crate::security::SafetyGate::from_context(ctx);
+        let gate = crate::security::SafetyGate::from_context_until(ctx, deadline)?;
         let custom_dcg = ctx.config.safety.dcg_bin != std::path::Path::new("dcg");
         if custom_dcg || gate.status().dcg_version.is_some() {
             client = client.with_safety(gate);
@@ -2324,6 +2356,9 @@ fn run_auto_session(
         )?;
         append_auto_candidates(ctx, saved, matches)?;
         if saved.candidates.is_empty() {
+            if session.is_timed_out() {
+                return output_auto_timeout(ctx, session, saved);
+            }
             if query == "*" {
                 // An exhausted incremental scan is a successful no-op. In particular,
                 // keep a previous published build intact instead of rebuilding its
@@ -2535,6 +2570,9 @@ fn run_auto_session(
             session.phase_progress = saved.quality_cursor as f64 / saved.candidates.len() as f64;
             session.save_auto_checkpoint(&ctx.ms_root, saved)?;
         }
+        if session.is_timed_out() {
+            return output_auto_timeout(ctx, session, saved);
+        }
         if saved.sources.is_empty() {
             save_auto_failure(ctx, session, saved, "No sessions passed quality threshold")?;
             if let Some(tracker) = &tracker {
@@ -2569,8 +2607,16 @@ fn run_auto_session(
                 session.save_auto_checkpoint(&ctx.ms_root, saved)?;
             }
         }
-        saved.patterns =
-            crate::cass::mining::aggregate_patterns(std::mem::take(&mut saved.patterns))?;
+        // Refinement can time out after aggregation has been checkpointed.
+        // Corroboration is not idempotent: always rebuild from the immutable
+        // per-session observations so resume cannot increase confidence again.
+        saved.patterns = crate::cass::mining::aggregate_patterns(
+            saved
+                .sources
+                .iter()
+                .flat_map(|source| source.patterns.iter().cloned())
+                .collect(),
+        )?;
         if saved.patterns.is_empty() {
             save_auto_failure(ctx, session, saved, "No patterns extracted from sessions")?;
             if let Some(tracker) = &tracker {
@@ -2621,9 +2667,15 @@ fn run_auto_session(
                 }
                 _ => None,
             };
-            if let Ok((rule, evidence)) = transformer.transform_with_evidence(&instance, commands) {
-                saved.refinement_note = Some(rule.principle);
-                saved.refinement_evidence = evidence;
+            match transformer.transform_with_evidence(&instance, commands) {
+                Ok((rule, evidence)) => {
+                    saved.refinement_note = Some(rule.principle);
+                    saved.refinement_evidence = evidence;
+                }
+                // Preserve unfinished refinement for resume; timing out is not
+                // evidence that generalization had no useful result.
+                Err(error @ MsError::Timeout(_)) => return Err(error),
+                Err(_) => {}
             }
         }
         saved.refinement_done = true;
@@ -2680,6 +2732,9 @@ fn run_auto_session(
                 .as_deref()
                 .unwrap_or("unsupported checkpoint state"),
         )));
+    }
+    if session.is_timed_out() {
+        return output_auto_timeout(ctx, session, saved);
     }
     publish_auto_build(saved)?;
     let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;

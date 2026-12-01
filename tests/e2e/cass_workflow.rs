@@ -111,6 +111,128 @@ echo '{"decision":"allow","reason":"stand-in test guard"}'
 
 #[cfg(unix)]
 #[test]
+fn test_auto_build_deadlines_preserve_discovery_and_export_for_resume() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let mut fixture = E2EFixture::new("auto_build_deadline_resume");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let cass = fixture.root.join("deadline-cass");
+    fs::write(
+        &cass,
+        r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    if [ "$(cat "$task_root/stall")" = search ]; then sleep 10; fi
+    if [ "$2" = '*' ]; then
+      echo '{"hits":[{"source_path":"/sessions/one.jsonl"}],"_meta":{"next_cursor":null}}'
+    else echo '{"hits":[]}'; fi ;;
+  export)
+    if [ "$(cat "$task_root/stall")" = export ]; then sleep 10; fi
+    echo '[{"role":"assistant","content":"Always validate the workspace.","tool_calls":[{"id":"check","name":"Bash","arguments":{"command":"cargo test --workspace"}}]}]' ;;
+  *) exit 64 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let environment = [
+        ("MS_CASS_PATH", cass.to_str().unwrap()),
+        ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+    ];
+    let built = fixture.root.join("deadline-skill");
+    fs::create_dir_all(&built)?;
+    const PREVIOUS: &str = "Prior published skill.\n";
+    fs::write(built.join("SKILL.md"), PREVIOUS)?;
+    fs::write(fixture.root.join("stall"), "search")?;
+    let started = Instant::now();
+    let stopped = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "*",
+            "--sessions",
+            "1",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.1",
+            "--no-antipatterns",
+            "--duration",
+            "1s",
+            "--name",
+            "deadline-skill",
+            "--output",
+            built.to_str().unwrap(),
+        ],
+        &environment,
+    );
+    fixture.assert_success(&stopped, "search timeout preserves a resumable build");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let summary = stopped.json();
+    assert_eq!(summary["status"], "timeout");
+    assert_eq!(summary["phase"], "search_sessions");
+    let id = summary["session_id"].as_str().unwrap().to_string();
+    let checkpoint_path = fixture
+        .ms_root
+        .join("checkpoints")
+        .join(format!("{id}.json"));
+    assert!(
+        checkpoint_path.exists(),
+        "timeout must not retire the checkpoint as a no-op"
+    );
+    assert_eq!(fs::read_to_string(built.join("SKILL.md"))?, PREVIOUS);
+
+    // Each resume receives a new attempt budget while retaining the saved inputs.
+    fs::write(fixture.root.join("stall"), "export")?;
+    let started = Instant::now();
+    let stopped = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", &id, "--duration", "1s"],
+        &environment,
+    );
+    fixture.assert_success(&stopped, "export timeout leaves its candidate pending");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(stopped.json()["status"], "timeout");
+    assert_eq!(stopped.json()["phase"], "quality_filter");
+    let checkpoint: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&checkpoint_path)?)?;
+    let snapshot: serde_json::Value =
+        serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
+    assert_eq!(snapshot["quality_cursor"], 0);
+    assert_eq!(snapshot["candidates"].as_array().unwrap().len(), 1);
+    assert!(snapshot["sources"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(built.join("SKILL.md"))?, PREVIOUS);
+    {
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        assert_eq!(cache.count()?, 0, "interrupted inputs must not be consumed");
+    }
+
+    fs::write(fixture.root.join("stall"), "none")?;
+    let completed = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", &id, "--duration", "10s"],
+        &environment,
+    );
+    fixture.assert_success(&completed, "resume the interrupted export");
+    assert_eq!(completed.json()["status"], "complete");
+    assert_eq!(completed.json()["session_id"], id);
+    assert!(!checkpoint_path.exists());
+    assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
+    let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+    assert_eq!(cache.count()?, 1);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn test_incremental_build_refills_after_quality_and_mark_exclusions() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -848,7 +970,7 @@ fn test_with_cm_build_uses_validated_rules_pitfalls_and_additional_evidence_quer
     Ok(())
 }
 
-/// Interrupt after extraction/refinement, then finish with CASS and CM unavailable.
+/// Repeated refinement timeouts preserve corroboration before an offline resume.
 #[cfg(unix)]
 #[test]
 fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> Result<()> {
@@ -869,17 +991,32 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     });
     let cass = stand_in_cass(&fixture, &source)?;
     let cm = stand_in_cm(&fixture)?;
-    let searches = fixture.root.join("search-count");
-    let script = fs::read_to_string(&cass)?.replace(
-        "search) echo",
-        &format!(
-            "search) n=$(cat '{}' 2>/dev/null || echo 0); n=$((n + 1)); echo \"$n\" > '{}'; \
-             if [ \"$n\" -eq 2 ]; then sleep 6; fi; echo",
-            searches.display(),
-            searches.display(),
-        ),
-    );
-    fs::write(&cass, script)?;
+    let mut second_source = source["messages"].clone();
+    second_source[0]["content"] =
+        serde_json::json!("Validate a separate service before deployment.");
+    fs::write(
+        fixture.root.join("second-export.json"),
+        second_source.to_string(),
+    )?;
+    fs::write(
+        &cass,
+        r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    if [ "$2" != deploy ]; then sleep 6; fi
+    echo '{"hits":[{"source_path":"/sessions/one.jsonl"},{"source_path":"/sessions/two.jsonl"}]}' ;;
+  export)
+    case "$2" in
+      /sessions/one.jsonl) cat "$task_root/export.json" ;;
+      /sessions/two.jsonl) cat "$task_root/second-export.json" ;;
+      *) exit 1 ;;
+    esac ;;
+  *) exit 1 ;;
+esac
+"#,
+    )?;
     let dcg = stand_in_dcg(&fixture)?;
     let built = fixture.root.join("original-output");
     let external_spec = fixture.root.join("original.spec.json");
@@ -895,7 +1032,7 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
             "--duration",
             "5s",
             "--min-sessions",
-            "1",
+            "2",
             "--min-patterns",
             "1",
             "--min-session-quality",
@@ -903,7 +1040,7 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
             "--min-confidence",
             "0.1",
             "--sessions",
-            "1",
+            "2",
             "--no-antipatterns",
             "--name",
             name,
@@ -921,7 +1058,7 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     fixture.assert_success(&interrupted, "timeout saves a resumable build");
     let stopped: serde_json::Value = serde_json::from_str(&interrupted.stdout)?;
     assert_eq!(stopped["status"], "timeout", "{}", interrupted.stdout);
-    assert_eq!(stopped["phase"], "filter_patterns");
+    assert_eq!(stopped["phase"], "extract_patterns");
     let id = stopped["session_id"].as_str().unwrap();
     let checkpoint_path = fixture
         .ms_root
@@ -935,8 +1072,8 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     let checkpoint: serde_json::Value = serde_json::from_str(&checkpoint_json)?;
     let snapshot: serde_json::Value =
         serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
-    assert_eq!(snapshot["extraction_cursor"], 1);
-    assert_eq!(snapshot["refinement_done"], true);
+    assert_eq!(snapshot["extraction_cursor"], 2);
+    assert_eq!(snapshot["refinement_done"], false);
     assert_eq!(
         snapshot["cm_context"]["seed_rules"][0]["rule"]["id"],
         "b-standin-1"
@@ -960,11 +1097,46 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
         );
     }
 
+    assert!(
+        snapshot["patterns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pattern| {
+                pattern["evidence"].as_array().unwrap().len() == 2
+                    && (pattern["confidence"].as_f64().unwrap() - 0.7).abs() < 0.000_001
+            }),
+        "The fixture must exercise uncapped corroboration from two independent sessions"
+    );
+    for attempt in 0..2 {
+        let interrupted_again = fixture.run_ms_with_env(
+            &["--robot", "build", "--resume", id, "--duration", "1s"],
+            &[
+                ("MS_CASS_PATH", cass.to_str().unwrap()),
+                ("MS_CM_PATH", cm.to_str().unwrap()),
+                ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+            ],
+        );
+        fixture.assert_success(&interrupted_again, "refinement remains resumable");
+        assert_eq!(interrupted_again.json()["status"], "timeout");
+        assert_eq!(interrupted_again.json()["phase"], "extract_patterns");
+        let checkpoint: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&checkpoint_path)?)?;
+        let repeated: serde_json::Value =
+            serde_json::from_str(checkpoint["state"]["auto_build_snapshot"].as_str().unwrap())?;
+        assert_eq!(repeated["refinement_done"], false);
+        assert_eq!(repeated["sources"], snapshot["sources"]);
+        assert_eq!(
+            repeated["patterns"], snapshot["patterns"],
+            "Retry {attempt} must not boost confidence or duplicate evidence"
+        );
+    }
+
     let unexpected_call = fixture.root.join("unexpected-cass-call");
     fs::write(
         &cass,
         format!(
-            "#!/bin/sh\necho invoked >> '{}'\nexit 9\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{}'\nexit 9\n",
             unexpected_call.display(),
         ),
     )?;
@@ -988,9 +1160,12 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     assert_eq!(complete["status"], "complete");
     assert_eq!(complete["session_id"], id);
     assert_eq!(complete["output_dir"], built.to_string_lossy().as_ref());
-    assert!(
-        !unexpected_call.exists(),
-        "Completed extraction must not query CASS or refetch CM"
+    assert_eq!(
+        fs::read_to_string(&unexpected_call)?
+            .lines()
+            .collect::<Vec<_>>(),
+        ["--version"],
+        "Only unfinished refinement may probe availability; saved inputs and CM must not be refetched"
     );
     assert!(
         !checkpoint_path.exists(),
@@ -1011,7 +1186,7 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     assert_eq!(manifest["cm_context_used"], true);
     assert_eq!(manifest["cm"]["rules"][0]["cm_rule_id"], "b-standin-1");
     assert!(manifest["cm"]["pitfalls"].as_array().unwrap().is_empty());
-    assert_eq!(manifest["quality_gates"]["min_sessions"], 1);
+    assert_eq!(manifest["quality_gates"]["min_sessions"], 2);
     assert_eq!(manifest["quality_gates"]["min_patterns"], 1);
     assert_eq!(
         manifest["quality_gates"]["min_confidence"],
@@ -1037,6 +1212,20 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
                 .iter()
                 .flat_map(|section| &section.blocks)
                 .any(|block| block.id == pattern_id)
+        );
+    }
+    let published_patterns: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(built.join("patterns.json"))?)?;
+    for published in published_patterns.as_array().unwrap() {
+        let original = snapshot["patterns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|pattern| pattern["id"] == published["id"])
+            .unwrap();
+        assert_eq!(
+            published, original,
+            "Publication must not recorroborate a replay"
         );
     }
     let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
@@ -1592,7 +1781,7 @@ mod marked_build_sources {
             &["--duration", "5s"],
         );
         assert_eq!(stopped["status"], "timeout", "{stopped}");
-        assert_eq!(stopped["phase"], "filter_patterns");
+        assert_eq!(stopped["phase"], "extract_patterns");
         let id = stopped["session_id"].as_str().unwrap();
         let checkpoint = fs::read_to_string(
             fixture

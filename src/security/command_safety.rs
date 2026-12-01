@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use tracing::{info, warn};
 
@@ -57,6 +58,23 @@ impl SafetyGate {
         }
     }
 
+    /// Build a gate within the caller's budget. A timed-out availability probe
+    /// is an error, not evidence that the optional guard can be omitted.
+    pub fn from_context_until(ctx: &AppContext, deadline: Option<Instant>) -> Result<Self> {
+        let guard = DcgGuard::new(
+            ctx.config.safety.dcg_bin.clone(),
+            ctx.config.safety.dcg_packs.clone(),
+            ctx.config.safety.dcg_explain_format.clone(),
+        );
+        let dcg_version = guard.version_until(deadline)?;
+        Ok(Self {
+            guard,
+            dcg_version,
+            require_verbatim_approval: ctx.config.safety.require_verbatim_approval,
+            db: Some(ctx.db.clone()),
+        })
+    }
+
     pub fn from_env() -> Result<Self> {
         let ms_root = find_ms_root()?;
         let config = Config::load(None, &ms_root)?;
@@ -96,16 +114,33 @@ impl SafetyGate {
     }
 
     pub fn enforce(&self, command: &str, session_id: Option<&str>) -> Result<()> {
-        let (mut decision, dcg_unavailable) = match self.guard.evaluate_command(command) {
-            Ok(decision) => (decision, false),
-            Err(err) => {
-                warn!("dcg unavailable: {err}");
-                (
-                    DcgDecision::unavailable(format!("dcg unavailable: {err}")),
-                    true,
-                )
-            }
-        };
+        self.enforce_until(command, session_id, None)
+    }
+
+    pub fn enforce_until(
+        &self,
+        command: &str,
+        session_id: Option<&str>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let (mut decision, dcg_unavailable) =
+            match self.guard.evaluate_command_until(command, deadline) {
+                Ok(decision) => (decision, false),
+                Err(error @ MsError::Timeout(_)) => {
+                    let decision = DcgDecision::unavailable(error.to_string());
+                    if let Err(log_error) = self.log_event(command, &decision, session_id) {
+                        warn!("failed to record safety timeout: {log_error}");
+                    }
+                    return Err(error);
+                }
+                Err(err) => {
+                    warn!("dcg unavailable: {err}");
+                    (
+                        DcgDecision::unavailable(format!("dcg unavailable: {err}")),
+                        true,
+                    )
+                }
+            };
 
         if !decision.allowed {
             // If DCG is unavailable, provide a specific error explaining the situation
@@ -310,6 +345,34 @@ mod tests {
 
         assert!(status.dcg_version.is_none());
         assert!(status.packs.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_timeout_stays_a_timeout_and_never_authorizes_the_command() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let directory = TempDir::new().unwrap();
+        let guard_path = directory.path().join("dcg");
+        std::fs::write(&guard_path, "#!/bin/sh\nsleep 5 &\nexit 0\n").unwrap();
+        std::fs::set_permissions(&guard_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gate = SafetyGate {
+            guard: DcgGuard::new(guard_path, Vec::new(), "json".into()),
+            dcg_version: Some("test-guard".into()),
+            require_verbatim_approval: true,
+            db: None,
+        };
+        let start = Instant::now();
+        let error = gate
+            .enforce_until(
+                "cass export /sessions/source.jsonl --format json",
+                None,
+                Some(start + Duration::from_millis(80)),
+            )
+            .unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     // =========================================================================
