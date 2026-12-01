@@ -584,6 +584,7 @@ ms doctor --fix                      # Auto-repair issues
 ms backup create                     # Snapshot ms state
 ms backup list                       # List backups
 ms backup restore --latest --approve # Restore latest snapshot
+ms compile skill.spec.json --out SKILL.md  # Render a canonical spec without a workspace
 ms fmt                               # Normalize skill formatting
 ms diff skill-a skill-b              # Semantic diff
 ms migrate                           # Upgrade skill spec versions

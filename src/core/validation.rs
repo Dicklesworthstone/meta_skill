@@ -134,6 +134,23 @@ pub(crate) fn parse_skill_package(
     decode_skill_package(skill_path, Some(markdown), spec_json, evidence_json)
 }
 
+/// Decode the canonical source using the same checks for indexing and compilation.
+pub(crate) fn parse_canonical_spec(skill_path: &std::path::Path, raw: &str) -> Result<SkillSpec> {
+    let invalid =
+        |reason: String| MsError::InvalidSkill(format!("{}: {reason}", skill_path.display()));
+    let spec: crate::core::SkillSpec = serde_json::from_str(raw)
+        .map_err(|err| invalid(format!("invalid skill.spec.json: {err}")))?;
+    if spec.format_version != crate::core::SkillSpec::FORMAT_VERSION {
+        return Err(invalid(format!(
+            "unsupported skill.spec.json format version {}",
+            spec.format_version
+        )));
+    }
+    validate(&spec)?;
+    validate_canonical_identities(&spec).map_err(invalid)?;
+    Ok(spec)
+}
+
 fn decode_skill_package(
     skill_path: &std::path::Path,
     markdown: Option<&str>,
@@ -146,16 +163,7 @@ fn decode_skill_package(
         return Err(invalid(format!("invalid YAML frontmatter: {error}")));
     }
     let spec = if let Some(raw) = spec_json {
-        let spec: crate::core::SkillSpec = serde_json::from_str(raw)
-            .map_err(|err| invalid(format!("invalid skill.spec.json: {err}")))?;
-        if spec.format_version != crate::core::SkillSpec::FORMAT_VERSION {
-            return Err(invalid(format!(
-                "unsupported skill.spec.json format version {}",
-                spec.format_version
-            )));
-        }
-        validate(&spec)?;
-        validate_canonical_identities(&spec).map_err(invalid)?;
+        let spec = parse_canonical_spec(skill_path, raw)?;
         if markdown.is_some_and(|markdown| {
             crate::core::spec_lens::compile_markdown(&spec).trim_end()
                 != markdown.replace("\r\n", "\n").trim_end()

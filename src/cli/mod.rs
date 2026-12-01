@@ -161,6 +161,9 @@ pub enum Commands {
     /// Import skills from unstructured text documents
     Import(commands::import::ImportArgs),
 
+    /// Compile a canonical JSON skill specification to Markdown
+    Compile(commands::compile::CompileArgs),
+
     /// Index skills from configured paths
     Index(commands::index::IndexArgs),
 

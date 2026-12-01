@@ -22,6 +22,7 @@ pub mod browse;
 pub mod build;
 pub mod bundle;
 pub mod cm;
+pub mod compile;
 pub mod config;
 pub mod conflicts;
 pub mod contract;
@@ -80,6 +81,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Auth(args) => auth::run(ctx, args),
         Commands::Antipatterns(args) => antipatterns::run(ctx, args),
         Commands::Init(args) => init::run(ctx, args),
+        Commands::Compile(args) => compile::run(ctx.output_format, args),
         Commands::Import(args) => import::run(ctx, args),
         Commands::Index(args) => index::run(ctx, args),
         Commands::Search(args) => search::run(ctx, args),

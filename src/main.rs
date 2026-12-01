@@ -70,6 +70,9 @@ fn run(cli: &Cli) -> Result<()> {
         let is_robot = cli.output_format() != ms::cli::OutputFormat::Human;
         return ms::cli::commands::init::run_without_context(is_robot, args);
     }
+    if let Commands::Compile(args) = &cli.command {
+        return ms::cli::commands::compile::run(cli.output_format(), args);
+    }
     let ctx = AppContext::from_cli(cli)?;
     ms::cli::commands::run(&ctx, &cli.command)
 }
