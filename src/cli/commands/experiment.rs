@@ -1,7 +1,7 @@
 //! ms experiment - Manage skill A/B experiments.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use rand::RngExt;
@@ -17,7 +17,9 @@ use crate::cli::commands::load::{
 };
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
+use crate::core::disclosure::{DisclosureLevel, DisclosurePlan};
 use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::storage::sqlite::{ExperimentEventRecord, ExperimentRecord};
 
@@ -54,7 +56,7 @@ pub struct ExperimentCreateArgs {
     #[arg(long, default_value = "skill")]
     pub scope: String,
 
-    /// Scope identifier (required when scope is slice)
+    /// Canonical block ID present in base and variant skills (required for slice scope)
     #[arg(long)]
     pub scope_id: Option<String>,
 
@@ -62,7 +64,7 @@ pub struct ExperimentCreateArgs {
     #[arg(long, required = true)]
     pub variant: Vec<String>,
 
-    /// Bind a variant to an indexed skill (variant=skill). Unmapped variants use the base skill.
+    /// Bind a variant to an indexed skill (variant=skill). Slice trials use its --scope-id block.
     #[arg(long)]
     pub variant_skill: Vec<String>,
 
@@ -246,10 +248,13 @@ fn run_create(ctx: &AppContext, args: &ExperimentCreateArgs) -> Result<()> {
             "--scope-id is only valid when scope is slice".to_string(),
         ));
     }
-    if args.scope != "skill" && !args.variant_skill.is_empty() {
+    if args
+        .scope_id
+        .as_ref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
         return Err(MsError::ValidationFailed(
-            "--variant-skill requires --scope skill; slice content substitution is not supported"
-                .to_string(),
+            "--scope-id must identify a nonempty canonical block ID".to_string(),
         ));
     }
 
@@ -265,7 +270,13 @@ fn run_create(ctx: &AppContext, args: &ExperimentCreateArgs) -> Result<()> {
     let (variants_json, allocation_json) =
         build_variants_payload(&args.variant, &strategy, &args.weight)?;
     let mut variants = parse_variants_json(&variants_json)?;
-    pin_variant_skills(ctx, &skill_id, &mut variants, &args.variant_skill)?;
+    pin_variant_skills(
+        ctx,
+        &skill_id,
+        args.scope_id.as_deref(),
+        &mut variants,
+        &args.variant_skill,
+    )?;
     let variants_json = serde_json::to_string(&variants)?;
 
     let record = ctx.db.create_skill_experiment(
@@ -437,7 +448,7 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
     };
     let events = ctx.db.list_skill_experiment_events(&record.id)?;
     let selection = select_variant_for_experiment(&record, args.metric.as_deref(), &events, None)?;
-    validate_selected_variant(ctx, &record, &selection.variant)?;
+    validate_selected_variant(ctx, &record, &selection.variant, None)?;
     let event = record_assignment_event(
         ctx,
         &record.id,
@@ -450,6 +461,9 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
         let payload = serde_json::json!({
             "status": "ok",
             "experiment_id": record.id,
+            "skill_id": loaded_variant_skill(&record, &selection.variant),
+            "scope": record.scope,
+            "scope_id": record.scope_id,
             "metric": selection.metric,
             "variant": selection.variant,
             "event": event,
@@ -463,14 +477,9 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
         .kv("Experiment", &record.id)
         .kv("Metric", &selection.metric)
         .kv("Variant", &selection.variant.id)
-        .kv(
-            "Skill",
-            selection
-                .variant
-                .skill_id
-                .as_deref()
-                .unwrap_or(&record.skill_id),
-        )
+        .kv("Skill", loaded_variant_skill(&record, &selection.variant))
+        .kv("Scope", &record.scope)
+        .kv("Scope ID", record.scope_id.as_deref().unwrap_or("-"))
         .kv("Name", selection.variant.name.as_deref().unwrap_or("-"))
         .kv("Strategy", &selection.allocation.strategy);
     crate::cli::output::emit_human(layout);
@@ -490,11 +499,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
         &events,
         args.variant.as_deref(),
     )?;
-    let skill_id = selection
-        .variant
-        .skill_id
-        .as_deref()
-        .unwrap_or(&record.skill_id);
+    let skill_id = loaded_variant_skill(&record, &selection.variant);
 
     let load_args = LoadArgs {
         skill: Some(skill_id.to_string()),
@@ -534,6 +539,8 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
                 "experiment".to_string(),
                 serde_json::json!({
                     "id": record.id,
+                    "scope": record.scope,
+                    "scope_id": record.scope_id,
                     "metric": selection.metric,
                     "variant": selection.variant,
                     "event": event,
@@ -766,6 +773,7 @@ struct AssignmentSelection {
 }
 
 fn variants_for_experiment(record: &ExperimentRecord) -> Result<Vec<ExperimentVariant>> {
+    experiment_slice_id(record)?;
     let mut variants = parse_variants_json(&record.variants_json)?;
     let mut ids = HashSet::new();
     for variant in &mut variants {
@@ -783,12 +791,6 @@ fn variants_for_experiment(record: &ExperimentRecord) -> Result<Vec<ExperimentVa
                 "experiment {} variant {} has an empty skill id",
                 record.id, variant.id
             )));
-        }
-        if record.scope != "skill" && *skill_id != record.skill_id {
-            return Err(MsError::ValidationFailed(
-                "skill content substitution is only supported for skill-scope experiments"
-                    .to_string(),
-            ));
         }
     }
     if variants.is_empty() {
@@ -809,9 +811,171 @@ fn ensure_running(record: &ExperimentRecord) -> Result<()> {
     Ok(())
 }
 
+fn experiment_slice_id(record: &ExperimentRecord) -> Result<Option<&str>> {
+    match (record.scope.as_str(), record.scope_id.as_deref()) {
+        ("skill", None) => Ok(None),
+        ("slice", Some(id)) if !id.trim().is_empty() => Ok(Some(id)),
+        _ => Err(MsError::ValidationFailed(format!(
+            "experiment {} has an invalid scope; slice experiments require a canonical block ID",
+            record.id
+        ))),
+    }
+}
+
+fn loaded_variant_skill<'a>(
+    record: &'a ExperimentRecord,
+    variant: &'a ExperimentVariant,
+) -> &'a str {
+    if record.scope == "slice" {
+        &record.skill_id
+    } else {
+        variant.skill_id.as_deref().unwrap_or(&record.skill_id)
+    }
+}
+
+fn scoped_block<'a>(spec: &'a SkillSpec, slice_id: &str) -> Result<&'a SkillBlock> {
+    let mut matches = spec
+        .sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .filter(|block| block.id == slice_id);
+    let block = matches.next().ok_or_else(|| {
+        MsError::ValidationFailed(format!(
+            "experiment scope '{slice_id}' is not a canonical block in skill '{}'",
+            spec.metadata.id
+        ))
+    })?;
+    if matches.next().is_some() {
+        return Err(MsError::ValidationFailed(format!(
+            "experiment scope '{slice_id}' is ambiguous in skill '{}'",
+            spec.metadata.id
+        )));
+    }
+    Ok(block)
+}
+
+/// Replace one canonical block without importing the donor's metadata, other
+/// sections, dependencies, or companions.
+pub(crate) fn substitute_slice(spec: &mut SkillSpec, replacement: &SkillBlock) -> Result<()> {
+    scoped_block(spec, &replacement.id)?;
+    for block in spec
+        .sections
+        .iter_mut()
+        .flat_map(|section| &mut section.blocks)
+    {
+        if block.id == replacement.id {
+            *block = replacement.clone();
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn slice_variant_content(
+    ctx: &AppContext,
+    base_skill: &str,
+    source_skill: &str,
+    slice_id: &str,
+    loaded_spec: Option<&SkillSpec>,
+) -> Result<(String, SkillBlock)> {
+    let base = match loaded_spec {
+        Some(spec) => spec.clone(),
+        None => resolved_variant_spec(ctx, base_skill)?,
+    };
+    let source = if source_skill == base_skill {
+        base.clone()
+    } else {
+        resolved_variant_spec(ctx, source_skill)?
+    };
+    let replacement = scoped_block(&source, slice_id)?.clone();
+    let mut patched = base.clone();
+    substitute_slice(&mut patched, &replacement)?;
+    crate::core::validation::validate_conditional_blocks(&patched)?;
+    // Conditions depend on the load's project; prerequisite IDs must already
+    // form a complete, acyclic closure in the base skill at creation time.
+    let visible = crate::core::slicing::project_sections(&patched.sections, |_| true);
+    if !visible
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .any(|block| block.id == slice_id)
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "experiment scope '{slice_id}' has empty content or unsatisfied slice prerequisites in base skill '{base_skill}'"
+        )));
+    }
+    let assets = variant_assets(ctx, base_skill)?;
+    let content = serde_json::to_vec(&serde_json::json!({
+        "base": base,
+        "assets": assets,
+        "source_skill": source_skill,
+        "slice": replacement,
+    }))?;
+    Ok((
+        format!(
+            "experiment-slice-v1:{}",
+            hex::encode(Sha256::digest(content))
+        ),
+        replacement,
+    ))
+}
+
+/// An assignment must expose the tested block. Preserve an explicit pack
+/// contract and add its stable ID as a mandatory slice, including prerequisites.
+pub(crate) fn constrain_slice_disclosure(
+    spec: &SkillSpec,
+    replacement: &SkillBlock,
+    plan: &mut DisclosurePlan,
+    working_dir: &Path,
+) -> Result<()> {
+    let actual = scoped_block(spec, &replacement.id)?;
+    if actual.block_type != replacement.block_type || actual.content != replacement.content {
+        return Err(MsError::ValidationFailed(format!(
+            "runtime overlays changed experiment scope '{}'; the pinned variant cannot be attributed",
+            replacement.id
+        )));
+    }
+    let visible = crate::core::slicing::project_sections(&spec.sections, |predicate| {
+        predicate.evaluate(working_dir)
+    });
+    if !visible
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .any(|block| block.id == replacement.id)
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "experiment scope '{}' is unavailable in this project because its condition or prerequisites are not satisfied",
+            replacement.id
+        )));
+    }
+    match plan {
+        DisclosurePlan::Pack(budget) => {
+            let contract = budget.contract.get_or_insert_with(|| PackContract {
+                id: "experiment-slice".to_string(),
+                description: "Expose the selected experiment slice".to_string(),
+                required_groups: vec![],
+                mandatory_slices: vec![],
+                max_per_group: None,
+                group_weights: None,
+                tag_weights: None,
+            });
+            if !contract.mandatory_slices.contains(&replacement.id) {
+                contract.mandatory_slices.push(replacement.id.clone());
+            }
+        }
+        DisclosurePlan::Level(DisclosureLevel::Full | DisclosureLevel::Complete) => {}
+        DisclosurePlan::Level(_) => {
+            return Err(MsError::ValidationFailed(
+                "slice experiments require --full, --complete, or --pack to expose the tested block".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn pin_variant_skills(
     ctx: &AppContext,
     base_skill: &str,
+    slice_id: Option<&str>,
     variants: &mut [ExperimentVariant],
     mappings: &[String],
 ) -> Result<()> {
@@ -848,7 +1012,11 @@ fn pin_variant_skills(
         let skill_id = variant
             .skill_id
             .get_or_insert_with(|| base_skill.to_string());
-        variant.content_hash = Some(variant_content_hash(ctx, skill_id)?);
+        variant.content_hash = Some(if let Some(slice_id) = slice_id {
+            slice_variant_content(ctx, base_skill, skill_id, slice_id, None)?.0
+        } else {
+            variant_content_hash(ctx, skill_id)?
+        });
     }
     Ok(())
 }
@@ -857,31 +1025,10 @@ fn pin_variant_skills(
 /// sections and companion bytes. Database timestamps and usage metrics are not
 /// part of a variant's identity, so collecting outcomes cannot invalidate it.
 fn variant_content_hash(ctx: &AppContext, skill_id: &str) -> Result<String> {
-    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
-    let spec = repository.get(skill_id)?.ok_or_else(|| {
-        MsError::SkillNotFound(format!("experiment variant skill not found: {skill_id}"))
-    })?;
-    let resolved = resolve_full(&spec, &repository)?;
-    let assets = if let Some(snapshot) = ctx.git.read_committed_assets(skill_id)? {
-        snapshot.with_contents()
-    } else {
-        let record = ctx.db.get_skill(skill_id)?.ok_or_else(|| {
-            MsError::SkillNotFound(format!("experiment variant skill not found: {skill_id}"))
-        })?;
-        let assets: crate::core::skill::SkillAssets = serde_json::from_str(&record.assets_json)?;
-        if !assets.scripts.is_empty()
-            || !assets.references.is_empty()
-            || !assets.tests.is_empty()
-            || !assets.files.is_empty()
-        {
-            return Err(MsError::ValidationFailed(format!(
-                "experiment variant skill '{skill_id}' has uncommitted companions; re-index it before creating or loading an experiment"
-            )));
-        }
-        assets
-    };
+    let spec = resolved_variant_spec(ctx, skill_id)?;
+    let assets = variant_assets(ctx, skill_id)?;
     let content = serde_json::to_vec(&serde_json::json!({
-        "spec": resolved.spec,
+        "spec": spec,
         "assets": assets,
     }))?;
     Ok(format!(
@@ -890,53 +1037,103 @@ fn variant_content_hash(ctx: &AppContext, skill_id: &str) -> Result<String> {
     ))
 }
 
+fn resolved_variant_spec(ctx: &AppContext, skill_id: &str) -> Result<SkillSpec> {
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let spec = repository.get(skill_id)?.ok_or_else(|| {
+        MsError::SkillNotFound(format!("experiment variant skill not found: {skill_id}"))
+    })?;
+    Ok(resolve_full(&spec, &repository)?.spec)
+}
+
+fn variant_assets(ctx: &AppContext, skill_id: &str) -> Result<SkillAssets> {
+    let assets = if let Some(snapshot) = ctx.git.read_committed_assets(skill_id)? {
+        snapshot.with_contents()
+    } else {
+        let skill = ctx.db.get_skill(skill_id)?.ok_or_else(|| {
+            MsError::SkillNotFound(format!("experiment variant skill not found: {skill_id}"))
+        })?;
+        let assets: SkillAssets = serde_json::from_str(&skill.assets_json)?;
+        if !assets.scripts.is_empty()
+            || !assets.references.is_empty()
+            || !assets.tests.is_empty()
+            || !assets.files.is_empty()
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "experiment variant skill '{skill_id}' has companion files without a committed snapshot; re-index the skill"
+            )));
+        }
+        assets
+    };
+    Ok(assets)
+}
+
 fn validate_selected_variant(
     ctx: &AppContext,
     record: &ExperimentRecord,
     variant: &ExperimentVariant,
-) -> Result<()> {
+    loaded_spec: Option<&SkillSpec>,
+) -> Result<Option<SkillBlock>> {
     ensure_running(record)?;
     let skill_id = variant.skill_id.as_deref().unwrap_or(&record.skill_id);
     // Historical label-only experiments have no fingerprint. New experiments
     // always pin every variant, including variants that use the base skill.
-    let current_hash = variant_content_hash(ctx, skill_id)?;
+    let (current_hash, replacement) = if let Some(slice_id) = experiment_slice_id(record)? {
+        let (hash, block) =
+            slice_variant_content(ctx, &record.skill_id, skill_id, slice_id, loaded_spec)?;
+        // Historical slice trials only pinned the base skill. Their labels still
+        // refer to its unchanged block, with the usual scope and exposure checks.
+        let legacy_pin = skill_id == record.skill_id
+            && variant
+                .content_hash
+                .as_ref()
+                .is_some_and(|hash| hash.starts_with("experiment-content-v1:"));
+        let hash = if legacy_pin {
+            variant_content_hash(ctx, skill_id)?
+        } else {
+            hash
+        };
+        (hash, Some(block))
+    } else {
+        (variant_content_hash(ctx, skill_id)?, None)
+    };
     if let Some(expected) = &variant.content_hash {
         if expected != &current_hash {
             return Err(MsError::ValidationFailed(format!(
-                "experiment {} variant '{}' skill '{}' changed since creation; create a new experiment to compare the updated content",
+                "experiment {} variant '{}' source '{}' changed since creation; create a new experiment to compare the updated content",
                 record.id, variant.id, skill_id
             )));
         }
     }
-    Ok(())
+    Ok(replacement)
 }
 
-/// Shared by `experiment load` and explicit `load --experiment-id` attribution.
-/// A caller cannot label the base skill as a different mapped variant.
+/// Shared by experiment load and explicit load --experiment-id attribution.
+/// Reject mislabeled or stale content before the load changes usage telemetry.
 pub(crate) fn validate_variant_usage(
     ctx: &AppContext,
     record: &ExperimentRecord,
     variant_id: &str,
     loaded_skill_id: &str,
-) -> Result<()> {
+    loaded_spec: Option<&SkillSpec>,
+) -> Result<Option<SkillBlock>> {
     let variants = variants_for_experiment(record)?;
     let variant = variants
         .iter()
         .find(|variant| variant.id == variant_id)
         .ok_or_else(|| {
             MsError::ValidationFailed(format!(
-                "unknown variant id for experiment {}: {variant_id}",
-                record.id
+                "unknown variant '{}' for experiment {}",
+                variant_id, record.id
             ))
         })?;
-    let expected_skill_id = variant.skill_id.as_deref().unwrap_or(&record.skill_id);
+    let expected_skill_id = loaded_variant_skill(record, variant);
     if loaded_skill_id != expected_skill_id {
         return Err(MsError::ValidationFailed(format!(
             "experiment {} variant '{}' uses skill '{}', not '{}'",
             record.id, variant_id, expected_skill_id, loaded_skill_id
         )));
     }
-    validate_selected_variant(ctx, record, variant)
+    validate_selected_variant(ctx, record, variant, loaded_spec)
 }
 
 fn select_variant_for_experiment(
@@ -1501,6 +1698,7 @@ mod tests {
         pin_variant_skills(
             ctx,
             "control-skill",
+            None,
             &mut variants,
             &["treatment=treatment-skill".to_string()],
         )
@@ -1510,6 +1708,34 @@ mod tests {
                 "control-skill",
                 "skill",
                 None,
+                &serde_json::to_string(&variants).unwrap(),
+                &allocation,
+                "running",
+            )
+            .unwrap()
+    }
+
+    fn test_slice_experiment(ctx: &AppContext) -> ExperimentRecord {
+        let (payload, allocation) = build_variants_payload(
+            &["control".to_string(), "treatment".to_string()],
+            "uniform",
+            &[],
+        )
+        .unwrap();
+        let mut variants = parse_variants_json(&payload).unwrap();
+        pin_variant_skills(
+            ctx,
+            "control-skill",
+            Some("rules-block-1"),
+            &mut variants,
+            &["treatment=treatment-skill".to_string()],
+        )
+        .unwrap();
+        ctx.db
+            .create_skill_experiment(
+                "control-skill",
+                "slice",
+                Some("rules-block-1"),
                 &serde_json::to_string(&variants).unwrap(),
                 &allocation,
                 "running",
@@ -1709,9 +1935,9 @@ mod tests {
             Some("treatment-skill")
         );
         assert_ne!(control.variant.content_hash, treatment.variant.content_hash);
-        validate_variant_usage(&ctx, &experiment, "control", "control-skill").unwrap();
-        validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill").unwrap();
-        assert!(validate_variant_usage(&ctx, &experiment, "treatment", "control-skill").is_err());
+        validate_variant_usage(&ctx, &experiment, "control", "control-skill", None).unwrap();
+        validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill", None).unwrap();
+        assert!(validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None).is_err());
         assert!(select_variant_for_experiment(&experiment, None, &[], Some("missing")).is_err());
 
         test_skill(
@@ -1720,9 +1946,194 @@ mod tests {
             "Changed treatment content must start a new experiment.",
         );
         let error =
-            validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill").unwrap_err();
+            validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill", None).unwrap_err();
         assert!(error.to_string().contains("changed since creation"));
-        validate_variant_usage(&ctx, &experiment, "control", "control-skill").unwrap();
+        validate_variant_usage(&ctx, &experiment, "control", "control-skill", None).unwrap();
+    }
+
+    #[test]
+    fn slice_variants_use_base_identity_and_pin_only_the_donor_block() {
+        let (_dir, ctx) = test_context();
+        let mut base = test_skill(
+            &ctx,
+            "control-skill",
+            "CONTROL_GUIDANCE\n\n## Shared\n\nBASE_SHARED_CONTENT",
+        );
+        test_skill(
+            &ctx,
+            "treatment-skill",
+            "TREATMENT_GUIDANCE\n\n## Shared\n\nDONOR_PRIVATE_CONTENT",
+        );
+        let experiment = test_slice_experiment(&ctx);
+        let replacement = validate_variant_usage(
+            &ctx,
+            &experiment,
+            "treatment",
+            "control-skill",
+            Some(&base),
+        )
+        .unwrap()
+        .unwrap();
+        substitute_slice(&mut base, &replacement).unwrap();
+        assert_eq!(base.metadata.id, "control-skill");
+        let body = crate::core::spec_lens::compile_markdown(&base);
+        assert!(body.contains("TREATMENT_GUIDANCE"));
+        assert!(body.contains("BASE_SHARED_CONTENT"));
+        assert!(!body.contains("CONTROL_GUIDANCE"));
+        assert!(!body.contains("DONOR_PRIVATE_CONTENT"));
+        assert!(
+            validate_variant_usage(
+                &ctx, &experiment, "treatment", "treatment-skill", None,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            scoped_block(
+                &resolved_variant_spec(&ctx, "control-skill").unwrap(),
+                "rules-block-1",
+            )
+            .unwrap()
+            .content
+            .trim(),
+            "CONTROL_GUIDANCE"
+        );
+
+        // Content that is never loaded from the donor is not part of the trial.
+        test_skill(
+            &ctx,
+            "treatment-skill",
+            "TREATMENT_GUIDANCE\n\n## Shared\n\nUNRELATED_DONOR_REVISION",
+        );
+        validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None)
+            .unwrap();
+        test_skill(&ctx, "treatment-skill", "REVISED_TREATMENT_GUIDANCE");
+        let error = validate_variant_usage(
+            &ctx, &experiment, "treatment", "control-skill", None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("changed since creation"));
+        validate_variant_usage(&ctx, &experiment, "control", "control-skill", None)
+            .unwrap();
+
+        test_skill(&ctx, "treatment-skill", "TREATMENT_GUIDANCE");
+        test_skill(
+            &ctx,
+            "control-skill",
+            "CONTROL_GUIDANCE\n\n## Shared\n\nREVISED_BASE_CONTENT",
+        );
+        let error = validate_variant_usage(
+            &ctx, &experiment, "treatment", "control-skill", None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("changed since creation"));
+    }
+
+    #[test]
+    fn slice_scope_requires_unique_ids_and_satisfiable_base_prerequisites() {
+        let (_dir, ctx) = test_context();
+        let mut base = test_skill(&ctx, "control-skill", "CONTROL_GUIDANCE");
+        test_skill(&ctx, "treatment-skill", "TREATMENT_GUIDANCE");
+        assert!(
+            slice_variant_content(
+                &ctx, "control-skill", "treatment-skill", "missing-block", None,
+            )
+            .is_err()
+        );
+        let duplicate = scoped_block(&base, "rules-block-1").unwrap().clone();
+        base.sections[0].blocks.push(duplicate);
+        assert!(
+            scoped_block(&base, "rules-block-1")
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+
+        test_skill(
+            &ctx,
+            "treatment-skill",
+            "::: requires missing-block :::\nTREATMENT_GUIDANCE",
+        );
+        assert!(
+            slice_variant_content(
+                &ctx, "control-skill", "treatment-skill", "rules-block-1", None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unsatisfied slice prerequisites")
+        );
+        test_skill(
+            &ctx,
+            "treatment-skill",
+            "::: requires rules-block-1 :::\nTREATMENT_GUIDANCE",
+        );
+        assert!(
+            slice_variant_content(
+                &ctx, "control-skill", "treatment-skill", "rules-block-1", None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unsatisfied slice prerequisites")
+        );
+    }
+
+    #[test]
+    fn slice_disclosure_requires_actual_exposure_and_preserves_pack_contracts() {
+        use crate::core::disclosure::{TokenBudget, disclose_in_dir};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: base\nname: Base\n---\n\n## Rules\n\n\
+             ::: requires setup-block-1 :::\nTREATMENT_GUIDANCE\n\n\
+             ## Setup\n\nSHARED_PREREQUISITE\n",
+        )
+        .unwrap();
+        let selected = scoped_block(&spec, "rules-block-1").unwrap().clone();
+        let mut plan = DisclosurePlan::Pack(TokenBudget::new(500));
+        constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
+        let packed =
+            disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).unwrap();
+        let body = packed.body.unwrap();
+        assert!(body.contains("TREATMENT_GUIDANCE"));
+        assert!(body.contains("SHARED_PREREQUISITE"));
+        if let DisclosurePlan::Pack(budget) = &mut plan {
+            let contract = budget.contract.as_mut().unwrap();
+            contract.mandatory_slices.push("setup-block-1".to_string());
+            contract.description = "User contract".to_string();
+            budget.tokens = 1;
+        }
+        constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
+        assert!(
+            disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).is_err()
+        );
+        if let DisclosurePlan::Pack(budget) = &plan {
+            let contract = budget.contract.as_ref().unwrap();
+            assert_eq!(contract.description, "User contract");
+            assert_eq!(
+                contract.mandatory_slices,
+                ["rules-block-1", "setup-block-1"]
+            );
+        }
+        let mut plan = DisclosurePlan::Level(DisclosureLevel::Minimal);
+        assert!(
+            constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).is_err()
+        );
+        let mut hidden = selected.clone();
+        hidden.content =
+            "::: if file:absent.flag :::\nHIDDEN_VARIANT\n::: endif :::".to_string();
+        substitute_slice(&mut spec, &hidden).unwrap();
+        let mut plan = DisclosurePlan::Level(DisclosureLevel::Full);
+        assert!(
+            constrain_slice_disclosure(&spec, &hidden, &mut plan, dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("unavailable in this project")
+        );
+        assert!(
+            constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("runtime overlays changed")
+        );
     }
 
     #[test]
@@ -1793,13 +2204,13 @@ mod tests {
         ] {
             let mut variants = variants_for_experiment(&experiment).unwrap();
             let mappings = mappings.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(pin_variant_skills(&ctx, "control-skill", &mut variants, &mappings).is_err());
+            assert!(pin_variant_skills(&ctx, "control-skill", None, &mut variants, &mappings).is_err());
         }
         for status in ["paused", "concluded", "unknown"] {
             let mut inactive = experiment.clone();
             inactive.status = status.to_string();
             assert!(select_variant_for_experiment(&inactive, None, &[], Some("control")).is_err());
-            assert!(validate_variant_usage(&ctx, &inactive, "control", "control-skill").is_err());
+            assert!(validate_variant_usage(&ctx, &inactive, "control", "control-skill", None).is_err());
         }
         assert!(
             ctx.db

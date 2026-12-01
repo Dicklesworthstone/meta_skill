@@ -450,13 +450,37 @@ ms experiment conclude <experiment-id> --winner control
 `--variant-skill variant=skill` binds a variant to a canonical indexed skill ID
 (aliases are resolved when the experiment is created). Unmapped variants use the
 base skill, so labels alone do not create different content. Newly created
-experiments pin each variant's resolved spec, including inheritance and includes,
-and its captured companion files. Changed or missing content is rejected before
+skill-scope experiments pin each variant's resolved spec, including inheritance
+and includes, and its captured companion files. Changed or missing content is rejected before
 recording a load or assignment; create a new experiment to compare a revision.
 Runtime overlays and prerequisite loading retain the normal `ms load` behavior.
 `--variant` selects a specific variant for reproducible loading; omitting it uses
 the allocation strategy. Paused or concluded experiments cannot assign or load
-variants. Skill substitution currently requires `--scope skill`.
+variants.
+
+Slice experiments replace a single canonical block while retaining the base
+skill's metadata, companions, and all other blocks. Use a block ID that exists in
+both indexed specs:
+
+```bash
+ms experiment create rust-error-handling --scope slice --scope-id rules-block-1 \
+  --variant control --variant concise \
+  --variant-skill concise=rust-error-handling-concise
+ms experiment load <experiment-id> --variant concise
+ms experiment load <experiment-id> --variant concise --pack 800
+ms load rust-error-handling --experiment-id <experiment-id> --variant-id concise --full
+
+```
+
+The slice pin covers the resolved base, its captured companions, and the selected
+donor block. Changes elsewhere in the donor skill do not affect the trial.
+Missing or ambiguous block IDs and unsatisfied slice prerequisites fail at
+creation. Slice loads default to full disclosure; explicit minimal, overview,
+and standard views are rejected because they can omit or truncate the treatment.
+Packing adds the selected ID to any existing contract's mandatory slices and
+includes its prerequisite closure. An insufficient budget, a false condition, or
+an overlay that changes the tested block fails before recording usage or an
+assignment. Other overlays and dependency loading retain normal behavior.
 
 Metrics and outcomes:
 - Use `--metric key=value` pairs on `ms experiment record`. Values can be booleans, numbers, or strings.
@@ -467,9 +491,11 @@ Metrics and outcomes:
 
 Robot payloads:
 - `ms experiment load --robot` returns the usual `ms load` JSON plus an `experiment` block:
-  - `experiment.id`, `experiment.metric`, `experiment.variant`, and the assignment `event`.
+  - `experiment.id`, `experiment.scope`, `experiment.scope_id`, `experiment.metric`,
+    `experiment.variant`, and the assignment `event`.
   - Variants include `skill_id` and `content_hash`; usage records attribute the
-    actual loaded skill to the selected experiment and variant.
+    actual loaded skill to the selected experiment and variant. For slice trials,
+    the loaded skill is the base and the variant's `skill_id` identifies the donor.
 
 # Bandit state
 ```bash

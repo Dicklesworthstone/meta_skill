@@ -814,3 +814,157 @@ fn test_experiment_full_lifecycle() -> Result<()> {
 
     Ok(())
 }
+
+
+#[test]
+fn test_slice_experiment_loads_only_the_selected_block() -> Result<()> {
+    let mut fixture = setup_experiment_fixture("slice_experiment_content")?;
+    // A contiguous Markdown list is one canonical block. Separate the rules
+    // so the treatment targets one block and the second rule must stay intact.
+    let base = SKILL_FOR_EXPERIMENT.replace("\n- Use", "\n\n- Use");
+    let donor = SKILL_ALT.replace("\n- Use", "\n\n- Use");
+    fixture.create_skill("rust-error-handling", &base)?;
+    fixture.create_skill("python-testing", &donor)?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index distinct experiment blocks");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "create",
+        "rust-error-handling",
+        "--scope",
+        "slice",
+        "--scope-id",
+        "rules-block-1",
+        "--variant",
+        "control",
+        "--variant",
+        "treatment",
+        "--variant-skill",
+        "treatment=python-testing",
+    ]);
+    fixture.assert_success(&output, "create slice experiment");
+    let experiment_id = output.json()["experiment"]["id"]
+        .as_str()
+        .expect("experiment id")
+        .to_string();
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "load",
+        &experiment_id,
+        "--variant",
+        "treatment",
+    ]);
+    fixture.assert_success(&output, "load slice treatment");
+    let payload = output.json();
+    assert_eq!(payload["data"]["skill_id"], "rust-error-handling");
+    assert_eq!(payload["data"]["disclosure_level"], "full");
+    assert_eq!(payload["experiment"]["scope"], "slice");
+    assert_eq!(payload["experiment"]["scope_id"], "rules-block-1");
+    assert_eq!(payload["experiment"]["variant"]["skill_id"], "python-testing");
+    let body = payload["data"]["content"].as_str().expect("loaded body");
+    assert!(body.contains("Write tests alongside source files"));
+    assert!(body.contains("operator for propagation"));
+    assert!(body.contains("library errors"));
+    assert!(!body.contains("over panicking"));
+    assert!(!body.contains("Use pytest"));
+    assert!(!body.contains("Use fixtures for setup"));
+
+    // Direct attributed loads use the same substitution and mandatory packing.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--experiment-id",
+        &experiment_id,
+        "--variant-id",
+        "treatment",
+        "--pack",
+        "300",
+    ]);
+    fixture.assert_success(&output, "pack attributed slice treatment");
+    assert!(
+        output.json()["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Write tests alongside source files")
+    );
+
+    // A trial cannot be counted when its target was never disclosed.
+    for extra in [["--pack", "1"], ["--level", "minimal"]] {
+        let mut args = vec![
+            "--robot",
+            "experiment",
+            "load",
+            &experiment_id,
+            "--variant",
+            "treatment",
+        ];
+        args.extend(extra);
+        let output = fixture.run_ms(&args);
+        assert!(!output.success, "undisclosed variant must be rejected");
+    }
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "python-testing",
+        "--experiment-id",
+        &experiment_id,
+        "--variant-id",
+        "treatment",
+        "--full",
+    ]);
+    assert!(!output.success, "slice trials must retain base identity");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load unchanged canonical base");
+    let payload = output.json();
+    let body = payload["data"]["content"].as_str().unwrap();
+    assert!(body.contains("over panicking"));
+    assert!(!body.contains("Write tests alongside source files"));
+
+    fixture.create_skill(
+        "python-testing",
+        &donor.replace(
+            "Write tests alongside source files",
+            "REVISED_TREATMENT_REQUIRES_NEW_EXPERIMENT",
+        ),
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index revised treatment");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "load",
+        &experiment_id,
+        "--variant",
+        "treatment",
+    ]);
+    assert!(!output.success, "stale treatment must be rejected");
+    fixture.assert_output_contains(&output, "changed since creation");
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "status",
+        &experiment_id,
+    ]);
+    fixture.assert_success(&output, "inspect assignments after failed loads");
+    let payload = output.json();
+    let treatment = payload["variants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|variant| variant["id"] == "treatment")
+        .unwrap();
+    assert_eq!(treatment["assignments"], 1);
+    Ok(())
+}

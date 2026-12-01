@@ -26,7 +26,7 @@ use crate::core::requirements::{
     check_catalog_requirements, is_environment_requirement,
 };
 use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
-use crate::core::skill::{PackContract, SkillAssets, SkillMetadata};
+use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::meta_skills::{ConditionContext, MetaSkillManager, MetaSkillRegistry};
 use crate::storage::sqlite::SkillRecord;
@@ -1110,13 +1110,6 @@ pub(super) fn load_skill_with_indexes(
 
     let contract = resolve_contract(ctx, args)?;
 
-    let (experiment_id, variant_id) = validate_experiment_usage(
-        ctx,
-        &skill.id,
-        args.experiment_id.as_deref(),
-        args.variant_id.as_deref(),
-    )?;
-
     // Determine disclosure plan
     let mut disclosure_plan = determine_disclosure_plan(&ctx.config.disclosure, args, contract);
 
@@ -1141,6 +1134,36 @@ pub(super) fn load_skill_with_indexes(
     };
     let mut spec = resolved.spec;
 
+    let experiment_usage = validate_experiment_usage(
+        ctx,
+        &skill.id,
+        &spec,
+        args.experiment_id.as_deref(),
+        args.variant_id.as_deref(),
+    )?;
+    if let Some(replacement) = &experiment_usage.replacement {
+        crate::cli::commands::experiment::substitute_slice(&mut spec, replacement)?;
+        // A default/automatic truncated view can omit the experimental block
+        // entirely. A slice trial defaults to full exposure; explicit budgets
+        // and complete disclosure retain their normal semantics.
+        if args
+            .level
+            .as_deref()
+            .is_none_or(|level| level.eq_ignore_ascii_case("auto"))
+            && matches!(
+                disclosure_plan,
+                DisclosurePlan::Level(
+                    DisclosureLevel::Minimal
+                        | DisclosureLevel::Overview
+                        | DisclosureLevel::Standard
+                        | DisclosureLevel::Auto
+                )
+            )
+        {
+            disclosure_plan = DisclosurePlan::Level(DisclosureLevel::Full);
+        }
+    }
+
     // Apply any matching runtime overlays from <ms_root>/overlays/
     let overlay_ctx = crate::core::overlay::OverlayContext::from_env();
     let overlay_report = crate::core::overlay::apply_overlays_from_dir_with_warnings(
@@ -1149,6 +1172,14 @@ pub(super) fn load_skill_with_indexes(
         &overlay_ctx,
     );
     crate::core::validation::validate_conditional_blocks(&spec)?;
+    if let Some(replacement) = &experiment_usage.replacement {
+        crate::cli::commands::experiment::constrain_slice_disclosure(
+            &spec,
+            replacement,
+            &mut disclosure_plan,
+            working_dir,
+        )?;
+    }
 
     // Complete disclosure uses the same committed snapshot as the indexed
     // skill, even if its source files move or change after indexing.
@@ -1308,8 +1339,8 @@ pub(super) fn load_skill_with_indexes(
             &skill.id,
             &disclosure_plan,
             working_dir,
-            experiment_id.as_deref(),
-            variant_id.as_deref(),
+            experiment_usage.experiment_id.as_deref(),
+            experiment_usage.variant_id.as_deref(),
             !args.auto,
         );
     }
@@ -1623,14 +1654,22 @@ fn resolve_contract(ctx: &AppContext, args: &LoadArgs) -> Result<Option<PackCont
     Ok(None)
 }
 
+#[derive(Default)]
+struct ExperimentUsage {
+    experiment_id: Option<String>,
+    variant_id: Option<String>,
+    replacement: Option<SkillBlock>,
+}
+
 fn validate_experiment_usage(
     ctx: &AppContext,
     skill_id: &str,
+    spec: &SkillSpec,
     experiment_id: Option<&str>,
     variant_id: Option<&str>,
-) -> Result<(Option<String>, Option<String>)> {
+) -> Result<ExperimentUsage> {
     match (experiment_id, variant_id) {
-        (None, None) => return Ok((None, None)),
+        (None, None) => return Ok(ExperimentUsage::default()),
         (Some(_), None) => {
             return Err(MsError::ValidationFailed(
                 "--variant-id is required when --experiment-id is set".to_string(),
@@ -1663,12 +1702,19 @@ fn validate_experiment_usage(
         .get_skill_experiment(experiment_id)?
         .ok_or_else(|| MsError::NotFound(format!("experiment not found: {experiment_id}")))?;
 
-    crate::cli::commands::experiment::validate_variant_usage(ctx, &record, variant_id, skill_id)?;
+    let replacement = crate::cli::commands::experiment::validate_variant_usage(
+        ctx,
+        &record,
+        variant_id,
+        skill_id,
+        Some(spec),
+    )?;
 
-    Ok((
-        Some(experiment_id.to_string()),
-        Some(variant_id.to_string()),
-    ))
+    Ok(ExperimentUsage {
+        experiment_id: Some(experiment_id.to_string()),
+        variant_id: Some(variant_id.to_string()),
+        replacement,
+    })
 }
 
 fn record_usage(
