@@ -1,5 +1,6 @@
 //! Compile a standalone canonical skill without opening an index or archive.
 
+use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -10,6 +11,7 @@ use serde_json::json;
 use crate::cli::output::{OutputFormat, emit_json_for_format};
 use crate::core::SkillSpec;
 use crate::core::recovery::write_source_files;
+use crate::core::resolution::{SkillRepository, resolve_full};
 use crate::core::slicing::project_sections;
 use crate::core::spec_lens::{compile_markdown, markdown_body, slugify};
 use crate::core::validation::parse_canonical_spec;
@@ -38,6 +40,10 @@ pub struct CompileArgs {
     #[arg(long, value_enum, default_value = "generic-md")]
     pub target: CompileTarget,
 
+    /// Additional canonical spec for an extends/include reference (repeatable)
+    #[arg(long, value_name = "FILE")]
+    pub with_spec: Vec<PathBuf>,
+
     /// Evaluate conditional blocks for an agent export against this project
     #[arg(long, value_name = "DIR")]
     pub context_dir: Option<PathBuf>,
@@ -48,15 +54,19 @@ pub struct CompileArgs {
 }
 
 pub fn run(format: OutputFormat, args: &CompileArgs) -> Result<()> {
-    let raw = std::fs::read_to_string(&args.spec)
-        .map_err(|err| MsError::InvalidSkill(format!("read {}: {err}", args.spec.display())))?;
-    let spec = parse_canonical_spec(&args.spec, &raw)?;
+    let spec = input_spec(args)?;
     let document = render(&spec, args.target, args.context_dir.as_deref())?;
     if let Some(out) = &args.out {
-        if out.try_exists()? && out.canonicalize()? == args.spec.canonicalize()? {
-            return Err(MsError::ValidationFailed(
-                "output would overwrite the input specification".into(),
-            ));
+        if out.try_exists()? {
+            let destination = out.canonicalize()?;
+            for input in std::iter::once(&args.spec).chain(&args.with_spec) {
+                if input.canonicalize()? == destination {
+                    return Err(MsError::ValidationFailed(format!(
+                        "output would overwrite input specification {}",
+                        input.display()
+                    )));
+                }
+            }
         }
         write_source_files(&[(std::path::absolute(out)?, document.as_bytes())])?;
     }
@@ -80,6 +90,46 @@ pub fn run(format: OutputFormat, args: &CompileArgs) -> Result<()> {
     emit_json_for_format(&report, format)
 }
 
+fn read_spec(path: &Path) -> Result<SkillSpec> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| MsError::InvalidSkill(format!("read {}: {err}", path.display())))?;
+    parse_canonical_spec(path, &raw)
+}
+
+/// Resolve only from the inputs the caller supplied, including the root for cycle detection.
+struct InputSpecs(HashMap<String, SkillSpec>);
+
+impl SkillRepository for InputSpecs {
+    fn get(&self, id: &str) -> Result<Option<SkillSpec>> {
+        let spec = self.0.get(id).ok_or_else(|| {
+            MsError::InvalidSkill(format!(
+                "missing referenced skill '{id}'; supply its canonical JSON with --with-spec FILE"
+            ))
+        })?;
+        Ok(Some(spec.clone()))
+    }
+}
+
+fn input_spec(args: &CompileArgs) -> Result<SkillSpec> {
+    let root = read_spec(&args.spec)?;
+    if args.with_spec.is_empty()
+        && (args.target == CompileTarget::GenericMd || (!root.has_parent() && !root.has_includes()))
+    {
+        return Ok(root);
+    }
+    let mut inputs = InputSpecs(HashMap::from([(root.metadata.id.clone(), root.clone())]));
+    for path in &args.with_spec {
+        let spec = read_spec(path)?;
+        if inputs.0.insert(spec.metadata.id.clone(), spec).is_some() {
+            return Err(MsError::InvalidSkill(format!(
+                "duplicate skill ID supplied by {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(resolve_full(&root, &inputs)?.spec)
+}
+
 fn render(spec: &SkillSpec, target: CompileTarget, working_dir: Option<&Path>) -> Result<String> {
     if target == CompileTarget::GenericMd {
         if working_dir.is_some() {
@@ -88,12 +138,6 @@ fn render(spec: &SkillSpec, target: CompileTarget, working_dir: Option<&Path>) -
             ));
         }
         return Ok(compile_markdown(spec));
-    }
-    if spec.has_parent() || spec.has_includes() {
-        return Err(MsError::ValidationFailed(
-            "resolve inherited and included skills before exporting a standalone agent document"
-                .into(),
-        ));
     }
     if let Some(dir) = working_dir
         && !dir.is_dir()

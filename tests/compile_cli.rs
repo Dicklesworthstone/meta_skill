@@ -98,3 +98,73 @@ fn agent_exports_have_native_frontmatter_and_apply_the_selected_project_context(
         }
     }
 }
+
+#[test]
+fn exporting_composed_specs_resolves_nested_inputs_and_leaves_files_intact_on_error() {
+    let dir = tempdir().unwrap();
+    let skill = |id: &str, text: &str| {
+        ms::core::spec_lens::parse_markdown(&format!(
+            "# {id}\n\nDescription.\n\n## Rules\n\n{text}\n"
+        ))
+        .unwrap()
+    };
+    let mut child = skill("child", "CHILD_RULE");
+    child.extends = Some("parent".into());
+    let mut parent = skill("parent", "PARENT_RULE");
+    parent.includes =
+        serde_json::from_value(serde_json::json!([{"skill":"common","into":"rules"}])).unwrap();
+    let common = skill("common", "COMMON_RULE");
+    for spec in [&child, &parent, &common] {
+        std::fs::write(
+            dir.path().join(format!("{}.json", spec.metadata.id)),
+            serde_json::to_vec(spec).unwrap(),
+        )
+        .unwrap();
+    }
+    let path = dir.path().join("SKILL.md");
+    std::fs::write(&path, "previous").unwrap();
+    let export = |args: &[&str]| {
+        Command::cargo_bin("ms")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(["compile", "child.json", "--target", "openai"])
+            .args(args)
+            .assert()
+    };
+    export(&["--with-spec", "parent.json", "--out", "SKILL.md"]).failure();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "previous");
+    export(&[
+        "--with-spec",
+        "parent.json",
+        "--with-spec",
+        "common.json",
+        "--out",
+        "SKILL.md",
+    ])
+    .success();
+    let document = std::fs::read_to_string(path).unwrap();
+    for marker in ["CHILD_RULE", "PARENT_RULE", "COMMON_RULE"] {
+        assert!(document.contains(marker), "missing {marker}: {document}");
+    }
+    let before = std::fs::read(dir.path().join("parent.json")).unwrap();
+    export(&[
+        "--with-spec",
+        "parent.json",
+        "--with-spec",
+        "common.json",
+        "--out",
+        "parent.json",
+    ])
+    .failure();
+    assert_eq!(
+        std::fs::read(dir.path().join("parent.json")).unwrap(),
+        before
+    );
+    parent.extends = Some("child".into());
+    std::fs::write(
+        dir.path().join("parent.json"),
+        serde_json::to_vec(&parent).unwrap(),
+    )
+    .unwrap();
+    export(&["--with-spec", "parent.json", "--with-spec", "common.json"]).failure();
+}

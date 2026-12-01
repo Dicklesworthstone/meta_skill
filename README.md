@@ -233,7 +233,7 @@ ms compile skill.spec.json --target openai --out SKILL.md
 ms compile skill.spec.json --target cursor --out review.mdc --context-dir .
 ```
 
-For an agent export with conditional blocks, pass `--context-dir` to choose the project whose files and dependencies determine the exported instructions. Regenerate that document when the context changes.
+For an agent export with conditional blocks, pass `--context-dir` to choose the project whose files and dependencies determine the exported instructions. Regenerate that document when the context changes. For a skill that extends or includes others, pass each referenced canonical file with `--with-spec FILE`. For example, `ms compile child.json --with-spec parent.json --with-spec common.json --target claude --out SKILL.md` resolves nested references by skill ID.
 
 ### 3. Bundle Import
 
