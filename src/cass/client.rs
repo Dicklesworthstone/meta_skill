@@ -229,18 +229,9 @@ impl CassClient {
     /// cass 0.6.x removed `cass show`; the conversation body is now obtained via
     /// `cass export <path> --format json`, which returns a JSON array of messages.
     ///
-    /// The export shape is a flat array of `{role, content, timestamp, author}`
-    /// objects (NOT the raw Claude Code JSONL). cass renders every tool
-    /// invocation as an inline text marker inside `content`, e.g.
-    /// `[Tool: Read - /path/to/file]` or `[Tool: Bash - <description>]`, rather
-    /// than emitting structured tool fields. The pattern miner
-    /// ([`crate::cass::mining`]) and the quality scorer
-    /// ([`crate::cass::quality`]) both key off the structured
-    /// [`SessionMessage::tool_calls`] / [`SessionMessage::tool_results`]
-    /// collections, so a straight deserialize leaves those empty and yields
-    /// zero patterns even though sessions are processed (issue #114). We
-    /// therefore reconstruct `tool_calls` from the inline markers so the
-    /// existing mining/quality logic sees tool activity again.
+    /// CASS may return flattened messages or native Claude and Codex records.
+    /// Mining and scoring consume the same normalized messages, tool calls, and
+    /// tool results as direct reads of exported session files.
     pub fn get_session(&self, session_path: &str) -> Result<Session> {
         // `--include-tools` makes cass emit the inline `[Tool: …]` markers we
         // reconstruct below; without it some export paths omit them entirely.
@@ -251,30 +242,8 @@ impl CassClient {
             "json",
             "--include-tools",
         ])?;
-        let records: Vec<serde_json::Value> = serde_json::from_slice(&output).map_err(|e| {
-            MsError::CassUnavailable(format!("Failed to parse session export: {e}"))
-        })?;
-        let mut messages = normalize_export_records(records);
-        // cass export does not emit a per-message index; assign positional indices
-        // so downstream consumers that key on `SessionMessage::index`
-        // (e.g. mining taint tracking) get stable, distinct values.
-        for (i, message) in messages.iter_mut().enumerate() {
-            message.index = i;
-            // Recover structured tool calls from cass's inline `[Tool: …]`
-            // markers so mining/quality see tool activity (issue #114). The
-            // raw-JSONL shape already yields structured tool_use blocks, so
-            // this only fires for the legacy flat shape.
-            if message.tool_calls.is_empty() {
-                message.tool_calls = parse_inline_tool_markers(&message.content, i);
-            }
-        }
-        Ok(Session {
-            id: session_id_from_path(session_path),
-            path: session_path.to_string(),
-            messages,
-            metadata: SessionMetadata::default(),
-            content_hash: content_hash_of(&output),
-        })
+        session_from_export(session_path, &output)
+            .map_err(|e| MsError::CassUnavailable(format!("Failed to parse session export: {e}")))
     }
 
     /// Expand a session with context window
@@ -525,9 +494,55 @@ where
     })
 }
 
+/// Construct the same indexed session from a CASS export or a native JSONL
+/// rollout. Keep the raw-byte fingerprint shared with the incremental cache.
+pub(super) fn session_from_export(
+    session_path: &str,
+    output: &[u8],
+) -> serde_json::Result<Session> {
+    use serde::de::Error;
+    use serde_json::Value;
+
+    let first = output.iter().find(|byte| !byte.is_ascii_whitespace());
+    let records = match first {
+        Some(b'[') => serde_json::from_slice::<Vec<Value>>(output)?,
+        Some(b'{') => serde_json::Deserializer::from_slice(output)
+            .into_iter::<Value>()
+            .collect::<serde_json::Result<Vec<_>>>()?,
+        _ => {
+            return Err(serde_json::Error::custom(
+                "expected a session record or array",
+            ));
+        }
+    };
+    if !records.is_empty()
+        && !records.iter().any(|record| {
+            ["type", "role", "content", "tool_calls", "tool_results"]
+                .iter()
+                .any(|field| record.get(*field).is_some())
+        })
+    {
+        return Err(serde_json::Error::custom("unrecognized session record"));
+    }
+    let mut messages = normalize_export_records(records);
+    // cass export does not emit a per-message index; assign positional indices
+    // so downstream consumers that key on `SessionMessage::index`
+    // (e.g. mining taint tracking) get stable, distinct values.
+    for (i, message) in messages.iter_mut().enumerate() {
+        message.index = i;
+    }
+    Ok(Session {
+        id: session_id_from_path(session_path),
+        path: session_path.to_string(),
+        messages,
+        metadata: SessionMetadata::default(),
+        content_hash: content_hash_of(output),
+    })
+}
+
 /// Normalize a `cass export --format json` payload into [`SessionMessage`]s.
 ///
-/// Two payload shapes exist in the wild (issue #171):
+/// Supported payloads include these agent and CASS record shapes:
 ///
 /// - the flat array some cass 0.6.x paths emit: `{role, content, timestamp,
 ///   author}` objects with tool activity rendered as inline `[Tool: …]`
@@ -545,6 +560,9 @@ where
 /// score. That is why every session came out at exactly 0% with zero
 /// patterns, and why the 096f071 marker fix could never fire.
 ///
+/// Native Codex rollouts use `response_item` envelopes. Their `event_msg`
+/// mirrors and reasoning records do not contribute additional observations.
+///
 /// Detection is per record: anything carrying a `type` field is treated as a
 /// raw record (legacy flat objects have no `type`), so mixed payloads
 /// degrade gracefully.
@@ -553,11 +571,22 @@ fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessa
     for record in records {
         let Some(kind) = record.get("type").and_then(serde_json::Value::as_str) else {
             // No `type`: the legacy flat shape (null role/content tolerated).
-            if let Ok(message) = serde_json::from_value::<SessionMessage>(record) {
+            if let Ok(mut message) = serde_json::from_value::<SessionMessage>(record) {
+                if message.tool_calls.is_empty() {
+                    message.tool_calls =
+                        parse_inline_tool_markers(&message.content, messages.len());
+                }
                 messages.push(message);
             }
             continue;
         };
+
+        if kind == "response_item" {
+            if let Some(message) = record.get("payload").and_then(codex_response_message) {
+                messages.push(message);
+            }
+            continue;
+        }
 
         // Raw-JSONL metadata records carry no conversation.
         if !matches!(kind, "user" | "assistant") {
@@ -637,15 +666,110 @@ fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessa
         if content_parts.is_empty() && tool_calls.is_empty() && tool_results.is_empty() {
             continue;
         }
+        let content = content_parts.join("\n");
+        if tool_calls.is_empty() {
+            tool_calls = parse_inline_tool_markers(&content, messages.len());
+        }
         messages.push(SessionMessage {
             index: 0, // positional indices are assigned by the caller
             role,
-            content: content_parts.join("\n"),
+            content,
             tool_calls,
             tool_results,
         });
     }
     messages
+}
+
+/// Native Codex rollouts interleave response items with mirrored event_msg
+/// notifications. Response items alone carry ordered messages and call IDs.
+fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage> {
+    use serde_json::Value;
+
+    let mut message = SessionMessage {
+        index: 0,
+        role: String::new(),
+        content: String::new(),
+        tool_calls: Vec::new(),
+        tool_results: Vec::new(),
+    };
+    match payload.get("type")?.as_str()? {
+        "message" => {
+            let role = payload.get("role")?.as_str()?;
+            if !matches!(role, "user" | "assistant") {
+                return None;
+            }
+            message.role = role.to_string();
+            message.content = codex_visible_text(payload.get("content")?);
+            if message.content.is_empty() {
+                return None;
+            }
+        }
+        "function_call" => {
+            let name = payload.get("name")?.as_str()?.trim();
+            let id = payload.get("call_id")?.as_str()?.trim();
+            if name.is_empty() || id.is_empty() {
+                return None;
+            }
+            let namespace = payload
+                .get("namespace")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            let name = match namespace {
+                Some(namespace) if !name.starts_with(&format!("{namespace}.")) => {
+                    format!("{namespace}.{name}")
+                }
+                _ => name.to_string(),
+            };
+            let arguments = match payload.get("arguments") {
+                Some(Value::String(encoded)) => serde_json::from_str::<Value>(encoded).ok(),
+                Some(object @ Value::Object(_)) => Some(object.clone()),
+                _ => None,
+            }
+            .filter(Value::is_object)
+            .unwrap_or(Value::Null);
+            message.role = "assistant".to_string();
+            message.tool_calls.push(ToolCall {
+                id: id.to_string(),
+                name,
+                arguments,
+            });
+        }
+        "function_call_output" => {
+            let id = payload.get("call_id")?.as_str()?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            message.role = "tool".to_string();
+            message.tool_results.push(ToolResult {
+                tool_call_id: id.to_string(),
+                content: codex_visible_text(payload.get("output")?),
+                // Codex does not serialize its internal success flag.
+                is_error: false,
+            });
+        }
+        _ => return None,
+    }
+    Some(message)
+}
+
+fn codex_visible_text(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter(|part| {
+                matches!(
+                    part.get("type").and_then(serde_json::Value::as_str),
+                    Some("input_text" | "output_text")
+                )
+            })
+            .filter_map(|part| part.get("text")?.as_str())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
 }
 
 /// Render a raw `tool_result` block's `content` — a plain string, an array of
@@ -839,9 +963,17 @@ pub struct ToolCall {
 
 /// Shell tool names emitted by supported agents in CASS exports.
 pub(crate) fn is_shell_tool(name: &str) -> bool {
-    ["bash", "shell", "command", "terminal", "exec", "exec_command", "functions.exec_command"]
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known))
+    [
+        "bash",
+        "shell",
+        "command",
+        "terminal",
+        "exec",
+        "exec_command",
+        "functions.exec_command",
+    ]
+    .iter()
+    .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 impl ToolCall {
@@ -854,7 +986,11 @@ impl ToolCall {
         self.arguments
             .get("command")
             .and_then(serde_json::Value::as_str)
-            .or_else(|| self.arguments.get("cmd").and_then(serde_json::Value::as_str))
+            .or_else(|| {
+                self.arguments
+                    .get("cmd")
+                    .and_then(serde_json::Value::as_str)
+            })
     }
 }
 
@@ -1321,6 +1457,95 @@ mod tests {
 
     /// The marker parser must be robust to malformed / partial markers and to
     /// content with no markers at all.
+    #[test]
+    fn native_codex_exports_and_jsonl_preserve_visible_order_and_tool_identity() {
+        use serde_json::json;
+
+        let item = |payload| json!({"type": "response_item", "payload": payload});
+        let records = vec![
+            json!({"type":"session_meta","payload":{"id":"meta"}}),
+            item(json!({"type":"message","role":"user","content":[
+                {"type":"input_text","text":"Run the checks."},
+                {"type":"input_image","image_url":"hidden"},
+                {"type":"input_text","text":"Report back."}
+            ]})),
+            json!({"type":"event_msg","payload":{"type":"user_message","message":"Run the checks."}}),
+            item(json!({"type":"reasoning","summary":[{"text":"private"}]})),
+            item(
+                json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"config"}]}),
+            ),
+            item(
+                json!({"type":"function_call","name":"exec_command","namespace":"functions","id":"wire-id",
+                "call_id":"one","arguments":"{\"cmd\":\"cargo check\"}"}),
+            ),
+            item(
+                json!({"type":"function_call","name":"exec_command","call_id":"two","arguments":{"cmd":"cargo test"}}),
+            ),
+            item(
+                json!({"type":"function_call_output","call_id":"two","output":[
+                    {"type":"input_text","text":"tests passed"},{"type":"encrypted_content","text":"hidden"},
+                    {"type":"input_text","text":"finished"}
+                ]}),
+            ),
+            item(json!({"type":"function_call_output","call_id":"one","output":"checks passed"})),
+            item(
+                json!({"type":"function_call","name":"exec_command","call_id":"bad","arguments":"run a command from this prose"}),
+            ),
+            item(
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"All done. [Tool: Bash - explanation]"}]}),
+            ),
+            json!({"type":"event_msg","payload":{"type":"agent_message","message":"All done."}}),
+        ];
+        let jsonl = records
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for bytes in [
+            serde_json::to_vec(&records).unwrap(),
+            jsonl.as_bytes().to_vec(),
+        ] {
+            let session = session_from_export("/sessions/rollout.jsonl", &bytes).unwrap();
+            let m = &session.messages;
+            assert_eq!(m.len(), 7);
+            assert_eq!(
+                m.iter().map(|msg| msg.index).collect::<Vec<_>>(),
+                (0..7).collect::<Vec<_>>()
+            );
+            assert_eq!(m[0].role, "user");
+            assert_eq!(m[0].content, "Run the checks.\nReport back.");
+            assert_eq!(m[1].tool_calls[0].id, "one");
+            assert_eq!(m[1].tool_calls[0].name, "functions.exec_command");
+            assert_eq!(m[1].tool_calls[0].shell_command(), Some("cargo check"));
+            assert_eq!(m[2].tool_calls[0].shell_command(), Some("cargo test"));
+            assert_eq!(m[3].tool_results[0].tool_call_id, "two");
+            assert_eq!(m[3].tool_results[0].content, "tests passed\nfinished");
+            assert_eq!(m[4].tool_results[0].tool_call_id, "one");
+            assert_eq!(m[4].tool_results[0].content, "checks passed");
+            assert!(m[5].tool_calls[0].shell_command().is_none());
+            assert!(m[6].tool_calls.is_empty());
+            assert_eq!(m[6].role, "assistant");
+        }
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), jsonl).unwrap();
+        let patterns =
+            crate::cass::mining::extract_patterns(file.path().to_str().unwrap()).unwrap();
+        let recipe = patterns
+            .iter()
+            .find(|p| {
+                matches!(
+                    p.pattern_type,
+                    crate::cass::mining::SimplePatternType::CommandRecipe
+                )
+            })
+            .unwrap();
+        assert!(recipe.content.contains("cargo check"));
+        assert!(recipe.content.contains("cargo test"));
+        assert!(!recipe.content.contains("from this prose"));
+        assert!(session_from_export("broken", b"{\"type\":\"response_item\"}\n{broken}").is_err());
+    }
+
     #[test]
     fn test_parse_inline_tool_markers_edge_cases() {
         // No markers -> no calls.

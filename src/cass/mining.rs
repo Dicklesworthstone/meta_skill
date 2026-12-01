@@ -594,12 +594,15 @@ pub fn extract_patterns(session_path: &str) -> Result<Vec<Pattern>> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| MsError::MiningFailed(format!("Failed to read session: {e}")))?;
 
-    // Try to parse as a full Session object first
-    let session: super::client::Session = serde_json::from_str(&content).map_err(|e| {
-        MsError::MiningFailed(format!(
-            "Failed to parse session file as JSON: {e}. File: {session_path}"
-        ))
-    })?;
+    // Canonical session objects already carry their own source metadata.
+    // Raw exports and native rollouts share the CASS client's normalization.
+    let session: super::client::Session = serde_json::from_str(&content)
+        .or_else(|_| super::client::session_from_export(session_path, content.as_bytes()))
+        .map_err(|e| {
+            MsError::MiningFailed(format!(
+                "Failed to parse session file as JSON: {e}. File: {session_path}"
+            ))
+        })?;
 
     // Extract patterns using the full extraction pipeline
     let extracted = extract_from_session(&session)?;
@@ -3330,14 +3333,25 @@ And more text.
         let msg = &mut session.messages[0];
         msg.tool_calls = [
             ("exec_command", serde_json::json!({"cmd": "cargo test"})),
-            ("functions.exec_command", serde_json::json!({"cmd": "cargo doc"})),
-            ("functions.exec_command", serde_json::json!({"description": "release notes"})),
-            ("custom.exec_command", serde_json::json!({"cmd": "unrelated tool input"})),
+            (
+                "functions.exec_command",
+                serde_json::json!({"cmd": "cargo doc"}),
+            ),
+            (
+                "functions.exec_command",
+                serde_json::json!({"description": "release notes"}),
+            ),
+            (
+                "custom.exec_command",
+                serde_json::json!({"cmd": "unrelated tool input"}),
+            ),
         ]
         .into_iter()
         .enumerate()
         .map(|(i, (name, arguments))| super::super::client::ToolCall {
-            id: i.to_string(), name: name.to_string(), arguments,
+            id: i.to_string(),
+            name: name.to_string(),
+            arguments,
         })
         .collect();
         assert_eq!(classify_message_phase(msg), SessionPhase::Validation);

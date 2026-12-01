@@ -1497,7 +1497,9 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         let script = dir.path().join("cass");
-        std::fs::write(&script, r#"#!/bin/sh
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
 case "$1" in
     --version) echo cass ;;
     search) echo '{"hits":[{"path":"a"},{"path":"b"},{"path":"c"},{"path":"reversed"},{"path":"discussion"}]}' ;;
@@ -1505,6 +1507,7 @@ case "$1" in
         first='cargo test'
         second='cargo doc'
         case "$2" in
+            b) printf '%s\n' '[{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"check project b"}]}},{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"b1","arguments":"{\"cmd\":\"cargo test\"}"}},{"type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"b2","arguments":"{\"cmd\":\"cargo doc\"}"}}]'; exit 0 ;;
             reversed) first='cargo doc'; second='cargo test' ;;
             discussion) echo '[{"role":"assistant","content":"cargo test then cargo doc"}]'; exit 0 ;;
         esac
@@ -1512,7 +1515,8 @@ case "$1" in
         ;;
     *) exit 1 ;;
 esac
-"#)?;
+"#,
+        )?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
         let transformer = SpecificToGeneralTransformer::new(CassClient::with_binary(script));
         let seed = make_test_instance("seed", "cargo test followed by cargo doc");
