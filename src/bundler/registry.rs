@@ -365,40 +365,9 @@ impl BundleRegistry {
     }
 
     fn save(&self) -> Result<()> {
-        use std::io::Write;
-
         let content = serde_json::to_string_pretty(&self.bundles)
             .map_err(|e| MsError::Config(format!("serialize bundle registry: {e}")))?;
-
-        // Atomic write: write to temp file, sync, then rename
-        let temp_path = self.path.with_extension("json.tmp");
-        let mut file = std::fs::File::create(&temp_path)
-            .map_err(|e| MsError::Config(format!("create temp registry file: {e}")))?;
-        file.write_all(content.as_bytes())
-            .map_err(|e| MsError::Config(format!("write temp registry file: {e}")))?;
-        file.sync_all()
-            .map_err(|e| MsError::Config(format!("sync temp registry file: {e}")))?;
-        drop(file);
-
-        match std::fs::rename(&temp_path, &self.path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Windows does not allow renaming over an existing file.
-                std::fs::remove_file(&self.path)
-                    .map_err(|e| MsError::Config(format!("remove existing registry file: {e}")))?;
-                if let Err(err) = std::fs::rename(&temp_path, &self.path) {
-                    let _ = std::fs::remove_file(&temp_path);
-                    return Err(MsError::Config(format!("rename registry file: {err}")));
-                }
-            }
-            Err(err) => {
-                // Clean up temp file on rename failure
-                let _ = std::fs::remove_file(&temp_path);
-                return Err(MsError::Config(format!("rename registry file: {err}")));
-            }
-        }
-
-        Ok(())
+        crate::core::recovery::atomic_write(&self.path, content.as_bytes())
     }
 }
 

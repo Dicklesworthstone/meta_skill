@@ -6,6 +6,7 @@ pub mod install;
 pub mod local_safety;
 pub mod manifest;
 pub mod package;
+pub(crate) mod publication;
 pub mod registry;
 
 pub use blob::BlobStore;

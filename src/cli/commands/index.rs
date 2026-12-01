@@ -14,7 +14,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::core::resolution::{DbSkillRepository, SkillRepository};
 use crate::core::validation::read_skill_package;
-use crate::core::{GitSkillRepository, ResolutionCache, SkillLayer, spec_lens::parse_markdown};
+use crate::core::{ResolutionCache, SkillLayer, spec_lens::parse_markdown};
 use crate::error::{MsError, Result};
 use crate::search::{Embedder, build_embedder, l2_normalize, skill_embedding_text};
 use crate::storage::sqlite::EmbeddingRecord;
@@ -1456,7 +1456,6 @@ fn refresh_search_records(
     embedder: Option<&dyn Embedder>,
 ) -> Result<SearchRefreshSummary> {
     let ids = affected_search_ids(ctx, changed_ids)?;
-    let repository = GitSkillRepository::new(&ctx.git);
     let source = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
     let mut summary = SearchRefreshSummary {
         embedded: 0,
@@ -1465,7 +1464,7 @@ fn refresh_search_records(
     for id in ids {
         resolution_cache.invalidate_from_db(ctx.db.conn(), &id)?;
         let record = source.get(&id).and_then(|spec| match spec {
-            Some(spec) => search_record_for(ctx, resolution_cache, &repository, &spec),
+            Some(spec) => search_record_for(ctx, resolution_cache, &source, &spec),
             None => Ok(None),
         });
         match record {

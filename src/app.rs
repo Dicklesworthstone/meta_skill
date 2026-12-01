@@ -43,16 +43,15 @@ struct InodeId {
 /// long-running MCP server to detect that the state directory was
 /// rebuilt/replaced underneath it and reopen before serving (issue #135).
 ///
-/// Only inode identity is used (never mtime/len), so ordinary writes never
-/// change the fingerprint: SQLite updates the main db file in place, and the
-/// index directory keeps its inode as segment files come and go. The
-/// fingerprint changes only when the files are *replaced* — a fresh state dir
-/// swapped in for the old one — which is exactly the rebuild that otherwise
-/// strands a running server following the renamed (orphaned) inodes.
+/// SQLite and index replacement detect a rebuild. Bundle publication also
+/// atomically replaces its registry, so a completed external bundle update
+/// refreshes a long-running server's handles even after its recovery journal
+/// has been archived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StoreIdentity {
     db: Option<InodeId>,
     index: Option<InodeId>,
+    bundle_registry: Option<InodeId>,
 }
 
 impl StoreIdentity {
@@ -159,9 +158,19 @@ impl AppContext {
             );
         }
 
-        // Strictly read-only commands never mutate SQLite or Tantivy; opening
-        // both stores read-only avoids writer locks, eager table loads, and
-        // unnecessary fsyncs (issues #193, #249).
+        // Finish an interrupted bundle before any command can observe a mixture
+        // of old registry/search records and replaced deployment directories.
+        // Acquire the global lock before opening recovery's writable stores.
+        let archive_path = ms_root.join("archive");
+        let needs_bundle_recovery = !crate::bundler::publication::pending(&archive_path)?.is_empty();
+        let recovery_lock = if needs_bundle_recovery {
+            Some(crate::storage::GlobalLock::acquire(&ms_root)?)
+        } else {
+            None
+        };
+
+        // Outside recovery, read-only commands avoid writer locks, eager table
+        // loads and unnecessary fsyncs (issues #193, #249).
         let db_readonly_preferred = matches!(
             cli.command,
             crate::cli::Commands::List(_)
@@ -178,28 +187,41 @@ impl AppContext {
                 cli.command,
                 crate::cli::Commands::Mcp(_) | crate::cli::Commands::Load(_)
             );
-        let db = if db_readonly_preferred {
+        let db = if db_readonly_preferred && !needs_bundle_recovery {
             Database::open_readonly(ms_root.join("ms.db"))?
         } else {
             Database::open(ms_root.join("ms.db"))?
         };
 
-        Ok(Self {
+        let mut context = Self {
             ms_root: ms_root.clone(),
             config_path,
             config,
             db: Arc::new(db),
-            git: Arc::new(GitArchive::open(ms_root.join("archive"))?),
+            git: Arc::new(GitArchive::open(archive_path)?),
             search: Arc::new(open_search_index(
                 &ms_root.join("index"),
-                search_readonly_preferred,
+                search_readonly_preferred && !needs_bundle_recovery,
             )?),
             cache: Arc::new(CacheLayer::new()),
             robot_mode,
             output_format,
             verbosity: cli.verbose,
             search_readonly_preferred,
-        })
+        };
+        if needs_bundle_recovery {
+            // A read-only fallback cannot safely serve this interrupted release.
+            context.require_writable_search()?;
+            crate::cli::commands::bundle::recover_publications(&context)?;
+            if db_readonly_preferred {
+                context.db = Arc::new(Database::open_readonly(ms_root.join("ms.db"))?);
+            }
+            if search_readonly_preferred {
+                context.search = Arc::new(SearchIndex::open_readonly(&ms_root.join("index"))?);
+            }
+        }
+        drop(recovery_lock);
+        Ok(context)
     }
 
     /// Path of the SQLite database backing this context.
@@ -223,6 +245,7 @@ impl AppContext {
         StoreIdentity {
             db: path_inode(&self.db_path()),
             index: path_inode(&self.index_path()),
+            bundle_registry: path_inode(&self.ms_root.join("archive/bundles/installed_bundles.json")),
         }
     }
 

@@ -1064,8 +1064,14 @@ fn maybe_reopen_stores(
     opened: &mut StoreIdentity,
     debug: bool,
 ) -> Result<()> {
-    let current = ctx.store_identity();
-    if current == *opened {
+    let mut current = ctx.store_identity();
+    let archive_path = ctx.ms_root.join("archive");
+    let needs_bundle_recovery = !crate::bundler::publication::pending(&archive_path)
+        .map_err(|error| {
+            MsError::TransactionFailed(format!("inspect pending bundle publication: {error}"))
+        })?
+        .is_empty();
+    if current == *opened && !needs_bundle_recovery {
         return Ok(());
     }
     if !current.db_present() {
@@ -1082,9 +1088,38 @@ fn maybe_reopen_stores(
             "MCP replacement search index is not ready; retry after the rebuild".to_string(),
         ));
     }
-    git2::Repository::open(ctx.ms_root.join("archive"))?;
+    git2::Repository::open(&archive_path)?;
 
-    match ctx.reopen_stores() {
+    // A server started before an interrupted bundle update never passes through
+    // AppContext::from_cli again. Recover even when all store inodes are unchanged.
+    // A live publisher may still own the lock while downloading/staging; return
+    // a retryable error instead of blocking every MCP connection behind it.
+    let recovery_lock = if needs_bundle_recovery {
+        Some(
+            crate::storage::GlobalLock::try_acquire(&ctx.ms_root)?.ok_or_else(|| {
+                MsError::TransactionFailed(
+                    "bundle publication is in progress; retry after it finishes".to_string(),
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    if needs_bundle_recovery {
+        // Connections opened before the publisher can retain stale metadata.
+        // Build fresh writer stores only for recovery, then release the Tantivy
+        // writer before restoring the server's normal read-only search handle.
+        let mut recovery = ctx.clone();
+        recovery.db = Arc::new(crate::storage::Database::open(ctx.ms_root.join("ms.db"))?);
+        recovery.git = Arc::new(crate::storage::GitArchive::open(&archive_path)?);
+        recovery.search =
+            Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index"))?);
+        super::bundle::recover_publications(&recovery)?;
+        drop(recovery);
+        current = ctx.store_identity();
+    }
+
+    let result = match ctx.reopen_stores() {
         Ok(()) => {
             // Do not baseline the new handles against a later replacement
             // that raced this reopen. Leave that change visible to the next
@@ -1112,7 +1147,9 @@ fn maybe_reopen_stores(
             }
             Err(error)
         }
-    }
+    };
+    drop(recovery_lock);
+    result
 }
 
 /// Distinguish malformed JSON, invalid envelopes, and valid notifications before
@@ -2687,4 +2724,142 @@ mod tests {
         );
         assert!(load_props.get("for_ntm").is_some());
     }
+    fn bundle_recovery_context() -> (tempfile::TempDir, AppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        // Match a running MCP server: initialize once, then release the writer.
+        drop(crate::search::SearchIndex::open(root.join("index")).unwrap());
+        let ctx = AppContext {
+            ms_root: root.clone(),
+            config_path: root.join("config.toml"),
+            config: crate::config::Config::default(),
+            db: Arc::new(crate::storage::Database::open(root.join("ms.db")).unwrap()),
+            git: Arc::new(crate::storage::GitArchive::open(root.join("archive")).unwrap()),
+            search: Arc::new(
+                crate::search::SearchIndex::open_readonly(&root.join("index")).unwrap(),
+            ),
+            cache: Arc::new(crate::search::CacheLayer::new()),
+            robot_mode: true,
+            output_format: OutputFormat::Json,
+            verbosity: 0,
+            search_readonly_preferred: true,
+        };
+        (directory, ctx)
+    }
+
+    #[test]
+    fn mcp_recovers_pending_bundle_without_store_inode_replacement() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        use crate::bundler::publication::BundlePublication;
+        use crate::bundler::{BundleManifest, BundlePackage, InstalledBundle};
+        use crate::core::SkillLayer;
+
+        let (_directory, mut ctx) = bundle_recovery_context();
+        let mut opened = ctx.store_identity();
+        let markdown = "---\nid: mcp-bundled\nname: MCP Bundled\n\
+            description: Recovered bundle\n---\n\n## Rules\n\n\
+            RECOVERED_BUNDLE_GUIDANCE\n";
+        let manifest = BundleManifest::from_toml_str(
+            "[bundle]\nid = 'mcp-bundle'\nname = 'MCP Bundle'\nversion = '1.0.0'\n\
+             [[skills]]\nname = 'mcp-bundled'\npath = 'mcp-bundled'\n",
+        )
+        .unwrap();
+        let files = HashMap::from([(
+            "mcp-bundled".to_string(),
+            vec![(PathBuf::from("SKILL.md"), markdown.as_bytes().to_vec())],
+        )]);
+        let package = BundlePackage::build_from_files(manifest, &files).unwrap();
+        let installed: InstalledBundle = serde_json::from_value(serde_json::json!({
+            "id": "mcp-bundle",
+            "version": "1.0.0",
+            "source": {"type": "file", "path": "sealed-input.msb"},
+            "installed_at": chrono::Utc::now(),
+            "skills": ["mcp-bundled"],
+            "skill_paths": {"mcp-bundled": "mcp-bundled"},
+        }))
+        .unwrap();
+        let archive = ctx.ms_root.join("archive");
+        let store = crate::bundler::BlobStore::open(archive.join("bundles")).unwrap();
+        package.write_missing_blobs(&store).unwrap();
+        let mut publication = BundlePublication::create(
+            &archive,
+            &package,
+            installed,
+            vec!["mcp-bundled".to_string()],
+            HashMap::from([("mcp-bundled".to_string(), SkillLayer::Project)]),
+            HashMap::from([("mcp-bundled".to_string(), None)]),
+        )
+        .unwrap();
+        publication
+            .stage_directory(&archive, &archive.join("mcp-bundled"), |stage| {
+                std::fs::create_dir(stage)?;
+                std::fs::write(stage.join("SKILL.md"), markdown)?;
+                let baseline = serde_json::json!({
+                    "SKILL.md": crate::bundler::local_safety::hash_bytes(markdown.as_bytes())
+                });
+                std::fs::write(
+                    stage.join(".bundle_meta.json"),
+                    serde_json::to_vec_pretty(&baseline)?,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        publication.seal().unwrap();
+        assert_eq!(ctx.store_identity(), opened);
+        assert!(ctx.db.get_skill("mcp-bundled").unwrap().is_none());
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "show",
+                "arguments": {"skill": "mcp-bundled", "full": true}
+            }
+        });
+        let response =
+            handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let result = response.result.unwrap();
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["id"], "mcp-bundled");
+        assert!(body["content"].as_str().unwrap().contains("RECOVERED_BUNDLE_GUIDANCE"));
+        assert!(crate::bundler::publication::pending(&archive).unwrap().is_empty());
+        assert_eq!(ctx.store_identity(), opened);
+        assert!(ctx.search.is_readonly());
+        // Recovery must not keep the writer lock for the server's lifetime.
+        assert!(crate::search::SearchIndex::open(ctx.ms_root.join("index")).is_ok());
+    }
+
+    #[test]
+    fn mcp_blocks_tools_on_invalid_publication_but_keeps_ping_available() {
+        let (_directory, mut ctx) = bundle_recovery_context();
+        let mut opened = ctx.store_identity();
+        let transaction = ctx.ms_root.join("archive/bundles/transactions/broken");
+        std::fs::create_dir_all(&transaction).unwrap();
+        std::fs::write(transaction.join("publication.json"), "{invalid").unwrap();
+
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {"name": "list", "arguments": {}}
+        });
+        let response =
+            handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
+        let error = response.error.unwrap();
+        assert_eq!(error.code, INTERNAL_ERROR);
+        assert!(error.message.contains("pending bundle publication"));
+        assert_eq!(error.data.unwrap()["retryable"], true);
+
+        let ping = serde_json::json!({"jsonrpc": "2.0", "id": 43, "method": "ping"});
+        let response =
+            handle_request(&mut ctx, &mut opened, &ping.to_string(), false).unwrap();
+        assert!(response.error.is_none());
+        assert!(transaction.join("publication.json").exists());
+    }
+
 }

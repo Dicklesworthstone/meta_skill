@@ -11,9 +11,9 @@ use crate::app::AppContext;
 use crate::bundler::github::{GitHubConfig, download_bundle, download_url, publish_bundle};
 use crate::bundler::install::InstallReport;
 use crate::bundler::local_safety::{
-    ModificationStatus, SkillModificationReport, backup_file, detect_modifications_ignoring,
-    hash_bytes,
+    ModificationStatus, SkillModificationReport, detect_modifications_ignoring, hash_bytes,
 };
+use crate::bundler::publication::{BundlePublication, PublicationPhase};
 use crate::bundler::registry::{BundleRegistry, InstallSource, InstalledBundle, ParsedSource};
 use crate::bundler::{Bundle, BundleInfo, BundleManifest, BundlePackage, BundledSkill};
 use crate::cli::output::OutputFormat;
@@ -559,6 +559,12 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
     let target_layer = parse_install_layer(&args.layer)?;
     ctx.require_writable_search()?;
     let _lock = GlobalLock::acquire(&ctx.ms_root)?;
+    // Reopen after waiting: an earlier context may have observed stale stores.
+    let current = fresh_bundle_context(ctx)?;
+    let ctx = &current;
+    recover_publications(ctx)?;
+    crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?
+        .recover()?;
 
     let parsed = ParsedSource::parse(&args.source)?;
     let source = match parsed.source {
@@ -672,40 +678,55 @@ fn install_new_bundle(
     no_verify: bool,
 ) -> Result<InstallReport> {
     let package = &candidate.package;
-    let report = if no_verify || package.manifest.signatures.is_empty() {
-        if !no_verify && ctx.output_format == OutputFormat::Human {
-            eprintln!(
-                "Warning: Installing unsigned bundle '{}'. Use signed bundles for production deployments.",
-                package.manifest.bundle.id
-            );
+    if !no_verify && package.manifest.signatures.is_empty()
+        && ctx.output_format == OutputFormat::Human
+    {
+        eprintln!(
+            "Warning: Installing unsigned bundle '{}'. Use signed bundles for production deployments.",
+            package.manifest.bundle.id
+        );
+    }
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut directories = Vec::new();
+    for skill in &package.manifest.skills {
+        if !only.is_empty() && !only.contains(&skill.name) {
+            skipped.push(skill.name.clone());
+            continue;
         }
-        let options = crate::bundler::InstallOptions::<
-            crate::bundler::manifest::NoopSignatureVerifier,
-        >::allow_unsigned();
-        crate::bundler::install_with_options(package, ctx.git.root(), only, &options)?
-    } else {
-        let verifier = load_trusted_verifier(&ctx.ms_root, None)?;
-        let options = crate::bundler::InstallOptions::with_verifier(&verifier);
-        crate::bundler::install_with_options(package, ctx.git.root(), only, &options)?
-    };
-
-    persist_bundle_skills(ctx, package, &report.installed, Some(target_layer), None)?;
-    // Reopen after prerequisite installs so saving the root cannot overwrite
-    // registry entries created earlier in the same operation.
-    BundleRegistry::open(ctx.git.root())?.register(InstalledBundle {
+        let (entries, _) = bundle_skill_entries(package, skill)?;
+        let target = deployment_target(ctx.git.root(), None, skill)?;
+        if target.try_exists()? {
+            return Err(MsError::ValidationFailed(format!(
+                "skill already exists at {}", target.display()
+            )));
+        }
+        installed.push(skill.name.clone());
+        directories.push((target, entries));
+    }
+    let registry_entry = InstalledBundle {
         id: package.manifest.bundle.id.clone(),
         version: package.manifest.bundle.version.clone(),
         source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
-        skills: report.installed.clone(),
+        skills: installed.clone(),
         retained_skills: Vec::new(),
         selected_skills_only: !only.is_empty(),
-        skill_paths: registered_skill_paths(package, &report.installed),
+        skill_paths: registered_skill_paths(package, &installed),
         checksum: package.manifest.checksum.clone(),
         dependencies: package.manifest.dependencies.clone(),
         dependency_base: Some(candidate.dependency_base.clone()),
-    })?;
-    Ok(report)
+    };
+    let blobs_written = publish_bundle_directories(
+        ctx, package, registry_entry, &installed, Some(target_layer), directories,
+    )?;
+    Ok(InstallReport {
+        bundle_id: package.manifest.bundle.id.clone(),
+        installed,
+        skipped,
+        blobs_written,
+        signature_verified: !no_verify && !package.manifest.signatures.is_empty(),
+    })
 }
 
 fn emit_install_result(
@@ -1077,7 +1098,11 @@ fn preflight_bundle_plan(
             }
         }
     }
-    Ok(())
+    let mut candidates = vec![(&root.package, selected)];
+    for dependency in &dependencies.pending {
+        candidates.push((&dependency.candidate.package, &[]));
+    }
+    preflight_bundle_resolution(ctx, &candidates)
 }
 
 /// Reserve existing directories even when an incoming child directory does not
@@ -1286,14 +1311,410 @@ fn print_dependency_report(reports: &[DependencyReport]) {
     }
 }
 
+struct BundleSkillOverlay<'a> {
+    incoming: HashMap<String, crate::core::SkillSpec>,
+    committed: crate::core::resolution::DbSkillRepository<'a>,
+}
+
+impl crate::core::resolution::SkillRepository for BundleSkillOverlay<'_> {
+    fn get(&self, id: &str) -> Result<Option<crate::core::SkillSpec>> {
+        match self.incoming.get(id) {
+            Some(spec) => Ok(Some(spec.clone())),
+            None => crate::core::resolution::SkillRepository::get(&self.committed, id),
+        }
+    }
+}
+
+/// Resolve the prospective graph, including existing dependents, before sealing
+/// a release. Missing parents and broken include targets must never become a
+/// durable publication that every subsequent command is unable to finish.
+fn preflight_bundle_resolution(
+    ctx: &AppContext,
+    candidates: &[(&BundlePackage, &[String])],
+) -> Result<()> {
+    use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+
+    let mut overlay = BundleSkillOverlay {
+        incoming: HashMap::new(),
+        committed: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
+    };
+    for (package, selected) in candidates {
+        for skill in &package.manifest.skills {
+            if !selected.is_empty() && !selected.contains(&skill.name) {
+                continue;
+            }
+            let (entries, _) = bundle_skill_entries(package, skill)?;
+            let markdown = bundle_entry_text(&entries, "SKILL.md")?.ok_or_else(|| {
+                MsError::ValidationFailed(format!("bundle skill {} has no SKILL.md", skill.name))
+            })?;
+            let (spec, _) = crate::core::validation::parse_skill_package(
+                &skill.path.join("SKILL.md"),
+                markdown,
+                bundle_entry_text(&entries, "skill.spec.json")?,
+                bundle_entry_text(&entries, "evidence.json")?,
+            )?;
+            if overlay.incoming.insert(skill.name.clone(), spec).is_some() {
+                return Err(MsError::ValidationFailed(format!(
+                    "multiple candidate bundles provide skill {}", skill.name
+                )));
+            }
+        }
+    }
+    let mut affected: HashSet<String> = overlay.incoming.keys().cloned().collect();
+    let mut references = Vec::new();
+    let mut offset = 0;
+    loop {
+        let records = ctx.db.list_skills(200, offset)?;
+        if records.is_empty() {
+            break;
+        }
+        offset += records.len();
+        for record in records {
+            if overlay.incoming.contains_key(&record.id) {
+                continue;
+            }
+            let spec = crate::core::spec_lens::parse_markdown(&record.body)?;
+            let dependencies: Vec<_> = spec.extends.iter()
+                .chain(spec.includes.iter().map(|include| &include.skill))
+                .cloned()
+                .collect();
+            references.push((record.id, dependencies));
+        }
+    }
+    loop {
+        let before = affected.len();
+        for (id, dependencies) in &references {
+            if dependencies.iter().any(|dependency| affected.contains(dependency)) {
+                affected.insert(id.clone());
+            }
+        }
+        if affected.len() == before {
+            break;
+        }
+    }
+    let mut affected: Vec<_> = affected.into_iter().collect();
+    affected.sort();
+    for id in affected {
+        let spec = overlay.get(&id)?.ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
+        resolve_full(&spec, &overlay).map_err(|error| MsError::ValidationFailed(format!(
+            "bundle would leave skill {id} unresolved: {error}"
+        )))?;
+    }
+    Ok(())
+}
+
+type BundleDirectoryFiles = (PathBuf, Vec<(PathBuf, Vec<u8>)>);
+
+/// Call only after acquiring the global lock: contexts can predate another writer.
+fn fresh_bundle_context(ctx: &AppContext) -> Result<AppContext> {
+    let mut current = ctx.clone();
+    current.db = std::sync::Arc::new(crate::storage::Database::open(ctx.ms_root.join("ms.db"))?);
+    current.git = std::sync::Arc::new(crate::storage::GitArchive::open(ctx.ms_root.join("archive"))?);
+    Ok(current)
+}
+
+fn committed_bundle_revision(ctx: &AppContext, id: &str) -> Result<Option<String>> {
+    ensure_safe_id(id)?;
+    let repository = git2::Repository::open(ctx.git.root())?;
+    let head = match repository.head() {
+        Ok(head) => head,
+        Err(error) if matches!(error.code(), git2::ErrorCode::NotFound | git2::ErrorCode::UnbornBranch) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let tree = head.peel_to_tree()?;
+    match tree.get_path(&Path::new("skills/by-id").join(id)) {
+        Ok(entry) => Ok(Some(entry.id().to_string())),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn publish_bundle_directories(
+    ctx: &AppContext,
+    package: &BundlePackage,
+    bundle: InstalledBundle,
+    skill_ids: &[String],
+    target_layer: Option<crate::core::SkillLayer>,
+    directories: Vec<BundleDirectoryFiles>,
+) -> Result<usize> {
+    ctx.require_writable_search()?;
+    preflight_bundle_resolution(ctx, &[(package, skill_ids)])?;
+    let mut default_layer = target_layer.unwrap_or(crate::core::SkillLayer::Project);
+    if target_layer.is_none() {
+        for id in skill_ids {
+            if let Some(record) = ctx.db.get_skill(id)? {
+                default_layer = parse_install_layer(&record.source_layer)?;
+                break;
+            }
+        }
+    }
+    let mut layers = HashMap::new();
+    let mut canonical_before = HashMap::new();
+    for id in skill_ids {
+        let layer = if let Some(layer) = target_layer {
+            layer
+        } else if let Some(record) = ctx.db.get_skill(id)? {
+            parse_install_layer(&record.source_layer)?
+        } else {
+            default_layer
+        };
+        layers.insert(id.clone(), layer);
+        canonical_before.insert(id.clone(), committed_bundle_revision(ctx, id)?);
+    }
+    let store = crate::bundler::BlobStore::open(ctx.git.root().join("bundles"))?;
+    let blobs_written = package.write_missing_blobs(&store)?;
+    let mut publication = BundlePublication::create(
+        ctx.git.root(), package, bundle, skill_ids.to_vec(), layers, canonical_before,
+    )?;
+    for (target, entries) in directories {
+        publication.stage_directory(ctx.git.root(), &target, |stage| {
+            prepare_bundle_directory(&target, stage, &entries)
+        })?;
+    }
+    publication.seal()?;
+    resume_publication(ctx, publication)?;
+    Ok(blobs_written)
+}
+
+/// All callers hold the global writer lock. Recovery uses the sealed payload,
+/// so an interrupted deployment never downloads a different release.
+pub(crate) fn recover_publications(ctx: &AppContext) -> Result<()> {
+    let pending = crate::bundler::publication::pending(ctx.git.root())?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    ctx.require_writable_search()?;
+    for publication in pending {
+        resume_publication(ctx, publication)?;
+    }
+    Ok(())
+}
+
+fn canonical_generated_files_clean(ctx: &AppContext, id: &str) -> Result<bool> {
+    let canonical = ctx.git.skill_path(id).ok_or_else(|| {
+        MsError::ValidationFailed("invalid canonical bundle skill ID".into())
+    })?;
+    crate::bundler::publication::check_path(ctx.git.root(), &canonical)?;
+    let tree = ctx.git.repo().head()?.peel_to_tree()?;
+    for name in crate::bundler::publication::CANONICAL_FILES {
+        let path = canonical.join(name);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() {
+            return Ok(false);
+        }
+        let entry = tree.get_path(&Path::new("skills/by-id").join(id).join(name))?;
+        let blob = ctx.git.repo().find_blob(entry.id())?;
+        if std::fs::read(path)?.as_slice() != blob.content() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn validate_canonical_publication(
+    ctx: &AppContext,
+    publication: &BundlePublication,
+    package: &BundlePackage,
+) -> Result<HashSet<PathBuf>> {
+    let mut clean_canonical = HashSet::new();
+    for id in &publication.skill_ids {
+        let before = publication.canonical_before.get(id).ok_or_else(|| {
+            MsError::ValidationFailed(format!("pending bundle has no original revision for {id}"))
+        })?;
+        let skill = package.manifest.skills.iter().find(|skill| skill.name == *id)
+            .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
+        let (entries, _) = bundle_skill_entries(package, skill)?;
+        let markdown = bundle_entry_text(&entries, "SKILL.md")?.ok_or_else(|| {
+            MsError::ValidationFailed(format!("bundle skill {id} has no SKILL.md"))
+        })?;
+        let (spec, evidence) = crate::core::validation::parse_skill_package(
+            &skill.path.join("SKILL.md"),
+            markdown,
+            bundle_entry_text(&entries, "skill.spec.json")?,
+            bundle_entry_text(&entries, "evidence.json")?,
+        )?;
+        let evidence = evidence.unwrap_or_default();
+        let assets = crate::core::assets::snapshot_packaged_entries(&entries)?;
+        let desired_committed =
+            ctx.git.skill_package_committed(&spec, Some(&evidence), Some(&assets))?;
+        let canonical = ctx.git.skill_path(id).ok_or_else(|| {
+            MsError::ValidationFailed("invalid canonical bundle skill ID".into())
+        })?;
+        let clean = desired_committed && canonical_generated_files_clean(ctx, id)?;
+        if clean {
+            clean_canonical.insert(canonical.clone());
+        }
+        let unchanged = committed_bundle_revision(ctx, id)? == *before;
+        if unchanged && publication.phase != PublicationPhase::Indexed {
+            let deployed = deployment_target(ctx.git.root(), Some(&publication.bundle), skill)?;
+            // Custom-layout bundles also write a separate canonical package.
+            // Do not overwrite edits made there while recovery was pending.
+            if deployed != canonical
+                && !publication.original_canonical_matches(ctx.git.root(), id)?
+                && !clean
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "canonical worktree {id} changed after bundle publication began; preserved the files"
+                )));
+            }
+            continue;
+        }
+        // A crash after the 2PC commit but before our phase is normal. Every
+        // other committed replacement or subsequent worktree edit takes priority.
+        if publication.phase != PublicationPhase::Prepared && clean {
+            continue;
+        }
+        return Err(MsError::ValidationFailed(format!(
+            "canonical skill {id} changed after bundle publication began; recovery preserved the newer version"
+        )));
+    }
+    Ok(clean_canonical)
+}
+
+fn resume_publication(ctx: &AppContext, mut publication: BundlePublication) -> Result<()> {
+    let id = publication.bundle.id.clone();
+    let recovery_directory = publication.recovery_directory().to_path_buf();
+    let completed_directory = ctx.git.root().join("bundles/backups")
+        .join(hash_bytes(id.as_bytes()).replace(':', "-"))
+        .join(recovery_directory.file_name().unwrap_or_default());
+    let result = (|| {
+        let package = publication.package()?;
+        validate_selected_skills(&package, &publication.skill_ids)?;
+        validate_candidate_skills(&package, &publication.skill_ids)?;
+        if publication.skill_ids.iter().any(|id| !publication.layers.contains_key(id)) {
+            return Err(MsError::ValidationFailed(
+                "pending bundle has incomplete layer assignments".into(),
+            ));
+        }
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?
+            .recover()?;
+        publication.validate_registry(ctx.git.root())?;
+        preflight_bundle_resolution(ctx, &[(&package, &publication.skill_ids)])?;
+        let clean_canonical = validate_canonical_publication(ctx, &publication, &package)?;
+        if publication.phase == PublicationPhase::Prepared {
+            publication.deploy(ctx.git.root())?;
+        } else {
+            publication.validate_deployed(ctx.git.root(), |path| Ok(clean_canonical.contains(path)))?;
+        }
+        if publication.phase == PublicationPhase::Deployed {
+            persist_bundle_skills(
+                ctx, &package, &publication.skill_ids, &publication.layers, &publication.bundle,
+            )?;
+            publication.set_phase(PublicationPhase::Indexed)?;
+        }
+        // Reopen so completing one dependency cannot erase another one's entry.
+        BundleRegistry::open(ctx.git.root())?.register(publication.bundle.clone())?;
+        publication.finish(ctx.git.root())
+    })();
+    result.map_err(|error| MsError::TransactionFailed(format!(
+        "bundle {id} publication could not finish cleanly: {error}; recovery state: {}; original directories: {}; completed backup: {}. Preserve these files, resolve the reported conflict and retry an ms command to resume the saved release",
+        recovery_directory.join("publication.json").display(),
+        recovery_directory.join("previous").display(),
+        completed_directory.display()
+    )))
+}
+
+/// Build the whole replacement off to the side. Files retired by upstream are
+/// excluded; local-only files are retained. Every original remains in the
+/// directory backup once publication starts.
+fn prepare_bundle_directory(target: &Path, stage: &Path, entries: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    std::fs::create_dir(stage)?;
+    let baseline = load_bundle_meta(target)?.unwrap_or_default();
+    let incoming: HashSet<_> = entries.iter().map(|(path, _)| path.as_path()).collect();
+    let generated = [
+        ".bundle_meta.json", "skill.spec.json", "spec.lens.json", "metadata.yaml",
+        "evidence.json", "assets.json", "slices.json",
+    ];
+    let mut directory_modes = Vec::new();
+    if target.try_exists()? {
+        for entry in walkdir::WalkDir::new(target).follow_links(false) {
+            let entry = entry.map_err(|error| {
+                MsError::Config(format!("stage bundle directory: {error}"))
+            })?;
+            let relative = entry.path().strip_prefix(target).map_err(|error| {
+                MsError::Config(error.to_string())
+            })?;
+            if relative.as_os_str().is_empty() {
+                directory_modes.push((stage.to_path_buf(), std::fs::metadata(entry.path())?.permissions()));
+                continue;
+            }
+            if baseline.contains_key(relative) || incoming.contains(relative)
+                || generated.iter().any(|name| relative == Path::new(name))
+            {
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                // Empty upstream directories need not survive a file replacement.
+                if !incoming.iter().any(|path| relative.starts_with(path)) {
+                    let path = stage.join(relative);
+                    std::fs::create_dir_all(&path)?;
+                    directory_modes.push((path, std::fs::metadata(entry.path())?.permissions()));
+                }
+                continue;
+            }
+            if incoming.iter().any(|path| relative.starts_with(path) || path.starts_with(relative)) {
+                return Err(MsError::ValidationFailed(format!(
+                    "incoming bundle path overlaps local-only file {}", target.join(relative).display()
+                )));
+            }
+            let destination = stage.join(relative);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if entry.file_type().is_file() {
+                std::fs::copy(entry.path(), &destination)?;
+            } else if entry.file_type().is_symlink() {
+                copy_bundle_symlink(entry.path(), &destination)?;
+            } else {
+                return Err(MsError::ValidationFailed(format!(
+                    "unsupported local bundle entry {}", entry.path().display()
+                )));
+            }
+        }
+    }
+    write_bundle_files(stage, entries)?;
+    if bundle_entry_text(entries, "assets.json")?.is_some() {
+        crate::core::assets::restore_packaged_permissions(stage)?;
+    }
+    let hashes = entries.iter().map(|(path, bytes)| (path.clone(), hash_bytes(bytes))).collect();
+    write_bundle_meta(stage, &hashes)?;
+    for (path, mode) in directory_modes.into_iter().rev() {
+        std::fs::set_permissions(path, mode)?;
+    }
+    Ok(())
+}
+
+fn copy_bundle_symlink(source: &Path, destination: &Path) -> Result<()> {
+    let target = std::fs::read_link(source)?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, destination)?;
+    #[cfg(windows)]
+    if source.is_dir() {
+        std::os::windows::fs::symlink_dir(target, destination)?;
+    } else {
+        std::os::windows::fs::symlink_file(target, destination)?;
+    }
+    #[cfg(not(any(unix, windows)))]
+    return Err(MsError::ValidationFailed(format!(
+        "cannot preserve local symbolic link {}", source.display()
+    )));
+    Ok(())
+}
+
 /// Import the validated incoming bytes, preserving canonical block IDs, evidence,
 /// companion bytes, and existing layer assignments across bundle updates.
 fn persist_bundle_skills(
     ctx: &AppContext,
     package: &BundlePackage,
     skill_ids: &[String],
-    target_layer: Option<crate::core::SkillLayer>,
-    installed: Option<&InstalledBundle>,
+    layers: &HashMap<String, crate::core::SkillLayer>,
+    installed: &InstalledBundle,
 ) -> Result<()> {
     if skill_ids.is_empty() {
         return Ok(());
@@ -1301,15 +1722,6 @@ fn persist_bundle_skills(
     let tx_mgr =
         crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
     tx_mgr.recover()?;
-    let mut default_layer = target_layer.unwrap_or(crate::core::SkillLayer::Project);
-    if target_layer.is_none() {
-        for skill_id in skill_ids {
-            if let Some(record) = ctx.db.get_skill(skill_id)? {
-                default_layer = parse_install_layer(&record.source_layer)?;
-                break;
-            }
-        }
-    }
     let mut packages = Vec::new();
     let mut baselines = Vec::new();
     for skill_id in skill_ids {
@@ -1324,7 +1736,7 @@ fn persist_bundle_skills(
                 ))
             })?;
         let (incoming, hashes) = bundle_skill_entries(package, bundled)?;
-        let target = deployment_target(ctx.git.root(), installed, bundled)?;
+        let target = deployment_target(ctx.git.root(), Some(installed), bundled)?;
         let markdown = bundle_entry_text(&incoming, "SKILL.md")?.ok_or_else(|| {
             MsError::ValidationFailed(format!("bundle skill {skill_id} has no SKILL.md"))
         })?;
@@ -1343,13 +1755,9 @@ fn persist_bundle_skills(
             )));
         }
         let assets = crate::core::assets::snapshot_packaged_entries(&incoming)?;
-        let layer = if let Some(layer) = target_layer {
-            layer
-        } else if let Some(record) = ctx.db.get_skill(skill_id)? {
-            parse_install_layer(&record.source_layer)?
-        } else {
-            default_layer
-        };
+        let layer = *layers.get(skill_id).ok_or_else(|| {
+            MsError::ValidationFailed(format!("pending bundle has no layer for {skill_id}"))
+        })?;
         // A replacement without provenance explicitly clears the old bundle's
         // evidence, instead of attaching it to unrelated new instructions.
         baselines.push((target, hashes));
@@ -1380,14 +1788,8 @@ fn persist_bundle_skills(
             }
         }
         write_bundle_meta(&target, &hashes)?;
-        let record = ctx
-            .db
-            .get_skill(&spec.metadata.id)?
-            .ok_or_else(|| MsError::SkillNotFound(spec.metadata.id.clone()))?;
-        ctx.search.index_skill(&record)?;
     }
-    ctx.search.commit()?;
-    Ok(())
+    super::index::refresh_published_skill(ctx, skill_ids)
 }
 
 /// Older directory bundles recorded only IDs. Recover their conventional
@@ -1538,6 +1940,10 @@ fn run_remove(ctx: &AppContext, args: &BundleRemoveArgs) -> Result<()> {
 
     // Acquire lock to prevent concurrent modifications
     let _lock = GlobalLock::acquire(&ctx.ms_root)?;
+    // Reopen after waiting: an earlier context may have observed stale stores.
+    let current = fresh_bundle_context(ctx)?;
+    let ctx = &current;
+    recover_publications(ctx)?;
 
     let mut registry = BundleRegistry::open(ctx.git.root())?;
 
@@ -1666,6 +2072,15 @@ struct BundleConflictSummary {
 fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
     // Acquire lock to prevent concurrent modifications
     let _lock = GlobalLock::acquire(&ctx.ms_root)?;
+    // Reopen after waiting: an earlier context may have observed stale stores.
+    let current = fresh_bundle_context(ctx)?;
+    let ctx = &current;
+    recover_publications(ctx)?;
+    if !args.check && !args.dry_run && (args.all || args.bundle_id.is_some()) {
+        ctx.require_writable_search()?;
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?
+            .recover()?;
+    }
 
     if args.all && args.bundle_id.is_some() {
         return Err(MsError::ValidationFailed(
@@ -1981,7 +2396,6 @@ fn apply_bundle_update(
     only_skills: &[String],
 ) -> Result<ApplyResult> {
     let mut conflicts = Vec::new();
-    let backup_root = backup_root(ctx, &installed.id);
     let mut pending = Vec::new();
 
     for skill in &candidate.package.manifest.skills {
@@ -1992,7 +2406,7 @@ fn apply_bundle_update(
         let target = deployment_target(ctx.git.root(), Some(installed), skill)?;
         check_owned_path(ctx.git.root(), &target)?;
 
-        let report = if target.exists() {
+        if target.exists() {
             let baseline = load_bundle_meta(&target)?.unwrap_or_default();
             let report = crate::bundler::local_safety::detect_update_modifications(
                 &target,
@@ -2020,12 +2434,9 @@ fn apply_bundle_update(
                     conflicting_files,
                 });
             }
-            Some(report)
-        } else {
-            None
-        };
+        }
 
-        pending.push((skill.name.clone(), target, entries, report));
+        pending.push((skill.name.clone(), target, entries));
     }
 
     if !conflicts.is_empty() && !args.force {
@@ -2044,40 +2455,7 @@ fn apply_bundle_update(
         });
     }
 
-    // Finish backing up every affected skill before writing any replacement.
-    // Preserve subdirectories so equal basenames cannot overwrite a backup.
-    let mut backups = Vec::new();
-    for (skill_name, target, _, report) in &pending {
-        if let Some(report) = report {
-            for file in report
-                .modified_files()
-                .into_iter()
-                .chain(report.conflicting_files())
-            {
-                let path = target.join(&file.path);
-                let parent = file.path.parent().unwrap_or(Path::new(""));
-                backups.push(backup_file(
-                    &path,
-                    &backup_root.join(skill_name).join(parent),
-                )?);
-            }
-        }
-    }
-    for (_, target, entries, _) in &pending {
-        if let Err(err) = write_bundle_files(target, entries).and_then(|()| {
-            if bundle_entry_text(entries, "assets.json")?.is_some() {
-                crate::core::assets::restore_packaged_permissions(target)?;
-            }
-            Ok(())
-        }) {
-            for backup in &backups {
-                crate::bundler::local_safety::restore_from_backup(backup)?;
-            }
-            return Err(err);
-        }
-    }
-
-    let mut skill_ids: Vec<_> = candidate
+    let updated_ids: Vec<_> = candidate
         .package
         .manifest
         .skills
@@ -2085,13 +2463,7 @@ fn apply_bundle_update(
         .filter(|skill| only_skills.is_empty() || only_skills.contains(&skill.name))
         .map(|skill| skill.name.clone())
         .collect();
-    persist_bundle_skills(
-        ctx,
-        &candidate.package,
-        &skill_ids,
-        target_layer,
-        Some(installed),
-    )?;
+    let mut skill_ids = updated_ids.clone();
     let retained_skills = retained_bundle_skills(installed, &candidate.package, only_skills);
     if !only_skills.is_empty() {
         skill_ids.extend(installed.skills.iter().cloned());
@@ -2103,11 +2475,11 @@ fn apply_bundle_update(
 
     let mut skill_paths = installed.skill_paths.clone();
     skill_paths.retain(|id, _| skill_ids.contains(id));
-    for (id, target, _, _) in pending {
+    for (id, target, _) in &pending {
         let relative = target.strip_prefix(ctx.git.root()).map_err(|_| {
             MsError::ValidationFailed(format!("invalid deployment path: {}", target.display()))
         })?;
-        skill_paths.insert(id, relative.to_path_buf());
+        skill_paths.insert(id.clone(), relative.to_path_buf());
     }
     let installed = InstalledBundle {
         id: candidate.package.manifest.bundle.id.clone(),
@@ -2122,7 +2494,12 @@ fn apply_bundle_update(
         dependencies: candidate.package.manifest.dependencies.clone(),
         dependency_base: Some(candidate.dependency_base.clone()),
     };
-    BundleRegistry::open(ctx.git.root())?.register(installed)?;
+    let directories = pending.into_iter()
+        .map(|(_, target, entries)| (target, entries))
+        .collect();
+    publish_bundle_directories(
+        ctx, &candidate.package, installed, &updated_ids, target_layer, directories,
+    )?;
 
     Ok(ApplyResult {
         applied: true,
@@ -2291,7 +2668,8 @@ fn load_bundle_meta(target: &Path) -> Result<Option<HashMap<PathBuf, String>>> {
 
 fn write_bundle_meta(target: &Path, expected_hashes: &HashMap<PathBuf, String>) -> Result<()> {
     let meta_path = target.join(".bundle_meta.json");
-    let content = serde_json::to_string_pretty(expected_hashes)
+    let sorted: std::collections::BTreeMap<_, _> = expected_hashes.iter().collect();
+    let content = serde_json::to_string_pretty(&sorted)
         .map_err(|err| MsError::Config(format!("serialize bundle meta: {err}")))?;
     crate::core::recovery::atomic_write(&meta_path, content.as_bytes())
 }
@@ -3160,6 +3538,244 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    fn publication_context(root: &Path) -> AppContext {
+        use std::sync::Arc;
+        let mut config = crate::config::Config::default();
+        config.search.use_embeddings = false;
+        AppContext {
+            ms_root: root.to_path_buf(),
+            config_path: root.join("config.toml"),
+            config,
+            db: Arc::new(crate::storage::Database::open(root.join("ms.db")).unwrap()),
+            git: Arc::new(crate::storage::GitArchive::open(root.join("archive")).unwrap()),
+            search: Arc::new(crate::search::SearchIndex::open(&root.join("index")).unwrap()),
+            cache: Arc::new(crate::search::CacheLayer::new()),
+            robot_mode: true,
+            output_format: OutputFormat::Json,
+            verbosity: 0,
+            search_readonly_preferred: false,
+        }
+    }
+
+    fn publication_package(specs: &[crate::core::SkillSpec], canonical: bool) -> BundlePackage {
+        let manifest = BundleManifest {
+            bundle: BundleInfo {
+                id: "test-release".into(),
+                name: "Test release".into(),
+                version: "2.0.0".into(),
+                description: None,
+                authors: Vec::new(),
+                license: None,
+                repository: None,
+                keywords: Vec::new(),
+                ms_version: None,
+            },
+            skills: specs.iter().map(|spec| BundledSkill {
+                name: spec.metadata.id.clone(),
+                path: if canonical {
+                    Path::new("skills/by-id").join(&spec.metadata.id)
+                } else {
+                    PathBuf::from(&spec.metadata.id)
+                },
+                version: Some(spec.metadata.version.clone()),
+                hash: None,
+                optional: false,
+            }).collect(),
+            dependencies: Vec::new(),
+            checksum: None,
+            signatures: Vec::new(),
+        };
+        let files = specs.iter().map(|spec| {
+            (spec.metadata.id.clone(), vec![
+                (PathBuf::from("SKILL.md"), crate::core::spec_lens::compile_markdown(spec).into_bytes()),
+                (PathBuf::from("skill.spec.json"), serde_json::to_vec_pretty(spec).unwrap()),
+            ])
+        }).collect();
+        BundlePackage::build_from_files(manifest, &files).unwrap()
+    }
+
+    fn publication_record(package: &BundlePackage) -> InstalledBundle {
+        let skills: Vec<_> = package.manifest.skills.iter().map(|skill| skill.name.clone()).collect();
+        InstalledBundle {
+            id: package.manifest.bundle.id.clone(),
+            version: package.manifest.bundle.version.clone(),
+            source: InstallSource::File { path: "/offline/test-release.msb".into() },
+            installed_at: chrono::Utc::now(),
+            skill_paths: registered_skill_paths(package, &skills),
+            skills,
+            retained_skills: Vec::new(),
+            selected_skills_only: false,
+            checksum: package.manifest.checksum.clone(),
+            dependencies: Vec::new(),
+            dependency_base: None,
+        }
+    }
+
+    fn stage_publication(ctx: &AppContext, package: &BundlePackage) -> BundlePublication {
+        let bundle = publication_record(package);
+        let ids = bundle.skills.clone();
+        let layers = ids.iter().map(|id| (id.clone(), crate::core::SkillLayer::Project)).collect();
+        let before = ids.iter().map(|id| {
+            (id.clone(), committed_bundle_revision(ctx, id).unwrap())
+        }).collect();
+        let mut publication = BundlePublication::create(
+            ctx.git.root(), package, bundle, ids, layers, before,
+        ).unwrap();
+        for skill in &package.manifest.skills {
+            let (entries, _) = bundle_skill_entries(package, skill).unwrap();
+            let target = deployment_target(ctx.git.root(), None, skill).unwrap();
+            publication.stage_directory(ctx.git.root(), &target, |stage| {
+                prepare_bundle_directory(&target, stage, &entries)
+            }).unwrap();
+        }
+        publication.seal().unwrap();
+        publication
+    }
+
+    #[test]
+    fn bundle_staging_retires_upstream_files_and_preserves_local_content() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(target.join("references")).unwrap();
+        fs::write(target.join("SKILL.md"), "old skill").unwrap();
+        fs::write(target.join("references/retired.txt"), "old reference").unwrap();
+        fs::write(target.join("skill.spec.json"), "stale generated sidecar").unwrap();
+        fs::write(target.join("notes.txt"), "local notes").unwrap();
+        fs::write(target.join("references/local.bin"), [0, 128, 255]).unwrap();
+        let baseline = HashMap::from([
+            (PathBuf::from("SKILL.md"), hash_bytes(b"old skill")),
+            (PathBuf::from("references/retired.txt"), hash_bytes(b"old reference")),
+        ]);
+        write_bundle_meta(&target, &baseline).unwrap();
+        let stage = temp.path().join("stage");
+        prepare_bundle_directory(&target, &stage, &[(PathBuf::from("SKILL.md"), b"new skill".to_vec())]).unwrap();
+        assert!(!stage.join("references/retired.txt").exists());
+        assert!(!stage.join("skill.spec.json").exists());
+        assert_eq!(fs::read_to_string(stage.join("notes.txt")).unwrap(), "local notes");
+        assert_eq!(fs::read(stage.join("references/local.bin")).unwrap(), [0, 128, 255]);
+        assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "old skill");
+        assert_eq!(fs::read_to_string(target.join("references/retired.txt")).unwrap(), "old reference");
+    }
+
+    #[test]
+    fn staging_path_conflict_keeps_all_original_files_intact() {
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("SKILL.md"), "old skill").unwrap();
+        fs::write(target.join("references"), "local file").unwrap();
+        let entries = vec![
+            (PathBuf::from("SKILL.md"), b"new skill".to_vec()),
+            (PathBuf::from("references/new.txt"), b"new reference".to_vec()),
+        ];
+        let error = prepare_bundle_directory(&target, &temp.path().join("stage"), &entries).unwrap_err();
+        assert!(error.to_string().contains("local-only"));
+        assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "old skill");
+        assert_eq!(fs::read_to_string(target.join("references")).unwrap(), "local file");
+    }
+
+    #[test]
+    fn unresolved_bundle_graph_is_rejected_before_a_publication_is_sealed() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut child = crate::core::SkillSpec::new("child", "Child");
+        child.extends = Some("missing-parent".into());
+        let package = publication_package(&[child.clone()], false);
+        let record = publication_record(&package);
+        let (entries, _) = bundle_skill_entries(&package, &package.manifest.skills[0]).unwrap();
+        let result = publish_bundle_directories(
+            &ctx, &package, record, &["child".into()], Some(crate::core::SkillLayer::Project),
+            vec![(ctx.git.root().join("child"), entries)],
+        );
+        assert!(result.unwrap_err().to_string().contains("missing-parent"));
+        assert!(crate::bundler::publication::pending(ctx.git.root()).unwrap().is_empty());
+        assert!(!ctx.git.root().join("child").exists());
+        assert!(ctx.db.get_skill("child").unwrap().is_none());
+
+        let parent = crate::core::SkillSpec::new("missing-parent", "Parent");
+        let complete = publication_package(&[parent, child.clone()], false);
+        preflight_bundle_resolution(&ctx, &[(&complete, &[])]).unwrap();
+        let restricted = vec!["child".to_string()];
+        assert!(preflight_bundle_resolution(&ctx, &[(&complete, &restricted)]).is_err());
+
+        let mut parent = crate::core::SkillSpec::new("missing-parent", "Parent");
+        parent.extends = Some("child".into());
+        let cycle = publication_package(&[parent, child], false);
+        assert!(preflight_bundle_resolution(&ctx, &[(&cycle, &[])]).is_err());
+    }
+
+    #[test]
+    fn bundle_preflight_checks_existing_dependents_against_the_replacement() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let base = crate::core::SkillSpec::new("base", "Base");
+        let mut child = crate::core::SkillSpec::new("child", "Child");
+        child.extends = Some("base".into());
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skills_batch(&[base.clone(), child])
+            .unwrap();
+        let mut replacement = base;
+        replacement.extends = Some("child".into());
+        let package = publication_package(&[replacement], false);
+        let error = preflight_bundle_resolution(&ctx, &[(&package, &[])]).unwrap_err();
+        assert!(error.to_string().contains("unresolved"));
+        assert!(crate::bundler::publication::pending(ctx.git.root()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bundle_recovery_resumes_deploy_commit_index_and_registry_checkpoints() {
+        for canonical in [false, true] {
+            for checkpoint in 0..=3 {
+                let temp = TempDir::new().unwrap();
+                let ctx = publication_context(temp.path());
+                let _lock = GlobalLock::acquire(&ctx.ms_root).unwrap();
+                let spec = crate::core::SkillSpec::new("recoverable", "Recoverable");
+                let package = publication_package(&[spec.clone()], canonical);
+                let mut publication = stage_publication(&ctx, &package);
+                publication.deploy(ctx.git.root()).unwrap();
+                if checkpoint >= 1 {
+                    persist_bundle_skills(
+                        &ctx, &package, &publication.skill_ids, &publication.layers, &publication.bundle,
+                    ).unwrap();
+                }
+                if checkpoint >= 2 {
+                    publication.set_phase(PublicationPhase::Indexed).unwrap();
+                }
+                if checkpoint >= 3 {
+                    BundleRegistry::open(ctx.git.root()).unwrap()
+                        .register(publication.bundle.clone()).unwrap();
+                }
+                drop(publication);
+                recover_publications(&ctx).unwrap();
+                assert!(crate::bundler::publication::pending(ctx.git.root()).unwrap().is_empty());
+                assert_eq!(ctx.db.get_skill("recoverable").unwrap().unwrap().name, "Recoverable");
+                assert_eq!(ctx.git.read_committed_skill("recoverable").unwrap().unwrap().metadata.id, spec.metadata.id);
+                assert_eq!(BundleRegistry::open(ctx.git.root()).unwrap().get("test-release").unwrap().version, "2.0.0");
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_recovery_preserves_edits_made_after_a_crash() {
+        for canonical in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let ctx = publication_context(temp.path());
+            let spec = crate::core::SkillSpec::new("edited", "Edited");
+            let package = publication_package(&[spec], canonical);
+            let mut publication = stage_publication(&ctx, &package);
+            publication.deploy(ctx.git.root()).unwrap();
+            let target = deployment_target(ctx.git.root(), None, &package.manifest.skills[0]).unwrap();
+            fs::write(target.join("SKILL.md"), "post-crash user edit").unwrap();
+            drop(publication);
+            let error = recover_publications(&ctx).unwrap_err();
+            assert!(error.to_string().contains("changed"));
+            assert_eq!(fs::read_to_string(target.join("SKILL.md")).unwrap(), "post-crash user edit");
+            assert_eq!(crate::bundler::publication::pending(ctx.git.root()).unwrap().len(), 1);
+            assert!(BundleRegistry::open(ctx.git.root()).unwrap().get("test-release").is_none());
+        }
+    }
 
     // ==================== Helper Function Tests ====================
 
