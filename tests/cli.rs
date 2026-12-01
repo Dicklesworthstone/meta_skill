@@ -573,3 +573,47 @@ fn test_experiment_rejects_wrong_content_drift_and_inactive_loads_without_usage(
     assert_eq!(events[0].event_type, "conclude");
     assert_eq!(db.list_skill_experiments(None, 100, 0).unwrap().len(), 1);
 }
+
+/// Metadata-only edits must preserve IDs that cannot be reconstructed from the heading text.
+#[cfg(unix)]
+#[test]
+fn edit_meta_preserves_canonical_blocks_in_the_source_package() {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec, spec_lens::compile_markdown};
+    let root = tempdir().unwrap();
+    let source = tempdir().unwrap();
+    let markdown = source.path().join("SKILL.md");
+    let sidecar = source.path().join("skill.spec.json");
+    let mut spec = SkillSpec::new("stable", "Stable");
+    spec.metadata.description = "Before".into();
+    spec.sections.push(SkillSection {
+        id: "section-31".into(),
+        title: "How to proceed".into(),
+        blocks: vec![SkillBlock {
+            id: "rule-93".into(),
+            block_type: BlockType::Rule,
+            content: "Keep this rule.".into(),
+        }],
+    });
+    std::fs::write(&markdown, compile_markdown(&spec)).unwrap();
+    std::fs::write(&sidecar, serde_json::to_vec(&spec).unwrap()).unwrap();
+
+    let editor = source.path().join("editor.sh");
+    std::fs::write(&editor, "sed 's/^description: Before$/description: After/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n").unwrap();
+    Command::cargo_bin("ms")
+        .unwrap()
+        .env("MS_ROOT", root.path())
+        .arg("edit")
+        .arg(&markdown)
+        .arg("--meta")
+        .arg("--editor")
+        .arg(format!("sh '{}'", editor.display()))
+        .assert()
+        .success();
+    spec.metadata.description = "After".into();
+    assert_eq!(
+        std::fs::read_to_string(&markdown).unwrap(),
+        compile_markdown(&spec)
+    );
+    let saved: Value = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
+    assert_eq!(saved, serde_json::to_value(&spec).unwrap());
+}

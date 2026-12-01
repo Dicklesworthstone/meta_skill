@@ -2,14 +2,14 @@
 
 use clap::Args;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::app::AppContext;
 use crate::cli::commands::resolve_skill_markdown;
-use crate::core::SkillMetadata;
 use crate::core::spec_lens::{compile_markdown, parse_markdown};
-use crate::error::Result;
+use crate::core::{SkillEvidenceIndex, SkillMetadata, SkillSpec};
+use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
 
 #[derive(Args, Debug)]
@@ -27,16 +27,23 @@ pub struct EditArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
-    let skill_md = resolve_skill_markdown(ctx, &args.skill)?;
+    let skill_md = std::path::absolute(resolve_skill_markdown(ctx, &args.skill)?)?;
+    let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
     let skill_dir = skill_md
         .parent()
         .ok_or_else(|| crate::error::MsError::Config("invalid skill path".to_string()))?;
     let edit_path = edit_spec_path(skill_dir);
+    crate::security::path_policy::deny_symlink_escape(&edit_path, skill_dir)?;
 
     let raw = std::fs::read_to_string(&skill_md).map_err(|err| {
         crate::error::MsError::Config(format!("read {}: {err}", skill_md.display()))
     })?;
-    let spec = parse_markdown(&raw)?;
+    let package = skill_md.file_name().is_some_and(|name| name == "SKILL.md");
+    let (spec, evidence) = if package {
+        crate::core::validation::read_skill_package(&skill_md, &raw)?
+    } else {
+        (parse_markdown(&raw)?, None)
+    };
     let yaml = if args.meta {
         serde_yaml::to_string(&spec.metadata)
             .map_err(|err| crate::error::MsError::Config(format!("serialize metadata: {err}")))?
@@ -75,13 +82,62 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
         serde_yaml::from_str(&updated_yaml)
             .map_err(|err| crate::error::MsError::ValidationFailed(format!("spec parse: {err}")))?
     };
+    let existing = ctx.db.get_skill(&spec.metadata.id)?;
+    if updated_spec.metadata.id != spec.metadata.id && existing.is_some() {
+        return Err(MsError::ValidationFailed(
+            "changing the ID of an indexed skill would detach its history".into(),
+        ));
+    }
     let formatted = compile_markdown(&updated_spec);
-    std::fs::write(&skill_md, formatted).map_err(|err| {
-        crate::error::MsError::Config(format!("write {}: {err}", skill_md.display()))
-    })?;
-    record_field_history(skill_dir, &spec, &updated_spec)?;
-
-    if let Some(existing) = ctx.db.get_skill(&updated_spec.metadata.id)? {
+    let spec_json = serde_json::to_string_pretty(&updated_spec)?;
+    let next_evidence = evidence.map(|mut evidence| {
+        reconcile_evidence(&spec, &updated_spec, &mut evidence);
+        evidence
+    });
+    let evidence_json = next_evidence
+        .as_ref()
+        .map(serde_json::to_string_pretty)
+        .transpose()?;
+    crate::core::validation::parse_skill_package(
+        &skill_md,
+        &formatted,
+        Some(&spec_json),
+        evidence_json.as_deref(),
+    )?;
+    if !package {
+        // A standalone Markdown file has no dedicated directory for canonical sidecars.
+        crate::core::spec_lens::SpecLens.verify_roundtrip(&updated_spec)?;
+    }
+    if updated_spec.metadata.id != spec.metadata.id
+        && ctx.db.get_skill(&updated_spec.metadata.id)?.is_some()
+    {
+        return Err(MsError::ValidationFailed(
+            "edited ID already belongs to an indexed skill".into(),
+        ));
+    }
+    let archive_dir = ctx
+        .git
+        .skill_path(&spec.metadata.id)
+        .and_then(|path| path.canonicalize().ok());
+    let editing_archive = archive_dir.as_ref() == Some(&skill_dir.canonicalize()?);
+    let active_origin = editing_archive
+        || ctx.db.get_skill_origin(&spec.metadata.id)?.is_none()
+        || ctx.db.skill_came_from(&spec.metadata.id, &skill_md)?;
+    let existing = existing.filter(|_| active_origin);
+    if existing.is_some() {
+        ctx.require_writable_search()?;
+    }
+    if existing.is_none() || !editing_archive {
+        let mut files = vec![(skill_md.clone(), formatted.as_bytes())];
+        if package {
+            files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
+            if let Some(json) = &evidence_json {
+                files.push((skill_dir.join("evidence.json"), json.as_bytes()));
+            }
+        }
+        write_source_files(&files)?;
+    }
+    if let Some(existing) = existing {
         let tx_mgr =
             crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
         let layer = match existing.source_layer.to_ascii_lowercase().as_str() {
@@ -90,13 +146,133 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
             "user" | "local" | "session" => crate::core::SkillLayer::User,
             _ => crate::core::SkillLayer::Project,
         };
-        tx_mgr.write_skill_with_layer(&updated_spec, layer)?;
+        tx_mgr.recover()?;
+        let archive_evidence = match next_evidence {
+            Some(evidence) => Some(evidence),
+            None => match (
+                ctx.git.read_committed_skill(&spec.metadata.id)?,
+                ctx.git.read_committed_evidence(&spec.metadata.id)?,
+            ) {
+                (Some(previous), Some(mut evidence)) => {
+                    reconcile_evidence(&previous, &updated_spec, &mut evidence);
+                    Some(evidence)
+                }
+                _ => None,
+            },
+        };
+        tx_mgr.write_skills_batch_with_evidence(&[(
+            &updated_spec,
+            layer,
+            archive_evidence.as_ref(),
+        )])?;
         if let Some(updated_record) = ctx.db.get_skill(&updated_spec.metadata.id)? {
             ctx.search.index_skill(&updated_record)?;
             ctx.search.commit()?;
         }
     }
+    record_field_history(skill_dir, &spec, &updated_spec)?;
     Ok(())
+}
+
+/// Stage every file and preserve its permissions before publishing any source changes.
+fn write_source_files(files: &[(PathBuf, &[u8])]) -> Result<()> {
+    use std::io::Write;
+    let mut staged = Vec::new();
+    for (path, contents) in files {
+        let previous = match std::fs::read(path) {
+            Ok(bytes) if bytes == *contents => continue,
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        if let Some(metadata) = previous
+            .as_ref()
+            .map(|_| std::fs::metadata(path))
+            .transpose()?
+        {
+            temp.as_file().set_permissions(metadata.permissions())?;
+        }
+        temp.write_all(contents)?;
+        temp.as_file().sync_all()?;
+        staged.push((path, temp, previous));
+    }
+    let mut published = Vec::new();
+    for (path, temp, previous) in staged {
+        if let Err(err) = temp.persist(path) {
+            for (path, original) in published.into_iter().rev() {
+                match original {
+                    Some(bytes) => std::fs::write(path, bytes)?,
+                    None => std::fs::remove_file(path)?,
+                }
+            }
+            return Err(err.error.into());
+        }
+        published.push((path, previous));
+    }
+    Ok(())
+}
+
+/// Keep source references only for instructions whose stable ID, type and content survived.
+fn reconcile_evidence(before: &SkillSpec, after: &SkillSpec, evidence: &mut SkillEvidenceIndex) {
+    let old: std::collections::HashMap<_, _> = before
+        .sections
+        .iter()
+        .flat_map(|s| &s.blocks)
+        .map(|block| (&block.id, block))
+        .collect();
+    let new: std::collections::HashMap<_, _> = after
+        .sections
+        .iter()
+        .flat_map(|s| &s.blocks)
+        .map(|block| (&block.id, block))
+        .collect();
+    if old.len() == new.len()
+        && old.iter().all(|(id, block)| {
+            new.get(id).is_some_and(|other| {
+                block.block_type == other.block_type && block.content == other.content
+            })
+        })
+    {
+        return;
+    }
+    evidence.rules.retain(|id, refs| {
+        let Some(block) = new.get(id) else {
+            return false;
+        };
+        if old.get(id).is_none_or(|previous| {
+            previous.content != block.content || previous.block_type != block.block_type
+        }) {
+            refs.clear();
+        }
+        true
+    });
+    let supported = evidence
+        .rules
+        .values()
+        .filter(|refs| !refs.is_empty())
+        .count();
+    let count = evidence.rules.values().map(Vec::len).sum::<usize>();
+    evidence.coverage.total_rules = new
+        .values()
+        .filter(|block| {
+            block.block_type == crate::core::BlockType::Rule
+                || evidence.rules.contains_key(&block.id)
+        })
+        .count();
+    evidence.coverage.rules_with_evidence = supported;
+    evidence.coverage.avg_confidence = if count == 0 {
+        0.0
+    } else {
+        evidence
+            .rules
+            .values()
+            .flatten()
+            .map(|r| r.confidence)
+            .sum::<f32>()
+            / count as f32
+    };
 }
 
 fn edit_spec_path(skill_dir: &std::path::Path) -> PathBuf {
@@ -382,4 +558,60 @@ fn diff_field(
         changed_at: changed_at.to_string(),
         changed_by: changed_by.to_string(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{BlockType, EvidenceLevel, EvidenceRef, SkillBlock, SkillSection};
+
+    #[test]
+    fn edit_retires_evidence_for_changed_and_removed_instructions() {
+        let mut original = SkillSpec::new("demo", "Demo");
+        original.sections.push(SkillSection {
+            id: "section".into(),
+            title: "Rules".into(),
+            blocks: ["keep", "change", "remove"]
+                .map(|id| SkillBlock {
+                    id: id.into(),
+                    block_type: BlockType::Rule,
+                    content: id.into(),
+                })
+                .into(),
+        });
+        let mut edited = original.clone();
+        edited.sections[0].blocks.pop();
+        edited.sections[0].blocks[1].content = "Revised instruction".into();
+        let mut evidence = SkillEvidenceIndex::default();
+        for block in &original.sections[0].blocks {
+            evidence.rules.insert(
+                block.id.clone(),
+                vec![EvidenceRef {
+                    session_id: "session".into(),
+                    message_range: (0, 1),
+                    snippet_hash: "pointer".into(),
+                    excerpt: None,
+                    level: EvidenceLevel::Pointer,
+                    confidence: 0.75,
+                }],
+            );
+        }
+        reconcile_evidence(&original, &edited, &mut evidence);
+        assert_eq!(evidence.rules["keep"].len(), 1);
+        assert!(evidence.rules["change"].is_empty());
+        assert!(!evidence.rules.contains_key("remove"));
+        assert_eq!(evidence.coverage.total_rules, 2);
+        assert_eq!(evidence.coverage.rules_with_evidence, 1);
+        assert!((evidence.coverage.avg_confidence - 0.75).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn source_write_checks_all_destinations_before_replacing_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let markdown = dir.path().join("SKILL.md");
+        std::fs::write(&markdown, "original").unwrap();
+        let invalid = dir.path().join("missing/skill.spec.json");
+        assert!(write_source_files(&[(markdown.clone(), b"updated"), (invalid, b"{}")]).is_err());
+        assert_eq!(std::fs::read(markdown).unwrap(), b"original");
+    }
 }
