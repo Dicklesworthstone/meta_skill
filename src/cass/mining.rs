@@ -1972,7 +1972,7 @@ pub(crate) fn aggregate_patterns(patterns: Vec<ExtractedPattern>) -> Result<Vec<
     merge_pattern_observations(patterns, true)
 }
 
-fn semantic_pattern_key(pattern_type: &PatternType) -> Result<String> {
+pub(crate) fn semantic_pattern_key(pattern_type: &PatternType) -> Result<String> {
     let mut identity = pattern_type.clone();
     match &mut identity {
         PatternType::CommandPattern {

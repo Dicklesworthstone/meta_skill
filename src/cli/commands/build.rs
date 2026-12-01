@@ -1298,7 +1298,7 @@ fn build_cass_client(ctx: &AppContext, args: &BuildArgs) -> Result<CassClient> {
         Some(s) => Some(parse_since_cutoff(s)?),
         None => None,
     };
-    Ok(CassClient::from_config(&ctx.config.cass).with_since(since_cutoff))
+    Ok(CassClient::from_context(ctx).with_since(since_cutoff))
 }
 
 fn build_transformer(
@@ -3375,6 +3375,78 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
     run_auto_session(ctx, &mut session, &mut saved, tracker)
 }
 
+/// Search hits are leads. Only a clean occurrence of the same mined pattern in a
+/// distinct, previously unused source can corroborate a candidate. Negative and
+/// boundary searches stay visible in the query history for review.
+fn gather_uncertainty_evidence(
+    client: &CassClient,
+    item: &mut crate::cass::UncertaintyItem,
+    excluded: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
+    use crate::cass::mining::{extract_from_session, semantic_pattern_key};
+    use std::collections::{BTreeSet, HashMap};
+
+    let key = semantic_pattern_key(&item.pattern_candidate.pattern_type)?;
+    let mut ignored = excluded.clone();
+    ignored.extend(
+        item.pattern_candidate
+            .evidence
+            .iter()
+            .map(|r| r.session_id.clone()),
+    );
+    if let Some(source) = &item.source_instance {
+        ignored.insert(source.session_id.clone());
+    }
+    let mut support = BTreeSet::new();
+    let mut examined = HashMap::new();
+    for query in &mut item.suggested_queries {
+        let positive = query.query_type == crate::cass::QueryType::Positive;
+        // Older queue records stored raw hits only. Re-query positive leads so
+        // legacy results are verified under the same policy as fresh ones.
+        if query.executed && !positive {
+            continue;
+        }
+        let started = Instant::now();
+        let hits = client.search(query.cass_query.as_deref().unwrap_or(&query.query), 5)?;
+        if positive && item.pattern_candidate.taint_label.is_none() {
+            for hit in &hits {
+                if ignored.contains(&hit.path) || ignored.contains(&hit.session_id) {
+                    continue;
+                }
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    examined.entry(hit.path.clone())
+                {
+                    let source = client.get_session(&hit.path)?;
+                    let mut matched = None;
+                    if !ignored.contains(&source.id) {
+                        for pattern in extract_from_session(&source)? {
+                            if pattern.taint_label.is_none()
+                                && semantic_pattern_key(&pattern.pattern_type)? == key
+                            {
+                                matched = Some(source.id);
+                                break;
+                            }
+                        }
+                    }
+                    entry.insert(matched);
+                }
+                if let Some(Some(id)) = examined.get(hit.path.as_str()) {
+                    support.insert(id.clone());
+                }
+            }
+        }
+        query.executed = true;
+        query.results = Some(crate::cass::QueryResults {
+            executed_at: chrono::Utc::now(),
+            sessions_found: hits.len(),
+            session_ids: hits.iter().map(|hit| hit.session_id.clone()).collect(),
+            relevance_scores: hits.iter().map(|hit| hit.score).collect(),
+            execution_time_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+    Ok(support.into_iter().collect())
+}
+
 /// Resolve pending uncertainties
 fn run_resolve_uncertainties(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
     use crate::cass::{DefaultResolver, UncertaintyResolver, UncertaintyStatus};
@@ -3502,49 +3574,13 @@ fn run_resolve_uncertainties(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
         let mut escalated_count = 0;
         let mut rejected_count = 0;
 
+        let excluded = super::cross_project::load_session_marks(&ctx.ms_root)?
+            .into_iter()
+            .filter(|mark| mark.mark_type == "anti_pattern")
+            .map(|mark| mark.session_id)
+            .collect();
         for mut item in pending_items {
-            // Execute unexecuted queries
-            let mut new_sessions = Vec::new();
-            for query in &mut item.suggested_queries {
-                if query.executed {
-                    continue;
-                }
-
-                // Execute the CASS query
-                let cass_query = query.cass_query.as_ref().unwrap_or(&query.query);
-                match cass_client.search(cass_query, 5) {
-                    Ok(matches) => {
-                        let session_ids: Vec<_> =
-                            matches.iter().map(|m| m.session_id.clone()).collect();
-                        let relevance_scores: Vec<_> = matches.iter().map(|m| m.score).collect();
-
-                        query.executed = true;
-                        query.results = Some(crate::cass::QueryResults {
-                            executed_at: chrono::Utc::now(),
-                            sessions_found: session_ids.len(),
-                            session_ids: session_ids.clone(),
-                            relevance_scores,
-                            execution_time_ms: 0,
-                        });
-
-                        new_sessions.extend(session_ids);
-
-                        if ctx.output_format == OutputFormat::Human {
-                            println!(
-                                "    Query '{}': {} sessions found",
-                                query.query.chars().take(40).collect::<String>(),
-                                query.results.as_ref().map_or(0, |r| r.sessions_found)
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if ctx.output_format == OutputFormat::Human {
-                            eprintln!("    Query failed: {e}");
-                        }
-                    }
-                }
-            }
-
+            let new_sessions = gather_uncertainty_evidence(&cass_client, &mut item, &excluded)?;
             // Attempt resolution with gathered evidence
             let result = resolver.attempt_resolution(&mut item, &new_sessions);
             let _ = queue.update(item.clone());
@@ -3724,9 +3760,7 @@ fn save_uncertainties(
         fs::create_dir_all(parent)?;
     }
 
-    let content = serde_json::to_string_pretty(items)?;
-    fs::write(path, content)?;
-    Ok(())
+    atomic_write(path, &serde_json::to_vec_pretty(items)?)
 }
 
 /// Count uncertainties by status
@@ -3820,6 +3854,72 @@ fn terminal_width() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn uncertainty_resolution_requires_independent_mined_evidence() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let cass = dir.path().join("cass");
+        fs::write(
+            &cass,
+            r#"#!/bin/sh
+case "$1:$2" in
+--version:) echo "cass fixture" ;;
+search:positive)
+  echo '{"hits":[{"path":"original"},{"path":"match"},{"path":"match"},{"path":"unrelated"},{"path":"excluded"}]}' ;;
+search:negative)
+  echo '{"hits":[{"path":"counterexample"}]}' ;;
+export:match)
+  echo '[{"role":"assistant","content":"","tool_calls":[{"id":"1","name":"Bash","arguments":{"command":"cargo test"}}]}]' ;;
+export:unrelated)
+  echo '[{"role":"assistant","content":"Discuss cargo test without running it."}]' ;;
+*) exit 1 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+        let mut item: crate::cass::UncertaintyItem = serde_json::from_value(json!({
+            "id":"candidate", "confidence":0.6, "threshold":0.7,
+            "pattern_candidate":{
+                "id":"legacy-id","pattern_type":{"type":"command_pattern","commands":["cargo test"],"frequency":1,"contexts":["original project"]},
+                "evidence":[{"session_id":"original","message_indices":[0],"relevance":0.8,"snippet":"cargo test"}],
+                "confidence":0.6,"frequency":1,"tags":[],"description":"Verify tests"
+            },
+            "reason":{"type":"insufficient_instances","have":1,"need":2,"variance":0.4},
+            "suggested_queries":[
+                {"id":"q1","query_type":"positive","query":"positive","expected_evidence":"repetition","priority":2,"executed":true},
+                {"id":"q2","query_type":"negative","query":"negative","expected_evidence":"failures","priority":1,"executed":false}
+            ],
+            "status":{"status":"pending"}, "created_at":chrono::Utc::now(),
+            "updated_at":chrono::Utc::now(), "attempts":[]
+        }))?;
+        let client = CassClient::with_binary(cass);
+        let support = gather_uncertainty_evidence(
+            &client,
+            &mut item,
+            &std::collections::HashSet::from(["excluded".to_string()]),
+        )?;
+        assert_eq!(support, ["match"]);
+        assert_eq!(
+            item.suggested_queries[0]
+                .results
+                .as_ref()
+                .unwrap()
+                .sessions_found,
+            5
+        );
+        assert_eq!(
+            item.suggested_queries[1]
+                .results
+                .as_ref()
+                .unwrap()
+                .sessions_found,
+            1
+        );
+        Ok(())
+    }
 
     fn cm_build_args() -> BuildArgs {
         use clap::Parser;

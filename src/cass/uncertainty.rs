@@ -594,6 +594,7 @@ impl UncertaintyResolver for DefaultResolver {
         uncertainty: &mut UncertaintyItem,
         new_sessions: &[SessionId],
     ) -> ResolutionResult {
+        let threshold = self.confidence_threshold.max(uncertainty.threshold);
         // Record the attempt
         let new_confidence = self.estimate_new_confidence(uncertainty, new_sessions.len());
 
@@ -607,7 +608,7 @@ impl UncertaintyResolver for DefaultResolver {
                 .collect(),
             new_sessions_found: new_sessions.len(),
             new_confidence,
-            outcome: if new_confidence >= self.confidence_threshold {
+            outcome: if !new_sessions.is_empty() && new_confidence >= threshold {
                 AttemptOutcome::Resolved
             } else if new_confidence > uncertainty.confidence {
                 AttemptOutcome::Improved
@@ -621,7 +622,8 @@ impl UncertaintyResolver for DefaultResolver {
         uncertainty.updated_at = Utc::now();
 
         // Check if threshold met
-        if new_confidence >= self.confidence_threshold {
+        if !new_sessions.is_empty() && new_confidence >= threshold {
+            uncertainty.confidence = new_confidence;
             return ResolutionResult::Resolved(Resolution::EvidenceGathered {
                 new_sessions: new_sessions.to_vec(),
             });
@@ -731,10 +733,7 @@ impl DefaultResolver {
         let k = new_sessions as f32;
         let posterior_mean = (alpha + k) / (alpha + beta + k);
 
-        // Cap at threshold + small margin
-        posterior_mean
-            .max(uncertainty.confidence)
-            .min(self.confidence_threshold + 0.1)
+        posterior_mean.max(uncertainty.confidence).min(1.0)
     }
 }
 
@@ -1567,7 +1566,25 @@ mod tests {
         let result = resolver.attempt_resolution(&mut item, &new_sessions);
 
         assert!(matches!(result, ResolutionResult::Resolved(_)));
-        assert!(!item.attempts.is_empty());
+        let attempt = item.attempts.last().unwrap();
+        assert_eq!(item.confidence, attempt.new_confidence);
+        assert!(item.confidence >= item.threshold);
+    }
+
+    #[test]
+    fn resolver_honors_the_saved_threshold_and_requires_fresh_support() {
+        let resolver = DefaultResolver::new(0.6, 5);
+        let mut item = make_test_item();
+        item.threshold = 0.9;
+        assert!(matches!(
+            resolver.attempt_resolution(&mut item, &["one".into(), "two".into()]),
+            ResolutionResult::Escalate { .. }
+        ));
+        item.confidence = 0.95;
+        assert!(matches!(
+            resolver.attempt_resolution(&mut item, &[]),
+            ResolutionResult::Escalate { .. }
+        ));
     }
 
     #[test]
