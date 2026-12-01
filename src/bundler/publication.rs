@@ -14,8 +14,13 @@ use crate::error::{MsError, Result};
 const JOURNAL: &str = "publication.json";
 
 pub(crate) const CANONICAL_FILES: &[&str] = &[
-    "metadata.yaml", "skill.spec.json", "SKILL.md", "spec.lens.json",
-    "evidence.json", "assets.json", "slices.json",
+    "metadata.yaml",
+    "skill.spec.json",
+    "SKILL.md",
+    "spec.lens.json",
+    "evidence.json",
+    "assets.json",
+    "slices.json",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +111,8 @@ impl BundlePublication {
         check_path(root, target)?;
         let relative = target.strip_prefix(root).map_err(|_| {
             MsError::ValidationFailed(format!(
-                "bundle target is outside archive: {}", target.display()
+                "bundle target is outside archive: {}",
+                target.display()
             ))
         })?;
         let relative: PathBuf = relative
@@ -122,11 +128,15 @@ impl BundlePublication {
             ));
         }
         let previous_digest = existing_digest(target)?;
-        let stage = self.directory.join("next").join(self.deployments.len().to_string());
+        let stage = self
+            .directory
+            .join("next")
+            .join(self.deployments.len().to_string());
         prepare(&stage)?;
         if existing_digest(target)? != previous_digest {
             return Err(MsError::ValidationFailed(format!(
-                "bundle directory changed while preparing update: {}", target.display()
+                "bundle directory changed while preparing update: {}",
+                target.display()
             )));
         }
         sync_tree(&stage)?;
@@ -146,7 +156,10 @@ impl BundlePublication {
     }
 
     fn save(&self) -> Result<()> {
-        atomic_write(&self.directory.join(JOURNAL), &serde_json::to_vec_pretty(self)?)
+        atomic_write(
+            &self.directory.join(JOURNAL),
+            &serde_json::to_vec_pretty(self)?,
+        )
     }
 
     pub fn set_phase(&mut self, phase: PublicationPhase) -> Result<()> {
@@ -182,7 +195,8 @@ impl BundlePublication {
             && current != serde_json::to_value(Some(&self.bundle))?
         {
             return Err(MsError::ValidationFailed(format!(
-                "bundle {} registry changed after publication began", self.bundle.id
+                "bundle {} registry changed after publication began",
+                self.bundle.id
             )));
         }
         Ok(())
@@ -205,7 +219,8 @@ impl BundlePublication {
             let valid = match staged {
                 Some(digest) if digest == deployment.digest => {
                     (backup.is_none() && current == deployment.previous_digest)
-                        || (current.is_none() && backup.is_some()
+                        || (current.is_none()
+                            && backup.is_some()
                             && backup == deployment.previous_digest)
                 }
                 None => {
@@ -216,7 +231,8 @@ impl BundlePublication {
             };
             if !valid {
                 return Err(MsError::ValidationFailed(format!(
-                    "bundle deployment changed during recovery: {}", target.display()
+                    "bundle deployment changed during recovery: {}",
+                    target.display()
                 )));
             }
         }
@@ -273,10 +289,12 @@ impl BundlePublication {
 
     /// Move completed state out of the recovery queue while retaining originals.
     pub fn finish(self, root: &Path) -> Result<()> {
-        let id = self.directory.file_name().ok_or_else(|| {
-            MsError::Config("invalid publication directory".into())
-        })?;
-        let backup = root.join("bundles/backups")
+        let id = self
+            .directory
+            .file_name()
+            .ok_or_else(|| MsError::Config("invalid publication directory".into()))?;
+        let backup = root
+            .join("bundles/backups")
             .join(hash_bytes(self.bundle.id.as_bytes()).replace(':', "-"))
             .join(id);
         check_path(root, &backup)?;
@@ -328,16 +346,30 @@ pub(crate) fn pending(root: &Path) -> Result<Vec<BundlePublication>> {
 fn validate_target(path: &Path) -> Result<()> {
     let components: Vec<_> = path.components().collect();
     if components.is_empty()
-        || components.iter().any(|part| !matches!(part, Component::Normal(_)))
+        || components
+            .iter()
+            .any(|part| !matches!(part, Component::Normal(_)))
     {
-        return Err(MsError::ValidationFailed("invalid pending bundle target".into()));
+        return Err(MsError::ValidationFailed(
+            "invalid pending bundle target".into(),
+        ));
     }
-    let first = components[0].as_os_str().to_string_lossy().to_ascii_lowercase();
+    let first = components[0]
+        .as_os_str()
+        .to_string_lossy()
+        .to_ascii_lowercase();
     if matches!(first.as_str(), ".git" | "bundles" | "builds" | "tombstones")
-        || (first == "skills" && (components.len() == 1
-            || components[1].as_os_str().to_string_lossy().eq_ignore_ascii_case("by-source")
-            || (components[1].as_os_str().to_string_lossy().eq_ignore_ascii_case("by-id")
-                && components.len() < 3)))
+        || (first == "skills"
+            && (components.len() == 1
+                || components[1]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("by-source")
+                || (components[1]
+                    .as_os_str()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("by-id")
+                    && components.len() < 3)))
     {
         return Err(MsError::ValidationFailed(
             "pending bundle targets an archive-owned directory".into(),
@@ -348,19 +380,24 @@ fn validate_target(path: &Path) -> Result<()> {
 
 /// Check every component without following links, including links within root.
 pub(crate) fn check_path(root: &Path, path: &Path) -> Result<()> {
-    let relative = path.strip_prefix(root).map_err(|_| {
-        MsError::ValidationFailed("bundle path is outside archive".into())
-    })?;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| MsError::ValidationFailed("bundle path is outside archive".into()))?;
     let mut current = root.to_path_buf();
     for part in relative.components() {
         if !matches!(part, Component::Normal(_) | Component::CurDir) {
-            return Err(MsError::ValidationFailed("invalid bundle path component".into()));
+            return Err(MsError::ValidationFailed(
+                "invalid bundle path component".into(),
+            ));
         }
         current.push(part.as_os_str());
         match std::fs::symlink_metadata(&current) {
-            Ok(meta) if meta.is_symlink() => return Err(MsError::ValidationFailed(format!(
-                "bundle path is a symlink: {}", current.display()
-            ))),
+            Ok(meta) if meta.is_symlink() => {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle path is a symlink: {}",
+                    current.display()
+                )));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
             Err(error) => return Err(error.into()),
             Ok(_) => {}
@@ -370,13 +407,16 @@ pub(crate) fn check_path(root: &Path, path: &Path) -> Result<()> {
 }
 
 fn rename_synced(root: &Path, from: &Path, to: &Path) -> Result<()> {
-    let parent = to.parent().ok_or_else(|| MsError::Config("missing publication parent".into()))?;
+    let parent = to
+        .parent()
+        .ok_or_else(|| MsError::Config("missing publication parent".into()))?;
     std::fs::create_dir_all(parent)?;
     sync_ancestors(root, parent)?;
     std::fs::rename(from, to)?;
-    sync_directory(from.parent().ok_or_else(|| {
-        MsError::Config("missing publication parent".into())
-    })?)?;
+    sync_directory(
+        from.parent()
+            .ok_or_else(|| MsError::Config("missing publication parent".into()))?,
+    )?;
     sync_directory(parent)
 }
 
@@ -399,10 +439,12 @@ fn sync_directory(path: &Path) -> Result<()> {
 }
 
 fn sync_tree(path: &Path) -> Result<()> {
-    for entry in walkdir::WalkDir::new(path).follow_links(false).contents_first(true) {
-        let entry = entry.map_err(|error| {
-            MsError::Config(format!("sync bundle directory: {error}"))
-        })?;
+    for entry in walkdir::WalkDir::new(path)
+        .follow_links(false)
+        .contents_first(true)
+    {
+        let entry =
+            entry.map_err(|error| MsError::Config(format!("sync bundle directory: {error}")))?;
         if entry.file_type().is_file() {
             std::fs::File::open(entry.path())?.sync_all()?;
         } else if entry.file_type().is_dir() {
@@ -427,14 +469,16 @@ fn tree_digest(path: &Path) -> Result<String> {
 fn tree_digest_filtered(path: &Path, canonical_normalization: bool) -> Result<String> {
     let mut entries = Vec::new();
     for entry in walkdir::WalkDir::new(path).follow_links(false) {
-        let entry = entry.map_err(|error| {
-            MsError::Config(format!("inspect prepared bundle: {error}"))
-        })?;
-        let relative = entry.path().strip_prefix(path).map_err(|error| {
-            MsError::Config(error.to_string())
-        })?;
+        let entry =
+            entry.map_err(|error| MsError::Config(format!("inspect prepared bundle: {error}")))?;
+        let relative = entry
+            .path()
+            .strip_prefix(path)
+            .map_err(|error| MsError::Config(error.to_string()))?;
         if canonical_normalization
-            && (CANONICAL_FILES.iter().any(|name| relative == Path::new(name))
+            && (CANONICAL_FILES
+                .iter()
+                .any(|name| relative == Path::new(name))
                 || relative == Path::new(".bundle_meta.json")
                 || relative == Path::new("usage-log.jsonl")
                 || (entry.file_type().is_dir()
@@ -456,10 +500,16 @@ fn tree_digest_filtered(path: &Path, canonical_normalization: bool) -> Result<St
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::symlink_metadata(entry.path())?.permissions().mode()
+            std::fs::symlink_metadata(entry.path())?
+                .permissions()
+                .mode()
         };
         #[cfg(not(unix))]
-        let mode = u32::from(std::fs::symlink_metadata(entry.path())?.permissions().readonly());
+        let mode = u32::from(
+            std::fs::symlink_metadata(entry.path())?
+                .permissions()
+                .readonly(),
+        );
         entries.push((relative.to_path_buf(), content, mode));
     }
     entries.sort();
@@ -486,25 +536,36 @@ mod tests {
                 keywords: Vec::new(),
                 ms_version: None,
             },
-            skills: names.iter().map(|name| BundledSkill {
-                name: (*name).into(),
-                path: PathBuf::from(name),
-                version: Some("2.0.0".into()),
-                hash: None,
-                optional: false,
-            }).collect(),
+            skills: names
+                .iter()
+                .map(|name| BundledSkill {
+                    name: (*name).into(),
+                    path: PathBuf::from(name),
+                    version: Some("2.0.0".into()),
+                    hash: None,
+                    optional: false,
+                })
+                .collect(),
             dependencies: Vec::new(),
             checksum: None,
             signatures: Vec::new(),
         };
-        let files = names.iter().map(|name| {
-            ((*name).to_string(), vec![(PathBuf::from("SKILL.md"), b"# Release\n".to_vec())])
-        }).collect();
+        let files = names
+            .iter()
+            .map(|name| {
+                (
+                    (*name).to_string(),
+                    vec![(PathBuf::from("SKILL.md"), b"# Release\n".to_vec())],
+                )
+            })
+            .collect();
         let package = BundlePackage::build_from_files(manifest, &files).unwrap();
         let bundle = InstalledBundle {
             id: "release".into(),
             version: "2.0.0".into(),
-            source: InstallSource::File { path: "/offline/release.msb".into() },
+            source: InstallSource::File {
+                path: "/offline/release.msb".into(),
+            },
             installed_at: chrono::Utc::now(),
             skills: names.iter().map(|name| (*name).to_string()).collect(),
             retained_skills: Vec::new(),
@@ -515,11 +576,20 @@ mod tests {
             dependency_base: None,
         };
         BundlePublication::create(
-            root, &package, bundle,
+            root,
+            &package,
+            bundle,
             names.iter().map(|name| (*name).to_string()).collect(),
-            names.iter().map(|name| ((*name).to_string(), SkillLayer::Project)).collect(),
-            names.iter().map(|name| ((*name).to_string(), None)).collect(),
-        ).unwrap()
+            names
+                .iter()
+                .map(|name| ((*name).to_string(), SkillLayer::Project))
+                .collect(),
+            names
+                .iter()
+                .map(|name| ((*name).to_string(), None))
+                .collect(),
+        )
+        .unwrap()
     }
 
     fn tree(path: &Path, body: &str) {
@@ -528,10 +598,12 @@ mod tests {
     }
 
     fn stage(publication: &mut BundlePublication, root: &Path, name: &str) {
-        publication.stage_directory(root, &root.join(name), |path| {
-            tree(path, &format!("new {name}"));
-            Ok(())
-        }).unwrap();
+        publication
+            .stage_directory(root, &root.join(name), |path| {
+                tree(path, &format!("new {name}"));
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
@@ -543,7 +615,10 @@ mod tests {
         stage(&mut journal, root, "first");
         stage(&mut journal, root, "second");
         assert!(pending(root).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(root.join("first/SKILL.md")).unwrap(), "old first");
+        assert_eq!(
+            fs::read_to_string(root.join("first/SKILL.md")).unwrap(),
+            "old first"
+        );
         assert!(!root.join("second").exists());
         journal.seal().unwrap();
         let saved = pending(root).unwrap().pop().unwrap();
@@ -579,19 +654,45 @@ mod tests {
             let mut recovered = pending(root).unwrap().pop().unwrap();
             recovered.deploy(root).unwrap();
             recovered.deploy(root).unwrap();
-            assert_eq!(fs::read_to_string(root.join("first/SKILL.md")).unwrap(), "new first");
-            assert_eq!(fs::read_to_string(root.join("second/SKILL.md")).unwrap(), "new second");
-            assert_eq!(fs::read_to_string(directory.join("previous/0/SKILL.md")).unwrap(), "old first");
-            assert_eq!(fs::read_to_string(directory.join("previous/1/SKILL.md")).unwrap(), "old second");
+            assert_eq!(
+                fs::read_to_string(root.join("first/SKILL.md")).unwrap(),
+                "new first"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("second/SKILL.md")).unwrap(),
+                "new second"
+            );
+            assert_eq!(
+                fs::read_to_string(directory.join("previous/0/SKILL.md")).unwrap(),
+                "old first"
+            );
+            assert_eq!(
+                fs::read_to_string(directory.join("previous/1/SKILL.md")).unwrap(),
+                "old second"
+            );
             recovered.set_phase(PublicationPhase::Indexed).unwrap();
-            BundleRegistry::open(root).unwrap().register(recovered.bundle.clone()).unwrap();
-            let backup = root.join("bundles/backups")
+            BundleRegistry::open(root)
+                .unwrap()
+                .register(recovered.bundle.clone())
+                .unwrap();
+            let backup = root
+                .join("bundles/backups")
                 .join(hash_bytes(b"release").replace(':', "-"))
                 .join(directory.file_name().unwrap());
             recovered.finish(root).unwrap();
             assert!(pending(root).unwrap().is_empty());
-            assert_eq!(fs::read_to_string(backup.join("previous/1/SKILL.md")).unwrap(), "old second");
-            assert_eq!(BundleRegistry::open(root).unwrap().get("release").unwrap().version, "2.0.0");
+            assert_eq!(
+                fs::read_to_string(backup.join("previous/1/SKILL.md")).unwrap(),
+                "old second"
+            );
+            assert_eq!(
+                BundleRegistry::open(root)
+                    .unwrap()
+                    .get("release")
+                    .unwrap()
+                    .version,
+                "2.0.0"
+            );
         }
     }
 
@@ -606,7 +707,10 @@ mod tests {
         let mut recovered = pending(root).unwrap().pop().unwrap();
         recovered.deploy(root).unwrap();
         assert_eq!(recovered.phase, PublicationPhase::Deployed);
-        assert_eq!(fs::read_to_string(root.join("first/SKILL.md")).unwrap(), "new first");
+        assert_eq!(
+            fs::read_to_string(root.join("first/SKILL.md")).unwrap(),
+            "new first"
+        );
     }
 
     #[test]
@@ -628,7 +732,10 @@ mod tests {
             fs::write(&changed, "later edits").unwrap();
             let mut recovered = pending(root).unwrap().pop().unwrap();
             assert!(recovered.deploy(root).is_err());
-            assert_eq!(fs::read_to_string(root.join("first/SKILL.md")).unwrap(), "old first");
+            assert_eq!(
+                fs::read_to_string(root.join("first/SKILL.md")).unwrap(),
+                "old first"
+            );
             assert_eq!(fs::read_to_string(changed).unwrap(), "later edits");
             assert!(!journal.directory.join("previous/0").exists());
         }
@@ -647,7 +754,10 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(pending(root).unwrap().is_empty());
-        assert_eq!(fs::read_to_string(root.join("first/SKILL.md")).unwrap(), "concurrent edit");
+        assert_eq!(
+            fs::read_to_string(root.join("first/SKILL.md")).unwrap(),
+            "concurrent edit"
+        );
     }
 
     #[test]
@@ -662,7 +772,14 @@ mod tests {
         assert!(journal.validate_registry(root).is_err());
         fs::write(journal.directory.join("bundle.msb"), "corrupt").unwrap();
         assert!(journal.package().is_err());
-        assert_eq!(BundleRegistry::open(root).unwrap().get("release").unwrap().version, "3.0.0");
+        assert_eq!(
+            BundleRegistry::open(root)
+                .unwrap()
+                .get("release")
+                .unwrap()
+                .version,
+            "3.0.0"
+        );
     }
 
     #[test]
@@ -676,7 +793,10 @@ mod tests {
         fs::write(root.join("first/SKILL.md"), "post-crash edit").unwrap();
         let recovered = pending(root).unwrap().pop().unwrap();
         assert!(recovered.validate_deployed(root, |_| Ok(false)).is_err());
-        assert_eq!(fs::read_to_string(root.join("first/SKILL.md")).unwrap(), "post-crash edit");
+        assert_eq!(
+            fs::read_to_string(root.join("first/SKILL.md")).unwrap(),
+            "post-crash edit"
+        );
         assert_eq!(recovered.phase, PublicationPhase::Deployed);
     }
 
@@ -685,13 +805,15 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let mut journal = publication(root);
-        journal.stage_directory(root, &root.join("first"), |stage| {
-            tree(stage, "raw markdown");
-            fs::create_dir(stage.join("scripts"))?;
-            fs::write(stage.join("scripts/run.sh"), "upstream script")?;
-            fs::write(stage.join("notes.txt"), "local notes")?;
-            Ok(())
-        }).unwrap();
+        journal
+            .stage_directory(root, &root.join("first"), |stage| {
+                tree(stage, "raw markdown");
+                fs::create_dir(stage.join("scripts"))?;
+                fs::write(stage.join("scripts/run.sh"), "upstream script")?;
+                fs::write(stage.join("notes.txt"), "local notes")?;
+                Ok(())
+            })
+            .unwrap();
         journal.seal().unwrap();
         journal.deploy(root).unwrap();
         fs::write(root.join("first/SKILL.md"), "canonical markdown").unwrap();
@@ -707,7 +829,10 @@ mod tests {
         fs::write(root.join("first/scripts/run.sh"), "upstream script").unwrap();
         fs::write(root.join("first/notes.txt"), "new local notes").unwrap();
         assert!(journal.validate_deployed(root, |_| Ok(true)).is_err());
-        assert_eq!(fs::read_to_string(root.join("first/notes.txt")).unwrap(), "new local notes");
+        assert_eq!(
+            fs::read_to_string(root.join("first/notes.txt")).unwrap(),
+            "new local notes"
+        );
     }
 
     #[cfg(unix)]
@@ -723,7 +848,13 @@ mod tests {
         fs::rename(root.join("first"), root.join("preserved-original")).unwrap();
         std::os::unix::fs::symlink(root.join("outside"), root.join("first")).unwrap();
         assert!(pending(root).unwrap().pop().unwrap().deploy(root).is_err());
-        assert_eq!(fs::read_to_string(root.join("outside/SKILL.md")).unwrap(), "outside");
-        assert_eq!(fs::read_to_string(root.join("preserved-original/SKILL.md")).unwrap(), "original");
+        assert_eq!(
+            fs::read_to_string(root.join("outside/SKILL.md")).unwrap(),
+            "outside"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("preserved-original/SKILL.md")).unwrap(),
+            "original"
+        );
     }
 }

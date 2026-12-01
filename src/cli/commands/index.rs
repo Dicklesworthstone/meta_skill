@@ -947,6 +947,9 @@ fn run_index_pass(
     }
     if mutated_search {
         ctx.search.commit()?;
+        // The canonical write journal outlives TxManager cleanup. Only retire
+        // these IDs once their search documents and dependent views are durable.
+        TxManager::acknowledge_search_updates(&ctx.ms_root, &refresh_ids)?;
     }
     if mutated_db || mutated_search {
         ctx.cache.clear();
@@ -1324,6 +1327,18 @@ pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
                 "Could not acquire lock to refresh search after sync".to_string(),
             )
         })?;
+    refresh_registry_search_locked(ctx)
+}
+
+/// Repair derived search state while the caller owns the global writer lock.
+/// Read committed packages only; live authoring sources may have changed since
+/// the interrupted publication and must not be imported by recovery.
+pub(crate) fn refresh_registry_search_locked(ctx: &AppContext) -> Result<usize> {
+    ctx.require_writable_search()?;
+    // A refresh can also follow a legacy sync or a direct registry mutation.
+    // Journal the whole replacement before touching its derived views.
+    TxManager::mark_search_pending(&ctx.ms_root, &["*".to_string()])?;
+    let pending = TxManager::pending_search_updates(&ctx.ms_root)?;
     let cache = ResolutionCache::new();
     cache.load_from_db(ctx.db.conn())?;
     let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
@@ -1358,7 +1373,7 @@ pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
 
     // Publish all resolvable skills together. Deleted skills and invalid
     // composites must stop serving their old content even when another skill
-    // prevents this refresh from being acknowledged as complete.
+    // cannot be resolved.
     ctx.search.replace_skills(&records)?;
     ctx.cache.clear();
     for id in invalid_ids {
@@ -1382,6 +1397,11 @@ pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
         }
     }
     cache.save_graph_to_db(ctx.db.conn())?;
+    // Even an invalid composite is now absent from search and its stale vector
+    // has been retired. Acknowledge that repair before reporting validation
+    // errors so the next command can fix the source instead of being trapped
+    // behind startup recovery. I/O and commit failures above keep the journal.
+    TxManager::acknowledge_search_updates(&ctx.ms_root, &pending)?;
     if errors.is_empty() {
         Ok(records.len())
     } else {
@@ -1394,12 +1414,15 @@ pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
 
 /// Refresh the committed source and its dependents under the author's writer lock.
 pub(super) fn refresh_published_skill(ctx: &AppContext, changed_ids: &[String]) -> Result<()> {
+    ctx.require_writable_search()?;
+    TxManager::mark_search_pending(&ctx.ms_root, changed_ids)?;
     let cache = ResolutionCache::new();
     cache.load_from_db(ctx.db.conn())?;
     let embedder = build_index_embedder(ctx);
     let refreshed = refresh_search_records(ctx, &cache, changed_ids, embedder.as_deref())?;
     cache.save_graph_to_db(ctx.db.conn())?;
     ctx.search.commit()?;
+    TxManager::acknowledge_search_updates(&ctx.ms_root, changed_ids)?;
     ctx.cache.clear();
     if let Some((failed, reason)) = refreshed.errors.first() {
         return Err(MsError::ValidationFailed(format!(

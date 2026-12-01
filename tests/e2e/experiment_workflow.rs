@@ -815,7 +815,6 @@ fn test_experiment_full_lifecycle() -> Result<()> {
     Ok(())
 }
 
-
 #[test]
 fn test_slice_experiment_loads_only_the_selected_block() -> Result<()> {
     let mut fixture = setup_experiment_fixture("slice_experiment_content")?;
@@ -863,7 +862,10 @@ fn test_slice_experiment_loads_only_the_selected_block() -> Result<()> {
     assert_eq!(payload["data"]["disclosure_level"], "full");
     assert_eq!(payload["experiment"]["scope"], "slice");
     assert_eq!(payload["experiment"]["scope_id"], "rules-block-1");
-    assert_eq!(payload["experiment"]["variant"]["skill_id"], "python-testing");
+    assert_eq!(
+        payload["experiment"]["variant"]["skill_id"],
+        "python-testing"
+    );
     let body = payload["data"]["content"].as_str().expect("loaded body");
     assert!(body.contains("Write tests alongside source files"));
     assert!(body.contains("operator for propagation"));
@@ -951,12 +953,7 @@ fn test_slice_experiment_loads_only_the_selected_block() -> Result<()> {
     assert!(!output.success, "stale treatment must be rejected");
     fixture.assert_output_contains(&output, "changed since creation");
 
-    let output = fixture.run_ms(&[
-        "--robot",
-        "experiment",
-        "status",
-        &experiment_id,
-    ]);
+    let output = fixture.run_ms(&["--robot", "experiment", "status", &experiment_id]);
     fixture.assert_success(&output, "inspect assignments after failed loads");
     let payload = output.json();
     let treatment = payload["variants"]
@@ -969,17 +966,14 @@ fn test_slice_experiment_loads_only_the_selected_block() -> Result<()> {
     Ok(())
 }
 
-
 #[test]
 fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> {
     let mut fixture = setup_experiment_fixture("slice_winner_promotion")?;
     let base = SKILL_FOR_EXPERIMENT.replace("\n- Use", "\n\n- Use");
-    let donor = SKILL_ALT
-        .replace("\n- Use", "\n\n- Use")
-        .replace(
-            "Write tests alongside source files",
-            "PROMOTEDSLICE: Write tests alongside source files",
-        );
+    let donor = SKILL_ALT.replace("\n- Use", "\n\n- Use").replace(
+        "Write tests alongside source files",
+        "PROMOTEDSLICE: Write tests alongside source files",
+    );
     fixture.create_skill("rust-error-handling", &base)?;
     fixture.create_skill("python-testing", &donor)?;
     let source = fixture.skills_dirs["project"].join("rust-error-handling");
@@ -987,15 +981,28 @@ fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> 
     std::fs::write(source.join("references/example.md"), "BASE_REFERENCE")?;
     let donor_source = fixture.skills_dirs["project"].join("python-testing");
     std::fs::create_dir_all(donor_source.join("references"))?;
-    std::fs::write(donor_source.join("references/private.md"), "DONOR_REFERENCE")?;
+    std::fs::write(
+        donor_source.join("references/private.md"),
+        "DONOR_REFERENCE",
+    )?;
     let output = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&output, "index experiment packages");
 
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "create", "rust-error-handling",
-        "--scope", "slice", "--scope-id", "rules-block-1",
-        "--variant", "control", "--variant", "treatment",
-        "--variant-skill", "treatment=python-testing",
+        "--robot",
+        "experiment",
+        "create",
+        "rust-error-handling",
+        "--scope",
+        "slice",
+        "--scope-id",
+        "rules-block-1",
+        "--variant",
+        "control",
+        "--variant",
+        "treatment",
+        "--variant-skill",
+        "treatment=python-testing",
     ]);
     fixture.assert_success(&output, "create slice experiment");
     let experiment_id = output.json()["experiment"]["id"]
@@ -1003,14 +1010,23 @@ fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> 
         .expect("experiment id")
         .to_string();
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "conclude", &experiment_id,
-        "--winner", "treatment",
+        "--robot",
+        "experiment",
+        "conclude",
+        &experiment_id,
+        "--winner",
+        "treatment",
     ]);
     fixture.assert_success(&output, "conclude with tested winner");
 
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "promote", &experiment_id,
-        "--as", "reusable-winner", "--dry-run",
+        "--robot",
+        "experiment",
+        "promote",
+        &experiment_id,
+        "--as",
+        "reusable-winner",
+        "--dry-run",
     ]);
     fixture.assert_success(&output, "preview winning package");
     let preview = output.json();
@@ -1020,19 +1036,32 @@ fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> 
     assert!(preview["spec"].to_string().contains("PROMOTEDSLICE"));
     let output = fixture.run_ms(&["--robot", "list"]);
     fixture.assert_success(&output, "verify preview did not publish");
-    assert!(output.json()["skills"].as_array().unwrap().iter()
-        .all(|skill| skill["id"] != "reusable-winner"));
+    assert!(
+        output.json()["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|skill| skill["id"] != "reusable-winner")
+    );
 
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "promote", &experiment_id,
-        "--as", "reusable-winner",
+        "--robot",
+        "experiment",
+        "promote",
+        &experiment_id,
+        "--as",
+        "reusable-winner",
     ]);
     fixture.assert_success(&output, "publish reusable slice winner");
     assert_eq!(output.json()["already_promoted"], false);
     assert_eq!(output.json()["scope"], "slice");
 
     let output = fixture.run_ms(&[
-        "--robot", "load", "reusable-winner", "--complete", "--no-track",
+        "--robot",
+        "load",
+        "reusable-winner",
+        "--complete",
+        "--no-track",
     ]);
     fixture.assert_success(&output, "load winner without experiment attribution");
     let payload = output.json();
@@ -1045,15 +1074,32 @@ fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> 
     assert!(!body.contains("Use pytest"));
     assert!(!body.contains("Use fixtures for setup"));
     let assets = payload["data"]["assets"].as_array().unwrap();
-    assert!(assets.iter().any(|file| file["content"] == "BASE_REFERENCE"));
-    assert!(!assets.iter().any(|file| file["content"] == "DONOR_REFERENCE"));
+    assert!(
+        assets
+            .iter()
+            .any(|file| file["content"] == "BASE_REFERENCE")
+    );
+    assert!(
+        !assets
+            .iter()
+            .any(|file| file["content"] == "DONOR_REFERENCE")
+    );
 
     let output = fixture.run_ms(&[
-        "--robot", "search", "PROMOTEDSLICE", "--search-type", "bm25",
+        "--robot",
+        "search",
+        "PROMOTEDSLICE",
+        "--search-type",
+        "bm25",
     ]);
     fixture.assert_success(&output, "search immediately finds promoted guidance");
-    assert!(output.json()["results"].as_array().unwrap().iter()
-        .any(|skill| skill["id"] == "reusable-winner"));
+    assert!(
+        output.json()["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|skill| skill["id"] == "reusable-winner")
+    );
 
     // Reindexing the original authoring sources must not undo the result.
     fixture.create_skill(
@@ -1068,7 +1114,11 @@ fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> 
     let output = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&output, "reindex changed experiment sources");
     let output = fixture.run_ms(&[
-        "--robot", "load", "reusable-winner", "--complete", "--no-track",
+        "--robot",
+        "load",
+        "reusable-winner",
+        "--complete",
+        "--no-track",
     ]);
     fixture.assert_success(&output, "load stable promoted package after reindex");
     let payload = output.json();
@@ -1077,30 +1127,48 @@ fn test_slice_winner_promotion_is_reusable_and_survives_reindex() -> Result<()> 
     assert!(body.contains("operator for propagation"));
     assert!(!body.contains("LATER_BASE_REVISION"));
     assert!(!body.contains("LATER_DONOR_REVISION"));
-    assert!(payload["data"]["assets"].as_array().unwrap().iter()
-        .any(|file| file["content"] == "BASE_REFERENCE"));
+    assert!(
+        payload["data"]["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["content"] == "BASE_REFERENCE")
+    );
 
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "promote", &experiment_id,
-        "--as", "reusable-winner",
+        "--robot",
+        "experiment",
+        "promote",
+        &experiment_id,
+        "--as",
+        "reusable-winner",
     ]);
     fixture.assert_success(&output, "repeat promotion after donor drift");
     assert_eq!(output.json()["already_promoted"], true);
-    let output = fixture.run_ms(&[
-        "--robot", "experiment", "status", &experiment_id,
-    ]);
+    let output = fixture.run_ms(&["--robot", "experiment", "status", &experiment_id]);
     fixture.assert_success(&output, "inspect durable promotion lineage");
     assert_eq!(output.json()["winner"], "treatment");
     assert_eq!(output.json()["promotions"].as_array().unwrap().len(), 1);
 
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "conclude", &experiment_id,
-        "--winner", "control",
+        "--robot",
+        "experiment",
+        "conclude",
+        &experiment_id,
+        "--winner",
+        "control",
     ]);
-    assert!(!output.success, "a promoted experiment cannot change its winner");
+    assert!(
+        !output.success,
+        "a promoted experiment cannot change its winner"
+    );
     let output = fixture.run_ms(&[
-        "--robot", "experiment", "promote", &experiment_id,
-        "--as", "unverified-new-winner",
+        "--robot",
+        "experiment",
+        "promote",
+        &experiment_id,
+        "--as",
+        "unverified-new-winner",
     ]);
     assert!(!output.success, "new promotions must reject source drift");
     fixture.assert_output_contains(&output, "changed since creation");

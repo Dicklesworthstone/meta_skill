@@ -5,7 +5,7 @@ use crate::cli::OutputFormat;
 use crate::config::Config;
 use crate::error::{MsError, Result};
 use crate::search::{CacheLayer, SearchIndex};
-use crate::storage::{Database, GitArchive};
+use crate::storage::{Database, GitArchive, TxManager};
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -46,12 +46,15 @@ struct InodeId {
 /// SQLite and index replacement detect a rebuild. Bundle publication also
 /// atomically replaces its registry, so a completed external bundle update
 /// refreshes a long-running server's handles even after its recovery journal
-/// has been archived.
+/// has been archived. Canonical publications atomically replace the durable
+/// search-refresh journal on completion, covering ordinary index/build/promote
+/// writes without requiring a database or index directory replacement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StoreIdentity {
     db: Option<InodeId>,
     index: Option<InodeId>,
     bundle_registry: Option<InodeId>,
+    search_publication: Option<PublicationIdentity>,
 }
 
 impl StoreIdentity {
@@ -97,6 +100,22 @@ fn path_inode(path: &Path) -> Option<InodeId> {
     std::fs::metadata(path).ok().map(|m| inode_of(&m))
 }
 
+/// Atomic pending/completed replacements can reuse an inode. Include the
+/// publication timestamp so a finished external write remains visible to MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PublicationIdentity {
+    inode: InodeId,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn publication_identity(path: &Path) -> Option<PublicationIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(PublicationIdentity {
+        inode: inode_of(&metadata),
+        modified: metadata.modified().ok(),
+    })
+}
+
 /// Open the search index at `index_path` with the mode policy a context wants.
 ///
 /// Writers (`ms index` and friends) try writable first and fall back to
@@ -124,6 +143,33 @@ fn open_search_index(index_path: &Path, prefer_readonly: bool) -> Result<SearchI
 }
 
 impl AppContext {
+    /// Inspect durable publication state without opening or changing stores.
+    /// A completed SQLite/Git transaction may still need its search views.
+    pub(crate) fn has_pending_write_recovery(ms_root: &Path) -> Result<bool> {
+        let archive = ms_root.join("archive");
+        let bundles = !crate::bundler::publication::pending(&archive)
+            .map_err(|error| {
+                MsError::TransactionFailed(format!("inspect pending bundle publication: {error}"))
+            })?
+            .is_empty();
+        let canonical = GitArchive::has_pending_publications(&archive)?;
+        let transactions = TxManager::has_pending_records(ms_root)?;
+        let search = !TxManager::pending_search_updates(ms_root)?.is_empty();
+        Ok(bundles || canonical || transactions || search)
+    }
+
+    /// Finish publication and its derived search views under the caller's
+    /// global writer lock. The wildcard also journals repairs of legacy
+    /// transactions that predate per-skill search invalidation.
+    pub(crate) fn recover_pending_writes(&self) -> Result<()> {
+        self.require_writable_search()?;
+        TxManager::mark_search_pending(&self.ms_root, &["*".to_string()])?;
+        TxManager::new(self.db.clone(), self.git.clone(), self.ms_root.clone())?.recover()?;
+        crate::cli::commands::bundle::recover_publications(self)?;
+        crate::cli::commands::index::refresh_registry_search_locked(self)?;
+        Ok(())
+    }
+
     pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
         let ms_root = Self::find_ms_root()?;
         let config_path = cli
@@ -158,12 +204,12 @@ impl AppContext {
             );
         }
 
-        // Finish an interrupted bundle before any command can observe a mixture
-        // of old registry/search records and replaced deployment directories.
+        // Repair interrupted canonical writes, bundles, and derived search
+        // views before a command can observe partially finalized state.
         // Acquire the global lock before opening recovery's writable stores.
         let archive_path = ms_root.join("archive");
-        let needs_bundle_recovery = !crate::bundler::publication::pending(&archive_path)?.is_empty();
-        let recovery_lock = if needs_bundle_recovery {
+        let needs_write_recovery = Self::has_pending_write_recovery(&ms_root)?;
+        let recovery_lock = if needs_write_recovery {
             Some(crate::storage::GlobalLock::acquire(&ms_root)?)
         } else {
             None
@@ -187,7 +233,7 @@ impl AppContext {
                 cli.command,
                 crate::cli::Commands::Mcp(_) | crate::cli::Commands::Load(_)
             );
-        let db = if db_readonly_preferred && !needs_bundle_recovery {
+        let db = if db_readonly_preferred && !needs_write_recovery {
             Database::open_readonly(ms_root.join("ms.db"))?
         } else {
             Database::open(ms_root.join("ms.db"))?
@@ -201,7 +247,7 @@ impl AppContext {
             git: Arc::new(GitArchive::open(archive_path)?),
             search: Arc::new(open_search_index(
                 &ms_root.join("index"),
-                search_readonly_preferred && !needs_bundle_recovery,
+                search_readonly_preferred && !needs_write_recovery,
             )?),
             cache: Arc::new(CacheLayer::new()),
             robot_mode,
@@ -209,10 +255,9 @@ impl AppContext {
             verbosity: cli.verbose,
             search_readonly_preferred,
         };
-        if needs_bundle_recovery {
-            // A read-only fallback cannot safely serve this interrupted release.
-            context.require_writable_search()?;
-            crate::cli::commands::bundle::recover_publications(&context)?;
+        if needs_write_recovery {
+            // A read-only fallback cannot safely serve this interrupted write.
+            context.recover_pending_writes()?;
             if db_readonly_preferred {
                 context.db = Arc::new(Database::open_readonly(ms_root.join("ms.db"))?);
             }
@@ -245,7 +290,10 @@ impl AppContext {
         StoreIdentity {
             db: path_inode(&self.db_path()),
             index: path_inode(&self.index_path()),
-            bundle_registry: path_inode(&self.ms_root.join("archive/bundles/installed_bundles.json")),
+            bundle_registry: path_inode(
+                &self.ms_root.join("archive/bundles/installed_bundles.json"),
+            ),
+            search_publication: publication_identity(&self.ms_root.join("search-refresh.json")),
         }
     }
 
@@ -540,5 +588,127 @@ mod tests {
         // An ordinary write must not change the store identity.
         ctx.db.upsert_skill(&sample_skill("skill-a")).unwrap();
         assert_eq!(before, ctx.store_identity());
+    }
+    #[test]
+    fn recovery_finishes_search_after_the_canonical_transaction_was_cleaned_up() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(directory.path());
+        ctx.config.search.use_embeddings = false;
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: recovered-search\nname: Recovered Search\n\
+             description: Durable publication\n---\n\n## Rules\n\nrecoverysearchmarker\n",
+        )
+        .unwrap();
+        let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+        let manager = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone()).unwrap();
+        manager.write_skill(&spec).unwrap();
+
+        // Simulate a process exit after 2PC cleanup and before Tantivy commit.
+        assert!(!TxManager::has_pending_records(&ctx.ms_root).unwrap());
+        assert!(AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        assert!(
+            ctx.search
+                .search("recoverysearchmarker", 5)
+                .unwrap()
+                .is_empty()
+        );
+        ctx.recover_pending_writes().unwrap();
+
+        let results = ctx.search.search("recoverysearchmarker", 5).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].skill_id, spec.metadata.id);
+        assert!(!AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        assert_eq!(
+            ctx.git
+                .read_committed_skill(&spec.metadata.id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .id,
+            spec.metadata.id
+        );
+    }
+
+    #[test]
+    fn recovery_removes_search_documents_for_committed_deletions() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(directory.path());
+        ctx.config.search.use_embeddings = false;
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: retired-search\nname: Retired Search\n\
+             description: Deletion recovery\n---\n\n## Rules\n\nretiredsearchmarker\n",
+        )
+        .unwrap();
+        let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+        let manager = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone()).unwrap();
+        manager.write_skill(&spec).unwrap();
+        ctx.recover_pending_writes().unwrap();
+        assert_eq!(
+            ctx.search.search("retiredsearchmarker", 5).unwrap().len(),
+            1
+        );
+
+        manager.delete_skill_unlocked(&spec.metadata.id).unwrap();
+        assert!(ctx.db.get_skill(&spec.metadata.id).unwrap().is_none());
+        assert_eq!(
+            ctx.search.search("retiredsearchmarker", 5).unwrap().len(),
+            1
+        );
+        ctx.recover_pending_writes().unwrap();
+
+        assert!(
+            ctx.search
+                .search("retiredsearchmarker", 5)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+    }
+
+    #[test]
+    fn recovery_keeps_search_intent_when_a_writer_is_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(directory.path());
+        let spec = crate::core::SkillSpec::new("pending-search", "Pending Search");
+        let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+        TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skill(&spec)
+            .unwrap();
+        let pending = TxManager::pending_search_updates(&ctx.ms_root).unwrap();
+        ctx.search = Arc::new(SearchIndex::open_readonly(&ctx.ms_root.join("index")).unwrap());
+
+        assert!(ctx.recover_pending_writes().is_err());
+        assert_eq!(
+            TxManager::pending_search_updates(&ctx.ms_root).unwrap(),
+            pending
+        );
+        assert!(AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        assert!(
+            ctx.git
+                .read_committed_skill(&spec.metadata.id)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn invalid_composite_recovery_does_not_permanently_block_repair_commands() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ctx = ctx_at(directory.path());
+        ctx.config.search.use_embeddings = false;
+        let mut spec = crate::core::SkillSpec::new("broken-composite", "Broken Composite");
+        spec.extends = Some("missing-parent".to_string());
+        let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+        TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skill(&spec)
+            .unwrap();
+
+        let error = ctx.recover_pending_writes().unwrap_err();
+        assert!(error.to_string().contains("search refresh incomplete"));
+        assert!(ctx.search.search("broken", 5).unwrap().is_empty());
+        assert!(!AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        assert!(ctx.db.get_skill(&spec.metadata.id).unwrap().is_some());
     }
 }

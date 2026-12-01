@@ -1273,6 +1273,18 @@ impl Database {
         Ok(exists == 1)
     }
 
+    /// A finalized transaction can still have its pre-completion intent file
+    /// when a process exits before cleanup. Recovery uses the database decision,
+    /// not that older file's phase, to retire the completed intent.
+    pub fn tx_completed(&self, tx_id: &str) -> Result<bool> {
+        let complete: i32 = self.conn.query_row_map(
+            "SELECT EXISTS(SELECT 1 FROM tx_log WHERE id = ? AND phase = 'complete')",
+            params![tx_id],
+            |row| row.get_typed::<i32>(0),
+        )?;
+        Ok(complete == 1)
+    }
+
     /// List incomplete transactions (not in Complete phase)
     pub fn list_incomplete_transactions(&self) -> Result<Vec<super::tx::TxRecord>> {
         // Read raw rows; resolve enum + chrono parsing outside the closure so
@@ -3353,7 +3365,10 @@ mod tests {
                 |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
             )
             .unwrap();
-        assert_eq!(uses, vec![(captured.unwrap(), Some(1)), (later.unwrap(), None)]);
+        assert_eq!(
+            uses,
+            vec![(captured.unwrap(), Some(1)), (later.unwrap(), None)]
+        );
         let count: i64 = db
             .conn()
             .query_row_map(

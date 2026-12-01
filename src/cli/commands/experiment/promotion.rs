@@ -461,20 +461,21 @@ fn completed_promotion(
     Ok(completed)
 }
 
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use super::super::tests::{
-        test_context, test_experiment, test_skill, test_slice_experiment,
-    };
+    use super::super::tests::{test_context, test_experiment, test_skill, test_slice_experiment};
     use super::super::{ExperimentConcludeArgs, run_conclude};
+    use super::*;
 
     fn conclude(ctx: &AppContext, id: &str, winner: &str) {
-        run_conclude(ctx, &ExperimentConcludeArgs {
-            experiment_id: id.to_string(),
-            winner: winner.to_string(),
-        }).unwrap();
+        run_conclude(
+            ctx,
+            &ExperimentConcludeArgs {
+                experiment_id: id.to_string(),
+                winner: winner.to_string(),
+            },
+        )
+        .unwrap();
     }
 
     fn args(experiment: &ExperimentRecord, target: &str) -> ExperimentPromoteArgs {
@@ -494,17 +495,22 @@ mod tests {
     }
 
     fn evidence(ids: &[&str], session: &str) -> SkillEvidenceIndex {
-        let rules = ids.iter().map(|id| (
-            (*id).to_string(),
-            vec![crate::core::EvidenceRef {
-                session_id: session.to_string(),
-                message_range: (1, 2),
-                snippet_hash: "a".repeat(64),
-                excerpt: None,
-                level: crate::core::EvidenceLevel::Pointer,
-                confidence: 0.8,
-            }],
-        )).collect();
+        let rules = ids
+            .iter()
+            .map(|id| {
+                (
+                    (*id).to_string(),
+                    vec![crate::core::EvidenceRef {
+                        session_id: session.to_string(),
+                        message_range: (1, 2),
+                        snippet_hash: "a".repeat(64),
+                        excerpt: None,
+                        level: crate::core::EvidenceLevel::Pointer,
+                        confidence: 0.8,
+                    }],
+                )
+            })
+            .collect();
         SkillEvidenceIndex {
             rules,
             coverage: crate::core::EvidenceCoverage {
@@ -520,7 +526,11 @@ mod tests {
         let (dir, ctx) = test_context();
         test_skill(&ctx, "control-skill", "CONTROL_GUIDANCE");
         let mut parent = test_skill(&ctx, "parent", "INHERITED_GUIDANCE");
-        for block in parent.sections.iter_mut().flat_map(|section| &mut section.blocks) {
+        for block in parent
+            .sections
+            .iter_mut()
+            .flat_map(|section| &mut section.blocks)
+        {
             block.id = format!("parent-{}", block.id);
         }
         let mut winner = test_skill(&ctx, "treatment-skill", "WINNING_GUIDANCE");
@@ -529,8 +539,12 @@ mod tests {
         let tx = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone()).unwrap();
         tx.write_skill(&parent).unwrap();
         tx.write_skill_packages(&[(
-            &winner, crate::core::SkillLayer::Project, None, Some(&assets),
-        )]).unwrap();
+            &winner,
+            crate::core::SkillLayer::Project,
+            None,
+            Some(&assets),
+        )])
+        .unwrap();
         let experiment = test_experiment(&ctx);
         conclude(&ctx, &experiment.id, "treatment");
 
@@ -539,8 +553,13 @@ mod tests {
         let preview = promote(&ctx, &request).unwrap();
         assert!(ctx.db.get_skill("published-winner").unwrap().is_none());
         assert!(!ctx.git.skill_exists("published-winner"));
-        assert!(ctx.db.list_skill_experiment_events(&experiment.id).unwrap().iter()
-            .all(|event| event.event_type != "promotion_pending"));
+        assert!(
+            ctx.db
+                .list_skill_experiment_events(&experiment.id)
+                .unwrap()
+                .iter()
+                .all(|event| event.event_type != "promotion_pending")
+        );
         assert!(preview.plan.spec.extends.is_none());
         assert!(preview.plan.spec.includes.is_empty());
         let rendered = compile_markdown(&preview.plan.spec);
@@ -553,25 +572,43 @@ mod tests {
         let published = promote(&ctx, &request).unwrap();
         assert!(!published.already_promoted);
         assert!(ctx.db.get_skill("published-winner").unwrap().is_some());
-        assert!(ctx.db.get_skill_origin("published-winner").unwrap().is_none());
-        assert!(ctx.git.skill_package_committed(
-            &published.plan.spec,
-            Some(&published.plan.evidence),
-            Some(&assets),
-        ).unwrap());
-        assert_eq!(ctx.git.read_committed_skill("treatment-skill").unwrap()
-            .unwrap().extends.as_deref(), Some("parent"));
+        assert!(
+            ctx.db
+                .get_skill_origin("published-winner")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ctx.git
+                .skill_package_committed(
+                    &published.plan.spec,
+                    Some(&published.plan.evidence),
+                    Some(&assets),
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            ctx.git
+                .read_committed_skill("treatment-skill")
+                .unwrap()
+                .unwrap()
+                .extends
+                .as_deref(),
+            Some("parent")
+        );
     }
 
     #[test]
     fn slice_promotion_preserves_base_content_assets_and_matching_evidence() {
         let (dir, ctx) = test_context();
         let base = test_skill(
-            &ctx, "control-skill",
+            &ctx,
+            "control-skill",
             "CONTROL_GUIDANCE\n\n## Shared\n\nBASE_SHARED_CONTENT",
         );
         let donor = test_skill(
-            &ctx, "treatment-skill",
+            &ctx,
+            "treatment-skill",
             "WINNING_SLICE\n\n## Private\n\nDONOR_PRIVATE_CONTENT",
         );
         let base_assets = companions(dir.path(), "base-source", "BASE_REFERENCE");
@@ -580,9 +617,20 @@ mod tests {
         let donor_evidence = evidence(&["rules-block-1"], "donor-session");
         let tx = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone()).unwrap();
         tx.write_skill_packages(&[
-            (&base, crate::core::SkillLayer::Project, Some(&base_evidence), Some(&base_assets)),
-            (&donor, crate::core::SkillLayer::Project, Some(&donor_evidence), Some(&donor_assets)),
-        ]).unwrap();
+            (
+                &base,
+                crate::core::SkillLayer::Project,
+                Some(&base_evidence),
+                Some(&base_assets),
+            ),
+            (
+                &donor,
+                crate::core::SkillLayer::Project,
+                Some(&donor_evidence),
+                Some(&donor_assets),
+            ),
+        ])
+        .unwrap();
         let experiment = test_slice_experiment(&ctx);
         conclude(&ctx, &experiment.id, "treatment");
 
@@ -595,10 +643,20 @@ mod tests {
         assert_eq!(result.plan.spec.metadata.name, base.metadata.name);
         assert_eq!(result.plan.assets, base_assets);
         assert_ne!(result.plan.assets, donor_assets);
-        assert_eq!(result.plan.evidence.rules["rules-block-1"][0].session_id, "donor-session");
-        assert_eq!(result.plan.evidence.rules["shared-block-1"][0].session_id, "base-session");
+        assert_eq!(
+            result.plan.evidence.rules["rules-block-1"][0].session_id,
+            "donor-session"
+        );
+        assert_eq!(
+            result.plan.evidence.rules["shared-block-1"][0].session_id,
+            "base-session"
+        );
         assert_eq!(result.plan.evidence.coverage.rules_with_evidence, 2);
-        let unchanged = ctx.git.read_committed_skill("control-skill").unwrap().unwrap();
+        let unchanged = ctx
+            .git
+            .read_committed_skill("control-skill")
+            .unwrap()
+            .unwrap();
         assert!(compile_markdown(&unchanged).contains("CONTROL_GUIDANCE"));
     }
 
@@ -610,8 +668,11 @@ mod tests {
         let experiment = test_experiment(&ctx);
         conclude(&ctx, &experiment.id, "treatment");
         let record = get_experiment(&ctx, &experiment.id).unwrap();
-        let variant = variants_for_experiment(&record).unwrap().into_iter()
-            .find(|variant| variant.id == "treatment").unwrap();
+        let variant = variants_for_experiment(&record)
+            .unwrap()
+            .into_iter()
+            .find(|variant| variant.id == "treatment")
+            .unwrap();
         let plan = build_plan(&ctx, &record, &variant, "recovered-winner").unwrap();
         let intent = record_intent(&ctx, &plan).unwrap();
 
@@ -619,9 +680,12 @@ mod tests {
         // search refresh and the final lineage event.
         let tx = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone()).unwrap();
         tx.write_skill_packages(&[(
-            &plan.spec, crate::core::SkillLayer::Project,
-            Some(&plan.evidence), Some(&plan.assets),
-        )]).unwrap();
+            &plan.spec,
+            crate::core::SkillLayer::Project,
+            Some(&plan.evidence),
+            Some(&plan.assets),
+        )])
+        .unwrap();
         test_skill(&ctx, "treatment-skill", "LATER_DONOR_REVISION");
         let request = args(&experiment, "recovered-winner");
         let recovered = promote(&ctx, &request).unwrap();
@@ -641,7 +705,10 @@ mod tests {
             1
         );
         assert_eq!(
-            events.iter().filter(|event| event.event_type == "promote").count(),
+            events
+                .iter()
+                .filter(|event| event.event_type == "promote")
+                .count(),
             1
         );
 
@@ -651,7 +718,11 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("different content"));
-        let current = ctx.git.read_committed_skill("recovered-winner").unwrap().unwrap();
+        let current = ctx
+            .git
+            .read_committed_skill("recovered-winner")
+            .unwrap()
+            .unwrap();
         assert!(compile_markdown(&current).contains("LATER_AUTHOR_EDIT"));
     }
 
@@ -663,17 +734,22 @@ mod tests {
         let experiment = test_experiment(&ctx);
         conclude(&ctx, &experiment.id, "treatment");
         let record = get_experiment(&ctx, &experiment.id).unwrap();
-        let variant = variants_for_experiment(&record).unwrap().into_iter()
-            .find(|variant| variant.id == "treatment").unwrap();
+        let variant = variants_for_experiment(&record)
+            .unwrap()
+            .into_iter()
+            .find(|variant| variant.id == "treatment")
+            .unwrap();
         let plan = build_plan(&ctx, &record, &variant, "prepared-winner").unwrap();
         record_intent(&ctx, &plan).unwrap();
         test_skill(&ctx, "treatment-skill", "CHANGED_AFTER_PREPARATION");
 
         let result = promote(&ctx, &args(&experiment, "prepared-winner")).unwrap();
         assert!(compile_markdown(&result.plan.spec).contains("ORIGINAL_WINNER"));
-        assert!(ctx.git.skill_package_committed(
-            &plan.spec, Some(&plan.evidence), Some(&plan.assets),
-        ).unwrap());
+        assert!(
+            ctx.git
+                .skill_package_committed(&plan.spec, Some(&plan.evidence), Some(&plan.assets),)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -695,18 +771,30 @@ mod tests {
         };
         assert!(error.to_string().contains("changed since creation"));
         assert!(ctx.db.get_skill("unpublished-winner").unwrap().is_none());
-        assert!(ctx.db.list_skill_experiment_events(&experiment.id).unwrap().iter()
-            .all(|event| event.event_type != "promotion_pending"));
+        assert!(
+            ctx.db
+                .list_skill_experiment_events(&experiment.id)
+                .unwrap()
+                .iter()
+                .all(|event| event.event_type != "promotion_pending")
+        );
     }
 
     #[test]
     fn historical_unpinned_trials_cannot_publish_unverified_content() {
         let (_dir, ctx) = test_context();
         test_skill(&ctx, "control-skill", "CONTROL_GUIDANCE");
-        let experiment = ctx.db.create_skill_experiment(
-            "control-skill", "skill", None,
-            r#"[{"id":"control"}]"#, r#"{"strategy":"uniform"}"#, "running",
-        ).unwrap();
+        let experiment = ctx
+            .db
+            .create_skill_experiment(
+                "control-skill",
+                "skill",
+                None,
+                r#"[{"id":"control"}]"#,
+                r#"{"strategy":"uniform"}"#,
+                "running",
+            )
+            .unwrap();
         conclude(&ctx, &experiment.id, "control");
         let error = match promote(&ctx, &args(&experiment, "unverified-winner")) {
             Ok(_) => panic!("un-pinned historical content cannot be verified"),
@@ -724,12 +812,27 @@ mod tests {
         let experiment = test_experiment(&ctx);
         conclude(&ctx, &experiment.id, "treatment");
         conclude(&ctx, &experiment.id, "treatment");
-        assert!(run_conclude(&ctx, &ExperimentConcludeArgs {
-            experiment_id: experiment.id.clone(),
-            winner: "control".to_string(),
-        }).is_err());
+        assert!(
+            run_conclude(
+                &ctx,
+                &ExperimentConcludeArgs {
+                    experiment_id: experiment.id.clone(),
+                    winner: "control".to_string(),
+                }
+            )
+            .is_err()
+        );
         let events = ctx.db.list_skill_experiment_events(&experiment.id).unwrap();
-        assert_eq!(events.iter().filter(|event| event.event_type == "conclude").count(), 1);
-        assert_eq!(recorded_winner(&events).unwrap().as_deref(), Some("treatment"));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.event_type == "conclude")
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded_winner(&events).unwrap().as_deref(),
+            Some("treatment")
+        );
     }
 }

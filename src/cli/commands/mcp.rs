@@ -1066,12 +1066,8 @@ fn maybe_reopen_stores(
 ) -> Result<()> {
     let mut current = ctx.store_identity();
     let archive_path = ctx.ms_root.join("archive");
-    let needs_bundle_recovery = !crate::bundler::publication::pending(&archive_path)
-        .map_err(|error| {
-            MsError::TransactionFailed(format!("inspect pending bundle publication: {error}"))
-        })?
-        .is_empty();
-    if current == *opened && !needs_bundle_recovery {
+    let needs_write_recovery = AppContext::has_pending_write_recovery(&ctx.ms_root)?;
+    if current == *opened && !needs_write_recovery {
         return Ok(());
     }
     if !current.db_present() {
@@ -1090,31 +1086,31 @@ fn maybe_reopen_stores(
     }
     git2::Repository::open(&archive_path)?;
 
-    // A server started before an interrupted bundle update never passes through
-    // AppContext::from_cli again. Recover even when all store inodes are unchanged.
-    // A live publisher may still own the lock while downloading/staging; return
-    // a retryable error instead of blocking every MCP connection behind it.
-    let recovery_lock = if needs_bundle_recovery {
+    // A running server does not pass through startup again. Recover ordinary
+    // canonical writes and search publication as well as bundle transactions,
+    // even when all backing-store inodes are unchanged.
+    // A live publisher may still own the lock; return a retryable error instead
+    // of blocking every MCP connection behind it.
+    let recovery_lock = if needs_write_recovery {
         Some(
             crate::storage::GlobalLock::try_acquire(&ctx.ms_root)?.ok_or_else(|| {
                 MsError::TransactionFailed(
-                    "bundle publication is in progress; retry after it finishes".to_string(),
+                    "skill publication is in progress; retry after it finishes".to_string(),
                 )
             })?,
         )
     } else {
         None
     };
-    if needs_bundle_recovery {
+    if needs_write_recovery {
         // Connections opened before the publisher can retain stale metadata.
         // Build fresh writer stores only for recovery, then release the Tantivy
         // writer before restoring the server's normal read-only search handle.
         let mut recovery = ctx.clone();
         recovery.db = Arc::new(crate::storage::Database::open(ctx.ms_root.join("ms.db"))?);
         recovery.git = Arc::new(crate::storage::GitArchive::open(&archive_path)?);
-        recovery.search =
-            Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index"))?);
-        super::bundle::recover_publications(&recovery)?;
+        recovery.search = Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index"))?);
+        recovery.recover_pending_writes()?;
         drop(recovery);
         current = ctx.store_identity();
     }
@@ -2819,15 +2815,23 @@ mod tests {
                 "arguments": {"skill": "mcp-bundled", "full": true}
             }
         });
-        let response =
-            handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
+        let response = handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
         assert!(response.error.is_none(), "{:?}", response.error);
         let result = response.result.unwrap();
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["id"], "mcp-bundled");
-        assert!(body["content"].as_str().unwrap().contains("RECOVERED_BUNDLE_GUIDANCE"));
-        assert!(crate::bundler::publication::pending(&archive).unwrap().is_empty());
+        assert!(
+            body["content"]
+                .as_str()
+                .unwrap()
+                .contains("RECOVERED_BUNDLE_GUIDANCE")
+        );
+        assert!(
+            crate::bundler::publication::pending(&archive)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(ctx.store_identity(), opened);
         assert!(ctx.search.is_readonly());
         // Recovery must not keep the writer lock for the server's lifetime.
@@ -2848,18 +2852,129 @@ mod tests {
             "method": "tools/call",
             "params": {"name": "list", "arguments": {}}
         });
-        let response =
-            handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
+        let response = handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
         let error = response.error.unwrap();
         assert_eq!(error.code, INTERNAL_ERROR);
         assert!(error.message.contains("pending bundle publication"));
         assert_eq!(error.data.unwrap()["retryable"], true);
 
         let ping = serde_json::json!({"jsonrpc": "2.0", "id": 43, "method": "ping"});
-        let response =
-            handle_request(&mut ctx, &mut opened, &ping.to_string(), false).unwrap();
+        let response = handle_request(&mut ctx, &mut opened, &ping.to_string(), false).unwrap();
         assert!(response.error.is_none());
         assert!(transaction.join("publication.json").exists());
     }
 
+    #[test]
+    fn mcp_repairs_search_after_a_cleaned_up_canonical_transaction() {
+        let (_directory, mut ctx) = bundle_recovery_context();
+        ctx.config.search.use_embeddings = false;
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: mcp-canonical\nname: MCP Canonical\n\
+             description: Canonical recovery\n---\n\n## Rules\n\ncanonicalsearchmarker\n",
+        )
+        .unwrap();
+        {
+            let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+                .unwrap()
+                .write_skill(&spec)
+                .unwrap();
+        }
+        assert!(!crate::storage::TxManager::has_pending_records(&ctx.ms_root).unwrap());
+        // Baseline after the write: the pending journal must trigger recovery
+        // independently of whether any store identity changed.
+        let mut opened = ctx.store_identity();
+        assert!(
+            ctx.search
+                .search("canonicalsearchmarker", 5)
+                .unwrap()
+                .is_empty()
+        );
+
+        maybe_reopen_stores(&mut ctx, &mut opened, false).unwrap();
+
+        let found = ctx.search.search("canonicalsearchmarker", 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].skill_id, "mcp-canonical");
+        assert!(!AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        assert_eq!(ctx.store_identity(), opened);
+        assert!(ctx.search.is_readonly());
+        assert!(crate::search::SearchIndex::open(ctx.ms_root.join("index")).is_ok());
+    }
+
+    #[test]
+    fn mcp_keeps_pending_search_and_returns_retryable_error_during_publication() {
+        let (_directory, mut ctx) = bundle_recovery_context();
+        let mut opened = ctx.store_identity();
+        let lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+        crate::storage::TxManager::mark_search_pending(
+            &ctx.ms_root,
+            &["active-publisher".to_string()],
+        )
+        .unwrap();
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {"name": "list", "arguments": {}}
+        });
+        let response = handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
+        let error = response.error.unwrap();
+        assert_eq!(error.code, INTERNAL_ERROR);
+        assert_eq!(error.data.unwrap()["retryable"], true);
+        assert!(error.message.contains("publication is in progress"));
+        assert!(AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        drop(lock);
+
+        // The same server can finish the abandoned work once the writer exits.
+        let response = handle_request(&mut ctx, &mut opened, &request.to_string(), false).unwrap();
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert!(!AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+    }
+
+    #[test]
+    fn mcp_reopens_after_an_external_search_publication_finishes() {
+        let (_directory, mut ctx) = bundle_recovery_context();
+        ctx.config.search.use_embeddings = false;
+        let mut opened = ctx.store_identity();
+        let old_db = ctx.db.clone();
+        let spec = crate::core::spec_lens::parse_markdown(
+            "---\nid: external-published\nname: External Publication\n\
+             description: Completed external write\n---\n\n## Rules\n\nexternalpublicationmarker\n",
+        )
+        .unwrap();
+        {
+            let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root).unwrap();
+            let mut writer = ctx.clone();
+            writer.db =
+                Arc::new(crate::storage::Database::open(ctx.ms_root.join("ms.db")).unwrap());
+            writer.git =
+                Arc::new(crate::storage::GitArchive::open(ctx.ms_root.join("archive")).unwrap());
+            writer.search =
+                Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index")).unwrap());
+            crate::storage::TxManager::new(
+                writer.db.clone(),
+                writer.git.clone(),
+                writer.ms_root.clone(),
+            )
+            .unwrap()
+            .write_skill(&spec)
+            .unwrap();
+            super::super::index::refresh_published_skill(
+                &writer,
+                std::slice::from_ref(&spec.metadata.id),
+            )
+            .unwrap();
+        }
+        assert!(!AppContext::has_pending_write_recovery(&ctx.ms_root).unwrap());
+        assert_ne!(ctx.store_identity(), opened);
+        maybe_reopen_stores(&mut ctx, &mut opened, false).unwrap();
+
+        assert!(!Arc::ptr_eq(&old_db, &ctx.db));
+        let found = ctx.search.search("externalpublicationmarker", 5).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].skill_id, spec.metadata.id);
+        assert!(ctx.search.is_readonly());
+        assert_eq!(ctx.store_identity(), opened);
+    }
 }

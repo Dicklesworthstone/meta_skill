@@ -690,7 +690,9 @@ fn recorded_winner(events: &[ExperimentEventRecord]) -> Result<Option<String>> {
         })?;
         if selected.is_empty()
             || selected != event.variant_id
-            || winner.as_deref().is_some_and(|previous| previous != selected)
+            || winner
+                .as_deref()
+                .is_some_and(|previous| previous != selected)
         {
             return Err(MsError::ValidationFailed(
                 "experiment has conflicting recorded winners".to_string(),
@@ -1938,7 +1940,13 @@ mod tests {
     #[test]
     fn parse_experiment_promote() {
         let parsed = TestCli::parse_from([
-            "test", "experiment", "promote", "exp-1", "--as", "winning-skill", "--dry-run",
+            "test",
+            "experiment",
+            "promote",
+            "exp-1",
+            "--as",
+            "winning-skill",
+            "--dry-run",
         ]);
         let TestCommand::Experiment(args) = parsed.cmd;
         match args.command {
@@ -2018,7 +2026,9 @@ mod tests {
         assert_ne!(control.variant.content_hash, treatment.variant.content_hash);
         validate_variant_usage(&ctx, &experiment, "control", "control-skill", None).unwrap();
         validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill", None).unwrap();
-        assert!(validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None).is_err());
+        assert!(
+            validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None).is_err()
+        );
         assert!(select_variant_for_experiment(&experiment, None, &[], Some("missing")).is_err());
 
         test_skill(
@@ -2026,8 +2036,8 @@ mod tests {
             "treatment-skill",
             "Changed treatment content must start a new experiment.",
         );
-        let error =
-            validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill", None).unwrap_err();
+        let error = validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill", None)
+            .unwrap_err();
         assert!(error.to_string().contains("changed since creation"));
         validate_variant_usage(&ctx, &experiment, "control", "control-skill", None).unwrap();
     }
@@ -2046,15 +2056,10 @@ mod tests {
             "TREATMENT_GUIDANCE\n\n## Shared\n\nDONOR_PRIVATE_CONTENT",
         );
         let experiment = test_slice_experiment(&ctx);
-        let replacement = validate_variant_usage(
-            &ctx,
-            &experiment,
-            "treatment",
-            "control-skill",
-            Some(&base),
-        )
-        .unwrap()
-        .unwrap();
+        let replacement =
+            validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", Some(&base))
+                .unwrap()
+                .unwrap();
         substitute_slice(&mut base, &replacement).unwrap();
         assert_eq!(base.metadata.id, "control-skill");
         let body = crate::core::spec_lens::compile_markdown(&base);
@@ -2063,10 +2068,8 @@ mod tests {
         assert!(!body.contains("CONTROL_GUIDANCE"));
         assert!(!body.contains("DONOR_PRIVATE_CONTENT"));
         assert!(
-            validate_variant_usage(
-                &ctx, &experiment, "treatment", "treatment-skill", None,
-            )
-            .is_err()
+            validate_variant_usage(&ctx, &experiment, "treatment", "treatment-skill", None,)
+                .is_err()
         );
         assert_eq!(
             scoped_block(
@@ -2085,16 +2088,12 @@ mod tests {
             "treatment-skill",
             "TREATMENT_GUIDANCE\n\n## Shared\n\nUNRELATED_DONOR_REVISION",
         );
-        validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None)
-            .unwrap();
+        validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None).unwrap();
         test_skill(&ctx, "treatment-skill", "REVISED_TREATMENT_GUIDANCE");
-        let error = validate_variant_usage(
-            &ctx, &experiment, "treatment", "control-skill", None,
-        )
-        .unwrap_err();
+        let error = validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None)
+            .unwrap_err();
         assert!(error.to_string().contains("changed since creation"));
-        validate_variant_usage(&ctx, &experiment, "control", "control-skill", None)
-            .unwrap();
+        validate_variant_usage(&ctx, &experiment, "control", "control-skill", None).unwrap();
 
         test_skill(&ctx, "treatment-skill", "TREATMENT_GUIDANCE");
         test_skill(
@@ -2102,10 +2101,8 @@ mod tests {
             "control-skill",
             "CONTROL_GUIDANCE\n\n## Shared\n\nREVISED_BASE_CONTENT",
         );
-        let error = validate_variant_usage(
-            &ctx, &experiment, "treatment", "control-skill", None,
-        )
-        .unwrap_err();
+        let error = validate_variant_usage(&ctx, &experiment, "treatment", "control-skill", None)
+            .unwrap_err();
         assert!(error.to_string().contains("changed since creation"));
     }
 
@@ -2116,7 +2113,11 @@ mod tests {
         test_skill(&ctx, "treatment-skill", "TREATMENT_GUIDANCE");
         assert!(
             slice_variant_content(
-                &ctx, "control-skill", "treatment-skill", "missing-block", None,
+                &ctx,
+                "control-skill",
+                "treatment-skill",
+                "missing-block",
+                None,
             )
             .is_err()
         );
@@ -2136,7 +2137,11 @@ mod tests {
         );
         assert!(
             slice_variant_content(
-                &ctx, "control-skill", "treatment-skill", "rules-block-1", None,
+                &ctx,
+                "control-skill",
+                "treatment-skill",
+                "rules-block-1",
+                None,
             )
             .unwrap_err()
             .to_string()
@@ -2149,7 +2154,11 @@ mod tests {
         );
         assert!(
             slice_variant_content(
-                &ctx, "control-skill", "treatment-skill", "rules-block-1", None,
+                &ctx,
+                "control-skill",
+                "treatment-skill",
+                "rules-block-1",
+                None,
             )
             .unwrap_err()
             .to_string()
@@ -2171,8 +2180,7 @@ mod tests {
         let selected = scoped_block(&spec, "rules-block-1").unwrap().clone();
         let mut plan = DisclosurePlan::Pack(TokenBudget::new(500));
         constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
-        let packed =
-            disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).unwrap();
+        let packed = disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).unwrap();
         let body = packed.body.unwrap();
         assert!(body.contains("TREATMENT_GUIDANCE"));
         assert!(body.contains("SHARED_PREREQUISITE"));
@@ -2183,9 +2191,7 @@ mod tests {
             budget.tokens = 1;
         }
         constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
-        assert!(
-            disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).is_err()
-        );
+        assert!(disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).is_err());
         if let DisclosurePlan::Pack(budget) = &plan {
             let contract = budget.contract.as_ref().unwrap();
             assert_eq!(contract.description, "User contract");
@@ -2195,12 +2201,9 @@ mod tests {
             );
         }
         let mut plan = DisclosurePlan::Level(DisclosureLevel::Minimal);
-        assert!(
-            constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).is_err()
-        );
+        assert!(constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).is_err());
         let mut hidden = selected.clone();
-        hidden.content =
-            "::: if file:absent.flag :::\nHIDDEN_VARIANT\n::: endif :::".to_string();
+        hidden.content = "::: if file:absent.flag :::\nHIDDEN_VARIANT\n::: endif :::".to_string();
         substitute_slice(&mut spec, &hidden).unwrap();
         let mut plan = DisclosurePlan::Level(DisclosureLevel::Full);
         assert!(
@@ -2285,13 +2288,17 @@ mod tests {
         ] {
             let mut variants = variants_for_experiment(&experiment).unwrap();
             let mappings = mappings.into_iter().map(str::to_string).collect::<Vec<_>>();
-            assert!(pin_variant_skills(&ctx, "control-skill", None, &mut variants, &mappings).is_err());
+            assert!(
+                pin_variant_skills(&ctx, "control-skill", None, &mut variants, &mappings).is_err()
+            );
         }
         for status in ["paused", "concluded", "unknown"] {
             let mut inactive = experiment.clone();
             inactive.status = status.to_string();
             assert!(select_variant_for_experiment(&inactive, None, &[], Some("control")).is_err());
-            assert!(validate_variant_usage(&ctx, &inactive, "control", "control-skill", None).is_err());
+            assert!(
+                validate_variant_usage(&ctx, &inactive, "control", "control-skill", None).is_err()
+            );
         }
         assert!(
             ctx.db

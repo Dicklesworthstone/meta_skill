@@ -4,6 +4,7 @@
 //! protocol to prevent split-brain states where one store is updated but the
 //! other fails.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::core::assets::AssetSnapshot;
+use crate::core::recovery::atomic_write;
 use crate::core::{SkillLayer, SkillSlicer, SkillSpec, spec_lens::compile_markdown};
 use crate::error::{MsError, Result};
 
@@ -476,6 +478,10 @@ struct BatchSkillEntry {
     /// Preserve preexisting indexing metadata if a package update never commits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous: Option<super::sqlite::SkillRecord>,
+    /// Distinguish a database-only preimage from a canonical skill deleted later.
+    /// None identifies older journals that did not capture this distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_was_canonical: Option<bool>,
 }
 
 /// Two-Phase Commit transaction manager for dual persistence
@@ -500,6 +506,100 @@ impl TxManager {
         })
     }
 
+    /// Inspect filesystem intents before opening writable stores. A transaction
+    /// whose SQLite insert preceded its intent file is also covered by the
+    /// search-refresh marker written before either operation.
+    pub fn has_pending_records(ms_root: &Path) -> Result<bool> {
+        let directory = ms_root.join("tx");
+        match fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+            Ok(metadata) if !metadata.is_dir() => {
+                return Err(MsError::TransactionFailed(
+                    "transaction journal path is not a regular directory".to_string(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.path().extension().and_then(|part| part.to_str()) == Some("json") {
+                if !entry.file_type()?.is_file() {
+                    return Err(MsError::TransactionFailed(
+                        "transaction journal is not a regular file".to_string(),
+                    ));
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Read durable search work without opening SQLite or taking a writer lock.
+    /// A wildcard requests a complete rebuild, including removal of stale IDs.
+    pub fn pending_search_updates(ms_root: &Path) -> Result<Vec<String>> {
+        let path = ms_root.join("search-refresh.json");
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(MsError::TransactionFailed(
+                    "search refresh journal is not a regular file".to_string(),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let ids: Vec<String> = serde_json::from_slice(&fs::read(&path)?).map_err(|error| {
+            MsError::TransactionFailed(format!("invalid search refresh journal: {error}"))
+        })?;
+        let mut pending = BTreeSet::new();
+        for id in ids {
+            validate_search_update_id(&id)?;
+            pending.insert(id);
+        }
+        Ok(pending.into_iter().collect())
+    }
+
+    /// Record derived search work before making either authoritative store
+    /// visible. Callers must hold the global writer lock.
+    pub fn mark_search_pending(ms_root: &Path, ids: &[String]) -> Result<()> {
+        for id in ids {
+            validate_search_update_id(id)?;
+        }
+        let mut pending: BTreeSet<_> = Self::pending_search_updates(ms_root)?.into_iter().collect();
+        let before = pending.len();
+        pending.extend(ids.iter().cloned());
+        if pending.len() != before {
+            atomic_write(
+                &ms_root.join("search-refresh.json"),
+                &serde_json::to_vec(&pending)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Acknowledge only IDs captured by a successfully committed search refresh.
+    /// Partial refreshes cannot clear a wildcard. Keep the empty journal so its
+    /// replacement inode also notifies already-running readers of completion.
+    /// Callers must hold the global writer lock through refresh and acknowledgement.
+    pub fn acknowledge_search_updates(ms_root: &Path, ids: &[String]) -> Result<()> {
+        for id in ids {
+            validate_search_update_id(id)?;
+        }
+        let mut pending: BTreeSet<_> = Self::pending_search_updates(ms_root)?.into_iter().collect();
+        let before = pending.len();
+        for id in ids {
+            pending.remove(id);
+        }
+        if pending.len() != before {
+            atomic_write(
+                &ms_root.join("search-refresh.json"),
+                &serde_json::to_vec(&pending)?,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Write a skill with 2PC guarantees (without global lock)
     pub fn write_skill(&self, skill: &SkillSpec) -> Result<()> {
         self.write_skill_with_layer(skill, SkillLayer::Project)
@@ -507,32 +607,7 @@ impl TxManager {
 
     /// Write a skill with 2PC guarantees and an explicit layer
     pub fn write_skill_with_layer(&self, skill: &SkillSpec, layer: SkillLayer) -> Result<()> {
-        let tx = TxRecord::prepare("skill", &skill.metadata.id, skill)?;
-        debug!(
-            "Starting 2PC transaction {} for skill {}",
-            tx.id, skill.metadata.id
-        );
-
-        // Phase 1: Prepare - write intent
-        self.write_tx_record(&tx)?;
-
-        // Phase 2: Pending - write to SQLite
-        let tx = self.db_write_pending(&tx, layer)?;
-
-        // Phase 3: Commit - write to Git
-        let tx = self.git_commit(&tx)?;
-
-        // Phase 4: Complete - finalize SQLite
-        let tx = self.db_mark_committed(&tx)?;
-
-        // Cleanup
-        self.cleanup_tx(&tx)?;
-
-        info!(
-            "2PC transaction {} completed for skill {}",
-            tx.id, skill.metadata.id
-        );
-        Ok(())
+        self.write_skill_packages(&[(skill, layer, None, None)])
     }
 
     /// Write a skill with global lock coordination
@@ -613,15 +688,15 @@ impl TxManager {
         if skills.is_empty() {
             return Ok(());
         }
-        if skills.len() == 1 && skills[0].2.is_none() && skills[0].3.is_none() {
-            return self.write_skill_with_layer(skills[0].0, skills[0].1);
-        }
         for (_, _, _, snapshot) in skills {
             if let Some(snapshot) = snapshot {
                 snapshot.validate()?;
             }
         }
 
+        // Reconcile older attempts before capturing the exact record that this
+        // publication must restore if its Git commit does not complete.
+        self.recover()?;
         let entries: Vec<BatchSkillEntry> = skills
             .iter()
             .map(|(spec, layer, evidence, assets)| {
@@ -631,6 +706,7 @@ impl TxManager {
                     evidence: evidence.cloned(),
                     assets: assets.cloned(),
                     previous: self.db.get_skill(&spec.metadata.id)?,
+                    previous_was_canonical: Some(self.git.skill_committed(&spec.metadata.id)?),
                 })
             })
             .collect::<Result<_>>()?;
@@ -675,6 +751,9 @@ impl TxManager {
 
     /// Delete a skill with 2PC guarantees when the caller already holds `GlobalLock`.
     pub fn delete_skill_unlocked(&self, skill_id: &str) -> Result<()> {
+        // A later deletion must not leave an older pending update behind to
+        // restore its preimage after the deletion has committed.
+        self.recover()?;
         // Create delete transaction record
         let tx = TxRecord {
             id: Uuid::new_v4().to_string(),
@@ -752,6 +831,30 @@ impl TxManager {
     fn write_tx_record(&self, tx: &TxRecord) -> Result<()> {
         debug!("Phase: prepare (tx={})", tx.id);
 
+        // Keep derived search work durable even when the process stops after
+        // SQLite accepts the intent but before its filesystem journal exists.
+        let ids: Vec<String> = match tx.entity_type.as_str() {
+            "skill_batch" => {
+                let entries: Vec<BatchSkillEntry> = serde_json::from_str(&tx.payload_json)?;
+                entries
+                    .into_iter()
+                    .map(|entry| entry.skill.metadata.id)
+                    .collect()
+            }
+            "skill" | "delete_skill" => vec![tx.entity_id.clone()],
+            other => {
+                return Err(MsError::TransactionFailed(format!(
+                    "unsupported transaction entity: {other}"
+                )));
+            }
+        };
+        if ids.iter().any(|id| id == "*") {
+            return Err(MsError::ValidationFailed(
+                "a skill ID cannot be the search refresh wildcard".to_string(),
+            ));
+        }
+        Self::mark_search_pending(&self.ms_root, &ids)?;
+
         // Write to SQLite tx_log
         self.db.insert_tx_record(tx)?;
 
@@ -762,56 +865,6 @@ impl TxManager {
         write_and_sync(&tx_path, &tx_json)?;
 
         Ok(())
-    }
-
-    /// Write to `SQLite` in pending state
-    fn db_write_pending(&self, tx: &TxRecord, layer: SkillLayer) -> Result<TxRecord> {
-        debug!("Phase: pending (tx={})", tx.id);
-
-        let skill: SkillSpec = serde_json::from_str(&tx.payload_json)
-            .map_err(|e| MsError::TransactionFailed(format!("deserialize skill: {e}")))?;
-
-        let token_count = SkillSlicer::estimate_total_tokens(&skill) as i64;
-
-        // Upsert skill with pending marker
-        self.db.upsert_skill_pending(&skill, layer, token_count)?;
-
-        // Update phase
-        let mut tx = tx.clone();
-        tx.phase = TxPhase::Pending;
-        self.db.update_tx_phase(&tx.id, TxPhase::Pending)?;
-
-        // Update filesystem tx record (with fsync for durability)
-        let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-        let tx_json = serde_json::to_string_pretty(&tx)
-            .map_err(|e| MsError::TransactionFailed(format!("serialize tx: {e}")))?;
-        write_and_sync(&tx_path, &tx_json)?;
-
-        Ok(tx)
-    }
-
-    /// Commit to Git archive
-    fn git_commit(&self, tx: &TxRecord) -> Result<TxRecord> {
-        debug!("Phase: committed (tx={})", tx.id);
-
-        let skill: SkillSpec = serde_json::from_str(&tx.payload_json)
-            .map_err(|e| MsError::TransactionFailed(format!("deserialize skill: {e}")))?;
-
-        // Write to Git
-        self.git.write_skill(&skill)?;
-
-        // Update phase
-        let mut tx = tx.clone();
-        tx.phase = TxPhase::Committed;
-        self.db.update_tx_phase(&tx.id, TxPhase::Committed)?;
-
-        // Update filesystem tx record (with fsync for durability)
-        let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-        let tx_json = serde_json::to_string_pretty(&tx)
-            .map_err(|e| MsError::TransactionFailed(format!("serialize tx: {e}")))?;
-        write_and_sync(&tx_path, &tx_json)?;
-
-        Ok(tx)
     }
 
     /// Mark `SQLite` record as committed with final values
@@ -1146,8 +1199,20 @@ impl TxManager {
         info!("Starting transaction recovery");
         let mut report = RecoveryReport::default();
 
-        // Find incomplete transactions in tx_log
+        // A corrupt derived-state journal must not be replaced by a new intent.
+        // Repair canonical directories before deciding which SQLite phase won.
+        drop(Self::pending_search_updates(&self.ms_root)?);
+        if GitArchive::has_pending_publications(self.git.root())? {
+            Self::mark_search_pending(&self.ms_root, &["*".to_string()])?;
+        }
+        let canonical_publications = self.git.recover_publications()?;
+
+        // Find incomplete transactions in tx_log. Recovery can also invalidate
+        // dependent skills, so its search pass always reconciles the registry.
         let txs = self.db.list_incomplete_transactions()?;
+        if !txs.is_empty() {
+            Self::mark_search_pending(&self.ms_root, &["*".to_string()])?;
+        }
 
         for tx in txs {
             // Handle delete_skill transactions differently from write transactions
@@ -1177,8 +1242,14 @@ impl TxManager {
                         }
                     };
 
-                    // Check if in database
-                    if !self.db.tx_exists(&tx.id)? {
+                    // SQLite may have reached Complete before cleanup began,
+                    // while the filesystem journal still says Committed.
+                    // Such rows are absent from list_incomplete_transactions.
+                    if self.db.tx_completed(&tx.id)? {
+                        Self::mark_search_pending(&self.ms_root, &["*".to_string()])?;
+                        self.cleanup_tx(&tx)?;
+                        report.completed += 1;
+                    } else if !self.db.tx_exists(&tx.id)? {
                         warn!("Orphaned tx file: {}", tx.id);
                         tombstone_file(&self.ms_root, &path, "tx")?;
                         report.orphaned_files += 1;
@@ -1187,10 +1258,10 @@ impl TxManager {
             }
         }
 
-        if report.rolled_back > 0 || report.completed > 0 || report.orphaned_files > 0 {
+        if report.had_work() || canonical_publications > 0 {
             info!(
-                "Recovery complete: {} rolled back, {} completed, {} orphaned files cleaned",
-                report.rolled_back, report.completed, report.orphaned_files
+                "Recovery complete: {} rolled back, {} completed, {} orphaned files cleaned, {} canonical publications recovered",
+                report.rolled_back, report.completed, report.orphaned_files, canonical_publications
             );
         } else {
             debug!("Recovery complete: no incomplete transactions found");
@@ -1240,6 +1311,18 @@ impl TxManager {
                 }
             }
             TxPhase::Committed => {
+                for entry in &entries {
+                    if !self.git.skill_package_committed(
+                        &entry.skill,
+                        entry.evidence.as_ref(),
+                        entry.assets.as_ref(),
+                    )? {
+                        return Err(MsError::TransactionFailed(format!(
+                            "committed batch {} no longer matches Git for {}; preserved the transaction",
+                            tx.id, entry.skill.metadata.id
+                        )));
+                    }
+                }
                 info!("Completing committed batch tx: {}", tx.id);
                 let tx = self.db_mark_committed_batch(tx, &entries)?;
                 self.cleanup_tx(&tx)?;
@@ -1260,8 +1343,53 @@ impl TxManager {
         let mut restored = Vec::with_capacity(entries.len());
         for entry in entries {
             let id = &entry.skill.metadata.id;
+            if entry
+                .previous
+                .as_ref()
+                .is_some_and(|record| record.id != *id)
+            {
+                return Err(MsError::TransactionFailed(format!(
+                    "previous record identity does not match rollback target {id}"
+                )));
+            }
             let Some(committed) = self.git.read_committed_skill(id)? else {
-                restored.push((id.clone(), None));
+                let Some(mut current) = self.db.get_skill(id)? else {
+                    // A pending upsert leaves a row behind. If both stores
+                    // lack the skill, a later deletion already won; replaying
+                    // an older journal must never recreate its captured row.
+                    continue;
+                };
+                if entry.previous_was_canonical == Some(true)
+                    || (entry.previous_was_canonical.is_none()
+                        && (entry.previous.is_some() || current.source_path != "pending"))
+                {
+                    return Err(MsError::TransactionFailed(format!(
+                        "rollback of {id} has no committed Git skill and cannot prove its current row is database-only; preserved the record and journal"
+                    )));
+                }
+                if !Self::matches_pending_record(entry, &current)? {
+                    // A later database-only integration can replace this row
+                    // without publishing Git content. It also takes priority
+                    // over the abandoned attempt's preimage.
+                    continue;
+                }
+                if let Some(previous) = &entry.previous {
+                    // Undo only columns changed by upsert_skill_pending. Keep
+                    // independent quality/deprecation changes made meanwhile.
+                    current.name.clone_from(&previous.name);
+                    current.description.clone_from(&previous.description);
+                    current.version.clone_from(&previous.version);
+                    current.author.clone_from(&previous.author);
+                    current.source_layer.clone_from(&previous.source_layer);
+                    current.metadata_json.clone_from(&previous.metadata_json);
+                    current.token_count = previous.token_count;
+                    current.modified_at.clone_from(&previous.modified_at);
+                    restored.push((id.clone(), Some(current)));
+                } else {
+                    // Newly inserted attempts carry the pending source marker;
+                    // the guarded deletion below cannot remove a finalized row.
+                    restored.push((id.clone(), None));
+                }
                 continue;
             };
             if committed.metadata.id != *id {
@@ -1286,11 +1414,21 @@ impl TxManager {
                 }
                 _ => None,
             };
-            let mut record = previous.or(self.db.get_skill(id)?).ok_or_else(|| {
-                MsError::TransactionFailed(format!(
-                    "missing indexed record during rollback of {id}"
-                ))
-            })?;
+            let mut record = self
+                .db
+                .get_skill(id)?
+                .or_else(|| previous.clone())
+                .ok_or_else(|| {
+                    MsError::TransactionFailed(format!(
+                        "missing indexed record during rollback of {id}"
+                    ))
+                })?;
+            // Pending writes own source_layer, but not independent quality,
+            // deprecation, remote, or indexing metadata. Preserve those from
+            // the current row when restoring the committed instruction body.
+            if let Some(previous) = previous {
+                record.source_layer = previous.source_layer;
+            }
             record.name = committed.metadata.name.clone();
             record.description = committed.metadata.description.clone();
             record.version = Some(committed.metadata.version.clone());
@@ -1323,6 +1461,33 @@ impl TxManager {
         })
     }
 
+    /// Identify the metadata and unchanged base columns written by this attempt
+    /// before rolling back a database-only integration without a Git revision.
+    fn matches_pending_record(
+        entry: &BatchSkillEntry,
+        record: &super::sqlite::SkillRecord,
+    ) -> Result<bool> {
+        let metadata = &entry.skill.metadata;
+        let metadata_matches = record.name == metadata.name
+            && record.description == metadata.description
+            && record.version.as_deref() == Some(metadata.version.as_str())
+            && record.author == metadata.author
+            && (entry.previous_was_canonical.is_none()
+                || record.source_layer == entry.layer.as_str())
+            && record.metadata_json == serde_json::to_string(metadata)?
+            && record.token_count == SkillSlicer::estimate_total_tokens(&entry.skill) as i64;
+        let base_matches = match &entry.previous {
+            Some(previous) => {
+                record.source_path == previous.source_path
+                    && record.content_hash == previous.content_hash
+                    && record.body == previous.body
+                    && record.assets_json == previous.assets_json
+            }
+            None => record.source_path == "pending" && record.content_hash == "pending",
+        };
+        Ok(metadata_matches && base_matches)
+    }
+
     /// Recover a write transaction (`entity_type` = "skill")
     fn recover_write_tx(&self, tx: &TxRecord, report: &mut RecoveryReport) -> Result<()> {
         match tx.phase {
@@ -1350,7 +1515,13 @@ impl TxManager {
                 }
             }
             TxPhase::Committed => {
-                // Git committed but not marked complete - complete it
+                let skill: SkillSpec = serde_json::from_str(&tx.payload_json)?;
+                if !self.git.skill_payload_committed(&skill, None)? {
+                    return Err(MsError::TransactionFailed(format!(
+                        "committed transaction {} no longer matches Git; preserved the transaction",
+                        tx.id
+                    )));
+                }
                 info!("Completing committed tx: {}", tx.id);
                 let tx = self.db_mark_committed(tx)?;
                 self.cleanup_tx(&tx)?;
@@ -1365,74 +1536,43 @@ impl TxManager {
         Ok(())
     }
 
-    /// Recover a delete transaction (`entity_type` = "`delete_skill`")
+    /// Recover a delete transaction from committed Git membership. Moving the
+    /// working directory into tombstones alone does not commit a deletion.
     fn recover_delete_tx(&self, tx: &TxRecord, report: &mut RecoveryReport) -> Result<()> {
-        match tx.phase {
-            TxPhase::Prepare => {
-                // Check if Git delete actually happened (git.delete_skill succeeded but
-                // db.update_tx_phase to Committed failed, leaving us at Prepare phase).
-                // If skill is gone from Git, we need to complete the delete in SQLite.
-                // If skill still exists in Git, delete truly never started.
-                if self.git.skill_exists(&tx.entity_id) {
-                    // Skill exists in Git - delete never started, clean up tx record
-                    info!("Rolling back prepare-only delete tx: {}", tx.id);
-                    self.db.delete_tx_record(&tx.id)?;
-                    let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-                    let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
-                    report.rolled_back += 1;
-                } else {
-                    // Skill gone from Git - delete happened, complete SQLite delete
-                    info!("Completing delete tx (Git already deleted): {}", tx.id);
-                    if let Err(e) = self.db.delete_skill(&tx.entity_id) {
-                        debug!("SQLite delete during recovery (may already be gone): {}", e);
-                    }
-                    self.db.delete_tx_record(&tx.id)?;
-                    let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-                    let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
-                    report.completed += 1;
-                }
-            }
-            TxPhase::Pending => {
-                // Delete transactions skip Pending phase, but handle just in case.
-                // Apply same logic as Prepare: check Git state to determine action.
-                warn!("Unexpected Pending phase for delete tx: {}", tx.id);
-                if self.git.skill_exists(&tx.entity_id) {
-                    // Skill exists in Git - clean up tx record
-                    self.db.delete_tx_record(&tx.id)?;
-                    let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-                    let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
-                    report.rolled_back += 1;
-                } else {
-                    // Skill gone from Git - complete SQLite delete
-                    if let Err(e) = self.db.delete_skill(&tx.entity_id) {
-                        debug!("SQLite delete during recovery (may already be gone): {}", e);
-                    }
-                    self.db.delete_tx_record(&tx.id)?;
-                    let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-                    let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
-                    report.completed += 1;
-                }
-            }
-            TxPhase::Committed => {
-                // Git deleted, SQLite not yet - complete the SQLite delete
-                info!("Completing committed delete tx: {}", tx.id);
-                // Try to delete from SQLite (may already be gone, that's ok)
-                if let Err(e) = self.db.delete_skill(&tx.entity_id) {
-                    debug!("SQLite delete during recovery (may already be gone): {}", e);
-                }
-                self.db.delete_tx_record(&tx.id)?;
-                let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-                let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
-                report.completed += 1;
-            }
-            TxPhase::Complete => {
-                // Should not be in incomplete list, but cleanup if found
-                warn!("Found complete delete tx in incomplete list: {}", tx.id);
-                self.db.delete_tx_record(&tx.id)?;
-                let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
-                let _ = tombstone_file(&self.ms_root, &tx_path, "tx");
-            }
+        if tx.phase == TxPhase::Complete {
+            self.cleanup_tx(tx)?;
+            return Ok(());
         }
+
+        if self.git.skill_committed(&tx.entity_id)? {
+            if tx.phase == TxPhase::Committed {
+                return Err(MsError::TransactionFailed(format!(
+                    "delete transaction {} no longer matches Git for {}; preserved the skill and journal",
+                    tx.id, tx.entity_id
+                )));
+            }
+            if !self.git.skill_exists(&tx.entity_id) {
+                // Older delete intents did not record their directory-rename
+                // destination. Guessing one could discard later local edits.
+                return Err(MsError::TransactionFailed(format!(
+                    "delete transaction {} moved {} before its Git commit; preserved SQLite and the journal. Restore the original canonical directory from {} before retrying recovery",
+                    tx.id,
+                    tx.entity_id,
+                    self.git.root().join("tombstones").display()
+                )));
+            }
+            info!("Rolling back uncommitted delete tx: {}", tx.id);
+            self.cleanup_tx(tx)?;
+            report.rolled_back += 1;
+            return Ok(());
+        }
+
+        info!("Completing committed deletion: {}", tx.id);
+        // A database error must keep the intent retryable; clearing it would
+        // strand a stale searchable record after a durable Git deletion.
+        self.db.delete_skill(&tx.entity_id)?;
+        self.cleanup_tx(tx)?;
+        report.completed += 1;
         Ok(())
     }
 
@@ -1440,13 +1580,27 @@ impl TxManager {
     fn rollback_tx(&self, tx: &TxRecord) -> Result<()> {
         debug!("Rolling back tx={}", tx.id);
 
-        // Remove from skills table if it was written with pending marker
-        if tx.phase == TxPhase::Pending {
-            self.db.delete_pending_skill(&tx.entity_id)?;
+        // Older single-skill journals did not capture the previous row and
+        // could stop between changing its metadata and recording Pending.
+        // Rebuild the committed record for both Prepare and Pending instead of
+        // leaving new metadata attached to an older canonical payload.
+        let skill: SkillSpec = serde_json::from_str(&tx.payload_json)?;
+        if skill.metadata.id != tx.entity_id {
+            return Err(MsError::TransactionFailed(
+                "transaction payload does not match its rollback target".to_string(),
+            ));
         }
-
-        // Remove from tx_log
-        self.db.delete_tx_record(&tx.id)?;
+        self.restore_pending_batch(
+            tx,
+            &[BatchSkillEntry {
+                skill,
+                layer: SkillLayer::Project,
+                evidence: None,
+                assets: None,
+                previous: None,
+                previous_was_canonical: None,
+            }],
+        )?;
 
         // Tombstone tx file instead of deleting
         let tx_path = self.tx_dir.join(format!("{}.json", tx.id));
@@ -1478,6 +1632,22 @@ impl RecoveryReport {
 // =============================================================================
 // HELPERS
 // =============================================================================
+
+fn validate_search_update_id(id: &str) -> Result<()> {
+    if id != "*"
+        && (id.is_empty()
+            || id == "."
+            || id.contains("..")
+            || !id.chars().all(|character| {
+                character.is_alphanumeric() || matches!(character, '-' | '_' | '.')
+            }))
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "invalid skill ID in search refresh journal: {id:?}"
+        )));
+    }
+    Ok(())
+}
 
 /// Hash the complete canonical representation, including block classifications.
 /// Versioning distinguishes this identity from older markdown-normalized hashes.
@@ -1576,6 +1746,423 @@ mod tests {
     }
 
     #[test]
+    fn search_refresh_work_survives_partial_acknowledgement_and_completed_transactions() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        TxManager::mark_search_pending(root, &["z".into(), "a".into(), "z".into()]).unwrap();
+        assert_eq!(
+            TxManager::pending_search_updates(root).unwrap(),
+            vec!["a", "z"]
+        );
+        let first_refresh = TxManager::pending_search_updates(root).unwrap();
+        TxManager::mark_search_pending(root, &["later".into(), "*".into()]).unwrap();
+        TxManager::acknowledge_search_updates(root, &first_refresh).unwrap();
+        assert_eq!(
+            TxManager::pending_search_updates(root).unwrap(),
+            vec!["*", "later"]
+        );
+        let full_refresh = TxManager::pending_search_updates(root).unwrap();
+        TxManager::acknowledge_search_updates(root, &full_refresh).unwrap();
+        assert_eq!(fs::read(root.join("search-refresh.json")).unwrap(), b"[]");
+
+        let db = Arc::new(Database::open(root.join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(root.join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), root.to_path_buf()).unwrap();
+        manager
+            .write_skill(&sample_skill("search-after-commit"))
+            .unwrap();
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+        assert!(!TxManager::has_pending_records(root).unwrap());
+        assert!(git.skill_committed("search-after-commit").unwrap());
+        assert_eq!(
+            TxManager::pending_search_updates(root).unwrap(),
+            vec!["search-after-commit"]
+        );
+    }
+
+    #[test]
+    fn corrupt_search_journal_blocks_publication_before_either_store_changes() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let path = dir.path().join("search-refresh.json");
+        let corrupt = b"[\"unfinished";
+        fs::write(&path, corrupt).unwrap();
+        assert!(
+            manager
+                .write_skill(&sample_skill("never-published"))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        assert!(db.get_skill("never-published").unwrap().is_none());
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+        assert!(!git.skill_committed("never-published").unwrap());
+        assert!(!TxManager::has_pending_records(dir.path()).unwrap());
+
+        fs::write(&path, b"[\"kept\"]").unwrap();
+        for invalid in ["", ".", "../outside", "nested/skill", "with space"] {
+            assert!(TxManager::mark_search_pending(dir.path(), &[invalid.into()]).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"[\"kept\"]");
+        }
+        fs::write(&path, b"[\"kept\", 42]").unwrap();
+        assert!(TxManager::acknowledge_search_updates(dir.path(), &["kept".into()]).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"[\"kept\", 42]");
+    }
+
+    #[test]
+    fn completed_database_transaction_does_not_leave_a_permanent_recovery_intent() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("completed-before-cleanup");
+        let entries = vec![BatchSkillEntry {
+            skill: skill.clone(),
+            layer: SkillLayer::Project,
+            evidence: None,
+            assets: Some(AssetSnapshot::default()),
+            previous: None,
+            previous_was_canonical: Some(false),
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        let pending = manager.db_write_pending_batch(&tx, &entries).unwrap();
+        let committed = manager.git_commit_batch(&pending, &entries).unwrap();
+        manager
+            .db_mark_committed_batch(&committed, &entries)
+            .unwrap();
+
+        // Stop between the SQLite Complete phase and filesystem cleanup. The
+        // stale filesystem phase is not authoritative for recovery decisions.
+        let saved: TxRecord = serde_json::from_slice(
+            &fs::read(manager.tx_dir.join(format!("{}.json", tx.id))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.phase, TxPhase::Committed);
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+        assert!(db.tx_completed(&tx.id).unwrap());
+        assert!(TxManager::has_pending_records(dir.path()).unwrap());
+
+        assert_eq!(manager.recover().unwrap().completed, 1);
+        assert!(!db.tx_exists(&tx.id).unwrap());
+        assert!(!TxManager::has_pending_records(dir.path()).unwrap());
+        assert!(git.skill_committed(&skill.metadata.id).unwrap());
+        assert!(db.get_skill(&skill.metadata.id).unwrap().is_some());
+        assert!(
+            !TxManager::pending_search_updates(dir.path())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!manager.recover().unwrap().had_work());
+    }
+
+    #[test]
+    fn filesystem_intent_probe_detects_saved_records_without_opening_sqlite() {
+        let dir = tempdir().unwrap();
+        assert!(!TxManager::has_pending_records(dir.path()).unwrap());
+        let transactions = dir.path().join("tx");
+        fs::create_dir(&transactions).unwrap();
+        fs::write(transactions.join("unfinished.json.tmp"), b"partial").unwrap();
+        assert!(!TxManager::has_pending_records(dir.path()).unwrap());
+        fs::write(transactions.join("saved.json"), b"{}").unwrap();
+        assert!(TxManager::has_pending_records(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn failed_single_write_journals_and_restores_a_database_only_previous_record() {
+        use crate::core::resolution::{DbSkillRepository, SkillRepository};
+
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let original = sample_skill("external-record");
+        db.upsert_skill_pending(&original, SkillLayer::User, 7)
+            .unwrap();
+        db.finalize_skill_commit(
+            &original.metadata.id,
+            "external/SKILL.md",
+            &compute_content_hash(&original).unwrap(),
+            &compile_markdown(&original),
+        )
+        .unwrap();
+        db.update_skill_quality(&original.metadata.id, 0.91)
+            .unwrap();
+        let previous = db.get_skill(&original.metadata.id).unwrap().unwrap();
+
+        // A regular file cannot be replaced by a canonical package directory.
+        // The publication fails after SQLite accepted the pending metadata.
+        let occupied = git.skill_path(&original.metadata.id).unwrap();
+        fs::write(&occupied, b"preserve this local file").unwrap();
+        let mut changed = original.clone();
+        changed.metadata.description = "An uncommitted replacement".into();
+        assert!(
+            manager
+                .write_skill_with_layer(&changed, SkillLayer::Project)
+                .is_err()
+        );
+        let transactions = db.list_incomplete_transactions().unwrap();
+        assert_eq!(transactions.len(), 1);
+        assert_eq!(transactions[0].entity_type, "skill_batch");
+        let saved: Vec<BatchSkillEntry> =
+            serde_json::from_str(&transactions[0].payload_json).unwrap();
+        assert_eq!(
+            saved[0].previous.as_ref().unwrap().metadata_json,
+            previous.metadata_json
+        );
+        assert_eq!(saved[0].previous_was_canonical, Some(false));
+
+        let report = manager.recover().unwrap();
+        assert_eq!(report.rolled_back, 1);
+        let restored = db.get_skill(&original.metadata.id).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&previous).unwrap()
+        );
+        assert_eq!(fs::read(occupied).unwrap(), b"preserve this local file");
+        assert_eq!(
+            DbSkillRepository::with_archive(&db, &git)
+                .get(&original.metadata.id)
+                .unwrap()
+                .unwrap()
+                .metadata
+                .description,
+            original.metadata.description
+        );
+    }
+
+    #[test]
+    fn legacy_single_recovery_repairs_metadata_at_both_pending_phase_boundaries() {
+        use crate::core::resolution::{DbSkillRepository, SkillRepository};
+
+        for phase in [TxPhase::Prepare, TxPhase::Pending] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+            let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+            let manager =
+                TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+            let original = sample_skill("legacy-metadata");
+            manager.write_skill(&original).unwrap();
+            let mut changed = original.clone();
+            changed.metadata.name = "Uncommitted name".into();
+            changed.metadata.version = "9.0.0".into();
+            changed.metadata.description = "Uncommitted description".into();
+            let tx = TxRecord::prepare("skill", &changed.metadata.id, &changed).unwrap();
+            manager.write_tx_record(&tx).unwrap();
+            db.upsert_skill_pending(&changed, SkillLayer::Project, 100)
+                .unwrap();
+            if phase == TxPhase::Pending {
+                db.update_tx_phase(&tx.id, phase).unwrap();
+            }
+
+            // Older single writes performed these two DB operations separately.
+            let report = manager.recover().unwrap();
+            assert_eq!(report.rolled_back, 1);
+            let restored = DbSkillRepository::with_archive(&db, &git)
+                .get(&original.metadata.id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(&restored.metadata).unwrap(),
+                serde_json::to_value(&original.metadata).unwrap()
+            );
+            assert!(!db.tx_exists(&tx.id).unwrap());
+        }
+    }
+
+    #[test]
+    fn stale_pending_journal_cannot_resurrect_a_later_committed_deletion() {
+        for prior_canonical in [Some(true), None] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+            let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+            let manager =
+                TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+            let original = sample_skill("deleted-after-failure");
+            manager.write_skill(&original).unwrap();
+            let mut changed = original.clone();
+            changed.metadata.description = "Abandoned update".into();
+            let entries = vec![BatchSkillEntry {
+                skill: changed,
+                layer: SkillLayer::User,
+                evidence: None,
+                assets: None,
+                previous: db.get_skill(&original.metadata.id).unwrap(),
+                previous_was_canonical: prior_canonical,
+            }];
+            let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+            manager.write_tx_record(&tx).unwrap();
+            let pending = manager.db_write_pending_batch(&tx, &entries).unwrap();
+
+            // Deletion first reconciles the abandoned update. Replaying a saved
+            // copy of its old journal must also respect the completed deletion.
+            manager
+                .delete_skill_unlocked(&original.metadata.id)
+                .unwrap();
+            assert!(!db.tx_exists(&tx.id).unwrap());
+            assert!(db.get_skill(&original.metadata.id).unwrap().is_none());
+            assert!(!git.skill_committed(&original.metadata.id).unwrap());
+            manager.write_tx_record(&pending).unwrap();
+            assert_eq!(manager.recover().unwrap().rolled_back, 1);
+            assert!(db.get_skill(&original.metadata.id).unwrap().is_none());
+            assert!(!git.skill_committed(&original.metadata.id).unwrap());
+            assert!(!db.tx_exists(&tx.id).unwrap());
+        }
+    }
+
+    #[test]
+    fn database_only_rollback_preserves_a_later_external_edit() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let original = sample_skill("external-edit");
+        db.upsert_skill_pending(&original, SkillLayer::User, 7)
+            .unwrap();
+        db.finalize_skill_commit(
+            &original.metadata.id,
+            "external/SKILL.md",
+            &compute_content_hash(&original).unwrap(),
+            &compile_markdown(&original),
+        )
+        .unwrap();
+        let mut abandoned = original.clone();
+        abandoned.metadata.description = "Abandoned publication".into();
+        let entries = vec![BatchSkillEntry {
+            skill: abandoned,
+            layer: SkillLayer::Project,
+            evidence: None,
+            assets: None,
+            previous: db.get_skill(&original.metadata.id).unwrap(),
+            previous_was_canonical: Some(false),
+        }];
+        let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        manager.db_write_pending_batch(&tx, &entries).unwrap();
+
+        let mut later = original.clone();
+        later.metadata.description = "Later external integration".into();
+        db.upsert_skill_pending(&later, SkillLayer::Org, 11)
+            .unwrap();
+        db.finalize_skill_commit(
+            &later.metadata.id,
+            "external/later/SKILL.md",
+            &compute_content_hash(&later).unwrap(),
+            &compile_markdown(&later),
+        )
+        .unwrap();
+        db.update_skill_quality(&later.metadata.id, 0.93).unwrap();
+        let latest = db.get_skill(&later.metadata.id).unwrap().unwrap();
+
+        assert_eq!(manager.recover().unwrap().rolled_back, 1);
+        assert_eq!(db.get_skill(&later.metadata.id).unwrap(), Some(latest));
+        assert!(!git.skill_committed(&later.metadata.id).unwrap());
+        assert!(!db.tx_exists(&tx.id).unwrap());
+    }
+
+    #[test]
+    fn failed_new_publications_remove_only_their_pending_row() {
+        for legacy in [false, true] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+            let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+            let manager =
+                TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+            let skill = sample_skill("unpublished-create");
+            let tx = if legacy {
+                let tx = TxRecord::prepare("skill", &skill.metadata.id, &skill).unwrap();
+                manager.write_tx_record(&tx).unwrap();
+                db.upsert_skill_pending(
+                    &skill,
+                    SkillLayer::User,
+                    SkillSlicer::estimate_total_tokens(&skill) as i64,
+                )
+                .unwrap();
+                db.update_tx_phase(&tx.id, TxPhase::Pending).unwrap();
+                tx
+            } else {
+                let entries = vec![BatchSkillEntry {
+                    skill: skill.clone(),
+                    layer: SkillLayer::User,
+                    evidence: None,
+                    assets: None,
+                    previous: None,
+                    previous_was_canonical: Some(false),
+                }];
+                let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+                manager.write_tx_record(&tx).unwrap();
+                manager.db_write_pending_batch(&tx, &entries).unwrap();
+                tx
+            };
+            assert_eq!(manager.recover().unwrap().rolled_back, 1);
+            assert!(db.get_skill(&skill.metadata.id).unwrap().is_none());
+            assert!(!db.tx_exists(&tx.id).unwrap());
+        }
+    }
+
+    #[test]
+    fn missing_canonical_history_preserves_ambiguous_existing_rows_and_journals() {
+        for prior_canonical in [Some(true), None] {
+            let dir = tempdir().unwrap();
+            let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+            let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+            let manager =
+                TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+            let original = sample_skill("external-git-deletion");
+            manager.write_skill(&original).unwrap();
+            let mut changed = original.clone();
+            changed.metadata.description = "Pending description".into();
+            let entries = vec![BatchSkillEntry {
+                skill: changed,
+                layer: SkillLayer::User,
+                evidence: None,
+                assets: None,
+                previous: db.get_skill(&original.metadata.id).unwrap(),
+                previous_was_canonical: prior_canonical,
+            }];
+            let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
+            manager.write_tx_record(&tx).unwrap();
+            manager.db_write_pending_batch(&tx, &entries).unwrap();
+            git.delete_skill(&original.metadata.id).unwrap();
+            let before = db.get_skill(&original.metadata.id).unwrap();
+
+            let error = manager.recover().unwrap_err();
+            assert!(error.to_string().contains("cannot prove"));
+            assert_eq!(db.get_skill(&original.metadata.id).unwrap(), before);
+            assert!(db.tx_exists(&tx.id).unwrap());
+        }
+    }
+
+    #[test]
+    fn uncommitted_delete_keeps_database_and_intent_until_original_directory_is_restored() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let skill = sample_skill("interrupted-delete");
+        manager.write_skill(&skill).unwrap();
+        let tx =
+            TxRecord::prepare("delete_skill", &skill.metadata.id, &serde_json::json!({})).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        let canonical = git.skill_path(&skill.metadata.id).unwrap();
+        let tombstone = git.root().join("tombstones/original-interrupted-delete");
+        fs::create_dir_all(tombstone.parent().unwrap()).unwrap();
+        fs::rename(&canonical, &tombstone).unwrap();
+
+        assert!(manager.recover().is_err());
+        assert!(git.skill_committed(&skill.metadata.id).unwrap());
+        assert!(db.get_skill(&skill.metadata.id).unwrap().is_some());
+        assert!(db.tx_exists(&tx.id).unwrap());
+        assert!(tombstone.join("skill.spec.json").is_file());
+
+        fs::rename(&tombstone, canonical).unwrap();
+        assert_eq!(manager.recover().unwrap().rolled_back, 1);
+        assert!(db.get_skill(&skill.metadata.id).unwrap().is_some());
+        assert!(!db.tx_exists(&tx.id).unwrap());
+    }
+
+    #[test]
     fn test_package_single_write_persists_and_retires_companions_atomically() {
         let dir = tempdir().unwrap();
         let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
@@ -1627,6 +2214,7 @@ mod tests {
             evidence: None,
             assets: Some(assets.clone()),
             previous: None,
+            previous_was_canonical: Some(false),
         }];
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();
@@ -1671,6 +2259,7 @@ mod tests {
             evidence: None,
             assets: Some(new_assets),
             previous: Some(previous.clone()),
+            previous_was_canonical: Some(true),
         }];
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();
@@ -1718,19 +2307,21 @@ mod tests {
             evidence: None,
             assets: Some(abandoned),
             previous: Some(previous),
+            previous_was_canonical: Some(true),
         }];
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();
-        manager.db_write_pending_batch(&tx, &entries).unwrap();
+        let pending = manager.db_write_pending_batch(&tx, &entries).unwrap();
 
-        // A retry succeeds with newer companions and catalog metadata before the
-        // old pending journal is recovered. The canonical spec hash is unchanged.
+        // A retry reconciles the old attempt before publishing newer data.
+        // Restoring a saved old journal must still preserve that newer release.
         let newer = captured_assets(&source, "echo newer committed\n");
         manager
             .write_skill_packages(&[(&skill, SkillLayer::User, None, Some(&newer))])
             .unwrap();
         db.update_skill_quality(&skill.metadata.id, 0.91).unwrap();
         let latest = db.get_skill(&skill.metadata.id).unwrap().unwrap();
+        manager.write_tx_record(&pending).unwrap();
         let report = manager.recover().unwrap();
         assert_eq!(report.rolled_back, 1);
         let recovered = db.get_skill(&skill.metadata.id).unwrap().unwrap();
@@ -1765,6 +2356,7 @@ mod tests {
             evidence: None,
             assets: Some(empty),
             previous: Some(previous.clone()),
+            previous_was_canonical: Some(true),
         }];
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();
@@ -1776,12 +2368,18 @@ mod tests {
                 .metadata_json,
             previous.metadata_json
         );
+        db.update_skill_quality(&skill.metadata.id, 0.94).unwrap();
+        db.update_skill_deprecation(&skill.metadata.id, true, Some("later review"))
+            .unwrap();
         let report = manager.recover().unwrap();
         assert_eq!(report.rolled_back, 1);
         let restored = db.get_skill(&skill.metadata.id).unwrap().unwrap();
         assert_eq!(restored.description, previous.description);
         assert_eq!(restored.metadata_json, previous.metadata_json);
         assert_eq!(restored.source_layer, previous.source_layer);
+        assert_eq!(restored.quality_score, 0.94);
+        assert!(restored.is_deprecated);
+        assert_eq!(restored.deprecation_reason.as_deref(), Some("later review"));
         let canonical = DbSkillRepository::with_archive(&db, &git)
             .get(&skill.metadata.id)
             .unwrap()
@@ -1831,6 +2429,7 @@ mod tests {
             evidence: Some(evidence.clone()),
             assets: None,
             previous: None,
+            previous_was_canonical: Some(false),
         }];
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();
