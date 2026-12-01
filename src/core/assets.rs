@@ -303,7 +303,21 @@ fn package_root(skill_markdown: &Path) -> Result<PathBuf> {
 /// Capture all companions exactly once before beginning a persistence operation.
 pub fn discover(skill_markdown: &Path) -> Result<AssetSnapshot> {
     let root = package_root(skill_markdown)?;
-    let (paths, _) = companion_paths(&root)?;
+    capture_directory(&root)
+}
+
+/// Capture a new build's companions before its generated SKILL.md is written.
+/// Existing packages should use [`discover`] to validate their Markdown entry point.
+pub(crate) fn discover_in_directory(directory: &Path) -> Result<AssetSnapshot> {
+    let root = directory.canonicalize()?;
+    if !root.is_dir() {
+        return Err(invalid("companion source is not a directory"));
+    }
+    capture_directory(&root)
+}
+
+fn capture_directory(root: &Path) -> Result<AssetSnapshot> {
+    let (paths, _) = companion_paths(root)?;
     let mut snapshot = AssetSnapshot::default();
     let mut total = 0usize;
     for relative in paths {
@@ -325,7 +339,7 @@ pub fn discover(skill_markdown: &Path) -> Result<AssetSnapshot> {
         // Check again immediately before reading: discovery never trusts a link
         // merely because its parent was inside the package.
         let target = fs::canonicalize(root.join(&relative))?;
-        if !target.starts_with(&root) {
+        if !target.starts_with(root) {
             return Err(invalid(format!(
                 "companion '{portable}' resolves outside its package"
             )));
@@ -779,6 +793,23 @@ pub fn render_companion(file: &CompanionFile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captures_new_build_companions_before_markdown_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("scripts")).unwrap();
+        fs::write(directory.path().join("scripts/check.sh"), "echo captured\n").unwrap();
+        let snapshot = discover_in_directory(directory.path()).unwrap();
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].path, PathBuf::from("scripts/check.sh"));
+        assert_eq!(
+            snapshot.files[0].content.as_deref(),
+            Some("echo captured\n")
+        );
+        assert!(!directory.path().join("SKILL.md").exists());
+        assert!(discover(&directory.path().join("SKILL.md")).is_err());
+        assert!(discover_in_directory(&directory.path().join("scripts/check.sh")).is_err());
+    }
 
     fn package() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

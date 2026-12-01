@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::publication::PublicationState;
 use super::{BuildArgs, BuildPhase, CmBuildContext};
 use crate::cass::mining::ExtractedPattern;
 use crate::cass::{CassClient, Session, SessionMatch, SessionQuality};
@@ -59,6 +60,10 @@ pub(super) struct PreparedBuild {
     pub evidence_json: String,
     pub manifest_json: String,
     pub antipattern_error: Option<String>,
+    // Earlier prepared builds contain exact output bytes but never registered
+    // them. Upgrade them to a frozen fresh publication before the first write.
+    #[serde(default)]
+    pub publication: Option<PublicationState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,6 +336,13 @@ impl AutoBuildCheckpoint {
                 "checkpoint publication artifacts belong to a different phase",
             ));
         }
+        if let Some(state) = self
+            .prepared
+            .as_ref()
+            .and_then(|prepared| prepared.publication.as_ref())
+        {
+            state.assets.validate()?;
+        }
         Ok(())
     }
 
@@ -541,6 +553,39 @@ mod tests {
             "Keep service writes idempotent."
         );
         assert_eq!(cm.seed_rules[0].rule.helpful_count, 7);
+    }
+
+    #[test]
+    fn older_prepared_bytes_resume_without_claiming_an_existing_registry_id() {
+        let mut saved = extracted_snapshot();
+        saved.phase = BuildPhase::Synthesize;
+        saved.prepared = Some(PreparedBuild {
+            patterns_json: "[]".into(),
+            spec_json: "saved canonical spec bytes".into(),
+            markdown: "saved compiled markdown bytes".into(),
+            evidence_json: "saved source evidence bytes".into(),
+            manifest_json: "saved completion manifest bytes".into(),
+            antipattern_error: None,
+            publication: None,
+        });
+        let mut payload = serde_json::to_value(&saved).unwrap();
+        payload["prepared"]
+            .as_object_mut()
+            .unwrap()
+            .remove("publication");
+        let json = serde_json::to_string(&payload).unwrap();
+        let mut checkpoint = Checkpoint::new(&saved.session_id, "build");
+        checkpoint.update_progress("synthesize", 0.9);
+        checkpoint.set_state(SNAPSHOT_KEY, &json);
+        checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
+
+        let restored = AutoBuildCheckpoint::restore(&checkpoint).unwrap();
+        let prepared = restored.prepared.unwrap();
+        assert!(prepared.publication.is_none());
+        assert_eq!(prepared.spec_json, "saved canonical spec bytes");
+        assert_eq!(prepared.markdown, "saved compiled markdown bytes");
+        assert_eq!(prepared.evidence_json, "saved source evidence bytes");
+        assert_eq!(prepared.manifest_json, "saved completion manifest bytes");
     }
 
     #[test]

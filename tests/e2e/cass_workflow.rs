@@ -109,6 +109,59 @@ echo '{"decision":"allow","reason":"stand-in test guard"}'
     Ok(dcg)
 }
 
+/// A completed build must be useful without a separate `ms index` command.
+#[cfg(unix)]
+fn assert_registered_build(
+    fixture: &mut E2EFixture,
+    output_dir: &std::path::Path,
+    search_term: &str,
+) -> Result<serde_json::Value> {
+    let spec: ms::core::SkillSpec =
+        serde_json::from_slice(&fs::read(output_dir.join("skill.spec.json"))?)?;
+    let evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_slice(&fs::read(output_dir.join("evidence.json"))?)?;
+    {
+        let database = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        let record = database
+            .get_skill(&spec.metadata.id)?
+            .expect("completed build must be registered");
+        assert_eq!(record.source_layer, "project");
+        assert_eq!(record.body, ms::core::spec_lens::compile_markdown(&spec));
+        assert!(database.skill_came_from(&spec.metadata.id, &output_dir.join("SKILL.md"))?);
+        assert_eq!(
+            serde_json::to_value(database.get_evidence(&spec.metadata.id)?)?,
+            serde_json::to_value(&evidence)?,
+        );
+    }
+    let archive = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?;
+    assert!(archive.skill_payload_committed(&spec, Some(&evidence))?);
+    let search = fixture.run_ms(&["--robot", "search", search_term, "--search-type", "bm25"]);
+    fixture.assert_success(&search, "search completed build without explicit indexing");
+    assert!(
+        search.json()["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["id"] == spec.metadata.id),
+        "{}",
+        search.stdout
+    );
+    let proof = fixture.run_ms(&["--robot", "evidence", "show", &spec.metadata.id]);
+    fixture.assert_success(&proof, "read published rule evidence");
+    for rule in evidence.rules.keys() {
+        assert!(proof.stdout.contains(rule));
+    }
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "load",
+        &spec.metadata.id,
+        "--complete",
+        "--no-track",
+    ]);
+    fixture.assert_success(&loaded, "load completed build without explicit indexing");
+    Ok(loaded.json())
+}
+
 #[cfg(unix)]
 #[test]
 fn test_auto_build_deadlines_preserve_discovery_export_and_scanning_for_resume() -> Result<()> {
@@ -478,8 +531,8 @@ esac
     )?;
     fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
     let dcg = stand_in_dcg(&fixture)?;
-    let built = fixture.root.join("incremental-skill");
-    let args = [
+    let built = fixture.root.join("incremental-skill-two");
+    let common = [
         "--robot",
         "build",
         "--auto",
@@ -496,24 +549,31 @@ esac
         "--min-confidence",
         "0.1",
         "--no-antipatterns",
-        "--name",
-        "incremental-skill",
-        "--output",
-        built.to_str().unwrap(),
     ];
     let environment = [
         ("MS_CASS_PATH", cass.to_str().unwrap()),
         ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
     ];
     for expected_source in ["one", "two"] {
+        let name = format!("incremental-skill-{expected_source}");
+        let destination = fixture.root.join(&name);
+        let mut args = common.to_vec();
+        args.extend(["--name", &name, "--output", destination.to_str().unwrap()]);
         let output = fixture.run_ms_with_env(&args, &environment);
         fixture.assert_success(&output, "build next unconsumed source");
         assert_eq!(output.json()["status"], "complete");
         let manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(built.join("build-manifest.json"))?)?;
+            serde_json::from_slice(&fs::read(destination.join("build-manifest.json"))?)?;
         assert_eq!(manifest["sessions_used"][0]["id"], expected_source);
         assert_eq!(manifest["sessions_used"].as_array().unwrap().len(), 1);
     }
+    let mut args = common.to_vec();
+    args.extend([
+        "--name",
+        "incremental-skill-two",
+        "--output",
+        built.to_str().unwrap(),
+    ]);
     assert!(fs::read_to_string(fixture.root.join("scan.log"))?.contains("second-page"));
     let artifacts = [
         "SKILL.md",
@@ -551,7 +611,50 @@ esac
         records("cargo test --workspace").to_string(),
     )?;
     let output = fixture.run_ms_with_env(&args, &environment);
-    fixture.assert_success(&output, "rebuild changed source");
+    assert!(
+        !output.success,
+        "a new delta must not replace a registered skill"
+    );
+    assert!(
+        format!("{}{}", output.stdout, output.stderr).contains("different --name"),
+        "{}",
+        output.stderr
+    );
+    for (name, before) in artifacts.iter().zip(&prior) {
+        assert_eq!(&fs::read(built.join(name))?, before);
+    }
+
+    let mut same_origin = common.to_vec();
+    same_origin.extend([
+        "--name",
+        "incremental-skill-update",
+        "--output",
+        built.to_str().unwrap(),
+    ]);
+    let collision = fixture.run_ms_with_env(&same_origin, &environment);
+    assert!(
+        !collision.success,
+        "a new ID must not replace another skill's source files"
+    );
+    assert!(
+        format!("{}{}", collision.stdout, collision.stderr).contains("different --output"),
+        "{}",
+        collision.stderr
+    );
+    for (name, before) in artifacts.iter().zip(&prior) {
+        assert_eq!(&fs::read(built.join(name))?, before);
+    }
+
+    let built = fixture.root.join("incremental-skill-update");
+    let mut args = common.to_vec();
+    args.extend([
+        "--name",
+        "incremental-skill-update",
+        "--output",
+        built.to_str().unwrap(),
+    ]);
+    let output = fixture.run_ms_with_env(&args, &environment);
+    fixture.assert_success(&output, "publish changed source as a distinct skill");
     assert_eq!(output.json()["status"], "complete");
     assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
     let manifest_before_failure = fs::read(built.join("build-manifest.json"))?;
@@ -647,6 +750,9 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
     let cass = stand_in_cass(&fixture, &session)?;
     let dcg = stand_in_dcg(&fixture)?;
     let built = fixture.root.join("canonical-build");
+    fs::create_dir_all(built.join("scripts"))?;
+    let companion = "#!/bin/sh\necho DEPLOYMENT_COMPANION\n";
+    fs::write(built.join("scripts/check.sh"), companion)?;
     let external_spec = fixture.root.join("output.spec.json");
     let title = "Deploy: \"staging\" #1 [safe]";
     let output = fixture.run_ms_with_env(
@@ -683,6 +789,9 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
     let canonical = fs::read_to_string(built.join("skill.spec.json"))?;
     assert_eq!(canonical, fs::read_to_string(&external_spec)?);
     let spec: ms::core::SkillSpec = serde_json::from_str(&canonical)?;
+    assert_eq!(summary["skill_id"], spec.metadata.id);
+    assert_eq!(summary["published"], true);
+    assert_eq!(summary["indexed"], true);
     ms::core::validation::validate(&spec)?;
     assert_eq!(spec.metadata.name, title);
     let markdown = fs::read_to_string(built.join("SKILL.md"))?;
@@ -713,6 +822,20 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
     assert_eq!(
         summary["spec_path"],
         built.join("skill.spec.json").to_string_lossy().as_ref()
+    );
+    let loaded = assert_registered_build(&mut fixture, &built, "workspace")?;
+    assert!(
+        loaded["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("cargo test --workspace")
+    );
+    assert!(
+        loaded["data"]["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| { file["path"] == "scripts/check.sh" && file["content"] == companion })
     );
     Ok(())
 }
@@ -1288,7 +1411,7 @@ esac
     Ok(())
 }
 
-/// A failed output rename must be recoverable from the exact prepared spec/evidence bytes.
+/// Output and transactional publication failures must replay the exact frozen package.
 #[cfg(unix)]
 #[test]
 fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<()> {
@@ -1307,6 +1430,9 @@ fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<
     let dcg = stand_in_dcg(&fixture)?;
     let built = fixture.root.join("interrupted-package");
     fs::create_dir_all(built.join("SKILL.md"))?;
+    fs::create_dir_all(built.join("scripts"))?;
+    let companion = "#!/bin/sh\necho FROZEN_BUILD_COMPANION\n";
+    fs::write(built.join("scripts/check.sh"), companion)?;
     fs::write(
         built.join("build-manifest.json"),
         r#"{"session_id":"previous-build"}"#,
@@ -1385,6 +1511,46 @@ fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<
             unexpected_call.display(),
         ),
     )?;
+    let frozen_spec: ms::core::SkillSpec =
+        serde_json::from_str(prepared["spec_json"].as_str().unwrap())?;
+    let frozen_evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_str(prepared["evidence_json"].as_str().unwrap())?;
+    let pack_obstruction = fixture
+        .ms_root
+        .join("packs")
+        .join(format!("{}.pack.json", frozen_spec.metadata.id));
+    fs::create_dir_all(&pack_obstruction)?;
+    let interrupted_registry = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", id],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        !interrupted_registry.success,
+        "A failed registry pack write must not report a completed build"
+    );
+    let archive = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?;
+    assert!(archive.skill_payload_committed(&frozen_spec, Some(&frozen_evidence))?);
+    assert!(checkpoint_path.exists());
+    assert!(!built.join("build-manifest.json").exists());
+    {
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        assert_eq!(
+            cache.count()?,
+            0,
+            "Partial publication must not consume sources"
+        );
+    }
+    fs::rename(
+        &pack_obstruction,
+        fixture.root.join("saved-pack-obstruction"),
+    )?;
+    fs::write(
+        built.join("scripts/check.sh"),
+        "retained later source edit\n",
+    )?;
     let resumed = fixture.run_ms_with_env(
         &["--robot", "build", "--resume", id],
         &[
@@ -1410,6 +1576,19 @@ fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<
     }
     assert!(!unexpected_call.exists());
     assert!(!checkpoint_path.exists());
+    let loaded = assert_registered_build(&mut fixture, &built, "workspace")?;
+    assert!(
+        loaded["data"]["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|asset| { asset["path"] == "scripts/check.sh" && asset["content"] == companion })
+    );
+    assert_eq!(
+        fs::read_to_string(built.join("scripts/check.sh"))?,
+        "retained later source edit\n",
+        "Retry must publish the frozen asset without rereading or replacing edited companions"
+    );
     Ok(())
 }
 
@@ -1647,6 +1826,13 @@ fn test_guided_eof_pause_resumes_reviewed_draft_offline() -> Result<()> {
     assert_eq!(manifest["cm"]["rules"][0]["block_id"], cm_rule_id);
     assert_eq!(manifest["cm"]["rules"][0]["cm_rule_id"], "b-standin-1");
     assert_eq!(manifest["cm"]["pitfalls"].as_array().unwrap().len(), 1);
+    let loaded = assert_registered_build(&mut fixture, &output_dir, "publishing")?;
+    assert!(
+        loaded["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Validate all writes")
+    );
     Ok(())
 }
 

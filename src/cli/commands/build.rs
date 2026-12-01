@@ -33,11 +33,14 @@ use crate::core::recovery::{Checkpoint, atomic_write};
 
 #[path = "build_checkpoint.rs"]
 mod checkpoint;
+#[path = "build_publication.rs"]
+mod publication;
 use crate::error::{MsError, Result};
 use crate::tui::build_tui::run_build_tui_with_wizard;
 use checkpoint::{
     AutoBuildCheckpoint, BuildCandidate, CounterexampleSource, PreparedBuild, QualifiedSource,
 };
+use publication::{BuildPackage, PublicationState};
 
 // =============================================================================
 // BuildSession State Machine
@@ -1584,6 +1587,20 @@ struct GuidedBuildSettings {
     cm_context: Option<CmBuildContext>,
     #[serde(default)]
     cm_queries_used: Vec<String>,
+    #[serde(default)]
+    prepared: Option<PreparedGuidedBuild>,
+}
+
+/// Freeze an accepted guided draft before any package or registry writes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreparedGuidedBuild {
+    spec_json: String,
+    markdown: String,
+    evidence_json: String,
+    manifest_json: String,
+    calibration: String,
+    publication: PublicationState,
 }
 
 impl GuidedBuildSettings {
@@ -1651,6 +1668,20 @@ impl GuidedBuildSettings {
                 "Guided checkpoint contains an unsaved CM query".into(),
             ));
         }
+        if let Some(prepared) = &settings.prepared {
+            let crate::cass::WizardState::Complete { draft, .. } = &saved.checkpoint.state else {
+                return Err(MsError::ValidationFailed(
+                    "Guided publication belongs to an unfinished draft".into(),
+                ));
+            };
+            let frozen: crate::core::SkillSpec = serde_json::from_str(&prepared.spec_json)?;
+            if serde_json::to_value(&frozen)? != serde_json::to_value(draft.to_spec())? {
+                return Err(MsError::ValidationFailed(
+                    "Guided publication differs from its accepted draft".into(),
+                ));
+            }
+            prepared.publication.assets.validate()?;
+        }
         Ok(settings)
     }
 }
@@ -1708,6 +1739,7 @@ fn run_guided(
         since_cutoff: args.since.as_deref().map(parse_since_cutoff).transpose()?,
         cm_context: cm_context.cloned(),
         cm_queries_used: Vec::new(),
+        prepared: None,
     };
     let config = BrennerConfig {
         min_quality: args.min_session_quality,
@@ -1853,63 +1885,76 @@ fn run_guided_wizard(
             draft,
             manifest_json,
         } => {
-            let spec = draft.to_spec();
-            crate::core::validation::validate(&spec)?;
-            let mut manifest: serde_json::Value = serde_json::from_str(&manifest_json)?;
-            manifest["cm_context_requested"] = json!(settings.options.with_cm);
-            manifest["cm_context_received"] = json!(settings.cm_context.is_some());
-            let cm_provenance = settings
-                .cm_context
-                .as_ref()
-                .map(|context| context.provenance(&spec, &settings.cm_queries_used));
-            manifest["cm_context_used"] =
-                json!(cm_provenance.as_ref().is_some_and(|cm| cm["used"] == true));
-            manifest["cm"] = json!(cm_provenance);
-            let manifest_json = serde_json::to_string_pretty(&manifest)?;
-            let spec_json = serde_json::to_string_pretty(&spec)?;
             let output_dir = settings
                 .options
                 .output
                 .as_ref()
-                .expect("saved wizard output");
-            fs::create_dir_all(output_dir)?;
-            archive_prior_manifest(&manifest_path, &manifest_json)?;
-            let spec_path = output_dir.join("skill.spec.json");
-            atomic_write(&spec_path, spec_json.as_bytes())?;
-            if let Some(path) = &settings.options.output_spec {
-                atomic_write(path, spec_json.as_bytes())?;
+                .expect("saved wizard output")
+                .clone();
+            fs::create_dir_all(&output_dir)?;
+            if settings.prepared.is_none() {
+                settings.prepared = Some(prepare_guided_build(
+                    &settings,
+                    &draft,
+                    &manifest_json,
+                    &skill_path,
+                )?);
+                save_guided_publication(ctx, &id, &settings)?;
             }
-            atomic_write(
+            let prepared = settings
+                .prepared
+                .as_ref()
+                .expect("prepared guided build")
+                .clone();
+            let package = BuildPackage::parse(
                 &skill_path,
-                crate::core::spec_lens::compile_markdown(&spec).as_bytes(),
+                &prepared.spec_json,
+                &prepared.markdown,
+                &prepared.evidence_json,
+                &prepared.publication,
             )?;
-            let calibration = if draft.calibration.is_empty() {
-                "# Calibration Notes\n\nNo calibration notes recorded.\n".to_string()
-            } else {
-                format!(
-                    "# Calibration Notes\n\n{}\n",
-                    draft
-                        .calibration
-                        .iter()
-                        .map(|note| format!("- {note}"))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                )
-            };
-            atomic_write(&calibration_path, calibration.as_bytes())?;
+            let _lock = publication::lock(ctx)?;
+            package.check_target(
+                ctx,
+                &skill_path,
+                settings.options.output_spec.as_deref(),
+                prepared.publication.started,
+            )?;
+            if !prepared.publication.started {
+                settings
+                    .prepared
+                    .as_mut()
+                    .expect("prepared guided build")
+                    .publication
+                    .started = true;
+                save_guided_publication(ctx, &id, &settings)?;
+            }
+            archive_prior_manifest(&manifest_path, &prepared.manifest_json)?;
+            let spec_path = output_dir.join("skill.spec.json");
+            atomic_write(&spec_path, prepared.spec_json.as_bytes())?;
+            if let Some(path) = &settings.options.output_spec {
+                atomic_write(path, prepared.spec_json.as_bytes())?;
+            }
+            atomic_write(&skill_path, prepared.markdown.as_bytes())?;
+            atomic_write(&calibration_path, prepared.calibration.as_bytes())?;
             let evidence_path = output_dir.join("evidence.json");
-            let evidence = guided_evidence_index(&draft);
-            atomic_write(&evidence_path, &serde_json::to_vec_pretty(&evidence)?)?;
-            atomic_write(&manifest_path, manifest_json.as_bytes())?;
+            atomic_write(&evidence_path, prepared.evidence_json.as_bytes())?;
+            package.publish(ctx, &skill_path)?;
+            // Complete means the accepted package is also loadable and searchable.
+            atomic_write(&manifest_path, prepared.manifest_json.as_bytes())?;
             if let Some(tracker) = tracker {
                 tracker.on_success(&draft.name)?;
             }
             Checkpoint::remove(&ctx.ms_root, &id)?;
+            let manifest: serde_json::Value = serde_json::from_str(&prepared.manifest_json)?;
+            let skill_id = &package.spec.metadata.id;
             if ctx.output_format != OutputFormat::Human {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "status":"complete", "checkpoint_id":id, "skill_path":skill_path,
+                        "skill_id":skill_id, "published":true, "indexed":true,
+                        "archive_path":ctx.git.skill_path(skill_id),
                         "spec_path":spec_path, "manifest_path":manifest_path,
                         "calibration_path":calibration_path, "evidence_path":evidence_path,
                         "cm_context_used": manifest["cm_context_used"],
@@ -1922,6 +1967,8 @@ fn run_guided_wizard(
                 println!("  Spec: {}", spec_path.display());
                 println!("  Manifest: {}", manifest_path.display());
                 println!("  Calibration: {}", calibration_path.display());
+                println!("  Indexed skill: {skill_id}");
+                println!("  Load with: ms load {skill_id}");
             }
         }
         WizardOutput::Cancelled {
@@ -1935,6 +1982,73 @@ fn run_guided_wizard(
         }
     }
     Ok(())
+}
+
+fn prepare_guided_build(
+    settings: &GuidedBuildSettings,
+    draft: &crate::cass::BrennerSkillDraft,
+    manifest_json: &str,
+    skill_path: &std::path::Path,
+) -> Result<PreparedGuidedBuild> {
+    let spec = draft.to_spec();
+    crate::core::validation::validate(&spec)?;
+    let mut manifest: serde_json::Value = serde_json::from_str(manifest_json)?;
+    manifest["skill_id"] = json!(spec.metadata.id);
+    manifest["published"] = json!(true);
+    manifest["indexed"] = json!(true);
+    manifest["cm_context_requested"] = json!(settings.options.with_cm);
+    manifest["cm_context_received"] = json!(settings.cm_context.is_some());
+    let cm_provenance = settings
+        .cm_context
+        .as_ref()
+        .map(|context| context.provenance(&spec, &settings.cm_queries_used));
+    manifest["cm_context_used"] =
+        json!(cm_provenance.as_ref().is_some_and(|cm| cm["used"] == true));
+    manifest["cm"] = json!(cm_provenance);
+    let calibration = if draft.calibration.is_empty() {
+        "# Calibration Notes\n\nNo calibration notes recorded.\n".to_string()
+    } else {
+        format!(
+            "# Calibration Notes\n\n{}\n",
+            draft
+                .calibration
+                .iter()
+                .map(|note| format!("- {note}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    Ok(PreparedGuidedBuild {
+        spec_json: serde_json::to_string_pretty(&spec)?,
+        markdown: crate::core::spec_lens::compile_markdown(&spec),
+        evidence_json: serde_json::to_string_pretty(&guided_evidence_index(draft))?,
+        manifest_json: serde_json::to_string_pretty(&manifest)?,
+        calibration,
+        publication: PublicationState::capture(skill_path)?,
+    })
+}
+
+/// The TUI owns its wizard by value, so persist final CLI publication state via
+/// the complete wizard envelope shared by both interactive frontends.
+fn save_guided_publication(
+    ctx: &AppContext,
+    id: &str,
+    settings: &GuidedBuildSettings,
+) -> Result<()> {
+    let envelope = Checkpoint::load(&ctx.ms_root, id)?.ok_or_else(|| {
+        MsError::ValidationFailed(format!("Missing accepted guided build checkpoint {id}"))
+    })?;
+    let mut saved = crate::cass::brenner::PersistedWizard::load(&envelope)?;
+    if !matches!(
+        saved.checkpoint.state,
+        crate::cass::WizardState::Complete { .. }
+    ) {
+        return Err(MsError::ValidationFailed(
+            "Cannot publish an unfinished guided draft".into(),
+        ));
+    }
+    saved.context = serde_json::to_value(settings)?;
+    saved.save(&ctx.ms_root)
 }
 
 /// Include only source-backed excerpts. Legacy reviewed drafts can still be
@@ -2736,7 +2850,7 @@ fn run_auto_session_inner(
     if session.is_timed_out() {
         return output_auto_timeout(ctx, session, saved);
     }
-    publish_auto_build(saved)?;
+    publish_auto_build(ctx, session, saved)?;
     let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
     for source in &saved.sources {
         cache.update(&source.session.path, &source.session.content_hash)?;
@@ -3121,6 +3235,9 @@ fn prepare_auto_build(
     let manifest = json!({
         "version": "1.0.0",
         "session_id": session.session_id,
+        "skill_id": spec.metadata.id,
+        "published": true,
+        "indexed": true,
         "query": query,
         "since": args.since,
         "since_cutoff": saved.since_cutoff,
@@ -3166,6 +3283,9 @@ fn prepare_auto_build(
         evidence_json: serde_json::to_string_pretty(&evidence)?,
         manifest_json: serde_json::to_string_pretty(&manifest)?,
         antipattern_error,
+        publication: Some(PublicationState::capture(
+            &saved.output_dir.join("SKILL.md"),
+        )?),
     })
 }
 
@@ -3192,16 +3312,51 @@ fn archive_prior_manifest(path: &std::path::Path, expected: &str) -> Result<()> 
     Ok(())
 }
 
-fn publish_auto_build(saved: &AutoBuildCheckpoint) -> Result<()> {
-    let prepared = saved.prepared.as_ref().ok_or_else(|| {
+fn publish_auto_build(
+    ctx: &AppContext,
+    session: &mut BuildSession,
+    saved: &mut AutoBuildCheckpoint,
+) -> Result<()> {
+    let skill_path = saved.output_dir.join("SKILL.md");
+    let prepared = saved.prepared.as_mut().ok_or_else(|| {
         MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
     })?;
-    let spec: crate::core::SkillSpec = serde_json::from_str(&prepared.spec_json)?;
-    crate::core::validation::validate(&spec)?;
-    if crate::core::spec_lens::compile_markdown(&spec) != prepared.markdown {
-        return Err(MsError::ValidationFailed(
-            "Checkpoint spec and compiled markdown disagree".into(),
-        ));
+    if prepared.publication.is_none() {
+        // A pre-publication checkpoint has no authority over existing registry
+        // entries. Freeze companions once, retain its output bytes, and treat
+        // its first registry publication as a new claim.
+        prepared.publication = Some(PublicationState::capture(&skill_path)?);
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
+    let prepared = saved.prepared.as_ref().cloned().ok_or_else(|| {
+        MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
+    })?;
+    let publication_state = prepared.publication.as_ref().expect("frozen publication");
+    let package = BuildPackage::parse(
+        &skill_path,
+        &prepared.spec_json,
+        &prepared.markdown,
+        &prepared.evidence_json,
+        publication_state,
+    )?;
+    let _lock = publication::lock(ctx)?;
+    package.check_target(
+        ctx,
+        &skill_path,
+        saved.options.output_spec.as_deref(),
+        publication_state.started,
+    )?;
+    if !publication_state.started {
+        saved
+            .prepared
+            .as_mut()
+            .expect("prepared build")
+            .publication
+            .as_mut()
+            .expect("frozen publication")
+            .started = true;
+        // The exact package and its claim must survive every later write failure.
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
     }
     fs::create_dir_all(&saved.output_dir)?;
     let manifest_path = saved.output_dir.join("build-manifest.json");
@@ -3217,15 +3372,13 @@ fn publish_auto_build(saved: &AutoBuildCheckpoint) -> Result<()> {
     if let Some(path) = &saved.options.output_spec {
         atomic_write(path, prepared.spec_json.as_bytes())?;
     }
-    atomic_write(
-        &saved.output_dir.join("SKILL.md"),
-        prepared.markdown.as_bytes(),
-    )?;
+    atomic_write(&skill_path, prepared.markdown.as_bytes())?;
     atomic_write(
         &saved.output_dir.join("evidence.json"),
         prepared.evidence_json.as_bytes(),
     )?;
-    // The manifest is the completion marker and is deliberately published last.
+    package.publish(ctx, &skill_path)?;
+    // The completion marker follows durable archive/DB/search publication.
     atomic_write(
         &saved.output_dir.join("build-manifest.json"),
         prepared.manifest_json.as_bytes(),
@@ -3239,12 +3392,18 @@ fn output_auto_complete(
 ) -> Result<()> {
     let prepared = saved.prepared.as_ref().expect("published build");
     let manifest: serde_json::Value = serde_json::from_str(&prepared.manifest_json)?;
+    let spec: crate::core::SkillSpec = serde_json::from_str(&prepared.spec_json)?;
+    let skill_id = &spec.metadata.id;
     if ctx.output_format != OutputFormat::Human {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "status": "complete",
                 "session_id": session.session_id,
+                "skill_id": skill_id,
+                "published": true,
+                "indexed": true,
+                "archive_path": ctx.git.skill_path(skill_id),
                 "query": session.query,
                 "sessions_used": saved.sources.len(),
                 "counterexample_sessions_used": saved.counterexamples.len(),
@@ -3273,6 +3432,8 @@ fn output_auto_complete(
         println!("  Sessions processed: {}", saved.sources.len());
         println!("  Patterns extracted: {}", saved.filtered_patterns.len());
         println!("  Skill: {}", saved.output_dir.join("SKILL.md").display());
+        println!("  Indexed skill: {skill_id}");
+        println!("  Load with: ms load {skill_id}");
     }
     Ok(())
 }
