@@ -295,6 +295,88 @@ pub fn extract_block_directives(
     (cleaned, condition, requires)
 }
 
+/// Materialize the sections whose conditions and transitive prerequisites hold.
+/// Keep source order even when a prerequisite appears later in another section.
+pub(crate) fn project_sections(
+    sections: &[SkillSection],
+    mut applies: impl FnMut(&super::skill::SlicePredicate) -> bool,
+) -> Vec<SkillSection> {
+    use std::collections::VecDeque;
+
+    let mut by_id = HashMap::new();
+    let mut candidates = Vec::new();
+    for block in sections.iter().flat_map(|section| &section.blocks) {
+        let index = candidates.len();
+        if !block.id.is_empty() {
+            // Ambiguous IDs in a legacy source cannot satisfy a prerequisite.
+            by_id
+                .entry(block.id.as_str())
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(index));
+        }
+        let (clean, condition, requires) = extract_block_directives(&block.content);
+        let eligible = !clean.is_empty() && condition.as_ref().is_none_or(&mut applies);
+        let content = if condition.is_none() && requires.is_empty() {
+            block.content.clone()
+        } else {
+            clean
+        };
+        candidates.push((content, requires, eligible));
+    }
+
+    let mut remaining = vec![0; candidates.len()];
+    let mut dependents = vec![Vec::new(); candidates.len()];
+    let mut ready = VecDeque::new();
+    for (index, (_, requires, eligible)) in candidates.iter().enumerate() {
+        if !eligible {
+            continue;
+        }
+        remaining[index] = requires.len();
+        if requires.is_empty() {
+            ready.push_back(index);
+        }
+        for id in requires {
+            if let Some(Some(provider)) = by_id.get(id.as_str()) {
+                dependents[*provider].push(index);
+            }
+        }
+    }
+
+    let mut visible = vec![false; candidates.len()];
+    while let Some(provider) = ready.pop_front() {
+        visible[provider] = true;
+        for &dependent in &dependents[provider] {
+            remaining[dependent] -= 1;
+            if remaining[dependent] == 0 {
+                ready.push_back(dependent);
+            }
+        }
+    }
+
+    let mut projected = Vec::new();
+    let mut entries = candidates.into_iter().zip(visible);
+    for section in sections {
+        let mut blocks = Vec::new();
+        for block in &section.blocks {
+            let Some(((content, _, _), true)) = entries.next() else {
+                continue;
+            };
+            blocks.push(SkillBlock {
+                content,
+                ..block.clone()
+            });
+        }
+        if !blocks.is_empty() || section.blocks.is_empty() {
+            projected.push(SkillSection {
+                id: section.id.clone(),
+                title: section.title.clone(),
+                blocks,
+            });
+        }
+    }
+    projected
+}
+
 fn classify_block(block: &SkillBlock) -> SliceType {
     match block.block_type {
         BlockType::Rule => {

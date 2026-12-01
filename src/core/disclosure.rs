@@ -599,25 +599,14 @@ fn minimal_frontmatter(meta: &SkillMetadata) -> DisclosedFrontmatter {
 /// Extract just the headings from sections
 fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
     let mut out = String::new();
-    for section in sections {
-        // Overview is also injected into agent context. Never summarize an
-        // excluded block or expose the directive itself as the summary.
-        let first_visible = section.blocks.iter().find_map(|block| {
-            let (content, condition, _) = super::slicing::extract_block_directives(&block.content);
-            (condition
-                .as_ref()
-                .is_none_or(|predicate| predicate.evaluate(working_dir))
-                && !content.is_empty())
-            .then_some(content)
-        });
-        if first_visible.is_none() && !section.blocks.is_empty() {
-            continue;
-        }
+    for section in super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir)) {
         out.push_str("## ");
         out.push_str(&section.title);
         out.push('\n');
-        if let Some(content) = first_visible {
-            let summary: String = content
+        if let Some(block) = section.blocks.first() {
+            let summary: String = block
+                .content
+                .trim()
                 .lines()
                 .next()
                 .unwrap_or("")
@@ -634,29 +623,15 @@ fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
     out
 }
 
-/// Render sections to markdown, evaluating any `::: if <expr> :::` conditional blocks.
+/// Render the sections that can be disclosed in this working directory.
 fn render_sections(sections: &[SkillSection], working_dir: &Path) -> String {
     let mut out = String::new();
-    for section in sections {
-        let mut rendered_blocks = Vec::new();
-        for block in &section.blocks {
-            let (content, condition, _) = super::slicing::extract_block_directives(&block.content);
-            if condition
-                .as_ref()
-                .is_none_or(|pred| pred.evaluate(working_dir))
-                && !content.is_empty()
-            {
-                rendered_blocks.push(content);
-            }
-        }
-        if rendered_blocks.is_empty() && !section.blocks.is_empty() {
-            continue;
-        }
+    for section in super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir)) {
         out.push_str("## ");
         out.push_str(&section.title);
         out.push_str("\n\n");
-        for content in rendered_blocks {
-            out.push_str(&content);
+        for block in section.blocks {
+            out.push_str(block.content.trim());
             out.push_str("\n\n");
         }
     }
@@ -850,6 +825,71 @@ mod tests {
                     .contains("PROJECT_ONLY_CONTENT"),
                 "{plan:?}"
             );
+        }
+    }
+
+    #[test]
+    fn prerequisite_closure_is_required_at_every_unpacked_disclosure_level() {
+        use crate::core::skill::{BlockType, SkillBlock};
+        let dir = tempfile::tempdir().unwrap();
+        let block = |id: &str, content: &str| SkillBlock {
+            id: id.into(),
+            block_type: BlockType::Text,
+            content: content.into(),
+        };
+        let section = |title: &str, blocks| SkillSection {
+            id: title.to_lowercase(),
+            title: title.into(),
+            blocks,
+        };
+        let mut spec = SkillSpec::new("example", "Example");
+        spec.sections = vec![
+            section(
+                "Dependent",
+                vec![block("leaf", "::: requires middle :::\nUSE_PROVIDER")],
+            ),
+            section(
+                "Intermediate",
+                vec![block("middle", "::: requires base :::\nUSE_BASE")],
+            ),
+            section(
+                "Provider",
+                vec![block(
+                    "base",
+                    "::: if file:enabled :::\nBASE\n::: endif :::",
+                )],
+            ),
+            section("Available", vec![block("always", "ALWAYS")]),
+            section(
+                "Broken",
+                vec![block("missing", "::: requires absent :::\nBROKEN")],
+            ),
+            section(
+                "Cycle",
+                vec![
+                    block("left", "::: requires right :::\nCYCLE_LEFT"),
+                    block("right", "::: requires left :::\nCYCLE_RIGHT"),
+                ],
+            ),
+        ];
+        for enabled in [false, true] {
+            if enabled {
+                std::fs::write(dir.path().join("enabled"), "").unwrap();
+            }
+            for level in [
+                DisclosureLevel::Overview,
+                DisclosureLevel::Standard,
+                DisclosureLevel::Full,
+                DisclosureLevel::Complete,
+            ] {
+                let view = disclose_level_in_dir(&spec, &SkillAssets::default(), level, dir.path());
+                let body = view.body.unwrap();
+                assert_eq!(body.contains("USE_PROVIDER"), enabled, "{level:?}: {body}");
+                assert_eq!(body.contains("## Provider"), enabled);
+                assert!(body.contains("ALWAYS"));
+                assert!(!body.contains("BROKEN") && !body.contains("CYCLE"));
+                assert!(!body.contains("::: requires"));
+            }
         }
     }
 
