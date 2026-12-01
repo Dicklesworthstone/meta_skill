@@ -1435,3 +1435,137 @@ fn test_index_rejects_escaping_companions_before_changing_committed_package() ->
     assert_eq!(archive.read_committed_assets("safe-package")?, before);
     Ok(())
 }
+
+#[test]
+fn validate_repairs_canonical_sources_and_their_indexed_package() -> Result<()> {
+    let mut fixture = E2EFixture::new("validate_repair_canonical");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let (source, mut spec, evidence) = canonical_package(&fixture)?;
+    let package = fixture.skills_dirs["project"].join("mined-tests");
+    std::fs::rename(&source, &package)?;
+    std::fs::write(package.join("spec.lens.json"), "{}")?;
+    spec.metadata.description.clear();
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    std::fs::write(
+        package.join("SKILL.md"),
+        ms::core::spec_lens::compile_markdown(&spec),
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index source before repair");
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    let previous_embedding = db.get_embedding("mined-tests")?.expect("fixture embedding");
+    db.update_skill_quality("mined-tests", 0.875)?;
+    drop(db);
+
+    let output = fixture.run_ms(&["--robot", "validate", "--all", "--fix"]);
+    fixture.assert_success(&output, "repair indexed canonical sources");
+    let report = output.json();
+    let item = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["skill"] == "mined-tests")
+        .expect("canonical package report");
+    assert_eq!(item["roundtrip_ok"], true);
+    assert_eq!(item["fixes_applied"], 1);
+    assert!(
+        !item["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["field"] == "description")
+    );
+    spec.metadata.description = "TODO: Add description for Mined Tests".into();
+    let archive = fixture.ms_root.join("archive/skills/by-id/mined-tests");
+    for dir in [&package, &archive] {
+        let repaired: ms::core::SkillSpec =
+            serde_json::from_slice(&std::fs::read(dir.join("skill.spec.json"))?)?;
+        assert_eq!(
+            serde_json::to_value(&repaired)?,
+            serde_json::to_value(&spec)?
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SKILL.md"))?,
+            ms::core::spec_lens::compile_markdown(&spec)
+        );
+        let stored: ms::core::SkillEvidenceIndex =
+            serde_json::from_slice(&std::fs::read(dir.join("evidence.json"))?)?;
+        assert_eq!(
+            serde_json::to_value(stored)?,
+            serde_json::to_value(&evidence)?
+        );
+    }
+    let source_map: ms::core::skill::SpecLensMapping =
+        serde_json::from_slice(&std::fs::read(package.join("spec.lens.json"))?)?;
+    let block = &source_map.blocks[0];
+    let markdown = std::fs::read_to_string(package.join("SKILL.md"))?;
+    assert_eq!(block.block_id, "source-pattern-42");
+    assert_eq!(
+        &markdown[block.byte_range.0 as usize..block.byte_range.1 as usize],
+        "cargo test --workspace"
+    );
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let updated = db.get_skill("mined-tests")?.expect("active skill");
+    assert_eq!(updated.description, spec.metadata.description);
+    assert_eq!(updated.quality_score, 0.875);
+    assert_eq!(
+        db.get_evidence("mined-tests")?.rules["source-pattern-42"].len(),
+        1
+    );
+    assert_ne!(
+        db.get_embedding("mined-tests")?.unwrap().content_hash,
+        previous_embedding.content_hash
+    );
+    drop(db);
+    let search = fixture.run_ms(&["--robot", "search", "TODO", "--search-type", "bm25"]);
+    fixture.assert_success(&search, "find the repaired text without reindexing");
+    assert_eq!(search.json()["results"][0]["id"], "mined-tests");
+    let output = fixture.run_ms(&["--robot", "validate", "mined-tests", "--fix"]);
+    fixture.assert_success(&output, "repeat a completed repair by ID");
+    assert_eq!(output.json()["fixes_applied"].as_u64().unwrap_or(0), 0);
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_bad_sidecars_before_single_or_bulk_repair() -> Result<()> {
+    let mut fixture = E2EFixture::new("validate_rejects_invalid_sidecars");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let (source, spec, mut evidence) = canonical_package(&fixture)?;
+    let package = fixture.skills_dirs["project"].join("mined-tests");
+    std::fs::rename(&source, &package)?;
+    let path = package.to_str().unwrap();
+    let original = std::fs::read(package.join("SKILL.md"))?;
+    evidence.rules.get_mut("source-pattern-42").unwrap()[0].snippet_hash = "bad".into();
+    std::fs::write(
+        package.join("evidence.json"),
+        serde_json::to_vec(&evidence)?,
+    )?;
+    let spec_path = package.join("skill.spec.json");
+    for selector in [path, spec_path.to_str().unwrap(), "--all"] {
+        let output = fixture.run_ms(&["--robot", "validate", selector, "--fix"]);
+        assert!(!output.success, "{}", output.stdout);
+        assert!(output.json().to_string().contains("excerpt hash mismatch"));
+        assert_eq!(std::fs::read(package.join("SKILL.md"))?, original);
+    }
+    std::fs::write(package.join("SKILL.md"), "stale rendering")?;
+    let output = fixture.run_ms(&["--robot", "validate", path]);
+    assert!(!output.success);
+    assert!(
+        output
+            .json()
+            .to_string()
+            .contains("does not compile to SKILL.md")
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(
+            package.join("skill.spec.json")
+        )?)?,
+        serde_json::to_value(&spec)?
+    );
+    Ok(())
+}

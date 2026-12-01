@@ -1,5 +1,7 @@
 //! ms validate - Validate skill specs (optionally with UBS)
 
+use std::path::Path;
+
 use clap::Args;
 use serde::Serialize;
 
@@ -7,7 +9,7 @@ use crate::app::AppContext;
 use crate::cli::commands::resolve_skill_markdown;
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_human, emit_json};
-use crate::core::spec_lens::{SpecLens, compile_markdown, parse_markdown};
+use crate::core::spec_lens::{SpecLens, compile_markdown};
 use crate::core::validation::{ValidationWarning, validate, validate_with_ubs};
 use crate::error::{MsError, Result};
 use crate::lint::rules::all_rules;
@@ -17,7 +19,7 @@ use crate::security::SafetyGate;
 
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    /// Skill ID or path to SKILL.md
+    /// Skill ID, package directory, Markdown file, or canonical package sidecar
     pub skill: Option<String>,
 
     /// Validate all discovered skills
@@ -69,8 +71,6 @@ fn run_lint_engine(
         let all_ok = fix_res.all_succeeded();
         if fixed_count > 0 {
             let updated_md = compile_markdown(spec);
-            std::fs::write(skill_md, &updated_md)
-                .map_err(|err| MsError::Config(format!("write {}: {err}", skill_md.display())))?;
             let updated_ctx = crate::lint::ValidationContext::new(spec, engine.config())
                 .with_repository(&repo)
                 .with_source(&updated_md)
@@ -82,11 +82,63 @@ fn run_lint_engine(
     Ok((res, fix_info))
 }
 
+struct ValidatedSkill {
+    id: String,
+    warnings: Vec<ValidationWarning>,
+    roundtrip_ok: bool,
+    lint_res: ValidationResult,
+    fix_info: Option<(usize, bool)>,
+    ubs_result: Option<UbsResult>,
+}
+
+fn validate_source(ctx: &AppContext, path: &Path, args: &ValidateArgs) -> Result<ValidatedSkill> {
+    let path = std::path::absolute(path)?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|err| MsError::Config(format!("read {}: {err}", path.display())))?;
+    let (original, evidence) = super::edit::read_authoring_source(&path, &raw)?;
+    let mut spec = original.clone();
+    let (lint_res, fix_info) = run_lint_engine(ctx, &mut spec, &raw, &path, args.fix, args.lint)?;
+    let mut warnings = validate(&spec)?;
+    if fix_info.is_some_and(|(count, _)| count > 0) {
+        super::edit::publish_skill_change(ctx, &path, &original, &spec, evidence)?;
+    }
+    // Reading (or publishing) a canonical package already verified its Markdown
+    // projection. Arbitrary stable block IDs are only represented in the sidecar.
+    let has_canonical = path.file_name().is_some_and(|name| name == "SKILL.md")
+        && path.with_file_name("skill.spec.json").try_exists()?;
+    let roundtrip_ok = has_canonical || SpecLens.verify_roundtrip(&spec).is_ok();
+    if !roundtrip_ok {
+        warnings.push(ValidationWarning {
+            field: "roundtrip".to_string(),
+            message: "Markdown compilation roundtrip did not preserve spec semantics".to_string(),
+        });
+    }
+    let ubs_result = if args.ubs {
+        let gate = SafetyGate::from_context(ctx);
+        let client = UbsClient::new(None).with_safety(gate);
+        Some(validate_with_ubs(&spec, &client)?)
+    } else {
+        None
+    };
+    Ok(ValidatedSkill {
+        id: spec.metadata.id,
+        warnings,
+        roundtrip_ok,
+        lint_res,
+        fix_info,
+        ubs_result,
+    })
+}
+
 pub fn run(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
     if !args.all && args.skill.is_none() {
         return Err(MsError::Config("missing skill (or use --all)".to_string()));
     }
 
+    let _lock = args
+        .fix
+        .then(|| crate::storage::GlobalLock::acquire(&ctx.ms_root))
+        .transpose()?;
     if args.all {
         let skill_files = crate::cli::commands::discover_skill_markdowns(ctx)?;
         if skill_files.is_empty() {
@@ -99,37 +151,18 @@ pub fn run(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
         let mut lint_failed = false;
 
         for skill_md in skill_files {
-            let raw = std::fs::read_to_string(&skill_md).map_err(|err| {
-                crate::error::MsError::Config(format!("read {}: {err}", skill_md.display()))
-            })?;
-            let mut spec = parse_markdown(&raw)?;
-            let roundtrip_ok = SpecLens.verify_roundtrip(&spec).is_ok();
-            let mut warnings = validate(&spec)?;
-            if !roundtrip_ok {
-                warnings.push(ValidationWarning {
-                    field: "roundtrip".to_string(),
-                    message: "Markdown compilation roundtrip did not preserve spec semantics"
-                        .to_string(),
-                });
-            }
-            let (lint_res, fix_info) =
-                run_lint_engine(ctx, &mut spec, &raw, &skill_md, args.fix, args.lint)?;
-            if args.lint && !lint_res.passed {
-                lint_failed = true;
-            }
-            let ubs_result = if args.ubs {
-                let gate = SafetyGate::from_context(ctx);
-                let client = UbsClient::new(None).with_safety(gate);
-                let res = validate_with_ubs(&spec, &client)?;
-                if !res.is_clean() {
-                    ubs_failed = true;
-                }
-                Some(res)
-            } else {
-                None
-            };
+            let ValidatedSkill {
+                id,
+                warnings,
+                roundtrip_ok,
+                lint_res,
+                fix_info,
+                ubs_result,
+            } = validate_source(ctx, &skill_md, args)?;
+            lint_failed |= args.lint && !lint_res.passed;
+            ubs_failed |= ubs_result.as_ref().is_some_and(|result| !result.is_clean());
             reports.push(build_report(
-                &spec.metadata.id,
+                &id,
                 &skill_md,
                 &warnings,
                 ubs_result.as_ref(),
@@ -210,29 +243,21 @@ pub fn run(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
     }
 
     let skill_arg = args.skill.as_deref().unwrap_or_default();
-    let skill_md = resolve_skill_markdown(ctx, skill_arg)?;
-    let raw = std::fs::read_to_string(&skill_md).map_err(|err| {
-        crate::error::MsError::Config(format!("read {}: {err}", skill_md.display()))
-    })?;
-    let mut spec = parse_markdown(&raw)?;
-    let roundtrip_ok = SpecLens.verify_roundtrip(&spec).is_ok();
-
-    let mut warnings = validate(&spec)?;
-    if !roundtrip_ok {
-        warnings.push(ValidationWarning {
-            field: "roundtrip".to_string(),
-            message: "Markdown compilation roundtrip did not preserve spec semantics".to_string(),
-        });
-    }
-    let (lint_res, fix_info) =
-        run_lint_engine(ctx, &mut spec, &raw, &skill_md, args.fix, args.lint)?;
-    let ubs_result = if args.ubs {
-        let gate = SafetyGate::from_context(ctx);
-        let client = UbsClient::new(None).with_safety(gate);
-        Some(validate_with_ubs(&spec, &client)?)
-    } else {
-        None
+    let target = resolve_skill_markdown(ctx, skill_arg)?;
+    let skill_md = match target.file_name().and_then(|name| name.to_str()) {
+        Some("skill.spec.json" | "evidence.json" | "spec.lens.json") => {
+            target.with_file_name("SKILL.md")
+        }
+        _ => target,
     };
+    let ValidatedSkill {
+        warnings,
+        roundtrip_ok,
+        lint_res,
+        fix_info,
+        ubs_result,
+        ..
+    } = validate_source(ctx, &skill_md, args)?;
 
     let ubs_failed = ubs_result.as_ref().is_some_and(|result| !result.is_clean());
     let lint_failed = args.lint && !lint_res.passed;

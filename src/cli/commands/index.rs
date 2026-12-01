@@ -1392,6 +1392,23 @@ pub(super) fn refresh_registry_search(ctx: &AppContext) -> Result<usize> {
     }
 }
 
+/// Refresh the committed source and its dependents under the author's writer lock.
+pub(super) fn refresh_published_skill(ctx: &AppContext, changed_ids: &[String]) -> Result<()> {
+    let cache = ResolutionCache::new();
+    cache.load_from_db(ctx.db.conn())?;
+    let embedder = build_index_embedder(ctx);
+    let refreshed = refresh_search_records(ctx, &cache, changed_ids, embedder.as_deref())?;
+    cache.save_graph_to_db(ctx.db.conn())?;
+    ctx.search.commit()?;
+    ctx.cache.clear();
+    if let Some((failed, reason)) = refreshed.errors.first() {
+        return Err(MsError::ValidationFailed(format!(
+            "search refresh for {failed}: {reason}"
+        )));
+    }
+    Ok(())
+}
+
 struct SearchRefreshSummary {
     embedded: usize,
     errors: Vec<(String, String)>,

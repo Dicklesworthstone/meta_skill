@@ -3,12 +3,12 @@
 use clap::Args;
 
 use crate::core::recovery::write_source_files;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::app::AppContext;
 use crate::cli::commands::resolve_skill_markdown;
-use crate::core::spec_lens::{compile_markdown, parse_markdown};
+use crate::core::spec_lens::compile_markdown;
 use crate::core::{SkillEvidenceIndex, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
@@ -39,12 +39,7 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
     let raw = std::fs::read_to_string(&skill_md).map_err(|err| {
         crate::error::MsError::Config(format!("read {}: {err}", skill_md.display()))
     })?;
-    let package = skill_md.file_name().is_some_and(|name| name == "SKILL.md");
-    let (spec, evidence) = if package {
-        crate::core::validation::read_skill_package(&skill_md, &raw)?
-    } else {
-        (parse_markdown(&raw)?, None)
-    };
+    let (spec, evidence) = read_authoring_source(&skill_md, &raw)?;
     let yaml = if args.meta {
         serde_yaml::to_string(&spec.metadata)
             .map_err(|err| crate::error::MsError::Config(format!("serialize metadata: {err}")))?
@@ -83,16 +78,52 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
         serde_yaml::from_str(&updated_yaml)
             .map_err(|err| crate::error::MsError::ValidationFailed(format!("spec parse: {err}")))?
     };
+    publish_skill_change(ctx, &skill_md, &spec, &updated_spec, evidence)?;
+    record_field_history(skill_dir, &spec, &updated_spec)?;
+    Ok(())
+}
+
+/// A loose Markdown file does not own the sidecars in its containing directory.
+pub(super) fn read_authoring_source(
+    path: &Path,
+    markdown: &str,
+) -> Result<(SkillSpec, Option<SkillEvidenceIndex>)> {
+    if path.file_name().is_some_and(|name| name == "SKILL.md") {
+        crate::core::validation::read_skill_package(path, markdown)
+    } else {
+        crate::core::validation::parse_skill_package(path, markdown, None, None)
+    }
+}
+
+/// Publish a checked authoring change while the caller holds the global writer lock.
+pub(super) fn publish_skill_change(
+    ctx: &AppContext,
+    skill_md: &Path,
+    spec: &SkillSpec,
+    updated_spec: &SkillSpec,
+    evidence: Option<SkillEvidenceIndex>,
+) -> Result<()> {
+    let package = skill_md.file_name().is_some_and(|name| name == "SKILL.md");
+    let skill_dir = skill_md
+        .parent()
+        .ok_or_else(|| MsError::Config("invalid skill path".into()))?;
     let existing = ctx.db.get_skill(&spec.metadata.id)?;
     if updated_spec.metadata.id != spec.metadata.id && existing.is_some() {
         return Err(MsError::ValidationFailed(
             "changing the ID of an indexed skill would detach its history".into(),
         ));
     }
-    let formatted = compile_markdown(&updated_spec);
-    let spec_json = serde_json::to_string_pretty(&updated_spec)?;
+    let lens_path = skill_dir.join("spec.lens.json");
+    let (formatted, lens_json) = if package && lens_path.try_exists()? {
+        crate::security::path_policy::deny_symlink_escape(&lens_path, skill_dir)?;
+        let (markdown, lens) = crate::core::spec_lens::compile_with_lens(updated_spec)?;
+        (markdown, Some(serde_json::to_string_pretty(&lens)?))
+    } else {
+        (compile_markdown(updated_spec), None)
+    };
+    let spec_json = serde_json::to_string_pretty(updated_spec)?;
     let next_evidence = evidence.map(|mut evidence| {
-        reconcile_evidence(&spec, &updated_spec, &mut evidence);
+        reconcile_evidence(spec, updated_spec, &mut evidence);
         evidence
     });
     let evidence_json = next_evidence
@@ -100,14 +131,14 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
         .map(serde_json::to_string_pretty)
         .transpose()?;
     crate::core::validation::parse_skill_package(
-        &skill_md,
+        skill_md,
         &formatted,
         Some(&spec_json),
         evidence_json.as_deref(),
     )?;
     if !package {
         // A standalone Markdown file has no dedicated directory for canonical sidecars.
-        crate::core::spec_lens::SpecLens.verify_roundtrip(&updated_spec)?;
+        crate::core::spec_lens::SpecLens.verify_roundtrip(updated_spec)?;
     }
     if updated_spec.metadata.id != spec.metadata.id
         && ctx.db.get_skill(&updated_spec.metadata.id)?.is_some()
@@ -116,17 +147,19 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
             "edited ID already belongs to an indexed skill".into(),
         ));
     }
-    if !publish_indexed_skill(ctx, &skill_md, &updated_spec, next_evidence.as_ref())? {
-        let mut files = vec![(skill_md.clone(), formatted.as_bytes())];
+    publish_with_source(ctx, skill_md, updated_spec, next_evidence.as_ref(), || {
+        let mut files = vec![(skill_md.to_path_buf(), formatted.as_bytes())];
         if package {
             files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
+            if let Some(json) = &lens_json {
+                files.push((lens_path, json.as_bytes()));
+            }
             if let Some(json) = &evidence_json {
                 files.push((skill_dir.join("evidence.json"), json.as_bytes()));
             }
         }
-        write_source_files(&files)?;
-    }
-    record_field_history(skill_dir, &spec, &updated_spec)?;
+        write_source_files(&files)
+    })?;
     Ok(())
 }
 
@@ -138,8 +171,19 @@ pub(super) fn publish_indexed_skill(
     spec: &SkillSpec,
     source_evidence: Option<&SkillEvidenceIndex>,
 ) -> Result<bool> {
+    publish_with_source(ctx, markdown, spec, source_evidence, || Ok(()))
+}
+
+fn publish_with_source(
+    ctx: &AppContext,
+    markdown: &Path,
+    spec: &SkillSpec,
+    source_evidence: Option<&SkillEvidenceIndex>,
+    write_source: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let id = &spec.metadata.id;
     let Some(existing) = ctx.db.get_skill(id)? else {
+        write_source()?;
         return Ok(false);
     };
     let editing_archive = ctx
@@ -151,6 +195,7 @@ pub(super) fn publish_indexed_skill(
         && ctx.db.get_skill_origin(id)?.is_some()
         && !ctx.db.skill_came_from(id, markdown)?
     {
+        write_source()?;
         return Ok(false);
     }
     ctx.require_writable_search()?;
@@ -173,17 +218,22 @@ pub(super) fn publish_indexed_skill(
         reconcile_evidence(&previous, spec, &mut evidence);
         archived = Some(evidence);
     }
-    tx_mgr.write_skills_batch_with_evidence(&[(
-        spec,
-        layer,
-        source_evidence.or(archived.as_ref()),
-    )])?;
-    let record = ctx
-        .db
-        .get_skill(id)?
-        .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
-    ctx.search.index_skill(&record)?;
-    ctx.search.commit()?;
+    // The archive transaction itself writes its package. For an external
+    // source, fail a grouped source write before changing the active registry.
+    if !editing_archive {
+        write_source()?;
+    }
+    let publication = tx_mgr
+        .write_skills_batch_with_evidence(&[(spec, layer, source_evidence.or(archived.as_ref()))])
+        .and_then(|()| super::index::refresh_published_skill(ctx, std::slice::from_ref(id)));
+    if editing_archive {
+        publication?;
+    } else {
+        publication.map_err(|error| MsError::TransactionFailed(format!(
+            "could not finish publishing {}: {error}. After correcting the cause, run ms edit on {} and save the source unchanged to retry the archive and search updates.",
+            id, markdown.display()
+        )))?;
+    }
     Ok(editing_archive)
 }
 
