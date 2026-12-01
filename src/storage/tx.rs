@@ -484,6 +484,89 @@ struct BatchSkillEntry {
     previous_was_canonical: Option<bool>,
 }
 
+/// A merge publishes its complete packages and replacement metadata together.
+/// Exact alias preimages prevent recovery from overwriting a later edit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SkillMergePayload {
+    entries: Vec<BatchSkillEntry>,
+    primary: String,
+    secondary: String,
+    reason: String,
+    aliases: Vec<MergeAlias>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MergeAliasState {
+    skill_id: String,
+    alias_type: String,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MergeAlias {
+    alias: String,
+    before: Option<MergeAliasState>,
+    after: MergeAliasState,
+}
+
+impl SkillMergePayload {
+    fn finalize(&self, db: &Database) -> Result<()> {
+        let primary = db.get_skill(&self.primary)?.ok_or_else(|| {
+            MsError::TransactionFailed("merge target disappeared before finalization".into())
+        })?;
+        if primary.is_deprecated || db.resolve_alias(&self.primary)?.is_some() {
+            return Err(MsError::TransactionFailed(
+                "merge target was deprecated or redirected; preserved merge journal".into(),
+            ));
+        }
+        let secondary = db.get_skill(&self.secondary)?.ok_or_else(|| {
+            MsError::TransactionFailed("merge source disappeared before finalization".into())
+        })?;
+        let previous = self
+            .entries
+            .iter()
+            .find(|entry| entry.skill.metadata.id == self.secondary)
+            .and_then(|entry| entry.previous.as_ref())
+            .ok_or_else(|| MsError::TransactionFailed("merge source preimage is missing".into()))?;
+        let original = secondary.is_deprecated == previous.is_deprecated
+            && secondary.deprecation_reason == previous.deprecation_reason;
+        let already_applied = secondary.is_deprecated
+            && secondary.deprecation_reason.as_deref() == Some(self.reason.as_str());
+        if !original && !already_applied {
+            return Err(MsError::TransactionFailed(
+                "merge source deprecation changed; preserved merge journal".into(),
+            ));
+        }
+        let aliases = db.list_aliases(None)?;
+        for change in &self.aliases {
+            let actual = aliases
+                .iter()
+                .find(|alias| alias.alias == change.alias)
+                .map(|alias| MergeAliasState {
+                    skill_id: alias.skill_id.clone(),
+                    alias_type: alias.alias_type.clone(),
+                    created_at: alias.created_at.clone(),
+                });
+            if actual != change.before && actual.as_ref() != Some(&change.after) {
+                return Err(MsError::TransactionFailed(format!(
+                    "alias '{}' changed during merge; preserved merge journal",
+                    change.alias
+                )));
+            }
+        }
+        db.update_skill_deprecation(&self.secondary, true, Some(&self.reason))?;
+        for change in &self.aliases {
+            db.upsert_alias(
+                &change.alias,
+                &change.after.skill_id,
+                &change.after.alias_type,
+                &change.after.created_at,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Two-Phase Commit transaction manager for dual persistence
 pub struct TxManager {
     db: Arc<Database>,
@@ -740,6 +823,113 @@ impl TxManager {
         Ok(())
     }
 
+    /// Publish a lossless merge and atomically redirect the retired skill's aliases.
+    /// Both packages are pinned in the journal; callers must hold the global lock.
+    pub fn merge_skill_packages(
+        &self,
+        primary: (
+            &SkillSpec,
+            SkillLayer,
+            &crate::core::SkillEvidenceIndex,
+            &AssetSnapshot,
+        ),
+        secondary: (
+            &SkillSpec,
+            SkillLayer,
+            &crate::core::SkillEvidenceIndex,
+            &AssetSnapshot,
+        ),
+        reason: &str,
+    ) -> Result<()> {
+        let primary_id = &primary.0.metadata.id;
+        let secondary_id = &secondary.0.metadata.id;
+        if primary_id == secondary_id {
+            return Err(MsError::ValidationFailed(
+                "cannot merge a skill into itself".into(),
+            ));
+        }
+        primary.3.validate()?;
+        secondary.3.validate()?;
+        self.recover()?;
+        if self.db.resolve_alias(primary_id)?.is_some() {
+            return Err(MsError::ValidationFailed(
+                "merge target must not itself be an alias".into(),
+            ));
+        }
+        let mut entries = Vec::new();
+        for (spec, layer, evidence, assets) in [primary, secondary] {
+            let previous = self
+                .db
+                .get_skill(&spec.metadata.id)?
+                .ok_or_else(|| MsError::SkillNotFound(spec.metadata.id.clone()))?;
+            if previous.is_deprecated {
+                return Err(MsError::ValidationFailed(format!(
+                    "skill '{}' is already deprecated; choose an active merge source and target",
+                    spec.metadata.id
+                )));
+            }
+            entries.push(BatchSkillEntry {
+                skill: spec.clone(),
+                layer,
+                evidence: Some(evidence.clone()),
+                assets: Some(assets.clone()),
+                previous: Some(previous),
+                previous_was_canonical: Some(self.git.skill_committed(&spec.metadata.id)?),
+            });
+        }
+        let stored_aliases = self.db.list_aliases(None)?;
+        let mut aliases = Vec::new();
+        for alias in &stored_aliases {
+            if alias.alias == *secondary_id && alias.skill_id != *primary_id {
+                return Err(MsError::ValidationFailed(format!(
+                    "merge source '{}' already redirects to '{}'",
+                    secondary_id, alias.skill_id
+                )));
+            }
+            if alias.skill_id == *secondary_id || alias.alias == *secondary_id {
+                let before = MergeAliasState {
+                    skill_id: alias.skill_id.clone(),
+                    alias_type: alias.alias_type.clone(),
+                    created_at: alias.created_at.clone(),
+                };
+                let mut after = before.clone();
+                after.skill_id = primary_id.clone();
+                if alias.alias == *secondary_id {
+                    after.alias_type = "deprecated".into();
+                }
+                aliases.push(MergeAlias {
+                    alias: alias.alias.clone(),
+                    before: Some(before),
+                    after,
+                });
+            }
+        }
+        if !aliases.iter().any(|alias| alias.alias == *secondary_id) {
+            aliases.push(MergeAlias {
+                alias: secondary_id.clone(),
+                before: None,
+                after: MergeAliasState {
+                    skill_id: primary_id.clone(),
+                    alias_type: "deprecated".into(),
+                    created_at: Utc::now().to_rfc3339(),
+                },
+            });
+        }
+        let payload = SkillMergePayload {
+            entries,
+            primary: primary_id.clone(),
+            secondary: secondary_id.clone(),
+            reason: reason.to_string(),
+            aliases,
+        };
+        let tx = TxRecord::prepare("skill_merge", primary_id, &payload)?;
+        self.write_tx_record(&tx)?;
+        let tx = self.db_write_pending_batch(&tx, &payload.entries)?;
+        let tx = self.git_commit_batch(&tx, &payload.entries)?;
+        let tx = self.db_mark_committed_batch(&tx, &payload.entries)?;
+        self.cleanup_tx(&tx)
+    }
+
     /// Delete a skill with 2PC guarantees (acquiring the global lock).
     pub fn delete_skill_locked(&self, skill_id: &str) -> Result<()> {
         let _lock = GlobalLock::acquire_timeout(&self.ms_root, Duration::from_secs(30))?
@@ -837,6 +1027,14 @@ impl TxManager {
             "skill_batch" => {
                 let entries: Vec<BatchSkillEntry> = serde_json::from_str(&tx.payload_json)?;
                 entries
+                    .into_iter()
+                    .map(|entry| entry.skill.metadata.id)
+                    .collect()
+            }
+            "skill_merge" => {
+                let merge: SkillMergePayload = serde_json::from_str(&tx.payload_json)?;
+                merge
+                    .entries
                     .into_iter()
                     .map(|entry| entry.skill.metadata.id)
                     .collect()
@@ -1034,6 +1232,10 @@ impl TxManager {
     ) -> Result<TxRecord> {
         use sha2::{Digest, Sha256};
 
+        let merge = (tx.entity_type == "skill_merge")
+            .then(|| serde_json::from_str::<SkillMergePayload>(&tx.payload_json))
+            .transpose()?;
+
         debug!(
             "Phase: complete batch (tx={}, count={})",
             tx.id,
@@ -1169,6 +1371,9 @@ impl TxManager {
                     }
                 }
             }
+            if let Some(merge) = &merge {
+                merge.finalize(db)?;
+            }
             db.update_tx_phase(&tx.id, TxPhase::Complete)?;
             Ok(())
         })?;
@@ -1218,7 +1423,7 @@ impl TxManager {
             // Handle delete_skill transactions differently from write transactions
             if tx.entity_type == "delete_skill" {
                 self.recover_delete_tx(&tx, &mut report)?;
-            } else if tx.entity_type == "skill_batch" {
+            } else if matches!(tx.entity_type.as_str(), "skill_batch" | "skill_merge") {
                 self.recover_batch_write_tx(&tx, &mut report)?;
             } else {
                 self.recover_write_tx(&tx, &mut report)?;
@@ -1272,8 +1477,12 @@ impl TxManager {
 
     /// Recover a batch write transaction (`entity_type` = "skill_batch")
     fn recover_batch_write_tx(&self, tx: &TxRecord, report: &mut RecoveryReport) -> Result<()> {
-        let entries: Vec<BatchSkillEntry> = serde_json::from_str(&tx.payload_json)
-            .map_err(|e| MsError::TransactionFailed(format!("deserialize batch tx: {e}")))?;
+        let entries: Vec<BatchSkillEntry> = if tx.entity_type == "skill_merge" {
+            serde_json::from_str::<SkillMergePayload>(&tx.payload_json)?.entries
+        } else {
+            serde_json::from_str(&tx.payload_json)
+                .map_err(|e| MsError::TransactionFailed(format!("deserialize batch tx: {e}")))?
+        };
         match tx.phase {
             TxPhase::Prepare => {
                 info!("Rolling back prepare-only batch tx: {}", tx.id);
@@ -1743,6 +1952,348 @@ mod tests {
         fs::write(source.join("SKILL.md"), "# Source\n").unwrap();
         fs::write(source.join("scripts/nested/check.sh"), content).unwrap();
         crate::core::assets::discover(&source.join("SKILL.md")).unwrap()
+    }
+
+    fn merge_recovery_payload(
+        manager: &TxManager,
+        primary: &SkillSpec,
+        secondary: &SkillSpec,
+    ) -> SkillMergePayload {
+        SkillMergePayload {
+            entries: [primary, secondary]
+                .into_iter()
+                .map(|skill| BatchSkillEntry {
+                    skill: skill.clone(),
+                    layer: SkillLayer::Project,
+                    evidence: Some(crate::core::SkillEvidenceIndex::default()),
+                    assets: Some(AssetSnapshot::default()),
+                    previous: manager.db.get_skill(&skill.metadata.id).unwrap(),
+                    previous_was_canonical: Some(true),
+                })
+                .collect(),
+            primary: primary.metadata.id.clone(),
+            secondary: secondary.metadata.id.clone(),
+            reason: "merged into primary".into(),
+            aliases: vec![MergeAlias {
+                alias: secondary.metadata.id.clone(),
+                before: None,
+                after: MergeAliasState {
+                    skill_id: primary.metadata.id.clone(),
+                    alias_type: "deprecated".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn merge_publishes_assets_evidence_deprecation_and_existing_aliases_together() {
+        use crate::core::{BlockType, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex};
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let mut primary = sample_skill("merge-primary");
+        let secondary = sample_skill("merge-secondary");
+        manager.write_skill(&primary).unwrap();
+        manager.write_skill(&secondary).unwrap();
+        db.upsert_alias(
+            "shortcut",
+            &secondary.metadata.id,
+            "dedup_alias",
+            "2026-01-01",
+        )
+        .unwrap();
+        let empty_evidence = SkillEvidenceIndex::default();
+        let empty_assets = AssetSnapshot::default();
+        assert!(
+            manager
+                .merge_skill_packages(
+                    (
+                        &primary,
+                        SkillLayer::Project,
+                        &empty_evidence,
+                        &empty_assets
+                    ),
+                    (
+                        &primary,
+                        SkillLayer::Project,
+                        &empty_evidence,
+                        &empty_assets
+                    ),
+                    "invalid self merge",
+                )
+                .is_err()
+        );
+        assert!(db.resolve_alias(&primary.metadata.id).unwrap().is_none());
+        primary.sections[0].blocks.push(SkillBlock {
+            id: "retained-rule".into(),
+            block_type: BlockType::Rule,
+            content: "Retain the merged package.".into(),
+        });
+        let assets = captured_assets(&dir.path().join("source"), "#!/bin/sh\necho retained\n");
+        let mut evidence = SkillEvidenceIndex::default();
+        evidence.rules.insert(
+            "retained-rule".into(),
+            vec![EvidenceRef {
+                session_id: "merge-session".into(),
+                message_range: (1, 2),
+                snippet_hash: "pointer".into(),
+                excerpt: None,
+                level: EvidenceLevel::Pointer,
+                confidence: 0.9,
+            }],
+        );
+        evidence.coverage.total_rules = 1;
+        evidence.coverage.rules_with_evidence = 1;
+        evidence.coverage.avg_confidence = 0.9;
+        manager
+            .merge_skill_packages(
+                (&primary, SkillLayer::Project, &evidence, &assets),
+                (
+                    &secondary,
+                    SkillLayer::Project,
+                    &empty_evidence,
+                    &empty_assets,
+                ),
+                "merged into primary",
+            )
+            .unwrap();
+        assert!(
+            git.skill_package_committed(&primary, Some(&evidence), Some(&assets))
+                .unwrap()
+        );
+        assert!(
+            git.skill_package_committed(&secondary, Some(&empty_evidence), Some(&empty_assets))
+                .unwrap()
+        );
+        assert_eq!(
+            db.get_evidence(&primary.metadata.id).unwrap().rules["retained-rule"][0].session_id,
+            "merge-session"
+        );
+        let retired = db.get_skill(&secondary.metadata.id).unwrap().unwrap();
+        assert!(retired.is_deprecated);
+        assert_eq!(
+            retired.deprecation_reason.as_deref(),
+            Some("merged into primary")
+        );
+        for alias in [secondary.metadata.id.as_str(), "shortcut"] {
+            assert_eq!(
+                db.resolve_alias(alias).unwrap().unwrap().canonical_id,
+                primary.metadata.id
+            );
+        }
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+        assert!(!TxManager::has_pending_records(dir.path()).unwrap());
+        assert!(!manager.recover().unwrap().had_work());
+    }
+
+    #[test]
+    fn interrupted_merge_recovers_only_after_both_packages_commit() {
+        for commit_git in [false, true] {
+            let dir = tempdir().unwrap();
+            let original = sample_skill("merge-recovery-primary");
+            let secondary = sample_skill("merge-recovery-secondary");
+            let mut merged = original.clone();
+            merged.metadata.description = "Merged canonical content".into();
+            {
+                let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+                let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+                let manager = TxManager::new(db.clone(), git, dir.path().to_path_buf()).unwrap();
+                manager.write_skill(&original).unwrap();
+                manager.write_skill(&secondary).unwrap();
+                let payload = merge_recovery_payload(&manager, &merged, &secondary);
+                let tx = TxRecord::prepare("skill_merge", &merged.metadata.id, &payload).unwrap();
+                manager.write_tx_record(&tx).unwrap();
+                let pending = manager
+                    .db_write_pending_batch(&tx, &payload.entries)
+                    .unwrap();
+                if commit_git {
+                    manager
+                        .git_commit_batch(&pending, &payload.entries)
+                        .unwrap();
+                }
+                assert!(
+                    !db.get_skill(&secondary.metadata.id)
+                        .unwrap()
+                        .unwrap()
+                        .is_deprecated
+                );
+                assert!(db.resolve_alias(&secondary.metadata.id).unwrap().is_none());
+            }
+            let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+            let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+            let manager =
+                TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+            let report = manager.recover().unwrap();
+            let retired = db.get_skill(&secondary.metadata.id).unwrap().unwrap();
+            if commit_git {
+                assert_eq!(report.completed, 1);
+                assert!(retired.is_deprecated);
+                assert_eq!(
+                    retired.deprecation_reason.as_deref(),
+                    Some("merged into primary")
+                );
+                assert_eq!(
+                    db.resolve_alias(&secondary.metadata.id)
+                        .unwrap()
+                        .unwrap()
+                        .canonical_id,
+                    merged.metadata.id
+                );
+                assert_eq!(
+                    git.read_committed_skill(&merged.metadata.id)
+                        .unwrap()
+                        .unwrap()
+                        .metadata
+                        .description,
+                    merged.metadata.description
+                );
+            } else {
+                assert_eq!(report.rolled_back, 1);
+                assert!(!retired.is_deprecated);
+                assert!(db.resolve_alias(&secondary.metadata.id).unwrap().is_none());
+                assert_eq!(
+                    git.read_committed_skill(&original.metadata.id)
+                        .unwrap()
+                        .unwrap()
+                        .metadata
+                        .description,
+                    original.metadata.description
+                );
+                assert_eq!(
+                    db.get_skill(&original.metadata.id)
+                        .unwrap()
+                        .unwrap()
+                        .description,
+                    original.metadata.description
+                );
+            }
+            assert!(db.list_incomplete_transactions().unwrap().is_empty());
+            assert!(!TxManager::has_pending_records(dir.path()).unwrap());
+            assert!(!manager.recover().unwrap().had_work());
+        }
+    }
+
+    #[test]
+    fn merge_recovery_preserves_later_alias_edits_and_retains_its_journal() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let mut primary = sample_skill("merge-alias-primary");
+        let secondary = sample_skill("merge-alias-secondary");
+        let unrelated = sample_skill("merge-alias-unrelated");
+        for skill in [&primary, &secondary, &unrelated] {
+            manager.write_skill(skill).unwrap();
+        }
+        primary.metadata.description = "Committed merged version".into();
+        let mut payload = merge_recovery_payload(&manager, &primary, &secondary);
+        db.upsert_alias(
+            "existing-shortcut",
+            &secondary.metadata.id,
+            "dedup_alias",
+            "before",
+        )
+        .unwrap();
+        payload.aliases.push(MergeAlias {
+            alias: "existing-shortcut".into(),
+            before: Some(MergeAliasState {
+                skill_id: secondary.metadata.id.clone(),
+                alias_type: "dedup_alias".into(),
+                created_at: "before".into(),
+            }),
+            after: MergeAliasState {
+                skill_id: primary.metadata.id.clone(),
+                alias_type: "dedup_alias".into(),
+                created_at: "before".into(),
+            },
+        });
+        let tx = TxRecord::prepare("skill_merge", &primary.metadata.id, &payload).unwrap();
+        manager.write_tx_record(&tx).unwrap();
+        let pending = manager
+            .db_write_pending_batch(&tx, &payload.entries)
+            .unwrap();
+        manager
+            .git_commit_batch(&pending, &payload.entries)
+            .unwrap();
+        db.upsert_alias(
+            "existing-shortcut",
+            &unrelated.metadata.id,
+            "manual",
+            "later",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let error = manager.recover().unwrap_err().to_string();
+            assert!(
+                error.contains("existing-shortcut") && error.contains("changed"),
+                "{error}"
+            );
+            assert_eq!(
+                db.resolve_alias("existing-shortcut")
+                    .unwrap()
+                    .unwrap()
+                    .canonical_id,
+                unrelated.metadata.id
+            );
+            assert!(db.resolve_alias(&secondary.metadata.id).unwrap().is_none());
+            assert!(
+                !db.get_skill(&secondary.metadata.id)
+                    .unwrap()
+                    .unwrap()
+                    .is_deprecated
+            );
+            assert!(db.tx_exists(&tx.id).unwrap());
+            assert!(TxManager::has_pending_records(dir.path()).unwrap());
+            assert_eq!(
+                git.read_committed_skill(&primary.metadata.id)
+                    .unwrap()
+                    .unwrap()
+                    .metadata
+                    .description,
+                primary.metadata.description
+            );
+        }
+    }
+
+    #[test]
+    fn merge_rejects_an_alias_target_before_recording_intent() {
+        let dir = tempdir().unwrap();
+        let db = Arc::new(Database::open(dir.path().join("test.db")).unwrap());
+        let git = Arc::new(GitArchive::open(dir.path().join("archive")).unwrap());
+        let manager = TxManager::new(db.clone(), git.clone(), dir.path().to_path_buf()).unwrap();
+        let primary = sample_skill("merge-cycle-primary");
+        let secondary = sample_skill("merge-cycle-secondary");
+        manager.write_skill(&primary).unwrap();
+        manager.write_skill(&secondary).unwrap();
+        db.upsert_alias(
+            &primary.metadata.id,
+            &secondary.metadata.id,
+            "manual",
+            "before",
+        )
+        .unwrap();
+        let evidence = crate::core::SkillEvidenceIndex::default();
+        let assets = AssetSnapshot::default();
+        assert!(
+            manager
+                .merge_skill_packages(
+                    (&primary, SkillLayer::Project, &evidence, &assets),
+                    (&secondary, SkillLayer::Project, &evidence, &assets),
+                    "would introduce a cycle",
+                )
+                .is_err()
+        );
+        assert!(
+            !db.get_skill(&secondary.metadata.id)
+                .unwrap()
+                .unwrap()
+                .is_deprecated
+        );
+        assert!(db.resolve_alias(&secondary.metadata.id).unwrap().is_none());
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+        assert!(!TxManager::has_pending_records(dir.path()).unwrap());
     }
 
     #[test]

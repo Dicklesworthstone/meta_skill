@@ -117,6 +117,26 @@ impl GitArchive {
         Some(self.root.join("skills/by-id").join(skill_id))
     }
 
+    /// Refuse to replace tracked edits or untracked files in one skill package.
+    /// Validated skill IDs contain no pathspec metacharacters.
+    pub fn require_clean_skill_package(&self, skill_id: &str) -> Result<()> {
+        self.skill_path(skill_id).ok_or_else(|| {
+            MsError::ValidationFailed("invalid skill ID for archive package".into())
+        })?;
+        let mut options = git2::StatusOptions::new();
+        options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .pathspec(format!("skills/by-id/{skill_id}/"));
+        let changes = self.repo.statuses(Some(&mut options))?;
+        if !changes.is_empty() {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{skill_id}' has uncommitted package edits; publish or reconcile them before merging"
+            )));
+        }
+        Ok(())
+    }
+
     /// Check if a skill exists in the archive (has spec file)
     #[must_use]
     pub fn skill_exists(&self, skill_id: &str) -> bool {
@@ -851,6 +871,84 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn clean_package_guard_preserves_tracked_edits_and_untracked_additions() {
+        let dir = tempdir().unwrap();
+        let archive = GitArchive::open(dir.path().join("archive")).unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir_all(source.join("references")).unwrap();
+        fs::write(source.join("SKILL.md"), "# Source\n").unwrap();
+        fs::write(source.join("references/guide.md"), "Captured companion").unwrap();
+        let assets = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        let spec = sample_spec("merge-clean");
+        archive
+            .write_skill_packages(&[(&spec, None, Some(&assets))])
+            .unwrap();
+        let package = archive.skill_path(&spec.metadata.id).unwrap();
+        archive
+            .require_clean_skill_package(&spec.metadata.id)
+            .unwrap();
+        assert!(archive.require_clean_skill_package("*").is_err());
+        for name in ["SKILL.md", "evidence.json", "assets.json"] {
+            let path = package.join(name);
+            let committed = fs::read(&path).unwrap();
+            fs::write(&path, "An unpublished edit that must survive.").unwrap();
+            assert!(
+                archive
+                    .require_clean_skill_package(&spec.metadata.id)
+                    .is_err(),
+                "{name}"
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "An unpublished edit that must survive."
+            );
+            if name == "assets.json" {
+                let relative = Path::new("skills/by-id").join(&spec.metadata.id).join(name);
+                let mut index = archive.repo.index().unwrap();
+                index.add_path(&relative).unwrap();
+                index.write().unwrap();
+                fs::write(&path, &committed).unwrap();
+                assert!(
+                    archive
+                        .require_clean_skill_package(&spec.metadata.id)
+                        .is_err()
+                );
+                index.add_path(&relative).unwrap();
+                index.write().unwrap();
+            } else {
+                fs::write(&path, committed).unwrap();
+            }
+            archive
+                .require_clean_skill_package(&spec.metadata.id)
+                .unwrap();
+        }
+        // Dirty packages elsewhere in the archive do not block this merge.
+        let other = sample_spec("unrelated");
+        archive.write_skill(&other).unwrap();
+        fs::write(
+            archive.skill_path("unrelated").unwrap().join("SKILL.md"),
+            "Unrelated edit",
+        )
+        .unwrap();
+        archive
+            .require_clean_skill_package(&spec.metadata.id)
+            .unwrap();
+        fs::create_dir_all(package.join("references")).unwrap();
+        let addition = package.join("references/unpublished.md");
+        fs::write(&addition, "Untracked content").unwrap();
+        assert!(
+            archive
+                .require_clean_skill_package(&spec.metadata.id)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(addition).unwrap(), "Untracked content");
+        assert_eq!(
+            archive.read_committed_assets(&spec.metadata.id).unwrap(),
+            Some(assets)
+        );
     }
 
     #[test]

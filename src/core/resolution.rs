@@ -431,7 +431,7 @@ fn merge_skills(parent: &SkillSpec, child: &SkillSpec) -> SkillSpec {
 /// Preserve existing identities while assigning deterministic IDs to incoming
 /// collisions. Reserve every original incoming ID before choosing replacements
 /// so generated names cannot steal another source block's identity.
-fn collision_replacements<'a>(
+pub(crate) fn collision_replacements<'a>(
     blocks: impl Iterator<Item = &'a SkillBlock>,
     occupied: &HashSet<String>,
     source_id: &str,
@@ -470,7 +470,7 @@ fn collision_replacements<'a>(
 /// Remap IDs and only real prerequisite directives, leaving fenced examples
 /// untouched. Rebuild a guarded block without moving its content outside the
 /// conditional scope.
-fn remap_block(block: &mut SkillBlock, replacements: &HashMap<String, String>) {
+pub(crate) fn remap_block(block: &mut SkillBlock, replacements: &HashMap<String, String>) {
     if let Some(id) = replacements.get(&block.id) {
         block.id.clone_from(id);
     }
