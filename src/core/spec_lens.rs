@@ -528,6 +528,12 @@ pub fn compile_markdown(spec: &SkillSpec) -> String {
         output.push_str("\n---\n\n");
     }
 
+    output.push_str(&markdown_body(spec));
+    output
+}
+
+pub(crate) fn markdown_body(spec: &SkillSpec) -> String {
+    let mut output = String::new();
     output.push_str(&format!("# {}\n\n", spec.metadata.name));
 
     if !spec.metadata.description.is_empty() {
@@ -572,7 +578,7 @@ pub fn compile_markdown(spec: &SkillSpec) -> String {
     output.trim_end().to_string() + "\n"
 }
 
-fn slugify(input: &str) -> String {
+pub(crate) fn slugify(input: &str) -> String {
     let lowered = input.trim().to_lowercase();
     let mut out = String::with_capacity(lowered.len());
     let mut last_was_dash = false;

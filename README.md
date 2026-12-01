@@ -225,6 +225,16 @@ The extraction pipeline:
 4. Synthesizes into structured skill format
 5. Links evidence back to source sessions
 
+A canonical spec also compiles to agent-specific documents without initializing `ms`. The default `generic-md` target reproduces the package’s `SKILL.md`. The Claude and OpenAI targets use the normalized skill ID as the frontmatter name. Place the file in a skill directory with that name. The Cursor target emits an on-demand project rule.
+
+```bash
+ms compile skill.spec.json --target claude --out SKILL.md
+ms compile skill.spec.json --target openai --out SKILL.md
+ms compile skill.spec.json --target cursor --out review.mdc --context-dir .
+```
+
+For an agent export with conditional blocks, pass `--context-dir` to choose the project whose files and dependencies determine the exported instructions. Regenerate that document when the context changes.
+
 ### 3. Bundle Import
 
 Install pre-packaged skill sets:

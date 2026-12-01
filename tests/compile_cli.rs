@@ -43,3 +43,58 @@ fn compile_works_outside_a_workspace_and_preserves_input_and_prior_output() {
     assert_eq!(std::fs::read_to_string(&output).unwrap(), expected);
     assert!(!dir.path().join("absent").exists());
 }
+
+#[test]
+fn agent_exports_have_native_frontmatter_and_apply_the_selected_project_context() {
+    let dir = tempdir().unwrap();
+    let spec = ms::core::spec_lens::parse_markdown(
+        "# Format Code\n\nDescription: format source.\n\n## When enabled\n\n::: if file:enabled :::\nONLY_WHEN_ENABLED\n::: endif :::\n\n## Always\n\nALWAYS_VISIBLE\n",
+    ).unwrap();
+    std::fs::write(
+        dir.path().join("skill.spec.json"),
+        serde_json::to_vec(&spec).unwrap(),
+    )
+    .unwrap();
+    for target in ["claude", "openai", "cursor"] {
+        let run = |extra: &[&str]| {
+            Command::cargo_bin("ms")
+                .unwrap()
+                .current_dir(dir.path())
+                .args([
+                    "compile",
+                    "skill.spec.json",
+                    "--target",
+                    target,
+                    "-O",
+                    "plain",
+                ])
+                .args(extra)
+                .assert()
+        };
+        run(&[]).failure();
+        for enabled in [false, true] {
+            let context = dir.path().join(format!("{target}-{enabled}"));
+            std::fs::create_dir(&context).unwrap();
+            if enabled {
+                std::fs::write(context.join("enabled"), "").unwrap();
+            }
+            let result = run(&["--context-dir", context.to_str().unwrap()]).success();
+            let md = std::str::from_utf8(&result.get_output().stdout).unwrap();
+            let (yaml, body) = md
+                .strip_prefix("---\n")
+                .unwrap()
+                .split_once("\n---\n")
+                .unwrap();
+            let header: serde_json::Value = serde_yaml::from_str(yaml).unwrap();
+            assert_eq!(header["description"], "Description: format source.");
+            if target == "cursor" {
+                assert_eq!(header["alwaysApply"], false);
+            } else {
+                assert_eq!(header["name"], "format-code");
+            }
+            assert!(body.contains("ALWAYS_VISIBLE"));
+            assert_eq!(body.contains("ONLY_WHEN_ENABLED"), enabled);
+            assert!(!body.contains("::: if"));
+        }
+    }
+}
