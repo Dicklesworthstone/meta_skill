@@ -916,6 +916,137 @@ fn test_mcp_search_tool() -> Result<()> {
 }
 
 #[test]
+fn test_mcp_search_matches_cli_ranking_and_filters_across_requests() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_search_parity")?;
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"",
+    )?;
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    db.update_skill_quality("rust-testing", 0.95)?;
+    db.update_skill_quality("rust-error-handling", 0.3)?;
+    db.update_skill_deprecation("rust-testing", true, Some("superseded"))?;
+    db.record_skill_usage("rust-testing", None, 1, None, None, None)?;
+    drop(db);
+
+    let cli = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "rust",
+        "--layer",
+        "project",
+        "--tags",
+        "RUST",
+        "--min-quality",
+        "0.8",
+        "--include-deprecated",
+        "--limit",
+        "1",
+        "--explain",
+    ]);
+    fixture.assert_success(&cli, "CLI explained hybrid search");
+    let expected = cli.json();
+    assert_eq!(expected["results"][0]["id"], "rust-testing");
+    assert!(
+        expected["results"][0]["explanation"]["context_boost"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    // A long-lived server must not reuse another layer's cached candidate set.
+    let other = client.call_tool(
+        "search",
+        json!({"query": "rust", "layer": "org", "limit": 1}),
+    )?;
+    assert!(!other.tool_is_error(), "{}", other.raw);
+    let args = json!({
+        "query": "rust", "limit": 1, "explain": true, "cwd": fixture.root,
+        "filters": {"layer": "project", "tags": ["RUST"], "min_quality": 0.8, "include_deprecated": true}
+    });
+    let response = client.call_tool("search", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let actual: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    for field in ["results", "filter_audit", "search_context", "search_type"] {
+        assert_eq!(actual[field], expected[field], "{field}");
+    }
+
+    let mut exclude = args.clone();
+    exclude["include_deprecated"] = json!(false);
+    let response = client.call_tool("search", exclude)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let filtered: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(filtered["count"], 0);
+
+    for mode in ["bm25", "semantic"] {
+        let mut request = args.clone();
+        request["search_type"] = json!(mode);
+        request["explain"] = json!(false);
+        request["snippets"] = json!(true);
+        let response = client.call_tool("search", request)?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(payload["search_type"], mode);
+        assert_eq!(payload["results"][0]["id"], "rust-testing");
+        assert!(
+            payload["results"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .to_lowercase()
+                .contains("rust")
+        );
+    }
+    for invalid in [
+        json!({"query": "rust", "layer": "missing-layer"}),
+        json!({"query": "rust", "filters": {"min_quality": 2.0}}),
+        json!({"query": "rust", "limit": -1}),
+        json!({"query": "rust", "search_type": "typo"}),
+    ] {
+        assert!(client.call_tool("search", invalid)?.tool_is_error());
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_filtered_search_reaches_past_the_initial_candidate_window() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_filtered_search_window")?;
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    let mut skill = db
+        .get_skill("rust-testing")?
+        .expect("indexed fixture skill");
+    skill.name = "Window needle".to_string();
+    db.with_transaction(|db| {
+        for index in 0..55 {
+            skill.id = format!("window-{index:02}");
+            db.upsert_skill(&skill)?;
+        }
+        skill.id = "zz-window-winner".to_string();
+        skill.metadata_json = r#"{"tags":["raretag"]}"#.to_string();
+        db.upsert_skill(&skill)
+    })?;
+    drop(db);
+    ms::search::SearchIndex::open(fixture.ms_root.join("index"))?.clear()?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "search",
+        json!({
+            "query": "window needle", "limit": 1, "search_type": "bm25", "tags": ["raretag"]
+        }),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(payload["count"], 1);
+    assert_eq!(payload["results"][0]["id"], "zz-window-winner");
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_search_registry_when_text_index_is_empty() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_registry_search")?;
     let added = fixture.run_ms(&[

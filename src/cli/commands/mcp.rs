@@ -390,6 +390,12 @@ impl ToolResult {
 // ============================================================================
 
 fn define_tools() -> Vec<Tool> {
+    let search_filters = serde_json::json!({
+        "layer": {"type": "string", "description": "Source layer (base, org, project, user) or its legacy alias"},
+        "tags": {"type": "array", "items": {"type": "string"}, "description": "Match any of these tags"},
+        "min_quality": {"type": "number", "minimum": 0, "maximum": 1},
+        "include_deprecated": {"type": "boolean", "default": false}
+    });
     vec![
         Tool {
             name: "search".to_string(),
@@ -404,18 +410,24 @@ fn define_tools() -> Vec<Tool> {
                     },
                     "limit": {
                         "type": "integer",
+                        "minimum": 0,
                         "description": "Maximum number of results (default: 20)",
                         "default": 20
                     },
-                    "layer": {
-                        "type": "string",
-                        "description": "Filter by skill layer (base, org, project, user)"
+                    "layer": search_filters["layer"],
+                    "tags": search_filters["tags"],
+                    "min_quality": search_filters["min_quality"],
+                    "include_deprecated": search_filters["include_deprecated"],
+                    "filters": {
+                        "type": "object",
+                        "description": "Search filters. Top-level filter values override their nested counterparts.",
+                        "properties": search_filters,
+                        "additionalProperties": false
                     },
-                    "tags": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Filter by tags"
-                    }
+                    "search_type": {"type": "string", "enum": ["hybrid", "bm25", "semantic"], "default": "hybrid"},
+                    "cwd": {"type": "string", "description": "Existing project directory for context-aware ranking"},
+                    "snippets": {"type": "boolean", "description": "Include matching text excerpts"},
+                    "explain": {"type": "boolean", "description": "Return ranking details and filter counts"}
                 },
                 "required": ["query"]
             }),
@@ -1294,104 +1306,72 @@ fn handle_shutdown(id: Option<Value>) -> JsonRpcResponse {
 // Tool Handlers
 // ============================================================================
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchToolFilters {
+    layer: Option<String>,
+    tags: Option<Vec<String>>,
+    min_quality: Option<f32>,
+    include_deprecated: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SearchToolArgs {
+    query: String,
+    limit: Option<usize>,
+    search_type: Option<String>,
+    cwd: Option<std::path::PathBuf>,
+    #[serde(default)]
+    explain: bool,
+    #[serde(default)]
+    snippets: bool,
+    #[serde(default)]
+    filters: SearchToolFilters,
+    #[serde(flatten)]
+    top_level: SearchToolFilters,
+}
+
 fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let query = args.get("query").and_then(|v| v.as_str()).ok_or_else(|| {
-        MsError::ValidationFailed("Missing required parameter: query".to_string())
-    })?;
-
-    let limit = args
-        .get("limit")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(20) as usize;
-
-    let layer_filter = args
-        .get("layer")
-        .and_then(|v| v.as_str())
-        .and_then(crate::search::SearchLayer::from_str);
-    let tags_filter: Vec<String> = args
-        .get("tags")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_lowercase))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut filters = crate::search::SearchFilters::new();
-    if let Some(layer) = layer_filter {
-        filters = filters.layer(layer);
+    let input: SearchToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid search parameters: {err}")))?;
+    let search_type = input.search_type.unwrap_or_else(|| "hybrid".to_string());
+    if !matches!(search_type.as_str(), "bm25" | "semantic" | "hybrid") {
+        return Err(MsError::ValidationFailed(
+            "search_type must be bm25, semantic, or hybrid".to_string(),
+        ));
     }
-    if !tags_filter.is_empty() {
-        filters = filters.tags(tags_filter);
+    if input.cwd.as_ref().is_some_and(|cwd| !cwd.is_dir()) {
+        return Err(MsError::ValidationFailed(
+            "cwd must name an existing working directory".to_string(),
+        ));
     }
-
-    let fetch_limit = limit.saturating_mul(5).max(50);
-    let ranked_pairs = if limit == 0 {
-        Vec::new()
-    } else if let Some(skill) = super::search::exact_alias(ctx, query)? {
-        vec![(skill.id, 1.0)]
-    } else {
-        let bm25_ranked = super::search::bm25_ranked(
-            ctx,
-            query,
-            layer_filter.map(|layer| layer.as_str()),
-            fetch_limit,
-        )?;
-        // Fuse with semantic embeddings when enabled and available.
-        if ctx.config.search.use_embeddings
-            && let Ok(embedder) = crate::search::build_embedder(&ctx.config.search)
-            && let Ok(all_embeddings) = ctx
-                .db
-                .get_embeddings_for(embedder.identity(), embedder.dims())
-            && !all_embeddings.is_empty()
-        {
-            let query_emb = embedder.embed(query);
-            let mut vector_index = crate::search::VectorIndex::new(embedder.dims());
-            for (id, emb) in all_embeddings {
-                let _ = vector_index.insert(id, emb);
-            }
-            let semantic_results = crate::search::admit_semantic_candidates(
-                &bm25_ranked,
-                vector_index.search(&query_emb, fetch_limit),
-                embedder.name() == "hash",
-            );
-            let config = crate::search::RrfConfig::with_weights(
-                ctx.config.search.bm25_weight,
-                ctx.config.search.semantic_weight,
-            );
-            crate::search::fuse_simple(&bm25_ranked, &semantic_results, &config)
-        } else {
-            bm25_ranked
-        }
+    let min_quality = input.top_level.min_quality.or(input.filters.min_quality);
+    if min_quality.is_some_and(|q| !(0.0..=1.0).contains(&q)) {
+        return Err(MsError::ValidationFailed(
+            "min_quality must be between 0 and 1".to_string(),
+        ));
+    }
+    let search = super::search::SearchArgs {
+        query: input.query,
+        limit: input.limit.unwrap_or(20),
+        layer: input.top_level.layer.or(input.filters.layer),
+        tags: None,
+        min_quality,
+        include_deprecated: input
+            .top_level
+            .include_deprecated
+            .or(input.filters.include_deprecated)
+            .unwrap_or(false),
+        search_type,
+        explain: input.explain,
+        snippets: input.snippets,
     };
-
-    let mut formatted_results = Vec::new();
-    for (skill_id, score) in ranked_pairs {
-        if let Some(skill) = ctx.db.get_skill(&skill_id)? {
-            if !crate::search::matches_skill_record(&filters, &skill) {
-                continue;
-            }
-            formatted_results.push(serde_json::json!({
-                "id": skill_id,
-                "name": skill.name,
-                "description": skill.description,
-                "layer": skill.source_layer,
-                "score": score,
-            }));
-        }
-        if formatted_results.len() >= limit {
-            break;
-        }
+    let mut filters = search.filters().map_err(MsError::ValidationFailed)?;
+    if let Some(tags) = input.top_level.tags.or(input.filters.tags) {
+        filters.tags = tags.into_iter().map(|tag| tag.to_lowercase()).collect();
     }
-
-    let output = serde_json::json!({
-        "query": query,
-        "count": formatted_results.len(),
-        "results": formatted_results,
-    });
-
-    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+    let output = super::search::search_json(ctx, &search, &filters, input.cwd.as_deref())?;
+    Ok(ToolResult::text(output))
 }
 
 #[derive(Deserialize)]
