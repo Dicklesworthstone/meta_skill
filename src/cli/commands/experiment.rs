@@ -1,5 +1,8 @@
 //! ms experiment - Manage skill A/B experiments.
 
+mod promotion;
+pub use promotion::ExperimentPromoteArgs;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -45,6 +48,8 @@ pub enum ExperimentCommand {
     Record(ExperimentRecordArgs),
     /// Conclude an experiment
     Conclude(ExperimentConcludeArgs),
+    /// Publish the recorded winner as an independently usable skill
+    Promote(ExperimentPromoteArgs),
 }
 
 #[derive(Args, Debug)]
@@ -229,6 +234,7 @@ pub fn run(ctx: &AppContext, args: &ExperimentArgs) -> Result<()> {
         ExperimentCommand::Load(load) => run_load(ctx, load),
         ExperimentCommand::Record(record) => run_record(ctx, record),
         ExperimentCommand::Conclude(conclude) => run_conclude(ctx, conclude),
+        ExperimentCommand::Promote(promote) => promotion::run(ctx, promote),
     }
 }
 
@@ -370,6 +376,11 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
         .unwrap_or_else(|| "task_success".to_string());
     let stats = compute_variant_stats(&variants, &events, &metric);
     let analysis = compute_experiment_analysis(&stats);
+    let winner = recorded_winner(&events)?;
+    let promotions: Vec<_> = events
+        .iter()
+        .filter(|event| event.event_type == "promote")
+        .collect();
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
@@ -378,6 +389,8 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
             "metric": metric,
             "variants": stats,
             "analysis": analysis,
+            "winner": winner,
+            "promotions": promotions,
         });
         return emit_json(&payload);
     }
@@ -391,6 +404,8 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
         .kv("Scope ID", record.scope_id.as_deref().unwrap_or("-"))
         .kv("Status", &record.status)
         .kv("Metric", &metric)
+        .kv("Winner", winner.as_deref().unwrap_or("-"))
+        .kv("Promoted skills", &promotions.len().to_string())
         .kv("Started", &record.started_at)
         .blank();
 
@@ -604,30 +619,45 @@ fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
 }
 
 fn run_conclude(ctx: &AppContext, args: &ExperimentConcludeArgs) -> Result<()> {
+    let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
     let record = get_experiment(ctx, &args.experiment_id)?;
-    let variants = parse_variants_json(&record.variants_json)?;
-    if !variants.iter().any(|v| v.id == args.winner) {
+    let variants = variants_for_experiment(&record)?;
+    if !variants.iter().any(|variant| variant.id == args.winner) {
         return Err(MsError::ValidationFailed(format!(
             "unknown winner variant id: {}",
             args.winner
         )));
     }
-
+    let events = ctx.db.list_skill_experiment_events(&record.id)?;
+    if let Some(winner) = recorded_winner(&events)? {
+        if winner != args.winner {
+            return Err(MsError::ValidationFailed(format!(
+                "experiment {} already concluded with winner '{}'",
+                record.id, winner
+            )));
+        }
+    }
+    // Persist the winner before marking the experiment concluded. If the
+    // status write is interrupted, repeating this command finishes it without
+    // introducing another conclusion or changing the winner.
+    let event = if let Some(event) = events.iter().find(|event| event.event_type == "conclude") {
+        event.clone()
+    } else {
+        let metrics_json = serde_json::json!({
+            "winner": args.winner,
+        })
+        .to_string();
+        ctx.db.record_skill_experiment_event(
+            &record.id,
+            &args.winner,
+            "conclude",
+            Some(&metrics_json),
+            None,
+            None,
+        )?
+    };
     ctx.db
         .update_skill_experiment_status(&record.id, "concluded")?;
-
-    let metrics_json = serde_json::json!({
-        "winner": args.winner,
-    })
-    .to_string();
-    let event = ctx.db.record_skill_experiment_event(
-        &record.id,
-        &args.winner,
-        "conclude",
-        Some(&metrics_json),
-        None,
-        None,
-    )?;
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
@@ -646,6 +676,29 @@ fn run_conclude(ctx: &AppContext, args: &ExperimentConcludeArgs) -> Result<()> {
         .kv("Winner", &args.winner);
     crate::cli::output::emit_human(layout);
     Ok(())
+}
+
+/// Conclusions are immutable inputs to promotion. Historical duplicate events
+/// with the same winner are harmless; conflicting or malformed winners are not.
+fn recorded_winner(events: &[ExperimentEventRecord]) -> Result<Option<String>> {
+    let mut winner: Option<String> = None;
+    for event in events.iter().filter(|event| event.event_type == "conclude") {
+        let metrics: serde_json::Value =
+            serde_json::from_str(event.metrics_json.as_deref().unwrap_or("{}"))?;
+        let selected = metrics["winner"].as_str().ok_or_else(|| {
+            MsError::ValidationFailed("experiment conclusion has no winner".to_string())
+        })?;
+        if selected.is_empty()
+            || selected != event.variant_id
+            || winner.as_deref().is_some_and(|previous| previous != selected)
+        {
+            return Err(MsError::ValidationFailed(
+                "experiment has conflicting recorded winners".to_string(),
+            ));
+        }
+        winner = Some(selected.to_string());
+    }
+    Ok(winner)
 }
 
 fn build_variants_payload(
@@ -1074,6 +1127,17 @@ fn validate_selected_variant(
     loaded_spec: Option<&SkillSpec>,
 ) -> Result<Option<SkillBlock>> {
     ensure_running(record)?;
+    validate_variant_content(ctx, record, variant, loaded_spec)
+}
+
+/// Check the pinned material independently of whether an experiment is still
+/// assigning traffic, so concluded winners can be materialized safely.
+fn validate_variant_content(
+    ctx: &AppContext,
+    record: &ExperimentRecord,
+    variant: &ExperimentVariant,
+    loaded_spec: Option<&SkillSpec>,
+) -> Result<Option<SkillBlock>> {
     let skill_id = variant.skill_id.as_deref().unwrap_or(&record.skill_id);
     // Historical label-only experiments have no fingerprint. New experiments
     // always pin every variant, including variants that use the base skill.
@@ -1657,7 +1721,7 @@ mod tests {
     use std::sync::Arc;
     use tempfile::TempDir;
 
-    fn test_context() -> (TempDir, AppContext) {
+    pub(super) fn test_context() -> (TempDir, AppContext) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let ctx = AppContext {
@@ -1676,7 +1740,7 @@ mod tests {
         (dir, ctx)
     }
 
-    fn test_skill(ctx: &AppContext, id: &str, content: &str) -> crate::core::SkillSpec {
+    pub(super) fn test_skill(ctx: &AppContext, id: &str, content: &str) -> crate::core::SkillSpec {
         let spec = crate::core::spec_lens::parse_markdown(&format!(
             "---\nid: {id}\nname: {id}\ndescription: Test variant\n---\n\n# {id}\n\n## Rules\n\n{content}\n"
         )).unwrap();
@@ -1687,7 +1751,7 @@ mod tests {
         spec
     }
 
-    fn test_experiment(ctx: &AppContext) -> ExperimentRecord {
+    pub(super) fn test_experiment(ctx: &AppContext) -> ExperimentRecord {
         let (payload, allocation) = build_variants_payload(
             &["control".to_string(), "treatment".to_string()],
             "uniform",
@@ -1715,7 +1779,7 @@ mod tests {
             .unwrap()
     }
 
-    fn test_slice_experiment(ctx: &AppContext) -> ExperimentRecord {
+    pub(super) fn test_slice_experiment(ctx: &AppContext) -> ExperimentRecord {
         let (payload, allocation) = build_variants_payload(
             &["control".to_string(), "treatment".to_string()],
             "uniform",
@@ -1869,6 +1933,23 @@ mod tests {
             }
             _ => panic!("expected conclude"),
         }
+    }
+
+    #[test]
+    fn parse_experiment_promote() {
+        let parsed = TestCli::parse_from([
+            "test", "experiment", "promote", "exp-1", "--as", "winning-skill", "--dry-run",
+        ]);
+        let TestCommand::Experiment(args) = parsed.cmd;
+        match args.command {
+            ExperimentCommand::Promote(promote) => {
+                assert_eq!(promote.experiment_id, "exp-1");
+                assert_eq!(promote.skill_id, "winning-skill");
+                assert!(promote.dry_run);
+            }
+            _ => panic!("expected promote"),
+        }
+        assert!(TestCli::try_parse_from(["test", "experiment", "promote", "exp-1"]).is_err());
     }
 
     #[test]
