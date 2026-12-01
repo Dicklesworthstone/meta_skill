@@ -87,6 +87,8 @@ pub(super) struct AutoBuildCheckpoint {
     pub patterns: Vec<ExtractedPattern>,
     pub refinement_done: bool,
     pub refinement_note: Option<String>,
+    #[serde(default)]
+    pub refinement_evidence: Vec<crate::cass::mining::EvidenceRef>,
     pub filtered_patterns: Vec<ExtractedPattern>,
     pub prepared: Option<PreparedBuild>,
     pub failure_reason: Option<String>,
@@ -134,6 +136,7 @@ impl AutoBuildCheckpoint {
             patterns: Vec::new(),
             refinement_done: false,
             refinement_note: None,
+            refinement_evidence: Vec::new(),
             filtered_patterns: Vec::new(),
             prepared: None,
             failure_reason: None,
@@ -482,6 +485,7 @@ mod tests {
         saved.patterns = vec![pattern];
         saved.refinement_done = true;
         saved.refinement_note = Some("Validate the workspace before deploying.".into());
+        saved.refinement_evidence = saved.patterns[0].evidence.clone();
         saved.phase = BuildPhase::FilterPatterns;
         saved.elapsed_ms = 12_345;
         saved
@@ -520,6 +524,7 @@ mod tests {
         assert_eq!(restored.patterns[0].evidence[0].message_indices, vec![2, 4]);
         assert_eq!(restored.patterns[0].taint_label, Some(TaintLabel::Redacted));
         assert_eq!(restored.refinement_note, saved.refinement_note);
+        assert_eq!(restored.refinement_evidence[0].message_indices, vec![2, 4]);
         assert_eq!(
             restored.candidates[0].mark_reason,
             saved.candidates[0].mark_reason

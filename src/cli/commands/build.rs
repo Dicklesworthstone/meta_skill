@@ -2480,23 +2480,28 @@ fn run_auto_session(
         }
         // Generalization is the final CASS-dependent operation. Its result (including
         // an unavailable/insufficient result) is frozen before marking extraction done.
-        let simple: Vec<_> = saved
+        let eligible: Vec<_> = saved
             .patterns
             .iter()
             .filter(|pattern| {
-                pattern.confidence >= args.min_confidence
-                    && (args.no_injection_filter || pattern.taint_label.is_none())
+                pattern.confidence >= args.min_confidence && pattern.taint_label.is_none()
             })
-            .map(crate::cass::Pattern::from_extracted)
             .collect();
-        if let Some(top) = simple.first() {
+        if let Some((pattern, source)) = eligible
+            .iter()
+            .find_map(|pattern| pattern.evidence.first().map(|source| (*pattern, source)))
+        {
+            let simple: Vec<_> = eligible
+                .iter()
+                .map(|pattern| crate::cass::Pattern::from_extracted(pattern))
+                .collect();
             let draft = crate::cass::synthesis::synthesize_skill(&simple)?;
             let transformer =
                 build_transformer(cass_client.take().expect("extraction client"), &args)?
                     .with_excluded_sessions(saved.excluded_positive_sources.iter().cloned());
             let instance = crate::cass::SpecificInstance {
-                id: top.id.clone(),
-                content: top.content.clone(),
+                id: pattern.id.clone(),
+                content: crate::cass::Pattern::from_extracted(pattern).content,
                 context: crate::cass::transformation::InstanceContext {
                     file_type: None,
                     project_type: None,
@@ -2504,16 +2509,22 @@ fn run_auto_session(
                     description: Some(query.to_string()),
                 },
                 source: crate::cass::transformation::InstanceSource {
-                    session_id: saved.sources[0].session.id.clone(),
-                    message_indices: vec![0],
+                    session_id: source.session_id.clone(),
+                    message_indices: source.message_indices.clone(),
                     observed_at: None,
                 },
                 is_counter_example: false,
             };
-            saved.refinement_note = transformer
-                .transform(&instance)
-                .ok()
-                .map(|generalized| generalized.principle);
+            let commands = match &pattern.pattern_type {
+                crate::cass::mining::PatternType::CommandPattern { commands, .. } => {
+                    Some(commands.as_slice())
+                }
+                _ => None,
+            };
+            if let Ok((rule, evidence)) = transformer.transform_with_evidence(&instance, commands) {
+                saved.refinement_note = Some(rule.principle);
+                saved.refinement_evidence = evidence;
+            }
         }
         saved.refinement_done = true;
         session.advance_phase();
@@ -2876,9 +2887,16 @@ fn prepare_auto_build(
     let markdown = crate::core::spec_lens::compile_markdown(&spec);
 
     let mut rules = std::collections::BTreeMap::new();
-    for pattern in patterns {
+    let pattern_evidence = patterns
+        .iter()
+        .map(|pattern| (pattern.id.as_str(), pattern.confidence, &pattern.evidence));
+    let refinement_evidence = saved
+        .refinement_note
+        .as_ref()
+        .map(|_| ("refinement-note", 1.0, &saved.refinement_evidence));
+    for (rule_id, rule_confidence, sources) in pattern_evidence.chain(refinement_evidence) {
         let mut references = Vec::new();
-        for evidence in &pattern.evidence {
+        for evidence in sources {
             let first = evidence.message_indices.iter().copied().min().unwrap_or(0) as u32;
             let last = evidence
                 .message_indices
@@ -2894,9 +2912,9 @@ fn prepare_auto_build(
                 }
             });
             let hash = hex::encode(Sha256::digest(
-                excerpt.as_deref().unwrap_or(&pattern.id).as_bytes(),
+                excerpt.as_deref().unwrap_or(rule_id).as_bytes(),
             ));
-            let confidence = (pattern.confidence * evidence.relevance.max(0.5)).clamp(0.0, 1.0);
+            let confidence = (rule_confidence * evidence.relevance.max(0.5)).clamp(0.0, 1.0);
             references.push(crate::core::EvidenceRef {
                 session_id: evidence.session_id.clone(),
                 message_range: (first, last),
@@ -2910,7 +2928,7 @@ fn prepare_auto_build(
                 confidence,
             });
         }
-        rules.insert(pattern.id.clone(), references);
+        rules.insert(rule_id.to_string(), references);
     }
     // External CM rules have traceable provenance, but no local CASS excerpt.
     // Keep them in the denominator without manufacturing session evidence.
