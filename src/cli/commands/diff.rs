@@ -7,7 +7,7 @@ use crate::cli::commands::resolve_skill_markdown;
 use crate::cli::output;
 use crate::cli::output::OutputFormat;
 use crate::core::SkillSpec;
-use crate::core::spec_lens::parse_markdown;
+use crate::core::validation::read_skill_package;
 use crate::error::Result;
 
 #[derive(Args, Debug)]
@@ -34,14 +34,9 @@ pub fn run(_ctx: &AppContext, _args: &DiffArgs) -> Result<()> {
     let path_a = resolve_skill_markdown(ctx, &args.skill_a)?;
     let path_b = resolve_skill_markdown(ctx, &args.skill_b)?;
 
-    let spec_a = parse_markdown(&std::fs::read_to_string(&path_a).map_err(|err| {
-        crate::error::MsError::Config(format!("read {}: {err}", path_a.display()))
-    })?)?;
-    let spec_b = parse_markdown(&std::fs::read_to_string(&path_b).map_err(|err| {
-        crate::error::MsError::Config(format!("read {}: {err}", path_b.display()))
-    })?)?;
-
-    let diffs = diff_specs(&spec_a, &spec_b, args.structure_only);
+    let spec_a = read_diff_input(&path_a)?;
+    let spec_b = read_diff_input(&path_b)?;
+    let diffs = diff_specs(&spec_a, &spec_b, args.structure_only)?;
     let same = diffs.is_empty();
 
     if ctx.output_format != OutputFormat::Human || args.format == "json" {
@@ -108,95 +103,115 @@ struct DiffReport {
     differences: Vec<String>,
 }
 
-fn diff_specs(a: &SkillSpec, b: &SkillSpec, structure_only: bool) -> Vec<String> {
+fn read_diff_input(path: &std::path::Path) -> Result<SkillSpec> {
+    let markdown = std::fs::read_to_string(path)?;
+    if path.file_name().is_some_and(|name| name == "SKILL.md") {
+        return Ok(read_skill_package(path, &markdown)?.0);
+    }
+    crate::core::spec_lens::parse_markdown(&markdown)
+}
+
+fn diff_specs(a: &SkillSpec, b: &SkillSpec, structure_only: bool) -> Result<Vec<String>> {
+    // Compare the serialized spec so new metadata, composition options and block
+    // identities cannot silently fall outside the semantic diff.
     let mut diffs = Vec::new();
+    compare_values(
+        "",
+        &serde_json::to_value(a)?,
+        &serde_json::to_value(b)?,
+        structure_only,
+        &mut diffs,
+    );
+    Ok(diffs)
+}
 
-    if a.metadata.name != b.metadata.name {
-        diffs.push(format!(
-            "metadata.name: '{}' != '{}'",
-            a.metadata.name, b.metadata.name
-        ));
-    }
-    if a.metadata.description != b.metadata.description {
-        diffs.push("metadata.description differs".to_string());
-    }
-    if a.metadata.version != b.metadata.version {
-        diffs.push(format!(
-            "metadata.version: '{}' != '{}'",
-            a.metadata.version, b.metadata.version
-        ));
-    }
-    if a.metadata.tags != b.metadata.tags {
-        diffs.push("metadata.tags differ".to_string());
-    }
-    if a.metadata.requires != b.metadata.requires {
-        diffs.push("metadata.requires differ".to_string());
-    }
-    if a.metadata.provides != b.metadata.provides {
-        diffs.push("metadata.provides differ".to_string());
-    }
-    if a.metadata.platforms != b.metadata.platforms {
-        diffs.push("metadata.platforms differ".to_string());
-    }
-    if a.extends != b.extends {
-        diffs.push(format!("extends: {:?} != {:?}", a.extends, b.extends));
-    }
-    if a.includes.len() != b.includes.len() {
-        diffs.push(format!(
-            "includes.count: {} != {}",
-            a.includes.len(),
-            b.includes.len()
-        ));
-    }
-
-    if a.sections.len() != b.sections.len() {
-        diffs.push(format!(
-            "sections.count: {} != {}",
-            a.sections.len(),
-            b.sections.len()
-        ));
-    }
-
-    let a_sec_ids: std::collections::HashSet<&str> =
-        a.sections.iter().map(|s| s.id.as_str()).collect();
-    let b_sec_ids: std::collections::HashSet<&str> =
-        b.sections.iter().map(|s| s.id.as_str()).collect();
-    for removed in a_sec_ids.difference(&b_sec_ids) {
-        diffs.push(format!("section removed: '{removed}'"));
-    }
-    for added in b_sec_ids.difference(&a_sec_ids) {
-        diffs.push(format!("section added: '{added}'"));
-    }
-
-    for (idx, (section_a, section_b)) in a.sections.iter().zip(b.sections.iter()).enumerate() {
-        if section_a.title != section_b.title {
-            diffs.push(format!(
-                "section[{idx}].title: '{}' != '{}'",
-                section_a.title, section_b.title
-            ));
-        }
-        if section_a.blocks.len() != section_b.blocks.len() {
-            diffs.push(format!(
-                "section[{idx}].blocks.count: {} != {}",
-                section_a.blocks.len(),
-                section_b.blocks.len()
-            ));
-        }
-
-        for (bidx, (block_a, block_b)) in section_a
-            .blocks
-            .iter()
-            .zip(section_b.blocks.iter())
-            .enumerate()
-        {
-            if block_a.block_type != block_b.block_type {
-                diffs.push(format!("section[{idx}].blocks[{bidx}].type differs"));
-            }
-            if !structure_only && block_a.content != block_b.content {
-                diffs.push(format!("section[{idx}].blocks[{bidx}].content differs"));
+fn compare_values(
+    path: &str,
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    structure_only: bool,
+    diffs: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(left), Value::Object(right)) => {
+            let keys: std::collections::BTreeSet<_> = left.keys().chain(right.keys()).collect();
+            for key in keys {
+                if structure_only
+                    && key == "content"
+                    && path.starts_with("sections[")
+                    && path.contains("].blocks[")
+                {
+                    continue;
+                }
+                let field = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match (left.get(key), right.get(key)) {
+                    (Some(x), Some(y)) => compare_values(&field, x, y, structure_only, diffs),
+                    (Some(_), None) => diffs.push(format!("{field} only in A")),
+                    (None, Some(_)) => diffs.push(format!("{field} only in B")),
+                    (None, None) => unreachable!(),
+                }
             }
         }
+        (Value::Array(left), Value::Array(right)) => {
+            if left.len() != right.len() {
+                diffs.push(format!("{path}.count: {} != {}", left.len(), right.len()));
+            }
+            for (index, (x, y)) in left.iter().zip(right).enumerate() {
+                compare_values(&format!("{path}[{index}]"), x, y, structure_only, diffs);
+            }
+        }
+        _ if a != b => diffs.push(format!("{path} differs")),
+        _ => {}
     }
+}
 
-    diffs
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::spec_lens::compile_markdown;
+    use crate::core::{BlockType, SkillBlock, SkillSection};
+
+    #[test]
+    fn equal_markdown_can_have_different_canonical_block_identities() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("SKILL.md");
+        let mut a = SkillSpec::new("demo", "Demo");
+        a.sections.push(SkillSection {
+            id: "custom-section".into(),
+            title: "Notes".into(),
+            blocks: vec![SkillBlock {
+                id: "stable-block".into(),
+                block_type: BlockType::Rule,
+                content: "Preserve this identity.".into(),
+            }],
+        });
+        let mut b = a.clone();
+        b.sections[0].blocks[0].id = "different-block".into();
+        assert_eq!(compile_markdown(&a), compile_markdown(&b));
+        std::fs::write(&path, compile_markdown(&a)).unwrap();
+        std::fs::write(
+            dir.path().join("skill.spec.json"),
+            serde_json::to_vec(&a).unwrap(),
+        )
+        .unwrap();
+        let original = read_diff_input(&path).unwrap();
+        assert_eq!(
+            diff_specs(&original, &b, true).unwrap(),
+            ["sections[0].blocks[0].id differs"]
+        );
+        b = a;
+        b.sections[0].blocks[0].content.push('!');
+        assert!(diff_specs(&original, &b, true).unwrap().is_empty());
+        assert_eq!(
+            diff_specs(&original, &b, false).unwrap(),
+            ["sections[0].blocks[0].content differs"]
+        );
+        std::fs::write(&path, compile_markdown(&b)).unwrap();
+        assert!(read_diff_input(&path).is_err());
+    }
 }
