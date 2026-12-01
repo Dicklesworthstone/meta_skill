@@ -575,6 +575,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
     let candidate = fetch_bundle_candidate(source, args.token.clone())?;
     verify_candidate(ctx, args.no_verify, &candidate.package)?;
     let only = normalize_skill_list(&args.skills);
+    validate_selected_skills(&candidate.package, &only)?;
     validate_candidate_skills(&candidate.package, &only)?;
 
     let registry = BundleRegistry::open(ctx.git.root())?;
@@ -688,7 +689,7 @@ fn install_new_bundle(
         crate::bundler::install_with_options(package, ctx.git.root(), only, &options)?
     };
 
-    persist_bundle_skills(ctx, package, &report.installed, Some(target_layer))?;
+    persist_bundle_skills(ctx, package, &report.installed, Some(target_layer), None)?;
     // Reopen after prerequisite installs so saving the root cannot overwrite
     // registry entries created earlier in the same operation.
     BundleRegistry::open(ctx.git.root())?.register(InstalledBundle {
@@ -697,6 +698,7 @@ fn install_new_bundle(
         source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
         skills: report.installed.clone(),
+        retained_skills: Vec::new(),
         selected_skills_only: !only.is_empty(),
         skill_paths: registered_skill_paths(package, &report.installed),
         checksum: package.manifest.checksum.clone(),
@@ -1002,7 +1004,6 @@ fn plan_bundle_dependencies(
 }
 
 fn validate_candidate_skills(package: &BundlePackage, selected: &[String]) -> Result<()> {
-    validate_selected_skills(package, selected)?;
     for skill in &package.manifest.skills {
         if selected.is_empty() || selected.contains(&skill.name) {
             bundle_skill_entries(package, skill)?;
@@ -1200,7 +1201,18 @@ fn validate_bundle_destinations(
                 target.display()
             )));
         }
-        for path in [target, canonical] {
+        let deployed = deployment_target(ctx.git.root(), installed, skill)?;
+        check_owned_path(ctx.git.root(), &deployed)?;
+        let relative = deployed.strip_prefix(ctx.git.root()).map_err(|_| {
+            MsError::ValidationFailed(format!("invalid deployment path: {}", deployed.display()))
+        })?;
+        if reserved_archive_path(relative) {
+            return Err(MsError::ValidationFailed(format!(
+                "bundle {bundle_id} targets a reserved archive directory: {}",
+                relative.display()
+            )));
+        }
+        for path in [target, canonical, deployed] {
             for (other, other_bundle, other_skill) in destinations.iter() {
                 if other_bundle == bundle_id && other_skill == &skill.name && path == *other {
                     continue;
@@ -1281,6 +1293,7 @@ fn persist_bundle_skills(
     package: &BundlePackage,
     skill_ids: &[String],
     target_layer: Option<crate::core::SkillLayer>,
+    installed: Option<&InstalledBundle>,
 ) -> Result<()> {
     if skill_ids.is_empty() {
         return Ok(());
@@ -1311,7 +1324,7 @@ fn persist_bundle_skills(
                 ))
             })?;
         let (incoming, hashes) = bundle_skill_entries(package, bundled)?;
-        let target = resolve_bundle_target(ctx.git.root(), &bundled.path, &bundled.name)?;
+        let target = deployment_target(ctx.git.root(), installed, bundled)?;
         let markdown = bundle_entry_text(&incoming, "SKILL.md")?.ok_or_else(|| {
             MsError::ValidationFailed(format!("bundle skill {skill_id} has no SKILL.md"))
         })?;
@@ -1391,9 +1404,22 @@ fn registered_bundle_target(root: &Path, bundle: &InstalledBundle, id: &str) -> 
     Ok(root.join("skills/by-id").join(id))
 }
 
+/// A manifest path selects a destination on first install. Existing consumers
+/// and local edits continue to use that installation when upstream reorganizes.
+fn deployment_target(
+    root: &Path,
+    installed: Option<&InstalledBundle>,
+    skill: &BundledSkill,
+) -> Result<PathBuf> {
+    if let Some(bundle) = installed.filter(|bundle| bundle.skills.contains(&skill.name)) {
+        return registered_bundle_target(root, bundle, &skill.name);
+    }
+    resolve_bundle_target(root, &skill.path, &skill.name)
+}
+
 /// Registry ownership is path-specific. Even a symlink within the archive
 /// can point at a skill owned by a different bundle.
-fn check_removal_path(root: &Path, path: &Path) -> Result<()> {
+fn check_owned_path(root: &Path, path: &Path) -> Result<()> {
     let relative = path.strip_prefix(root).map_err(|_| {
         MsError::ValidationFailed(format!("bundle path outside archive: {}", path.display()))
     })?;
@@ -1432,7 +1458,7 @@ fn remove_bundle_skills(
         let canonical = root.join("skills/by-id").join(id);
         let target = registered_bundle_target(root, bundle, id)?;
         for path in [&canonical, &target] {
-            check_removal_path(root, path)?;
+            check_owned_path(root, path)?;
             if destinations.iter().any(|(other, owner, skill)| {
                 !(owner == &bundle.id && skill == id && other == path)
                     && (path.starts_with(other) || other.starts_with(path))
@@ -1481,7 +1507,7 @@ fn remove_bundle_skills(
     // Renaming on the archive filesystem also preserves modes and symlinks.
     let backup = if skills.iter().any(|(_, _, custom)| custom.is_some()) {
         let path = backup_root(ctx, &bundle.id);
-        check_removal_path(root, &path)?;
+        check_owned_path(root, &path)?;
         std::fs::create_dir_all(&path)?;
         Some(path)
     } else {
@@ -1524,7 +1550,7 @@ fn run_remove(ctx: &AppContext, args: &BundleRemoveArgs) -> Result<()> {
     let legacy_path = Path::new(&legacy_name);
     let bundle_path = (legacy_path.file_name() == Some(legacy_path.as_os_str()))
         .then(|| bundles_dir.join(legacy_path));
-    check_removal_path(ctx.git.root(), &bundles_dir)?;
+    check_owned_path(ctx.git.root(), &bundles_dir)?;
     let bundle_path = bundle_path.filter(|path| path.is_file());
 
     if installed.is_none() && bundle_path.is_none() {
@@ -1613,6 +1639,8 @@ struct BundleUpdateItem {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     dependencies: Vec<DependencyReport>,
     conflicts: Vec<BundleConflictSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    retained_skills: Vec<String>,
     skipped_reason: Option<String>,
     error: Option<String>,
 }
@@ -1686,6 +1714,7 @@ fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
                 bundle_id: installed.id.clone(),
                 current_version: installed.version.clone(),
                 available_version: None,
+                retained_skills: installed.retained_skills.clone(),
                 update_available: false,
                 applied: false,
                 source: installed.source.to_string(),
@@ -1797,6 +1826,7 @@ fn build_update_item(
         bundle_id: installed.id.clone(),
         current_version: installed.version.clone(),
         available_version: Some(new_version),
+        retained_skills: installed.retained_skills.clone(),
         update_available,
         applied: false,
         source: installed.source.to_string(),
@@ -1816,6 +1846,7 @@ fn build_update_item(
     } else {
         &[]
     };
+    item.retained_skills = retained_bundle_skills(installed, &candidate.package, selection);
     let registry = BundleRegistry::open(ctx.git.root())?;
     let mut dependencies = plan_bundle_dependencies(
         ctx,
@@ -1898,6 +1929,33 @@ fn registered_skill_paths(
         .collect()
 }
 
+/// Removed upstream skills stay owned, loadable and uninstallable. A
+/// selectively reinstalled release can resume managing a retained skill only
+/// after the bytes for that skill have actually been applied.
+fn retained_bundle_skills(
+    installed: &InstalledBundle,
+    package: &BundlePackage,
+    selected: &[String],
+) -> Vec<String> {
+    let mut retained: Vec<_> = installed
+        .skills
+        .iter()
+        .filter(|id| {
+            !package
+                .manifest
+                .skills
+                .iter()
+                .any(|skill| &skill.name == *id)
+                || (installed.retained_skills.contains(*id)
+                    && !selected.is_empty()
+                    && !selected.contains(*id))
+        })
+        .cloned()
+        .collect();
+    retained.sort();
+    retained
+}
+
 fn validate_selected_skills(package: &BundlePackage, selected: &[String]) -> Result<()> {
     for requested in selected {
         if !package
@@ -1926,15 +1984,13 @@ fn apply_bundle_update(
     let backup_root = backup_root(ctx, &installed.id);
     let mut pending = Vec::new();
 
-    validate_selected_skills(&candidate.package, only_skills)?;
-
     for skill in &candidate.package.manifest.skills {
         if !only_skills.is_empty() && !only_skills.contains(&skill.name) {
             continue;
         }
         let (entries, new_hashes) = bundle_skill_entries(&candidate.package, skill)?;
-        let target = resolve_bundle_target(ctx.git.root(), &skill.path, &skill.name)?;
-        crate::security::path_policy::deny_symlink_escape(&target, ctx.git.root())?;
+        let target = deployment_target(ctx.git.root(), Some(installed), skill)?;
+        check_owned_path(ctx.git.root(), &target)?;
 
         let report = if target.exists() {
             let baseline = load_bundle_meta(&target)?.unwrap_or_default();
@@ -2029,20 +2085,29 @@ fn apply_bundle_update(
         .filter(|skill| only_skills.is_empty() || only_skills.contains(&skill.name))
         .map(|skill| skill.name.clone())
         .collect();
-    persist_bundle_skills(ctx, &candidate.package, &skill_ids, target_layer)?;
+    persist_bundle_skills(
+        ctx,
+        &candidate.package,
+        &skill_ids,
+        target_layer,
+        Some(installed),
+    )?;
+    let retained_skills = retained_bundle_skills(installed, &candidate.package, only_skills);
     if !only_skills.is_empty() {
         skill_ids.extend(installed.skills.iter().cloned());
-        skill_ids.sort();
-        skill_ids.dedup();
+    } else {
+        skill_ids.extend(retained_skills.iter().cloned());
     }
+    skill_ids.sort();
+    skill_ids.dedup();
 
     let mut skill_paths = installed.skill_paths.clone();
     skill_paths.retain(|id, _| skill_ids.contains(id));
-    // Keep paths for previously installed skills outside a forced reinstall's selection.
-    for skill in &candidate.package.manifest.skills {
-        if only_skills.is_empty() || only_skills.contains(&skill.name) {
-            skill_paths.insert(skill.name.clone(), skill.path.clone());
-        }
+    for (id, target, _, _) in pending {
+        let relative = target.strip_prefix(ctx.git.root()).map_err(|_| {
+            MsError::ValidationFailed(format!("invalid deployment path: {}", target.display()))
+        })?;
+        skill_paths.insert(id, relative.to_path_buf());
     }
     let installed = InstalledBundle {
         id: candidate.package.manifest.bundle.id.clone(),
@@ -2050,6 +2115,7 @@ fn apply_bundle_update(
         source: candidate.source.clone(),
         installed_at: chrono::Utc::now(),
         skills: skill_ids,
+        retained_skills,
         skill_paths,
         selected_skills_only: installed.selected_skills_only && !only_skills.is_empty(),
         checksum: candidate.package.manifest.checksum.clone(),
@@ -2331,6 +2397,12 @@ fn print_update_summary(updates: &[BundleUpdateItem]) {
         );
         if let Some(ref available) = update.available_version {
             println!("  available: {available}");
+        }
+        if !update.retained_skills.is_empty() {
+            println!(
+                "  retained from earlier releases: {}",
+                update.retained_skills.join(", ")
+            );
         }
         if !update.conflicts.is_empty() {
             println!("  conflicts:");
@@ -2788,6 +2860,8 @@ fn run_list(ctx: &AppContext) -> Result<()> {
                 version: b.version.clone(),
                 source: b.source.to_string(),
                 skills: b.skills.clone(),
+                retained_skills: b.retained_skills.clone(),
+                skill_paths: b.skill_paths.clone(),
                 installed_at: b.installed_at.to_rfc3339(),
             })
             .collect();
@@ -2805,6 +2879,12 @@ fn run_list(ctx: &AppContext) -> Result<()> {
             println!("  {} v{}", bundle.id, bundle.version);
             println!("    Source: {}", bundle.source);
             println!("    Skills: {}", bundle.skills.join(", "));
+            if !bundle.retained_skills.is_empty() {
+                println!(
+                    "    Retained from earlier releases: {}",
+                    bundle.retained_skills.join(", ")
+                );
+            }
             println!(
                 "    Installed: {}",
                 bundle.installed_at.format("%Y-%m-%d %H:%M")
@@ -3044,6 +3124,10 @@ struct BundleListEntry {
     version: String,
     source: String,
     skills: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    retained_skills: Vec<String>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    skill_paths: HashMap<String, PathBuf>,
     installed_at: String,
 }
 
@@ -3957,6 +4041,8 @@ mod tests {
             version: "1.0.0".to_string(),
             source: "owner/repo".to_string(),
             skills: vec!["skill1".to_string()],
+            retained_skills: Vec::new(),
+            skill_paths: HashMap::new(),
             installed_at: "2026-01-14T12:00:00Z".to_string(),
         };
         let json = serde_json::to_string(&entry).unwrap();

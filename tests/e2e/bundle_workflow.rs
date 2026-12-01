@@ -1988,3 +1988,106 @@ fn bundle_removal_preserves_the_installation_when_a_tombstone_cannot_be_written(
     );
     Ok(())
 }
+
+#[test]
+fn bundle_updates_keep_ownership_and_local_edits_when_upstream_drops_or_relocates_skills()
+-> Result<()> {
+    for selective in [false, true] {
+        let mut fixture = E2EFixture::new(&format!("bundle_keep_deployments_{selective}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let packages = fixture.root.join("packages");
+        let old_id = "team-rules";
+        let old_path = std::path::Path::new("deployed/team");
+        let new_path = std::path::Path::new("layout-v3/team");
+        let source =
+            write_dependency_bundle_at(&packages, "team", "1.0.0", old_id, None, vec![], old_path)?;
+        let mut install = vec!["--robot", "install", source.to_str().unwrap()];
+        if selective {
+            install.extend(["--skills", old_id]);
+        }
+        let result = fixture.run_ms(&install);
+        fixture.assert_success(&result, "install release one");
+        let archive = fixture.ms_root.join("archive");
+        let local = archive.join(old_path).join("SKILL.md");
+        std::fs::write(&local, "preserve this customization")?;
+
+        write_dependency_bundle(&packages, "team", "2.0.0", "next-rules", None, vec![])?;
+        let preview = fixture.run_ms(&["--robot", "bundle", "update", "team", "--dry-run"]);
+        fixture.assert_success(&preview, "preview removal from upstream");
+        assert_eq!(
+            preview.json()["updates"][0]["retained_skills"],
+            serde_json::json!([old_id])
+        );
+        let applied = fixture.run_ms(&["--robot", "bundle", "update", "team"]);
+        fixture.assert_success(&applied, "retain prior release's skill");
+        assert_eq!(applied.json()["updates"][0]["applied"], true);
+        assert_eq!(
+            std::fs::read_to_string(&local)?,
+            "preserve this customization"
+        );
+        assert_eq!(archive.join("skills/by-id/next-rules").exists(), !selective);
+        let list = fixture.run_ms(&["--robot", "bundle", "list"]);
+        fixture.assert_success(&list, "list retained ownership");
+        assert_eq!(
+            list.json()["bundles"][0]["retained_skills"],
+            serde_json::json!([old_id])
+        );
+        let loaded = fixture.run_ms(&["--robot", "load", old_id, "--no-track"]);
+        fixture.assert_success(&loaded, "load retained published skill");
+        let competing =
+            write_dependency_bundle(&packages, "competitor", "1.0.0", old_id, None, vec![])?;
+        let collision =
+            fixture.run_ms(&["--robot", "install", competing.to_str().unwrap(), "--force"]);
+        assert!(
+            !collision.success,
+            "another bundle claimed a retained skill"
+        );
+
+        write_dependency_bundle_at(&packages, "team", "3.0.0", old_id, None, vec![], new_path)?;
+        let held = fixture.run_ms(&["--robot", "bundle", "update", "team"]);
+        fixture.assert_success(&held, "check local edits at the original location");
+        assert_eq!(
+            held.json()["updates"][0]["skipped_reason"],
+            "conflicts_detected"
+        );
+        assert_eq!(
+            held.json()["updates"][0]["conflicts"][0]["skill_id"],
+            old_id
+        );
+        assert_eq!(
+            std::fs::read_to_string(&local)?,
+            "preserve this customization"
+        );
+        assert!(!archive.join(new_path).exists());
+
+        let replaced = fixture.run_ms(&["--robot", "bundle", "update", "team", "--force"]);
+        fixture.assert_success(
+            &replaced,
+            "apply reintroduced skill at the installed location",
+        );
+        assert_eq!(replaced.json()["updates"][0]["applied"], true);
+        assert!(!archive.join(new_path).exists());
+        let spec: serde_json::Value = serde_json::from_slice(&std::fs::read(
+            archive.join(old_path).join("skill.spec.json"),
+        )?)?;
+        assert_eq!(spec["metadata"]["version"], "3.0.0");
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        let updated = registry.get("team").unwrap();
+        assert!(!updated.retained_skills.contains(&old_id.to_string()));
+        assert_eq!(updated.skill_paths[old_id], old_path);
+        let removed = fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "remove",
+            "team",
+            "--remove-skills",
+            "--force",
+        ]);
+        fixture.assert_success(&removed, "uninstall all current and retained skills");
+        assert!(!archive.join(old_path).exists());
+        assert!(!archive.join("skills/by-id/next-rules").exists());
+        assert!(!archive.join("skills/by-id/team-rules").exists());
+    }
+    Ok(())
+}

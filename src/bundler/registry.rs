@@ -17,6 +17,9 @@ pub struct InstalledBundle {
     pub source: InstallSource,
     pub installed_at: DateTime<Utc>,
     pub skills: Vec<String>,
+    /// Installed skills no longer supplied by the current upstream release.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_skills: Vec<String>,
     /// True when --skills restricted the initial installation. Older registry
     /// entries retain their original follow-the-whole-bundle behavior.
     #[serde(default)]
