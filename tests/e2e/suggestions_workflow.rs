@@ -1616,7 +1616,7 @@ fn test_concurrent_feedback_preserves_every_observation() -> Result<()> {
 
 #[test]
 fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
-    use ms::suggestions::bandit::{ContextKey, SignalBandit};
+    use ms::suggestions::bandit::{ContextKey, SignalBandit, SignalType};
     use ms::suggestions::tracking::FeedbackCollector;
 
     let mut fixture = setup_suggest_fixture("feedback_original_context")?;
@@ -1640,7 +1640,6 @@ fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
         "thiserror",
         "--limit",
         "1",
-        "--no-bandit",
         "--ignore-cooldowns",
     ]);
     fixture.assert_success(&output, "suggest in Rust project");
@@ -1653,6 +1652,15 @@ fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
             .features
             .project_type[0],
         1.0,
+    );
+    let attributed = tracking
+        .signal_attribution_for_skill("rust-error-handling")
+        .expect("weighted recommendation must preserve its per-skill scoring evidence");
+    assert!(attributed.contributions[&SignalType::ProjectMatch] > 0.0);
+    assert!(
+        !attributed
+            .contributions
+            .contains_key(&SignalType::Embedding)
     );
 
     // This command runs in the Python project, but evaluates the Rust suggestion.
@@ -1688,8 +1696,70 @@ fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
             .context_modifiers
             .contains_key(&ContextKey::TechStack("python".to_string()))
     );
+    assert!(signals.arms[&SignalType::ProjectMatch].successes > 0.0);
+    for signal in [
+        SignalType::Bm25,
+        SignalType::Embedding,
+        SignalType::Freshness,
+    ] {
+        assert_eq!(signals.arms[&signal].observations(), 0.0);
+    }
+    assert!((signals.arms.values().map(|arm| arm.successes).sum::<f64>() - 1.0).abs() < 1e-6);
     let tracking = FeedbackCollector::load_checked(&tracking_path)?;
     assert!(tracking.suggestions.pending_suggestions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_feedback_without_signal_weighting_does_not_train_signal_arms() -> Result<()> {
+    use ms::suggestions::bandit::{ContextualBandit, SignalBandit};
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup_suggest_fixture("feedback_without_signal_weighting")?;
+    std::fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = 'recommendation'\nversion = '0.1.0'\n",
+    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "thiserror",
+        "--limit",
+        "1",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&output, "suggest with signal weighting disabled");
+    let tracking =
+        FeedbackCollector::load_checked(&FeedbackCollector::default_path(&fixture.ms_root))?;
+    assert!(tracking.context_for_skill("rust-error-handling").is_some());
+    assert!(
+        tracking
+            .signal_attribution_for_skill("rust-error-handling")
+            .is_none()
+    );
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "feedback",
+        "add",
+        "rust-error-handling",
+        "--negative",
+    ]);
+    fixture.assert_success(
+        &output,
+        "learn skill feedback without fabricating signal exposure",
+    );
+    let signals = SignalBandit::load(&fixture.ms_root.join("bandit.json"))?;
+    assert!(signals.arms.values().all(|arm| arm.observations() == 0.0));
+    assert!(signals.context_modifiers.is_empty());
+    assert_eq!(
+        ContextualBandit::load(&fixture.ms_root.join("contextual_bandit.json"))?
+            .stats()
+            .total_pulls,
+        1,
+    );
     Ok(())
 }
 
@@ -1844,5 +1914,6 @@ fn test_untracked_feedback_does_not_invent_current_project_attribution() -> Resu
     }
     let signals = SignalBandit::load(&fixture.ms_root.join("bandit.json"))?;
     assert!(signals.context_modifiers.is_empty());
+    assert!(signals.arms.values().all(|arm| arm.observations() == 0.0));
     Ok(())
 }

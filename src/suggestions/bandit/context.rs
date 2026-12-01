@@ -108,17 +108,29 @@ impl ContextModifier {
     }
 
     pub fn update(&mut self, signal: SignalType, reward: crate::suggestions::bandit::Reward) {
+        self.update_weighted(signal, reward, 1.0);
+    }
+
+    pub(crate) fn update_weighted(
+        &mut self,
+        signal: SignalType,
+        reward: crate::suggestions::bandit::Reward,
+        weight: f64,
+    ) {
+        if !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
         // Learning rate for context updates
-        const LEARNING_RATE: f64 = 0.05;
+        let learning_rate = 0.05 * weight.min(1.0);
 
         let bonus = self.probability_bonus.entry(signal).or_insert(0.0);
 
         match reward {
             crate::suggestions::bandit::Reward::Success => {
-                *bonus += LEARNING_RATE;
+                *bonus += learning_rate;
             }
             crate::suggestions::bandit::Reward::Failure => {
-                *bonus -= LEARNING_RATE;
+                *bonus -= learning_rate;
             }
         }
 

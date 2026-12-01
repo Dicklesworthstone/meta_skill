@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::suggestions::bandit::features::ContextFeatures;
 use crate::suggestions::bandit::rewards::SkillFeedback;
-use crate::suggestions::bandit::{ContextualBandit, SuggestionContext};
+use crate::suggestions::bandit::{
+    ContextualBandit, Reward, SignalBandit, SignalType, SuggestionContext,
+};
 
 /// The context in which a recommendation was shown or a skill was loaded.
 /// Feedback can arrive from another directory or much later, so learning must
@@ -20,6 +22,87 @@ use crate::suggestions::bandit::{ContextualBandit, SuggestionContext};
 pub struct FeedbackContext {
     pub features: ContextFeatures,
     pub signals: SuggestionContext,
+}
+
+/// The signals that actually contributed to one displayed recommendation.
+/// This is separate from the load context: a skill may be selected or receive
+/// feedback in another project after its original suggestion was replaced.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignalAttribution {
+    pub contributions: HashMap<SignalType, f64>,
+    pub context: SuggestionContext,
+}
+
+impl SignalAttribution {
+    /// Capture positive weighted factors from the scorer used for this skill.
+    #[must_use]
+    pub fn from_relevance(
+        breakdown: &crate::context::scoring::ScoreBreakdown,
+        weights: &crate::context::scoring::ScoringWeights,
+        context: SuggestionContext,
+    ) -> Option<Self> {
+        let contributions: HashMap<_, _> = [
+            (
+                SignalType::ProjectMatch,
+                breakdown.project_type,
+                weights.project_type,
+            ),
+            (
+                SignalType::FileTypeMatch,
+                breakdown.file_patterns,
+                weights.file_patterns,
+            ),
+            (SignalType::CommandPattern, breakdown.tools, weights.tools),
+            (SignalType::Trigger, breakdown.signals, weights.signals),
+            (
+                SignalType::UserHistory,
+                breakdown.historical,
+                weights.historical,
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(signal, score, weight)| {
+            (score.is_finite() && score > 0.0 && weight.is_finite() && weight > 0.0)
+                .then_some((signal, f64::from(score) * f64::from(weight)))
+        })
+        .collect();
+        (!contributions.is_empty()).then_some(Self {
+            contributions,
+            context,
+        })
+    }
+
+    /// Divide one observation among its recorded contributors. Legacy or
+    /// malformed snapshots never imply exposure to an unrecorded signal.
+    pub(crate) fn update_bandit(&self, bandit: &mut SignalBandit, reward: Reward) {
+        let maximum = self
+            .contributions
+            .values()
+            .copied()
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .fold(0.0_f64, f64::max);
+        if maximum == 0.0 {
+            return;
+        }
+        // Scale before summing so even a corrupt but finite, oversized value
+        // cannot overflow the normalization or poison a model's probabilities.
+        let total: f64 = self
+            .contributions
+            .values()
+            .filter(|value| value.is_finite() && **value > 0.0)
+            .map(|value| value / maximum)
+            .sum();
+        for (signal, contribution) in &self.contributions {
+            if contribution.is_finite() && *contribution > 0.0 {
+                bandit.update_weighted(
+                    *signal,
+                    reward,
+                    &self.context,
+                    (contribution / maximum) / total,
+                );
+            }
+        }
+    }
 }
 
 /// Tracks skill loading sessions for implicit feedback.
@@ -56,6 +139,10 @@ pub struct SkillSession {
     /// Missing for loads recorded before context attribution was available.
     #[serde(default)]
     pub context: Option<FeedbackContext>,
+
+    /// Inherited when selecting a suggestion or redisclosing that active load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_attribution: Option<SignalAttribution>,
 }
 
 /// An interaction with a skill.
@@ -157,6 +244,7 @@ impl SessionTracker {
                 unloaded_at: None,
                 interactions: vec![],
                 context,
+                signal_attribution: None,
             },
         );
         self.interactions.push(SessionInteraction {
@@ -338,6 +426,10 @@ pub struct SuggestionRecord {
     /// Missing for suggestions recorded before context attribution was available.
     #[serde(default)]
     pub context: Option<FeedbackContext>,
+
+    /// Absent for historical suggestions and rankings without signal weighting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_attribution: Option<SignalAttribution>,
 }
 
 /// Outcome of a suggestion.
@@ -369,6 +461,22 @@ impl SuggestionTracker {
         context_fingerprint_hash: Option<u64>,
         context: Option<FeedbackContext>,
     ) {
+        self.record_suggestions_with_attributions(
+            skill_ids,
+            context_fingerprint_hash,
+            context,
+            &HashMap::new(),
+        );
+    }
+
+    /// Record each skill's own scoring evidence alongside the shared context.
+    pub fn record_suggestions_with_attributions(
+        &mut self,
+        skill_ids: &[String],
+        context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
+        attributions: &HashMap<String, SignalAttribution>,
+    ) {
         let now = Utc::now();
         self.last_suggestion_time = Some(now);
 
@@ -388,6 +496,7 @@ impl SuggestionTracker {
                         position,
                         outcome: SuggestionOutcome::Pending,
                         context: context.clone(),
+                        signal_attribution: attributions.get(skill_id).cloned(),
                     },
                 );
             }
@@ -522,7 +631,26 @@ impl FeedbackCollector {
 
     /// Record skill load event.
     pub fn on_skill_load(&mut self, skill_id: &str, context: Option<FeedbackContext>) {
+        let pending = self
+            .suggestions
+            .shown_suggestions
+            .get(skill_id)
+            .filter(|record| record.outcome == SuggestionOutcome::Pending);
+        let attribution = if let Some(record) = pending {
+            record.signal_attribution.clone()
+        } else {
+            // A brief-to-full redisclosure is still the same observed load.
+            // Once it was settled, a fresh manual load has no signal exposure.
+            self.session
+                .loaded_skills
+                .get(skill_id)
+                .filter(|session| session.unloaded_at.is_none())
+                .and_then(|session| session.signal_attribution.clone())
+        };
         self.session.on_skill_load(skill_id, context);
+        if let Some(session) = self.session.loaded_skills.get_mut(skill_id) {
+            session.signal_attribution = attribution;
+        }
         // If this skill was suggested, mark it as selected
         self.suggestions.on_suggestion_selected(skill_id);
     }
@@ -543,6 +671,21 @@ impl FeedbackCollector {
             .record_suggestions(skill_ids, context_fingerprint_hash, context);
     }
 
+    pub fn on_suggestions_shown_with_attributions(
+        &mut self,
+        skill_ids: &[String],
+        context_fingerprint_hash: Option<u64>,
+        context: Option<FeedbackContext>,
+        attributions: &HashMap<String, SignalAttribution>,
+    ) {
+        self.suggestions.record_suggestions_with_attributions(
+            skill_ids,
+            context_fingerprint_hash,
+            context,
+            attributions,
+        );
+    }
+
     /// Use the actual load context while a skill is active. A recommendation
     /// shown after that load ended becomes the next feedback target. Missing
     /// legacy snapshots stay unattributed rather than using today's directory.
@@ -560,6 +703,25 @@ impl FeedbackCollector {
             session.context.as_ref()
         } else {
             self.suggestions.context_for_skill(skill_id)
+        }
+    }
+
+    /// Match the same feedback target as `context_for_skill`, retaining the
+    /// recommendation's original signal context even if its load moved projects.
+    #[must_use]
+    pub fn signal_attribution_for_skill(&self, skill_id: &str) -> Option<&SignalAttribution> {
+        let suggestion = self.suggestions.shown_suggestions.get(skill_id);
+        if let Some(session) = self.session.loaded_skills.get(skill_id) {
+            if let Some(suggestion) = suggestion
+                && session
+                    .unloaded_at
+                    .is_some_and(|ended_at| suggestion.shown_at > ended_at)
+            {
+                return suggestion.signal_attribution.as_ref();
+            }
+            session.signal_attribution.as_ref()
+        } else {
+            suggestion.and_then(|record| record.signal_attribution.as_ref())
         }
     }
 
@@ -808,6 +970,231 @@ mod tests {
         context.features.project_type[index] = 1.0;
         context.signals.tech_stack = Some(format!("project-{index}"));
         context
+    }
+
+    fn attribution(signal: SignalType, project: &str) -> SignalAttribution {
+        SignalAttribution {
+            contributions: HashMap::from([(signal, 1.0)]),
+            context: SuggestionContext {
+                tech_stack: Some(project.to_string()),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn attributed_feedback_learns_distinct_weights_from_actual_scorer_factors() {
+        use crate::context::scoring::{ScoreBreakdown, ScoringWeights};
+
+        let context = project_context(0).signals;
+        let attribution = SignalAttribution::from_relevance(
+            &ScoreBreakdown {
+                project_type: 1.0,
+                file_patterns: 0.5,
+                ..Default::default()
+            },
+            &ScoringWeights::new(0.3, 0.2, 0.2, 0.2, 0.1),
+            context.clone(),
+        )
+        .unwrap();
+        let mut bandit = SignalBandit::new();
+        attribution.update_bandit(&mut bandit, Reward::Success);
+        assert!((bandit.arms[&SignalType::ProjectMatch].successes - 0.75).abs() < 1e-6);
+        assert!((bandit.arms[&SignalType::FileTypeMatch].successes - 0.25).abs() < 1e-6);
+        for signal in [
+            SignalType::Bm25,
+            SignalType::Embedding,
+            SignalType::Freshness,
+            SignalType::CommandPattern,
+            SignalType::Trigger,
+            SignalType::UserHistory,
+        ] {
+            assert_eq!(bandit.arms[&signal].observations(), 0.0);
+        }
+        let weights = bandit.estimated_weights(&context);
+        assert!(weights.get(SignalType::ProjectMatch) > weights.get(SignalType::FileTypeMatch));
+        assert!(weights.get(SignalType::FileTypeMatch) > weights.get(SignalType::Embedding));
+
+        let file_failure = SignalAttribution {
+            contributions: HashMap::from([(SignalType::FileTypeMatch, 1.0)]),
+            context: context.clone(),
+        };
+        for _ in 0..5 {
+            file_failure.update_bandit(&mut bandit, Reward::Failure);
+        }
+        let weights = bandit.estimated_weights(&context);
+        assert!(weights.get(SignalType::ProjectMatch) > weights.get(SignalType::Embedding));
+        assert!(weights.get(SignalType::FileTypeMatch) < weights.get(SignalType::Embedding));
+        assert_eq!(bandit.arms[&SignalType::ProjectMatch].failures, 0.0);
+    }
+
+    #[test]
+    fn attribution_ignores_unmatched_disabled_and_invalid_factors() {
+        use crate::context::scoring::{ScoreBreakdown, ScoringWeights};
+
+        assert!(
+            SignalAttribution::from_relevance(
+                &ScoreBreakdown {
+                    project_type: 1.0,
+                    file_patterns: 0.0,
+                    tools: f32::NAN,
+                    signals: f32::INFINITY,
+                    historical: -1.0,
+                },
+                &ScoringWeights::new(0.0, 1.0, 1.0, 1.0, -1.0),
+                SuggestionContext::default(),
+            )
+            .is_none()
+        );
+
+        let malformed = SignalAttribution {
+            contributions: HashMap::from([
+                (SignalType::ProjectMatch, f64::MAX),
+                (SignalType::FileTypeMatch, f64::MAX),
+                (SignalType::Embedding, f64::NAN),
+                (SignalType::Bm25, f64::INFINITY),
+                (SignalType::Trigger, -1.0),
+                (SignalType::Freshness, 0.0),
+            ]),
+            context: SuggestionContext::default(),
+        };
+        let mut bandit = SignalBandit::new();
+        malformed.update_bandit(&mut bandit, Reward::Success);
+        assert_eq!(bandit.arms[&SignalType::ProjectMatch].successes, 0.5);
+        assert_eq!(bandit.arms[&SignalType::FileTypeMatch].successes, 0.5);
+        assert_eq!(
+            bandit
+                .arms
+                .values()
+                .map(|arm| arm.observations())
+                .sum::<f64>(),
+            1.0
+        );
+        assert!(
+            bandit
+                .arms
+                .values()
+                .all(|arm| arm.estimated_prob.is_finite())
+        );
+    }
+
+    #[test]
+    fn selected_attribution_survives_recommendation_replacement_and_project_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = FeedbackCollector::default_path(temp.path());
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown_with_attributions(
+            &["skill".to_string(), "other".to_string()],
+            Some(1),
+            Some(project_context(0)),
+            &HashMap::from([
+                (
+                    "skill".to_string(),
+                    attribution(SignalType::ProjectMatch, "rust"),
+                ),
+                ("other".to_string(), attribution(SignalType::Trigger, "go")),
+            ]),
+        );
+        collector.on_skill_load("skill", Some(project_context(2)));
+        collector.on_suggestions_shown_with_attributions(
+            &["skill".to_string()],
+            Some(2),
+            Some(project_context(2)),
+            &HashMap::from([(
+                "skill".to_string(),
+                attribution(SignalType::FileTypeMatch, "python"),
+            )]),
+        );
+        collector.save(&path).unwrap();
+        let mut restored = FeedbackCollector::load_checked(&path).unwrap();
+        let selected = restored.signal_attribution_for_skill("skill").unwrap();
+        assert_eq!(selected.context.tech_stack.as_deref(), Some("rust"));
+        assert_eq!(
+            selected.contributions,
+            HashMap::from([(SignalType::ProjectMatch, 1.0)])
+        );
+        assert_eq!(
+            restored
+                .context_for_skill("skill")
+                .unwrap()
+                .features
+                .project_type[2],
+            1.0
+        );
+        assert_eq!(
+            restored
+                .signal_attribution_for_skill("other")
+                .unwrap()
+                .context
+                .tech_stack
+                .as_deref(),
+            Some("go")
+        );
+
+        restored.on_explicit_feedback("skill");
+        restored.on_suggestions_shown_with_attributions(
+            &["skill".to_string()],
+            Some(3),
+            Some(project_context(2)),
+            &HashMap::from([(
+                "skill".to_string(),
+                attribution(SignalType::FileTypeMatch, "python"),
+            )]),
+        );
+        let ended_at = restored.session.loaded_skills["skill"].unloaded_at.unwrap();
+        restored
+            .suggestions
+            .shown_suggestions
+            .get_mut("skill")
+            .unwrap()
+            .shown_at = ended_at + chrono::Duration::seconds(1);
+        let latest = restored.signal_attribution_for_skill("skill").unwrap();
+        assert_eq!(latest.context.tech_stack.as_deref(), Some("python"));
+        restored.on_skill_load("skill", None);
+        assert_eq!(
+            restored
+                .signal_attribution_for_skill("skill")
+                .unwrap()
+                .contributions,
+            HashMap::from([(SignalType::FileTypeMatch, 1.0)])
+        );
+    }
+
+    #[test]
+    fn direct_or_historical_load_never_borrows_prior_signal_exposure() {
+        let mut collector = FeedbackCollector::new();
+        collector.on_suggestions_shown_with_attributions(
+            &["skill".to_string()],
+            None,
+            Some(project_context(0)),
+            &HashMap::from([(
+                "skill".to_string(),
+                attribution(SignalType::ProjectMatch, "rust"),
+            )]),
+        );
+        collector.on_skill_load("skill", None);
+        assert!(collector.signal_attribution_for_skill("skill").is_some());
+        collector.on_skill_load("another", Some(project_context(0)));
+        assert!(collector.signal_attribution_for_skill("another").is_none());
+
+        let mut historical = serde_json::to_value(&collector).unwrap();
+        historical["session"]["loaded_skills"]["skill"]
+            .as_object_mut()
+            .unwrap()
+            .remove("signal_attribution");
+        let historical: FeedbackCollector = serde_json::from_value(historical).unwrap();
+        assert!(historical.signal_attribution_for_skill("skill").is_none());
+
+        // Redisclosure preserves the active selection's exposure, but never
+        // resurrects it for a new manual load after that observation settled.
+        collector.on_skill_load("skill", Some(project_context(2)));
+        assert!(collector.signal_attribution_for_skill("skill").is_some());
+        collector.on_explicit_feedback("skill");
+        collector.on_skill_load("skill", Some(project_context(2)));
+        assert!(collector.signal_attribution_for_skill("skill").is_none());
+        collector.on_suggestions_shown(&["skill".to_string()], None, Some(project_context(2)));
+        collector.on_skill_load("skill", None);
+        assert!(collector.signal_attribution_for_skill("skill").is_none());
     }
 
     #[test]

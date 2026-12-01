@@ -24,7 +24,7 @@ use crate::suggestions::bandit::features::{
     DefaultFeatureExtractor, FEATURE_DIM, FeatureExtractor, UserHistory,
 };
 use crate::suggestions::bandit::{SignalType, SignalWeights};
-use crate::suggestions::tracking::{FeedbackCollector, FeedbackContext};
+use crate::suggestions::tracking::{FeedbackCollector, FeedbackContext, SignalAttribution};
 use crate::suggestions::{CooldownStatus, SuggestionCooldownCache};
 
 #[derive(Args, Debug)]
@@ -486,10 +486,27 @@ pub(crate) fn recommend(
                 .chain(discovery_suggestions.iter())
                 .map(|s| s.skill_id.clone())
                 .collect();
-            feedback_collector.on_suggestions_shown(
+            let mut attributions = HashMap::new();
+            if !args.no_bandit && !signal_bandit_corrupt && bandit_blend < 1.0 {
+                for skill_id in &all_suggested_ids {
+                    let Some(skill) = skill_map.get(skill_id) else {
+                        continue;
+                    };
+                    let metadata = suggestion_metadata(skill, &scoring_context);
+                    if let Some(attribution) = SignalAttribution::from_relevance(
+                        &scorer.breakdown(&metadata, &scoring_context),
+                        scorer.weights(),
+                        feedback_context.signals.clone(),
+                    ) {
+                        attributions.insert(skill_id.clone(), attribution);
+                    }
+                }
+            }
+            feedback_collector.on_suggestions_shown_with_attributions(
                 &all_suggested_ids,
                 Some(fingerprint.as_u64()),
                 Some(feedback_context),
+                &attributions,
             );
             Some(feedback_collector)
         }

@@ -7,7 +7,7 @@ use crate::core::recovery::atomic_write;
 use crate::error::{MsError, Result};
 use crate::storage::{GlobalLock, sqlite::SkillFeedbackRecord};
 
-use super::bandit::{ContextualBandit, Reward, SignalBandit, SignalType, SkillFeedback};
+use super::bandit::{ContextualBandit, Reward, SignalBandit, SkillFeedback};
 use super::cooldown::SuggestionCooldownCache;
 use super::tracking::FeedbackCollector;
 
@@ -149,10 +149,10 @@ impl LearningUpdate {
             .unwrap_or_default();
         contextual.register_skill(skill_id);
         contextual.update(skill_id, &context.features, &feedback);
-        if let Some(reward) = reward {
-            for signal in SignalType::all() {
-                signals.update(*signal, reward, &context.signals);
-            }
+        if let Some(reward) = reward
+            && let Some(attribution) = tracking.signal_attribution_for_skill(skill_id)
+        {
+            attribution.update_bandit(&mut signals, reward);
         }
         tracking.on_explicit_feedback(skill_id);
         Ok(Self {
@@ -277,8 +277,8 @@ mod tests {
 
     use crate::cli::OutputFormat;
     use crate::storage::sqlite::SkillRecord;
-    use crate::suggestions::bandit::{ContextKey, SuggestionContext};
-    use crate::suggestions::tracking::FeedbackContext;
+    use crate::suggestions::bandit::{ContextKey, SignalType, SuggestionContext};
+    use crate::suggestions::tracking::{FeedbackContext, SignalAttribution};
 
     fn context_at(root: &Path) -> AppContext {
         AppContext {
@@ -355,12 +355,31 @@ mod tests {
     fn pending_feedback_replays_post_update_snapshots_once_with_original_context() {
         let (_dir, ctx) = fixture();
         let mut tracking = FeedbackCollector::new();
+        let suggested_context = SuggestionContext {
+            tech_stack: Some("rust".to_string()),
+            ..Default::default()
+        };
+        tracking.on_suggestions_shown_with_attributions(
+            &["subject".to_string()],
+            Some(123),
+            None,
+            &std::collections::HashMap::from([(
+                "subject".to_string(),
+                SignalAttribution {
+                    contributions: std::collections::HashMap::from([
+                        (SignalType::ProjectMatch, 0.75),
+                        (SignalType::Trigger, 0.25),
+                    ]),
+                    context: suggested_context,
+                },
+            )]),
+        );
         tracking.on_skill_load(
             "subject",
             Some(FeedbackContext {
                 features: Default::default(),
                 signals: SuggestionContext {
-                    tech_stack: Some("rust".to_string()),
+                    tech_stack: Some("python".to_string()),
                     ..Default::default()
                 },
             }),
@@ -395,11 +414,87 @@ mod tests {
                 .context_modifiers
                 .contains_key(&ContextKey::TechStack("rust".to_string()))
         );
-        assert!(signals.arms.values().all(|arm| arm.successes == 1.0));
+        assert!(
+            !signals
+                .context_modifiers
+                .contains_key(&ContextKey::TechStack("python".to_string()))
+        );
+        assert_eq!(signals.arms[&SignalType::ProjectMatch].successes, 0.75);
+        assert_eq!(signals.arms[&SignalType::Trigger].successes, 0.25);
+        assert_eq!(signals.arms[&SignalType::Embedding].observations(), 0.0);
+        assert_eq!(
+            signals.arms.values().map(|arm| arm.successes).sum::<f64>(),
+            1.0
+        );
         assert_eq!(std::fs::read(&journal).unwrap(), b"null\n");
 
         record_feedback(&ctx, "subject", "positive", None, None).unwrap();
         assert_eq!(feedback_count(&ctx), 2);
+        assert_eq!(contextual_pulls(&ctx), 2);
+    }
+
+    #[test]
+    fn unattributed_feedback_keeps_signal_weights_unchanged() {
+        let (_dir, ctx) = fixture();
+        let mut tracking = FeedbackCollector::new();
+        // A historical suggestion can have a project snapshot without knowing
+        // which scoring factors influenced the recommendation.
+        tracking.on_suggestions_shown(
+            &["subject".to_string()],
+            Some(123),
+            Some(FeedbackContext {
+                features: Default::default(),
+                signals: SuggestionContext {
+                    tech_stack: Some("rust".to_string()),
+                    ..Default::default()
+                },
+            }),
+        );
+        tracking
+            .save(&FeedbackCollector::default_path(&ctx.ms_root))
+            .unwrap();
+        record_feedback(&ctx, "subject", "positive", None, None).unwrap();
+        record_outcome(&ctx, "subject", false).unwrap();
+        let signals = SignalBandit::load(&ctx.ms_root.join("bandit.json")).unwrap();
+        assert!(signals.arms.values().all(|arm| arm.observations() == 0.0));
+        assert!(signals.context_modifiers.is_empty());
+        assert_eq!(contextual_pulls(&ctx), 2);
+        assert_eq!(feedback_count(&ctx), 1);
+    }
+
+    #[test]
+    fn outcome_uses_recorded_signal_attribution_and_neutral_rating_does_not_add_reward() {
+        let (_dir, ctx) = fixture();
+        let path = FeedbackCollector::default_path(&ctx.ms_root);
+        let mut tracking = FeedbackCollector::new();
+        tracking.on_suggestions_shown_with_attributions(
+            &["subject".to_string()],
+            None,
+            None,
+            &std::collections::HashMap::from([(
+                "subject".to_string(),
+                SignalAttribution {
+                    contributions: std::collections::HashMap::from([(
+                        SignalType::FileTypeMatch,
+                        2.0,
+                    )]),
+                    context: SuggestionContext::default(),
+                },
+            )]),
+        );
+        tracking.on_skill_load("subject", None);
+        tracking.save(&path).unwrap();
+        record_outcome(&ctx, "subject", false).unwrap();
+        let before = SignalBandit::load(&ctx.ms_root.join("bandit.json")).unwrap();
+        assert_eq!(before.arms[&SignalType::FileTypeMatch].failures, 1.0);
+        assert_eq!(before.arms[&SignalType::ProjectMatch].observations(), 0.0);
+
+        record_feedback(&ctx, "subject", "rating", Some(3), None).unwrap();
+        let after = SignalBandit::load(&ctx.ms_root.join("bandit.json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(before).unwrap(),
+            serde_json::to_value(after).unwrap()
+        );
         assert_eq!(contextual_pulls(&ctx), 2);
     }
 

@@ -106,13 +106,29 @@ impl BanditArm {
     }
 
     pub fn observe(&mut self, reward: Reward, prior: BetaDistribution) {
-        let decay = self.decay_factor.clamp(0.0, 1.0);
+        self.observe_weighted(reward, prior, 1.0);
+    }
+
+    /// Credit this arm with its share of an observed recommendation outcome.
+    pub(crate) fn observe_weighted(
+        &mut self,
+        reward: Reward,
+        prior: BetaDistribution,
+        weight: f64,
+    ) {
+        if !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let weight = weight.min(1.0);
+        // A small contribution carries proportionally less new evidence and
+        // should not age the prior observations by a whole observation either.
+        let decay = self.decay_factor.clamp(0.0, 1.0).powf(weight);
         self.successes *= decay;
         self.failures *= decay;
 
         match reward {
-            Reward::Success => self.successes += 1.0,
-            Reward::Failure => self.failures += 1.0,
+            Reward::Success => self.successes += weight,
+            Reward::Failure => self.failures += weight,
         }
 
         let total = self.successes + self.failures;

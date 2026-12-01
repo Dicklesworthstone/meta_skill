@@ -119,10 +119,24 @@ impl SignalBandit {
     }
 
     pub fn update(&mut self, signal: SignalType, reward: Reward, context: &SuggestionContext) {
+        self.update_weighted(signal, reward, context, 1.0);
+    }
+
+    pub(crate) fn update_weighted(
+        &mut self,
+        signal: SignalType,
+        reward: Reward,
+        context: &SuggestionContext,
+        weight: f64,
+    ) {
+        if !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
+        let weight = weight.min(1.0);
         let Some(arm) = self.arms.get_mut(&signal) else {
             return;
         };
-        arm.observe(reward, self.prior);
+        arm.observe_weighted(reward, self.prior, weight);
         arm.last_selected = Some(chrono::Utc::now());
 
         let observations = arm.observations().max(1.0);
@@ -141,7 +155,7 @@ impl SignalBandit {
                         observation_count: 0,
                     });
                 entry.observation_count += 1;
-                entry.update(signal, reward);
+                entry.update_weighted(signal, reward, weight);
             }
         }
     }
