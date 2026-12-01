@@ -1852,3 +1852,139 @@ fn bundle_dependencies_enforce_trust_and_integrity_before_root_installation() ->
     );
     Ok(())
 }
+
+#[test]
+fn removing_directory_bundles_unpublishes_skills_and_preserves_local_package_files() -> Result<()> {
+    for legacy in [false, true] {
+        let mut fixture = E2EFixture::new(&format!("remove_directory_bundle_{legacy}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let id = "team-rules";
+        let relative = if legacy { id } else { "team/shared/rules" };
+        let source = write_dependency_bundle_at(
+            &fixture.root.join("packages"),
+            "team",
+            "1.0.0",
+            id,
+            None,
+            vec![],
+            std::path::Path::new(relative),
+        )?;
+        let install = ["--robot", "install", source.to_str().unwrap()];
+        let installed = fixture.run_ms(&install);
+        fixture.assert_success(&installed, "install directory bundle");
+
+        let archive = fixture.ms_root.join("archive");
+        let package_dir = archive.join(relative);
+        let canonical = archive.join("skills/by-id").join(id);
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        if legacy {
+            let mut registry: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&registry_path)?)?;
+            let _ = registry["team"]
+                .as_object_mut()
+                .unwrap()
+                .remove("skill_paths");
+            std::fs::write(&registry_path, serde_json::to_vec_pretty(&registry)?)?;
+        }
+        std::fs::write(package_dir.join("SKILL.md"), "local edits")?;
+        std::fs::write(package_dir.join("notes.txt"), "local notes")?;
+
+        let removed = fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "remove",
+            "team",
+            "--remove-skills",
+            "--force",
+        ]);
+        fixture.assert_success(&removed, "uninstall directory bundle");
+        let report = removed.json();
+        assert_eq!(report["skills_removed"], serde_json::json!([id]));
+        assert!(!canonical.exists());
+        assert!(!package_dir.exists());
+        assert!(
+            ms::bundler::BundleRegistry::open(&archive)?
+                .get("team")
+                .is_none()
+        );
+        let saved = std::path::Path::new(report["package_backup"].as_str().unwrap()).join(id);
+        assert_eq!(
+            std::fs::read_to_string(saved.join("SKILL.md"))?,
+            "local edits"
+        );
+        assert_eq!(
+            std::fs::read_to_string(saved.join("notes.txt"))?,
+            "local notes"
+        );
+        let loaded = fixture.run_ms(&["--robot", "load", id]);
+        assert!(!loaded.success, "removed skill remains loadable");
+
+        let reinstalled = fixture.run_ms(&install);
+        fixture.assert_success(&reinstalled, "reinstall into the vacated path");
+        let kept = fixture.run_ms(&["--robot", "bundle", "remove", "team", "--force"]);
+        fixture.assert_success(&kept, "unregister without removing skills");
+        assert!(package_dir.join("SKILL.md").is_file());
+        assert!(canonical.join("skill.spec.json").is_file());
+        let retained = fixture.run_ms(&["--robot", "load", id]);
+        fixture.assert_success(&retained, "registry-only removal retains usable skills");
+    }
+    Ok(())
+}
+
+#[test]
+fn bundle_removal_preserves_the_installation_when_a_tombstone_cannot_be_written() -> Result<()> {
+    let mut fixture = E2EFixture::new("bundle_remove_backup_failure");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let source = write_dependency_bundle(
+        &fixture.root.join("packages"),
+        "team",
+        "1.0.0",
+        "team-rules",
+        None,
+        vec![],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", source.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install bundle");
+    let archive = fixture.ms_root.join("archive");
+    let skill = archive.join("skills/by-id/team-rules/SKILL.md");
+    let before = std::fs::read(&skill)?;
+    let tombstones = fixture.ms_root.join("tombstones");
+    let prior = fixture.root.join("saved-tombstones");
+    if tombstones.exists() {
+        std::fs::rename(&tombstones, &prior)?;
+    }
+    std::fs::write(&tombstones, "block tombstone creation")?;
+
+    let remove = [
+        "--robot",
+        "bundle",
+        "remove",
+        "team",
+        "--remove-skills",
+        "--force",
+    ];
+    let blocked = fixture.run_ms(&remove);
+    assert!(!blocked.success, "removal bypassed a failed tombstone");
+    assert_eq!(std::fs::read(&skill)?, before);
+    assert!(
+        ms::bundler::BundleRegistry::open(&archive)?
+            .get("team")
+            .is_some()
+    );
+
+    std::fs::rename(&tombstones, fixture.root.join("obstruction"))?;
+    if prior.exists() {
+        std::fs::rename(prior, tombstones)?;
+    }
+    let retried = fixture.run_ms(&remove);
+    fixture.assert_success(&retried, "retry removal after restoring tombstone storage");
+    assert!(!skill.exists());
+    assert!(
+        ms::bundler::BundleRegistry::open(&archive)?
+            .get("team")
+            .is_none()
+    );
+    Ok(())
+}

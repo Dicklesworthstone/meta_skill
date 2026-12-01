@@ -1093,13 +1093,11 @@ fn installed_bundle_destinations(
                 MsError::ValidationFailed(format!("invalid installed skill id: {id}"))
             })?;
             destinations.push((canonical, bundle.id.clone(), id.clone()));
-            if let Some(path) = bundle.skill_paths.get(id) {
-                destinations.push((
-                    resolve_bundle_target(ctx.git.root(), path, id)?,
-                    bundle.id.clone(),
-                    id.clone(),
-                ));
-            }
+            destinations.push((
+                registered_bundle_target(ctx.git.root(), bundle, id)?,
+                bundle.id.clone(),
+                id.clone(),
+            ));
             bundled.insert(id.clone());
         }
     }
@@ -1124,6 +1122,22 @@ fn installed_bundle_destinations(
         }
     }
     Ok(destinations)
+}
+
+fn reserved_archive_path(path: &Path) -> bool {
+    let mut components = path.components().filter_map(|component| match component {
+        std::path::Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+        _ => None,
+    });
+    match components.next().as_deref() {
+        None | Some(".git" | "bundles" | "builds" | "tombstones") => true,
+        Some("skills") => match components.next().as_deref() {
+            None | Some("by-source") => true,
+            Some("by-id") => components.next().is_none(),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn validate_bundle_destinations(
@@ -1164,23 +1178,7 @@ fn validate_bundle_destinations(
                 skill.name
             )));
         }
-        // These directories belong to the archive, even when the requested
-        // child does not exist. Normalize components and case for portable bundles.
-        let mut components = skill
-            .path
-            .components()
-            .filter_map(|component| match component {
-                std::path::Component::Normal(part) => {
-                    Some(part.to_string_lossy().to_ascii_lowercase())
-                }
-                _ => None,
-            });
-        let reserved = match components.next().as_deref() {
-            Some(".git" | "bundles" | "builds" | "tombstones") => true,
-            Some("skills") => components.next().as_deref() == Some("by-source"),
-            _ => false,
-        };
-        if reserved {
+        if !skill.path.as_os_str().is_empty() && reserved_archive_path(&skill.path) {
             return Err(MsError::ValidationFailed(format!(
                 "bundle {bundle_id} targets a reserved archive directory: {}",
                 skill.path.display()
@@ -1192,8 +1190,7 @@ fn validate_bundle_destinations(
             MsError::ValidationFailed(format!("invalid skill id: {}", skill.name))
         })?;
         let previous = installed
-            .and_then(|bundle| bundle.skill_paths.get(&skill.name))
-            .map(|path| resolve_bundle_target(ctx.git.root(), path, &skill.name))
+            .map(|bundle| registered_bundle_target(ctx.git.root(), bundle, &skill.name))
             .transpose()?;
         if target.exists()
             && !(owned && (target == canonical || previous.as_ref() == Some(&target)))
@@ -1380,6 +1377,136 @@ fn persist_bundle_skills(
     Ok(())
 }
 
+/// Older directory bundles recorded only IDs. Recover their conventional
+/// package directory only when it carries an installation baseline.
+fn registered_bundle_target(root: &Path, bundle: &InstalledBundle, id: &str) -> Result<PathBuf> {
+    ensure_safe_id(id)?;
+    if let Some(relative) = bundle.skill_paths.get(id) {
+        return resolve_bundle_target(root, relative, id);
+    }
+    let legacy = root.join(id);
+    if legacy.join(".bundle_meta.json").is_file() {
+        return Ok(legacy);
+    }
+    Ok(root.join("skills/by-id").join(id))
+}
+
+/// Registry ownership is path-specific. Even a symlink within the archive
+/// can point at a skill owned by a different bundle.
+fn check_removal_path(root: &Path, path: &Path) -> Result<()> {
+    let relative = path.strip_prefix(root).map_err(|_| {
+        MsError::ValidationFailed(format!("bundle path outside archive: {}", path.display()))
+    })?;
+    ensure_relative(relative)?;
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        current.push(component.as_os_str());
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle path was replaced by a symlink: {}",
+                    current.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn remove_bundle_skills(
+    ctx: &AppContext,
+    registry: &BundleRegistry,
+    bundle: &InstalledBundle,
+) -> Result<(Vec<String>, Option<PathBuf>)> {
+    ctx.require_writable_search()?;
+    let tx = crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+    tx.recover()?;
+    let root = ctx.git.root();
+    let destinations = installed_bundle_destinations(ctx, registry)?;
+    let mut skills = Vec::new();
+    for id in &bundle.skills {
+        ensure_safe_id(id)?;
+        let canonical = root.join("skills/by-id").join(id);
+        let target = registered_bundle_target(root, bundle, id)?;
+        for path in [&canonical, &target] {
+            check_removal_path(root, path)?;
+            if destinations.iter().any(|(other, owner, skill)| {
+                !(owner == &bundle.id && skill == id && other == path)
+                    && (path.starts_with(other) || other.starts_with(path))
+            }) {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle removal would affect another skill at {}",
+                    path.display()
+                )));
+            }
+        }
+        let custom = if target != canonical && target.try_exists()? {
+            let relative = target.strip_prefix(root).map_err(|_| {
+                MsError::ValidationFailed(format!("invalid bundle path: {}", target.display()))
+            })?;
+            if reserved_archive_path(relative) || !target.join(".bundle_meta.json").is_file() {
+                return Err(MsError::ValidationFailed(format!(
+                    "cannot confirm bundle ownership of {}",
+                    target.display()
+                )));
+            }
+            Some(target)
+        } else {
+            None
+        };
+        if canonical.try_exists()? {
+            // The archive tombstone copies file contents. Reject links and
+            // special files before it traverses the working tree.
+            for entry in walkdir::WalkDir::new(&canonical).follow_links(false) {
+                let entry = entry.map_err(|err| MsError::Config(format!("inspect {id}: {err}")))?;
+                if !entry.file_type().is_dir() && !entry.file_type().is_file() {
+                    return Err(MsError::ValidationFailed(format!(
+                        "cannot back up non-regular archive entry: {}",
+                        entry.path().display()
+                    )));
+                }
+            }
+        } else if ctx.git.skill_committed(id)? {
+            return Err(MsError::ValidationFailed(format!(
+                "restore the missing archive directory for {id} before removing this bundle"
+            )));
+        }
+        skills.push((id, canonical, custom));
+    }
+
+    // Preserve locally edited and locally added files in their original tree.
+    // Renaming on the archive filesystem also preserves modes and symlinks.
+    let backup = if skills.iter().any(|(_, _, custom)| custom.is_some()) {
+        let path = backup_root(ctx, &bundle.id);
+        check_removal_path(root, &path)?;
+        std::fs::create_dir_all(&path)?;
+        Some(path)
+    } else {
+        None
+    };
+    let mut removed = Vec::new();
+    for (id, canonical, custom) in skills {
+        if canonical.try_exists()? {
+            tx.delete_skill_unlocked(id)?;
+        } else {
+            ctx.db.delete_skill(id)?;
+        }
+        if let (Some(target), Some(backup)) = (custom, &backup) {
+            std::fs::rename(target, backup.join(id))?;
+        }
+        // Also clear stale entries on retry after a partial removal.
+        ctx.search.delete_skill(id)?;
+        removed.push(id.clone());
+    }
+    if !removed.is_empty() {
+        ctx.search.commit()?;
+    }
+    Ok((removed, backup))
+}
+
 fn run_remove(ctx: &AppContext, args: &BundleRemoveArgs) -> Result<()> {
     use std::io::Write;
 
@@ -1393,10 +1520,14 @@ fn run_remove(ctx: &AppContext, args: &BundleRemoveArgs) -> Result<()> {
 
     // Also check for legacy .msb file
     let bundles_dir = ctx.git.root().join("bundles");
-    let bundle_path = bundles_dir.join(format!("{}.msb", args.bundle_id));
-    let has_bundle_file = bundle_path.exists();
+    let legacy_name = format!("{}.msb", args.bundle_id);
+    let legacy_path = Path::new(&legacy_name);
+    let bundle_path = (legacy_path.file_name() == Some(legacy_path.as_os_str()))
+        .then(|| bundles_dir.join(legacy_path));
+    check_removal_path(ctx.git.root(), &bundles_dir)?;
+    let bundle_path = bundle_path.filter(|path| path.is_file());
 
-    if installed.is_none() && !has_bundle_file {
+    if installed.is_none() && bundle_path.is_none() {
         return Err(MsError::NotFound(format!(
             "bundle '{}' is not installed",
             args.bundle_id
@@ -1441,60 +1572,27 @@ fn run_remove(ctx: &AppContext, args: &BundleRemoveArgs) -> Result<()> {
         }
     }
 
-    // Remove skills if requested via 2PC TxManager + Tantivy index
-    let mut removed_skills = Vec::new();
-    if args.remove_skills {
-        if let Some(ref inst) = installed {
-            let tx_mgr = crate::storage::TxManager::new(
-                ctx.db.clone(),
-                ctx.git.clone(),
-                ctx.ms_root.clone(),
-            )?;
-            let _ = tx_mgr.recover();
-            for skill_id in &inst.skills {
-                let exists_on_disk = ctx.git.skill_exists(skill_id);
-                let exists_in_db = ctx.db.get_skill(skill_id).ok().flatten().is_some();
-                if exists_on_disk || exists_in_db {
-                    if exists_on_disk {
-                        if let Err(err) = tx_mgr.delete_skill_unlocked(skill_id) {
-                            // Fallback if skill was not tracked in Git index yet
-                            tracing::debug!(skill_id = %skill_id, error = %err, "fallback skill removal");
-                            if let Some(skill_path) = ctx.git.skill_path(skill_id) {
-                                if skill_path.exists() {
-                                    std::fs::remove_dir_all(&skill_path)?;
-                                }
-                            }
-                            ctx.db.delete_skill(skill_id)?;
-                        }
-                    } else {
-                        ctx.db.delete_skill(skill_id)?;
-                    }
-                    ctx.search.delete_skill(skill_id)?;
-                    removed_skills.push(skill_id.clone());
-                }
-            }
-            if !removed_skills.is_empty() {
-                ctx.search.commit()?;
-            }
-        }
+    let (removed_skills, backup) = match (&installed, args.remove_skills) {
+        (Some(bundle), true) => remove_bundle_skills(ctx, &registry, bundle)?,
+        _ => (Vec::new(), None),
+    };
+    if let Some(path) = bundle_path {
+        std::fs::remove_file(path)?;
     }
-
-    // Remove from registry
     registry.unregister(&args.bundle_id)?;
-
-    // Remove legacy bundle file if exists
-    if has_bundle_file {
-        std::fs::remove_file(&bundle_path)?;
-    }
 
     if ctx.output_format != OutputFormat::Human {
         return emit_json(&serde_json::json!({
             "removed": args.bundle_id,
             "skills_removed": removed_skills,
+            "package_backup": backup,
         }));
     }
 
     println!("Removed bundle: {}", args.bundle_id);
+    if let Some(backup) = backup {
+        println!("Package files backed up to {}", backup.display());
+    }
     if !removed_skills.is_empty() {
         println!("Removed skills:");
         for skill in &removed_skills {
