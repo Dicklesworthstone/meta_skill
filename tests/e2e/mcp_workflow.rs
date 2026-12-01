@@ -1371,13 +1371,31 @@ fn test_mcp_load_discovers_meta_skills_in_each_request_project() -> Result<()> {
         assert_eq!(payload["type"], "meta_skill");
         assert_eq!(payload["name"], format!("{directory} kit"));
         assert_eq!(payload["cwd"], project.to_string_lossy().as_ref());
-        assert_eq!(payload["slices_included"], 1, "{payload}");
-        let content = payload["content"].as_str().unwrap();
-        assert!(
-            content.contains(&format!("ROOT_{}_GUIDANCE", directory.to_uppercase())),
-            "{content}"
+        assert_eq!(payload["slices_included"], 2, "{payload}");
+        assert_eq!(
+            payload["source_skill_ids"],
+            json!(["scoped-prerequisite", "scoped-source"]),
+            "{payload}"
         );
-        assert!(!content.contains("ROOT_SERVER_GUIDANCE"));
+        let content = payload["content"].as_str().unwrap();
+        let marker = directory.to_uppercase();
+        let prerequisite = content
+            .find(&format!("DEPENDENCY_{marker}_GUIDANCE"))
+            .expect("the request project's prerequisite must be disclosed");
+        let dependent = content
+            .find(&format!("ROOT_{marker}_GUIDANCE"))
+            .expect("the request project's source must be disclosed");
+        assert!(prerequisite < dependent, "{content}");
+        for other in ["ALPHA", "BETA", "SERVER"] {
+            if other != marker {
+                assert!(!content.contains(&format!("DEPENDENCY_{other}_GUIDANCE")));
+                assert!(!content.contains(&format!("ROOT_{other}_GUIDANCE")));
+            }
+        }
+        assert_eq!(
+            payload["token_estimate"].as_u64().unwrap(),
+            content.len().div_ceil(4) as u64
+        );
         assert!(payload["token_estimate"].as_u64().unwrap() <= 2000);
     }
 

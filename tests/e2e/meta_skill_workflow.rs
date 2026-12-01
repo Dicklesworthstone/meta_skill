@@ -38,10 +38,21 @@ enum LoadEntry {
 
 impl LoadEntry {
     fn run(self, fixture: &mut E2EFixture, budget: &str, no_track: bool) -> CommandOutput {
+        self.run_with_options(fixture, budget, no_track, &[])
+    }
+
+    fn run_with_options(
+        self,
+        fixture: &mut E2EFixture,
+        budget: &str,
+        no_track: bool,
+        options: &[&str],
+    ) -> CommandOutput {
         let mut args = match self {
             Self::Load => vec!["--robot", "load", KIT, "--pack", budget],
             Self::MetaLoad => vec!["--robot", "meta", "load", KIT, "--budget", budget],
         };
+        args.extend_from_slice(options);
         if no_track {
             args.push("--no-track");
         }
@@ -366,6 +377,765 @@ fn rejected_or_empty_meta_loads_do_not_record_usage_or_learn() -> Result<()> {
         );
         assert!(usage_counts(&fixture).is_empty());
         assert_eq!(learning_snapshot(&fixture)?, before, "{entry:?}");
+    }
+    Ok(())
+}
+
+fn setup_sources(scenario: &str, specs: &[SkillSpec]) -> Result<E2EFixture> {
+    let mut fixture = E2EFixture::new(scenario);
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for spec in specs {
+        fixture.create_skill(
+            &spec.metadata.id,
+            &ms::core::spec_lens::compile_markdown(spec),
+        )?;
+        fs::write(
+            fixture.skills_dirs["project"]
+                .join(&spec.metadata.id)
+                .join("skill.spec.json"),
+            serde_json::to_string_pretty(spec)?,
+        )?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index canonical dependency sources");
+    assert_eq!(output.json()["status"], "ok");
+    Ok(fixture)
+}
+
+fn expected_usage(ids: &[&str], count: u64) -> BTreeMap<String, u64> {
+    ids.iter().map(|id| ((*id).into(), count)).collect()
+}
+
+fn assert_shared_budget(data: &Value, budget: usize) {
+    let content = data["content"].as_str().expect("packed content");
+    let tokens = data["tokens_used"].as_u64().unwrap() as usize;
+    assert_eq!(tokens, content.len().div_ceil(4));
+    assert!(
+        tokens <= budget,
+        "{tokens} tokens exceeds shared budget {budget}"
+    );
+}
+
+#[test]
+fn meta_dependency_modes_share_budget_usage_and_topological_order() -> Result<()> {
+    let mut alpha = source_spec(
+        "a-consumer",
+        &[
+            ("local-check", "LOCAL_PREFLIGHT"),
+            ("alpha-step", "::: requires local-check :::\nCONSUMER_ALPHA"),
+            ("policy-approval", "CONSUMER_APPROVAL"),
+        ],
+    );
+    alpha.metadata.requires = vec!["shared-preparation".into()];
+    let mut beta = source_spec("b-consumer", &[("beta-step", "CONSUMER_BETA")]);
+    beta.metadata.requires = vec!["shared-preparation".into(), "z-foundation".into()];
+    let mut provider = source_spec(
+        "m-provider",
+        &[
+            ("provider-overview", "PROVIDER_OVERVIEW"),
+            ("policy-provider", "PROVIDER_POLICY"),
+            ("provider-detail", "PROVIDER_FULL_DETAIL"),
+        ],
+    );
+    provider.sections[0].blocks[0].block_type = BlockType::Text;
+    provider.metadata.requires = vec!["foundation-capability".into()];
+    provider.metadata.provides = vec!["shared-preparation".into()];
+    let mut foundation = source_spec(
+        "z-foundation",
+        &[
+            ("foundation-overview", "FOUNDATION_OVERVIEW"),
+            ("policy-foundation", "FOUNDATION_POLICY"),
+            ("foundation-detail", "FOUNDATION_FULL_DETAIL"),
+        ],
+    );
+    foundation.sections[0].blocks[0].block_type = BlockType::Text;
+    foundation.metadata.provides = vec!["foundation-capability".into()];
+    let mut fixture = setup_sources(
+        "meta_dependency_modes",
+        &[alpha, beta, provider, foundation],
+    )?;
+    write_meta(
+        &fixture,
+        vec![
+            source_ref("a-consumer", &["alpha-step"], true),
+            source_ref("b-consumer", &["beta-step"], true),
+        ],
+    )?;
+    let all_sources = ["a-consumer", "b-consumer", "m-provider", "z-foundation"];
+
+    for (round, entry) in [LoadEntry::Load, LoadEntry::MetaLoad]
+        .into_iter()
+        .enumerate()
+    {
+        let output = entry.run_with_options(&mut fixture, "1000", false, &["--deps", "full"]);
+        fixture.assert_success(&output, "load complete shared prerequisites");
+        let json = output.json();
+        let data = entry.data(&json);
+        assert_eq!(data["source_skill_ids"], serde_json::json!(all_sources));
+        assert_shared_budget(data, 1000);
+        let content = data["content"].as_str().unwrap();
+        for marker in [
+            "FOUNDATION_OVERVIEW",
+            "FOUNDATION_POLICY",
+            "FOUNDATION_FULL_DETAIL",
+            "PROVIDER_OVERVIEW",
+            "PROVIDER_POLICY",
+            "PROVIDER_FULL_DETAIL",
+            "LOCAL_PREFLIGHT",
+            "CONSUMER_APPROVAL",
+            "CONSUMER_ALPHA",
+            "CONSUMER_BETA",
+        ] {
+            assert_eq!(
+                content.matches(marker).count(),
+                1,
+                "{entry:?}: {marker}: {content}"
+            );
+        }
+        // Lexicographic source order is deliberately the opposite of dependency order.
+        assert!(
+            content.find("FOUNDATION_OVERVIEW").unwrap()
+                < content.find("PROVIDER_OVERVIEW").unwrap()
+        );
+        for marker in ["CONSUMER_ALPHA", "CONSUMER_BETA"] {
+            assert!(content.find("PROVIDER_OVERVIEW").unwrap() < content.find(marker).unwrap());
+        }
+        assert!(content.find("LOCAL_PREFLIGHT").unwrap() < content.find("CONSUMER_ALPHA").unwrap());
+        assert_eq!(
+            usage_counts(&fixture),
+            expected_usage(&all_sources, round as u64 + 1)
+        );
+    }
+    let tracked = usage_counts(&fixture);
+
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        let output = entry.run_with_options(&mut fixture, "1000", true, &["--deps", "auto"]);
+        fixture.assert_success(&output, "load prerequisite overviews and policies");
+        let json = output.json();
+        let data = entry.data(&json);
+        assert_eq!(data["source_skill_ids"], serde_json::json!(all_sources));
+        assert_shared_budget(data, 1000);
+        let content = data["content"].as_str().unwrap();
+        for marker in [
+            "FOUNDATION_OVERVIEW",
+            "FOUNDATION_POLICY",
+            "PROVIDER_OVERVIEW",
+            "PROVIDER_POLICY",
+        ] {
+            assert!(content.contains(marker), "{entry:?}: {content}");
+        }
+        assert!(!content.contains("FOUNDATION_FULL_DETAIL"));
+        assert!(!content.contains("PROVIDER_FULL_DETAIL"));
+
+        let output = entry.run_with_options(&mut fixture, "1000", true, &["--deps", "off"]);
+        fixture.assert_success(
+            &output,
+            "disable skill dependencies without stripping local safety",
+        );
+        let json = output.json();
+        let data = entry.data(&json);
+        assert_eq!(
+            data["source_skill_ids"],
+            serde_json::json!(["a-consumer", "b-consumer"])
+        );
+        assert_shared_budget(data, 1000);
+        let content = data["content"].as_str().unwrap();
+        for marker in [
+            "LOCAL_PREFLIGHT",
+            "CONSUMER_APPROVAL",
+            "CONSUMER_ALPHA",
+            "CONSUMER_BETA",
+        ] {
+            assert!(content.contains(marker), "{entry:?}: {content}");
+        }
+        assert!(!content.contains("PROVIDER_OVERVIEW"));
+        assert!(!content.contains("FOUNDATION_OVERVIEW"));
+
+        // A budget sufficient for both roots alone must not bypass the added
+        // prerequisites or attribute a partial failed load to any source.
+        let root_only_budget = data["tokens_used"].as_u64().unwrap().to_string();
+        let rejected =
+            entry.run_with_options(&mut fixture, &root_only_budget, false, &["--deps", "auto"]);
+        assert!(
+            !rejected.success,
+            "{entry:?}: prerequisite content must share the root budget"
+        );
+        assert!(!rejected.stdout.contains("CONSUMER_ALPHA"));
+        assert_eq!(usage_counts(&fixture), tracked);
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_meta_dependency_closures_leave_no_orphan_provider_usage() -> Result<()> {
+    let mut required = source_spec(
+        "required-task",
+        &[("required-step", "REQUIRED_TASK_GUIDANCE")],
+    );
+    required.metadata.requires = vec!["shared-capability".into()];
+    let huge = "OPTIONAL_TASK_NEVER_FITS ".repeat(200);
+    let mut optional = source_spec("optional-task", &[("optional-step", &huge)]);
+    optional.metadata.requires = vec!["shared-capability".into(), "orphan-capability".into()];
+    let mut shared = source_spec(
+        "shared-provider",
+        &[("shared-overview", "SHARED_PROVIDER_STILL_NEEDED")],
+    );
+    shared.sections[0].blocks[0].block_type = BlockType::Text;
+    shared.metadata.provides = vec!["shared-capability".into()];
+    let mut orphan = source_spec(
+        "orphan-provider",
+        &[("orphan-overview", "ORPHAN_PROVIDER_MUST_STAY_OUT")],
+    );
+    orphan.sections[0].blocks[0].block_type = BlockType::Text;
+    orphan.metadata.provides = vec!["orphan-capability".into()];
+    let mut fixture = setup_sources(
+        "meta_optional_dependency_closure",
+        &[required, optional, shared, orphan],
+    )?;
+    write_meta(
+        &fixture,
+        vec![
+            source_ref("required-task", &["required-step"], true),
+            source_ref("optional-task", &["optional-step"], false),
+        ],
+    )?;
+
+    for (round, entry) in [LoadEntry::Load, LoadEntry::MetaLoad]
+        .into_iter()
+        .enumerate()
+    {
+        let output = entry.run_with_options(&mut fixture, "200", false, &["--deps", "full"]);
+        fixture.assert_success(
+            &output,
+            "retain only the complete required dependency closure",
+        );
+        let json = output.json();
+        let data = entry.data(&json);
+        assert_shared_budget(data, 200);
+        assert_eq!(
+            data["source_skill_ids"],
+            serde_json::json!(["required-task", "shared-provider"])
+        );
+        let content = data["content"].as_str().unwrap();
+        assert_eq!(content.matches("SHARED_PROVIDER_STILL_NEEDED").count(), 1);
+        assert!(content.contains("REQUIRED_TASK_GUIDANCE"));
+        assert!(!content.contains("OPTIONAL_TASK_NEVER_FITS"));
+        assert!(!content.contains("ORPHAN_PROVIDER_MUST_STAY_OUT"));
+        assert!(
+            content.find("SHARED_PROVIDER_STILL_NEEDED").unwrap()
+                < content.find("REQUIRED_TASK_GUIDANCE").unwrap()
+        );
+        assert_eq!(
+            usage_counts(&fixture),
+            expected_usage(&["required-task", "shared-provider"], round as u64 + 1)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn meta_dependencies_try_usable_providers_and_fail_before_tracking_invalid_closures() -> Result<()>
+{
+    let mut consumer = source_spec("cap-consumer", &[("consumer-step", "CAPABILITY_CONSUMER")]);
+    consumer.metadata.requires = vec!["review-capability".into()];
+    let mut malformed = source_spec(
+        "a-malformed-provider",
+        &[("provider-step", "MALFORMED_PROVIDER_MUST_STAY_OUT")],
+    );
+    malformed.metadata.provides = vec!["review-capability".into()];
+    let mut unavailable = source_spec(
+        "b-unavailable-provider",
+        &[("provider-step", "UNAVAILABLE_PROVIDER_MUST_STAY_OUT")],
+    );
+    unavailable.metadata.provides = vec!["review-capability".into()];
+    unavailable.metadata.platforms = vec!["unsupported-meta-test-platform".into()];
+    let mut usable = source_spec(
+        "z-usable-provider",
+        &[("provider-step", "USABLE_PROVIDER_GUIDANCE")],
+    );
+    usable.metadata.provides = vec!["review-capability".into()];
+    let mut missing = source_spec(
+        "missing-task",
+        &[("missing-step", "MISSING_DEPENDENCY_TASK")],
+    );
+    missing.metadata.requires = vec!["missing-meta-capability-583104".into()];
+    let mut cyclic = source_spec("cycle-task", &[("cycle-step", "CYCLIC_DEPENDENCY_TASK")]);
+    cyclic.metadata.requires = vec!["cycle-provider".into()];
+    let mut cycle_provider = source_spec("cycle-provider", &[("cycle-step", "CYCLIC_PROVIDER")]);
+    cycle_provider.metadata.requires = vec!["cycle-task".into()];
+    let mut wrong_platform = source_spec(
+        "platform-task",
+        &[("platform-step", "UNAVAILABLE_PLATFORM_TASK")],
+    );
+    wrong_platform.metadata.platforms = vec!["unsupported-meta-test-platform".into()];
+    let mut fixture = setup_sources(
+        "meta_provider_eligibility",
+        &[
+            consumer,
+            malformed,
+            unavailable,
+            usable,
+            missing,
+            cyclic,
+            cycle_provider,
+            wrong_platform,
+        ],
+    )?;
+    {
+        let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+        connection
+            .execute(
+                "UPDATE skills SET metadata_json = ? WHERE id = ?",
+                rusqlite::params!["{broken metadata", "a-malformed-provider"],
+            )
+            .unwrap();
+    }
+    write_meta(
+        &fixture,
+        vec![source_ref("cap-consumer", &["consumer-step"], true)],
+    )?;
+    seed_learning(&fixture)?;
+
+    for (round, entry) in [LoadEntry::Load, LoadEntry::MetaLoad]
+        .into_iter()
+        .enumerate()
+    {
+        let output = entry.run_with_options(&mut fixture, "1000", false, &["--deps", "full"]);
+        fixture.assert_success(
+            &output,
+            "choose a usable provider after invalid alternatives",
+        );
+        let json = output.json();
+        let data = entry.data(&json);
+        assert_eq!(
+            data["source_skill_ids"],
+            serde_json::json!(["cap-consumer", "z-usable-provider"])
+        );
+        let content = data["content"].as_str().unwrap();
+        assert!(content.contains("USABLE_PROVIDER_GUIDANCE"));
+        assert!(content.contains("CAPABILITY_CONSUMER"));
+        assert!(!content.contains("MALFORMED_PROVIDER_MUST_STAY_OUT"));
+        assert!(!content.contains("UNAVAILABLE_PROVIDER_MUST_STAY_OUT"));
+        assert!(
+            content.find("USABLE_PROVIDER_GUIDANCE").unwrap()
+                < content.find("CAPABILITY_CONSUMER").unwrap()
+        );
+        assert_eq!(
+            usage_counts(&fixture),
+            expected_usage(&["cap-consumer", "z-usable-provider"], round as u64 + 1)
+        );
+    }
+
+    seed_pending_recovery(&fixture)?;
+    let before = learning_snapshot(&fixture)?;
+    let tracked = usage_counts(&fixture);
+    for (id, block, diagnostic) in [
+        (
+            "missing-task",
+            "missing-step",
+            "missing-meta-capability-583104",
+        ),
+        ("cycle-task", "cycle-step", "cycle"),
+        ("platform-task", "platform-step", "platform"),
+    ] {
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("cap-consumer", &["consumer-step"], true),
+                source_ref(id, &[block], true),
+            ],
+        )?;
+        for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+            let output = entry.run_with_options(&mut fixture, "2000", false, &["--deps", "full"]);
+            assert!(
+                !output.success,
+                "{entry:?}: invalid required closure {id} must fail"
+            );
+            fixture.assert_output_contains(&output, diagnostic);
+            assert!(!output.stdout.contains("CAPABILITY_CONSUMER"));
+            assert_eq!(usage_counts(&fixture), tracked, "{entry:?}: {id}");
+            assert_eq!(learning_snapshot(&fixture)?, before, "{entry:?}: {id}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn meta_contract_preserves_dependency_policies_and_the_complete_shared_budget() -> Result<()> {
+    let mut shipping = source_spec(
+        "a-shipping",
+        &[
+            ("ship-step", "SHIP_AFTER_PREFLIGHT"),
+            ("policy-approval", "SHIPPING_APPROVAL_REQUIRED"),
+        ],
+    );
+    shipping.sections[0].blocks[0].block_type = BlockType::Command;
+    shipping.metadata.requires = vec!["shipping-preflight".into()];
+    let mut preflight = source_spec(
+        "z-preflight",
+        &[
+            ("preflight-base", "PREFLIGHT_FOUNDATION"),
+            (
+                "policy-verify",
+                "::: requires preflight-base :::\nPREFLIGHT_VERIFICATION_REQUIRED",
+            ),
+            ("preflight-pitfall", "PREFLIGHT_FAILURE_CAUTION"),
+        ],
+    );
+    preflight.sections[0].blocks[0].block_type = BlockType::Text;
+    preflight.sections[0].blocks[2].block_type = BlockType::Pitfall;
+    preflight.metadata.provides = vec!["shipping-preflight".into()];
+    let mut fixture = setup_sources("meta_contract_dependencies", &[shipping, preflight])?;
+    // The contract promotes this optional requested source; its providers must
+    // become available to qualified contracts and remain attached to that root.
+    write_meta(
+        &fixture,
+        vec![source_ref("a-shipping", &["ship-step"], false)],
+    )?;
+    fs::write(
+        fixture.ms_root.join("contracts.json"),
+        serde_json::to_vec_pretty(&serde_json::json!([{
+            "id": "safe-shipping",
+            "description": "Ship with prerequisite policies and failure guidance",
+            "required_groups": ["pitfalls"],
+            "mandatory_slices": ["a-shipping:ship-step", "z-preflight:policy-verify"]
+        }]))?,
+    )?;
+    seed_learning(&fixture)?;
+    let options = [
+        "--deps",
+        "full",
+        "--contract-id",
+        "safe-shipping",
+        "--max-per-group",
+        "16",
+    ];
+    let output = LoadEntry::Load.run_with_options(&mut fixture, "1000", false, &options);
+    fixture.assert_success(&output, "satisfy contract with complete provider guidance");
+    let json = output.json();
+    let data = LoadEntry::Load.data(&json);
+    assert_shared_budget(data, 1000);
+    assert_eq!(
+        data["source_skill_ids"],
+        serde_json::json!(["a-shipping", "z-preflight"])
+    );
+    let content = data["content"].as_str().unwrap();
+    for marker in [
+        "PREFLIGHT_FOUNDATION",
+        "PREFLIGHT_VERIFICATION_REQUIRED",
+        "PREFLIGHT_FAILURE_CAUTION",
+        "SHIPPING_APPROVAL_REQUIRED",
+        "SHIP_AFTER_PREFLIGHT",
+    ] {
+        assert_eq!(content.matches(marker).count(), 1, "{marker}: {content}");
+    }
+    assert!(
+        content.find("PREFLIGHT_FOUNDATION").unwrap()
+            < content.find("PREFLIGHT_VERIFICATION_REQUIRED").unwrap()
+    );
+    assert!(
+        content.find("PREFLIGHT_VERIFICATION_REQUIRED").unwrap()
+            < content.find("SHIP_AFTER_PREFLIGHT").unwrap()
+    );
+    assert_eq!(
+        usage_counts(&fixture),
+        expected_usage(&["a-shipping", "z-preflight"], 1)
+    );
+    let before = learning_snapshot(&fixture)?;
+    let insufficient = (data["tokens_used"].as_u64().unwrap() - 1).to_string();
+    let rejected = LoadEntry::Load.run_with_options(&mut fixture, &insufficient, false, &options);
+    assert!(
+        !rejected.success,
+        "mandatory source and provider content cannot be truncated"
+    );
+    assert!(!rejected.stdout.contains("SHIP_AFTER_PREFLIGHT"));
+    assert_eq!(
+        usage_counts(&fixture),
+        expected_usage(&["a-shipping", "z-preflight"], 1)
+    );
+    assert_eq!(learning_snapshot(&fixture)?, before);
+    Ok(())
+}
+
+#[test]
+fn meta_aliases_use_complete_replacements_and_reject_unavailable_retired_sources() -> Result<()> {
+    let mut consumer = source_spec(
+        "a-alias-consumer",
+        &[
+            ("consumer-step", "ALIAS_CONSUMER_AFTER_PREREQUISITE"),
+            ("conditioned-step", "ALIAS_CONDITION_GUIDANCE"),
+        ],
+    );
+    consumer.metadata.requires = vec!["legacy-provider-shortcut".into()];
+    let mut replacement = source_spec(
+        "z-canonical-provider",
+        &[("provider-step", "CANONICAL_REPLACEMENT_GUIDANCE")],
+    );
+    replacement.metadata.requires = vec!["replacement-foundation".into()];
+    let mut retired = source_spec(
+        "m-retired-provider",
+        &[("legacy-step", "MERGED_LEGACY_GUIDANCE")],
+    );
+    retired.metadata.provides = vec!["replacement-capability".into()];
+    let foundation = source_spec(
+        "replacement-foundation",
+        &[("foundation-step", "REPLACEMENT_REQUIRED_FOUNDATION")],
+    );
+    let mut competitor = source_spec(
+        "a-competing-provider",
+        &[("competitor-step", "COMPETING_CAPABILITY_MUST_STAY_OUT")],
+    );
+    competitor.metadata.provides = vec![
+        "legacy-provider-shortcut".into(),
+        "broken-meta-alias".into(),
+        "cyclic-meta-alias".into(),
+    ];
+    let mut retired_alternative = source_spec(
+        "a-retired-alternative",
+        &[("alternative-step", "RETIRED_ALTERNATIVE_MUST_STAY_OUT")],
+    );
+    retired_alternative.metadata.provides = vec!["available-capability".into()];
+    let mut active_alternative = source_spec(
+        "z-active-alternative",
+        &[("alternative-step", "ACTIVE_ALTERNATIVE_GUIDANCE")],
+    );
+    active_alternative.metadata.provides = vec!["available-capability".into()];
+    let mut available_consumer = source_spec(
+        "available-consumer",
+        &[("available-step", "AVAILABLE_CONSUMER_GUIDANCE")],
+    );
+    available_consumer.metadata.requires = vec!["available-capability".into()];
+    let mut broken_consumer = source_spec(
+        "broken-alias-consumer",
+        &[("broken-step", "BROKEN_ALIAS_CONSUMER_MUST_STAY_OUT")],
+    );
+    broken_consumer.metadata.requires = vec!["broken-meta-alias".into()];
+    let mut cyclic_consumer = source_spec(
+        "cyclic-alias-consumer",
+        &[("cyclic-step", "CYCLIC_ALIAS_CONSUMER_MUST_STAY_OUT")],
+    );
+    cyclic_consumer.metadata.requires = vec!["cyclic-meta-alias".into()];
+    let mut retired_consumer = source_spec(
+        "retired-provider-consumer",
+        &[("retired-step", "RETIRED_PROVIDER_CONSUMER_MUST_STAY_OUT")],
+    );
+    retired_consumer.metadata.requires = vec!["a-retired-alternative".into()];
+    let mut fixture = setup_sources(
+        "meta_canonical_aliases",
+        &[
+            consumer,
+            replacement,
+            retired,
+            foundation,
+            competitor,
+            retired_alternative,
+            active_alternative,
+            available_consumer,
+            broken_consumer,
+            cyclic_consumer,
+            retired_consumer,
+        ],
+    )?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "legacy-provider-shortcut",
+        "--target",
+        "m-retired-provider",
+    ]);
+    fixture.assert_success(&output, "create the reference before retirement");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "dedup",
+        "merge",
+        "z-canonical-provider",
+        "m-retired-provider",
+    ]);
+    fixture.assert_success(&output, "publish the complete replacement package");
+    {
+        let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+        connection
+            .execute(
+                "UPDATE skills SET is_deprecated = 1, deprecation_reason = ? WHERE id = ?",
+                rusqlite::params!["Retired without replacement", "a-retired-alternative"],
+            )
+            .unwrap();
+        // Current alias commands prevent these states. Simulate legacy registry
+        // records to verify that loading refuses them before any usage is recorded.
+        connection
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .unwrap();
+        for (alias, target) in [
+            ("broken-meta-alias", "missing-meta-alias-target"),
+            ("cyclic-meta-alias", "cyclic-meta-alias-next"),
+            ("cyclic-meta-alias-next", "cyclic-meta-alias"),
+        ] {
+            connection
+                .execute(
+                    "INSERT INTO skill_aliases (alias, skill_id, alias_type, created_at) VALUES (?, ?, ?, ?)",
+                    rusqlite::params![alias, target, "legacy", "2026-01-01T00:00:00Z"],
+                )
+                .unwrap();
+        }
+    }
+    let mut inactive_broken = source_ref("broken-meta-alias", &["missing-step"], true);
+    inactive_broken.conditions.push(SliceCondition::FileExists {
+        value: "never-enable-broken-meta-alias.flag".into(),
+    });
+    let mut alias_conditioned = source_ref("a-alias-consumer", &["conditioned-step"], true);
+    alias_conditioned
+        .conditions
+        .push(SliceCondition::DependsOn {
+            skill_id: "legacy-provider-shortcut".into(),
+            slice_id: "provider-step".into(),
+        });
+    write_meta(
+        &fixture,
+        vec![
+            source_ref("a-alias-consumer", &["consumer-step"], true),
+            source_ref("available-consumer", &["available-step"], true),
+            source_ref("m-retired-provider", &["provider-step"], true),
+            source_ref("legacy-provider-shortcut", &["provider-step"], true),
+            source_ref("z-canonical-provider", &["provider-step"], true),
+            source_ref("a-retired-alternative", &["alternative-step"], false),
+            alias_conditioned,
+            inactive_broken,
+        ],
+    )?;
+    seed_learning(&fixture)?;
+    let canonical_ids = [
+        "a-alias-consumer",
+        "available-consumer",
+        "replacement-foundation",
+        "z-active-alternative",
+        "z-canonical-provider",
+    ];
+    for (round, entry) in [LoadEntry::Load, LoadEntry::MetaLoad]
+        .into_iter()
+        .enumerate()
+    {
+        let output = entry.run_with_options(&mut fixture, "2000", false, &["--deps", "full"]);
+        fixture.assert_success(
+            &output,
+            "load one canonical replacement through all references",
+        );
+        let json = output.json();
+        let data = entry.data(&json);
+        assert_shared_budget(data, 2000);
+        assert_eq!(data["source_skill_ids"], serde_json::json!(canonical_ids));
+        let content = data["content"].as_str().unwrap();
+        for marker in [
+            "REPLACEMENT_REQUIRED_FOUNDATION",
+            "CANONICAL_REPLACEMENT_GUIDANCE",
+            "MERGED_LEGACY_GUIDANCE",
+            "ALIAS_CONSUMER_AFTER_PREREQUISITE",
+            "ALIAS_CONDITION_GUIDANCE",
+            "ACTIVE_ALTERNATIVE_GUIDANCE",
+            "AVAILABLE_CONSUMER_GUIDANCE",
+        ] {
+            assert_eq!(content.matches(marker).count(), 1, "{marker}: {content}");
+        }
+        assert!(!content.contains("COMPETING_CAPABILITY_MUST_STAY_OUT"));
+        assert!(!content.contains("RETIRED_ALTERNATIVE_MUST_STAY_OUT"));
+        assert!(
+            content.find("REPLACEMENT_REQUIRED_FOUNDATION").unwrap()
+                < content.find("CANONICAL_REPLACEMENT_GUIDANCE").unwrap()
+        );
+        assert!(
+            content.find("CANONICAL_REPLACEMENT_GUIDANCE").unwrap()
+                < content.find("ALIAS_CONSUMER_AFTER_PREREQUISITE").unwrap()
+        );
+        assert!(
+            content.find("ACTIVE_ALTERNATIVE_GUIDANCE").unwrap()
+                < content.find("AVAILABLE_CONSUMER_GUIDANCE").unwrap()
+        );
+        assert!(json["warnings"].as_array().unwrap().iter().any(|warning| {
+            warning.as_str().is_some_and(|warning| {
+                warning.contains("deprecated")
+                    && warning.contains("m-retired-provider")
+                    && warning.contains("z-canonical-provider")
+            })
+        }));
+        assert_eq!(
+            usage_counts(&fixture),
+            expected_usage(&canonical_ids, round as u64 + 1)
+        );
+    }
+
+    seed_pending_recovery(&fixture)?;
+    let before = learning_snapshot(&fixture)?;
+    let tracked = usage_counts(&fixture);
+    fs::write(
+        fixture.ms_root.join("contracts.json"),
+        serde_json::to_vec_pretty(&serde_json::json!([{
+            "id": "legacy-contract",
+            "description": "Preserve saved contract references after merging a provider",
+            "required_groups": [],
+            "mandatory_slices": [
+                "legacy-provider-shortcut:provider-step",
+                "m-retired-provider:legacy-step"
+            ]
+        }]))?,
+    )?;
+    let output = LoadEntry::Load.run_with_options(
+        &mut fixture,
+        "2000",
+        true,
+        &[
+            "--deps",
+            "full",
+            "--contract-id",
+            "legacy-contract",
+            "--max-per-group",
+            "16",
+        ],
+    );
+    fixture.assert_success(
+        &output,
+        "normalize saved contract source references after a merge",
+    );
+    let json = output.json();
+    let data = LoadEntry::Load.data(&json);
+    assert_eq!(data["source_skill_ids"], serde_json::json!(canonical_ids));
+    assert_shared_budget(data, 2000);
+    let content = data["content"].as_str().unwrap();
+    for marker in [
+        "CANONICAL_REPLACEMENT_GUIDANCE",
+        "MERGED_LEGACY_GUIDANCE",
+        "REPLACEMENT_REQUIRED_FOUNDATION",
+    ] {
+        assert_eq!(content.matches(marker).count(), 1, "{marker}: {content}");
+    }
+    assert_eq!(usage_counts(&fixture), tracked);
+    assert_eq!(learning_snapshot(&fixture)?, before);
+    for (source, block) in [
+        ("a-retired-alternative", "alternative-step"),
+        ("broken-meta-alias", "missing-step"),
+        ("cyclic-meta-alias", "missing-step"),
+        ("broken-alias-consumer", "broken-step"),
+        ("cyclic-alias-consumer", "cyclic-step"),
+        ("retired-provider-consumer", "retired-step"),
+    ] {
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("a-alias-consumer", &["consumer-step"], true),
+                source_ref(source, &[block], true),
+            ],
+        )?;
+        for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+            let output = entry.run_with_options(&mut fixture, "2000", false, &["--deps", "full"]);
+            assert!(
+                !output.success,
+                "{entry:?}: unavailable required reference {source} must fail"
+            );
+            assert!(!output.stdout.contains("ALIAS_CONSUMER_AFTER_PREREQUISITE"));
+            assert!(!output.stdout.contains("COMPETING_CAPABILITY_MUST_STAY_OUT"));
+            assert_eq!(usage_counts(&fixture), tracked, "{entry:?}: {source}");
+            assert_eq!(learning_snapshot(&fixture)?, before, "{entry:?}: {source}");
+        }
     }
     Ok(())
 }

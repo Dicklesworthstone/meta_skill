@@ -1420,7 +1420,8 @@ pub(crate) fn try_load_meta_skill_in_dir(
         contract,
     };
 
-    let result = manager.load(&meta_skill, &budget, &condition_ctx)?;
+    let result =
+        manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = meta_source_skill_ids(&result);
     if !args.no_track && !args.dry_run {
         record_meta_usage(ctx, &source_skill_ids, working_dir, !args.auto);

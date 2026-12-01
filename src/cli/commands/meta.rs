@@ -81,6 +81,10 @@ pub struct LoadArgs {
     #[arg(long)]
     pub no_track: bool,
 
+    /// Load source prerequisites at overview (auto), full, or not at all (off)
+    #[arg(long, value_enum, default_value = "auto")]
+    pub deps: super::load::DepsMode,
+
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
@@ -322,7 +326,8 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         max_per_group: usize::MAX,
         contract: None,
     };
-    let result = manager.load(&meta_skill, &budget, &condition_ctx)?;
+    let result =
+        manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = super::load::meta_source_skill_ids(&result);
     if !args.no_track {
         super::load::record_meta_usage(ctx, &source_skill_ids, &working_dir, true);

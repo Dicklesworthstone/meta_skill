@@ -4,16 +4,28 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::app::AppContext;
-use crate::core::disclosure::TokenBudget;
+use crate::core::dependencies::DependencyLoadMode;
+use crate::core::disclosure::{DisclosureLevel, DisclosurePlan, TokenBudget, disclose_in_dir};
 use crate::core::overlay::{OverlayContext, apply_overlays_from_dir_with_warnings};
 use crate::core::packing::{ConstrainedPacker, MandatorySlice, PackConstraints};
-use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
-use crate::core::skill::{PackContract, SkillSlice, SkillSpec, SliceType};
+use crate::core::requirements::{
+    MetadataRequirementChecker, check_catalog_requirements, is_environment_requirement,
+};
+use crate::core::resolution::{
+    DbSkillRepository, SkillRepository, resolve_full, resolve_skill_reference,
+};
+use crate::core::skill::{
+    PackContract, SkillAssets, SkillMetadata, SkillSlice, SkillSpec, SliceType,
+};
 use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
 use crate::storage::sqlite::SkillRecord;
 
-use super::types::{MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, SliceCondition};
+use super::types::{
+    MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, PinStrategy, SliceCondition,
+};
+
+type SliceKey = (String, String);
 
 /// Result of loading a meta-skill.
 #[derive(Debug)]
@@ -52,6 +64,7 @@ struct SlicePackingMetadata {
     utility_score: f32,
     coverage_group: Option<String>,
     tags: Vec<String>,
+    source_aliases: Vec<String>,
 }
 
 impl From<&SkillSlice> for SlicePackingMetadata {
@@ -61,12 +74,13 @@ impl From<&SkillSlice> for SlicePackingMetadata {
             utility_score: slice.utility_score,
             coverage_group: slice.coverage_group.clone(),
             tags: slice.tags.clone(),
+            source_aliases: Vec::new(),
         }
     }
 }
 
 /// A slice that was skipped during loading.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SkippedSlice {
     pub skill_id: String,
     pub slice_id: Option<String>,
@@ -74,11 +88,13 @@ pub struct SkippedSlice {
 }
 
 /// A conditional relationship established while resolving slice references.
+#[derive(Debug, Clone)]
 struct SliceDependency {
-    dependent: (String, String),
-    prerequisite: (String, String),
+    dependent: SliceKey,
+    prerequisite: SliceKey,
 }
 
+#[derive(Debug, Clone)]
 struct SliceSelection {
     slices: Vec<ResolvedSlice>,
     roots: HashSet<String>,
@@ -86,8 +102,54 @@ struct SliceSelection {
     skipped: Vec<SkippedSlice>,
 }
 
+/// A reference is one reason to include a fragment. Its conditions require
+/// presence, not instruction ordering: a provider may also be explicitly
+/// referenced after the source that already depends on it.
+#[derive(Debug, Clone)]
+struct RequestedRoot {
+    key: SliceKey,
+    prerequisites: Vec<SliceKey>,
+    required: bool,
+}
+
+/// Effective provider names and failures for one request. Failed catalog names
+/// remain known, so they cannot accidentally be interpreted as PATH binaries.
+#[derive(Default)]
+struct DependencyCatalog {
+    known_references: HashSet<String>,
+    references: HashMap<String, String>,
+    reference_warnings: HashMap<String, Vec<String>>,
+    providers: HashMap<String, Vec<String>>,
+    known: HashSet<String>,
+    unavailable: HashMap<String, String>,
+    warnings: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SkillDependencyPlan {
+    selections: HashMap<String, SliceSelection>,
+    ordered: Vec<String>,
+    edges: Vec<(String, String)>,
+    providers: HashMap<String, String>,
+    warnings: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default)]
+struct SourcePins {
+    exact: Option<String>,
+    versions: HashMap<String, Vec<String>>,
+}
+
+struct PrerequisiteContext<'a, 'b> {
+    specs: &'a HashMap<String, SkillSpec>,
+    catalog: &'a DependencyCatalog,
+    conditions: &'a ConditionContext<'b>,
+    mode: DependencyLoadMode,
+    pins: &'a SourcePins,
+}
+
 /// Reason a slice was skipped.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum SkipReason {
     ConditionNotMet(String),
     BudgetExceeded,
@@ -167,6 +229,35 @@ impl<'a> MetaSkillManager<'a> {
         budget: &TokenBudget,
         condition_ctx: &ConditionContext,
     ) -> Result<MetaSkillLoadResult> {
+        self.load_with_dependencies(meta_skill, budget, condition_ctx, DependencyLoadMode::Auto)
+    }
+
+    /// Resolve source prerequisites before selecting any content. Their
+    /// disclosure shares the kit's budget, contracts, and source attribution.
+    pub fn load_with_dependencies(
+        &self,
+        meta_skill: &MetaSkill,
+        budget: &TokenBudget,
+        condition_ctx: &ConditionContext,
+        dependency_mode: DependencyLoadMode,
+    ) -> Result<MetaSkillLoadResult> {
+        let previously_loaded: HashSet<_> = condition_ctx
+            .loaded_slices
+            .iter()
+            .map(|(source, slice)| {
+                let canonical = resolve_skill_reference(&self.ctx.db, source)
+                    .ok()
+                    .flatten()
+                    .map_or_else(|| source.clone(), |resolved| resolved.skill.id);
+                (canonical, slice.clone())
+            })
+            .collect();
+        let condition_ctx = &ConditionContext {
+            working_dir: condition_ctx.working_dir,
+            tech_stacks: condition_ctx.tech_stacks,
+            loaded_slices: &previously_loaded,
+        };
+        let pins = self.canonical_pins(&meta_skill.pin_strategy);
         let mut resolved_slices: Vec<ResolvedSlice> = Vec::new();
         let mut resolved_positions: HashMap<(String, String), usize> = HashMap::new();
         let mut skipped = Vec::new();
@@ -174,11 +265,44 @@ impl<'a> MetaSkillManager<'a> {
         let mut loaded_slice_keys: HashSet<(String, String)> = condition_ctx.loaded_slices.clone();
         let mut parsed_skills_cache: HashMap<String, SkillSpec> = HashMap::new();
         let mut slice_dependencies = Vec::new();
+        let mut requested_roots = Vec::new();
+        let mut dependency_catalog = None;
+        let mut chosen_providers = HashMap::new();
+        let mut requirement_checker = MetadataRequirementChecker::default();
+        let mut reference_warnings: HashMap<String, Vec<String>> = HashMap::new();
+        let mut presence_paths: HashMap<SliceKey, Vec<Vec<SliceKey>>> = HashMap::new();
 
-        for slice_ref in &meta_skill.slices {
+        for requested_ref in &meta_skill.slices {
+            let slice_ref = match self.canonical_slice_reference(
+                requested_ref,
+                condition_ctx,
+                &loaded_slice_keys,
+                &mut reference_warnings,
+            ) {
+                Ok(Some(reference)) => reference,
+                Ok(None) => {
+                    skipped.push(SkippedSlice {
+                        skill_id: requested_ref.skill_id.clone(),
+                        slice_id: None,
+                        reason: SkipReason::ConditionNotMet("conditions not satisfied".into()),
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    if requested_ref.required {
+                        return Err(error);
+                    }
+                    skipped.push(SkippedSlice {
+                        skill_id: requested_ref.skill_id.clone(),
+                        slice_id: None,
+                        reason: SkipReason::ResolutionError(error.to_string()),
+                    });
+                    continue;
+                }
+            };
             let resolution = self.resolve_slice_ref(
-                slice_ref,
-                &meta_skill.pin_strategy,
+                &slice_ref,
+                &pins,
                 condition_ctx,
                 &loaded_slice_keys,
                 &mut parsed_skills_cache,
@@ -186,24 +310,98 @@ impl<'a> MetaSkillManager<'a> {
             );
 
             match resolution {
-                SliceResolution::Resolved(selection) => {
+                SliceResolution::Resolved(mut selection) => {
+                    // An inactive reference must not force its metadata
+                    // prerequisites, tools, or policies into the kit.
+                    if selection.roots.is_empty() {
+                        skipped.extend(selection.skipped);
+                        continue;
+                    }
+
+                    let metadata = &parsed_skills_cache[&slice_ref.skill_id].metadata;
+                    let mut environment = metadata.clone();
+                    environment
+                        .requires
+                        .retain(|requirement| is_environment_requirement(requirement));
+                    let report = requirement_checker.check(&environment, &HashSet::new());
+                    let mut dependency_error = None;
+                    if !report.satisfied {
+                        if dependency_mode == DependencyLoadMode::Off {
+                            warnings.push(format!("{}: {}", slice_ref.skill_id, report.summary()));
+                        } else {
+                            dependency_error = Some(report.summary());
+                        }
+                    }
+
+                    let needs_catalog = metadata.requires.iter().any(|requirement| {
+                        !requirement.trim().is_empty() && !is_environment_requirement(requirement)
+                    });
+                    if dependency_error.is_none()
+                        && dependency_mode != DependencyLoadMode::Off
+                        && needs_catalog
+                    {
+                        if dependency_catalog.is_none() {
+                            dependency_catalog =
+                                Some(self.build_dependency_catalog(&mut parsed_skills_cache)?);
+                        }
+                        let prerequisites = PrerequisiteContext {
+                            specs: &parsed_skills_cache,
+                            catalog: dependency_catalog.as_ref().expect("catalog initialized"),
+                            conditions: condition_ctx,
+                            mode: dependency_mode,
+                            pins: &pins,
+                        };
+                        match prerequisites.resolve(&slice_ref.skill_id, &chosen_providers) {
+                            Ok(plan) => {
+                                chosen_providers = plan.providers.clone();
+                                for (source, messages) in &plan.warnings {
+                                    reference_warnings
+                                        .entry(source.clone())
+                                        .or_default()
+                                        .extend(messages.iter().cloned());
+                                }
+                                Self::merge_skill_prerequisites(&mut selection, &plan, &slice_ref);
+                            }
+                            Err(message) => dependency_error = Some(message),
+                        }
+                    }
+
+                    if let Some(message) = dependency_error {
+                        if slice_ref.required {
+                            return Err(MsError::ValidationFailed(format!(
+                                "required source '{}' has unavailable prerequisites: {message}",
+                                slice_ref.skill_id
+                            )));
+                        }
+                        warnings.push(format!(
+                            "optional source '{}' omitted: {message}",
+                            slice_ref.skill_id
+                        ));
+                        skipped.push(SkippedSlice {
+                            skill_id: slice_ref.skill_id.clone(),
+                            slice_id: None,
+                            reason: SkipReason::ResolutionError(message),
+                        });
+                        continue;
+                    }
+
+                    let roots = Self::reference_roots(&selection, &slice_ref);
+                    let presence = roots
+                        .first()
+                        .map(|root| root.prerequisites.clone())
+                        .unwrap_or_default();
+                    for slice in &selection.slices {
+                        let paths = presence_paths
+                            .entry((slice.skill_id.clone(), slice.slice_id.clone()))
+                            .or_default();
+                        if !paths.contains(&presence) {
+                            paths.push(presence.clone());
+                        }
+                    }
+                    requested_roots.extend(roots);
                     slice_dependencies.extend(selection.dependencies);
                     skipped.extend(selection.skipped);
                     for slice in selection.slices {
-                        for condition in &slice_ref.conditions {
-                            if let SliceCondition::DependsOn { skill_id, slice_id } = condition
-                                && selection.roots.contains(&slice.slice_id)
-                                && (slice.skill_id != *skill_id || slice.slice_id != *slice_id)
-                            {
-                                // Only requested roots inherit the reference's
-                                // conditions. Applying them to auto-included
-                                // prerequisites can invent dependency cycles.
-                                slice_dependencies.push(SliceDependency {
-                                    dependent: (slice.skill_id.clone(), slice.slice_id.clone()),
-                                    prerequisite: (skill_id.clone(), slice_id.clone()),
-                                });
-                            }
-                        }
                         let key = (slice.skill_id.clone(), slice.slice_id.clone());
                         loaded_slice_keys.insert(key.clone());
                         if let Some(&position) = resolved_positions.get(&key) {
@@ -229,12 +427,41 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
+        Self::expand_reference_requirements(
+            &mut requested_roots,
+            &presence_paths,
+            condition_ctx.loaded_slices,
+        )?;
+
+        if budget.contract.is_some() {
+            // Saved contracts may still use a retired or aliased source name.
+            // Match complete spellings later, since either ID can contain ':'.
+            for alias in self.ctx.db.list_aliases(None)? {
+                if let Ok(Some(resolved)) = resolve_skill_reference(&self.ctx.db, &alias.alias)
+                    && !resolved.skill.is_deprecated
+                {
+                    for slice in resolved_slices
+                        .iter_mut()
+                        .filter(|slice| slice.skill_id == resolved.skill.id)
+                    {
+                        slice.packing.source_aliases.push(alias.alias.clone());
+                    }
+                }
+            }
+        }
+
         // A prerequisite inherits the priority and required status of its
         // dependent, so it cannot be demoted by another, optional reference.
         resolved_slices.sort_by(|a, b| {
             b.required
                 .cmp(&a.required)
                 .then_with(|| b.priority.cmp(&a.priority))
+        });
+        requested_roots.sort_by_key(|root| {
+            resolved_slices
+                .iter()
+                .position(|slice| slice.skill_id == root.key.0 && slice.slice_id == root.key.1)
+                .unwrap_or(usize::MAX)
         });
 
         let mut packed_slices = if let Some(contract) = &budget.contract {
@@ -243,6 +470,7 @@ impl<'a> MetaSkillManager<'a> {
                 &resolved_slices,
                 &slice_dependencies,
                 condition_ctx.loaded_slices,
+                &requested_roots,
                 budget,
                 contract,
                 &mut skipped,
@@ -250,13 +478,15 @@ impl<'a> MetaSkillManager<'a> {
         } else {
             // Uncontracted kits retain their curated priority ordering and
             // exact rendered-budget accounting.
-            Self::pack_within_budget(
+            Self::pack_closed_within_budget(
                 meta_skill,
-                resolved_slices.clone(),
+                &resolved_slices,
+                &slice_dependencies,
+                condition_ctx.loaded_slices,
+                &requested_roots,
                 budget.tokens,
                 &mut skipped,
             )?
-            .0
         };
 
         // Never leave optional guidance without its source policies or
@@ -280,8 +510,31 @@ impl<'a> MetaSkillManager<'a> {
             condition_ctx.loaded_slices,
         )?;
 
+        Self::order_packed_slices(&mut packed_slices, &slice_dependencies)?;
+        let sources: HashSet<_> = packed_slices.iter().map(|slice| &slice.skill_id).collect();
+        for source in &sources {
+            if let Some(messages) = reference_warnings.get(*source) {
+                warnings.extend(messages.iter().cloned());
+            }
+        }
+        if let Some(catalog) = dependency_catalog {
+            for source in sources {
+                if let Some(source_warnings) = catalog.warnings.get(source) {
+                    warnings.extend(source_warnings.iter().cloned());
+                }
+            }
+        }
+        warnings.sort();
+        warnings.dedup();
+
         let packed_content = Self::render_packed_content(&packed_slices, meta_skill);
         let tokens_used = packed_content.len().div_ceil(4);
+        if tokens_used > budget.tokens {
+            return Err(MsError::ValidationFailed(format!(
+                "rendered meta-skill needs {tokens_used} tokens but budget is {}",
+                budget.tokens
+            )));
+        }
 
         Ok(MetaSkillLoadResult {
             meta_skill_id: meta_skill.id.clone(),
@@ -293,10 +546,195 @@ impl<'a> MetaSkillManager<'a> {
         })
     }
 
+    fn canonical_slice_reference(
+        &self,
+        reference: &MetaSkillSliceRef,
+        context: &ConditionContext,
+        loaded: &HashSet<SliceKey>,
+        warnings: &mut HashMap<String, Vec<String>>,
+    ) -> Result<Option<MetaSkillSliceRef>> {
+        // Context gates are evaluated before looking up the source or its
+        // pins. An inactive reference may intentionally name an absent skill.
+        if reference.conditions.iter().any(|condition| {
+            !matches!(condition, SliceCondition::DependsOn { .. }) && !context.evaluate(condition)
+        }) {
+            return Ok(None);
+        }
+        let mut canonical = reference.clone();
+        for condition in &mut canonical.conditions {
+            if let SliceCondition::DependsOn { skill_id, .. } = condition {
+                match resolve_skill_reference(&self.ctx.db, skill_id) {
+                    Ok(Some(resolved)) if !resolved.skill.is_deprecated => {
+                        *skill_id = resolved.skill.id;
+                    }
+                    Ok(None) => {}
+                    // An unavailable prerequisite is an unmet condition,
+                    // not a reason to look up this inactive source.
+                    Ok(Some(_)) | Err(_) => return Ok(None),
+                }
+            }
+        }
+        let context = ConditionContext {
+            working_dir: context.working_dir,
+            tech_stacks: context.tech_stacks,
+            loaded_slices: loaded,
+        };
+        if !context.evaluate_all(&canonical.conditions) {
+            return Ok(None);
+        }
+        let resolved = resolve_skill_reference(&self.ctx.db, &reference.skill_id)?
+            .ok_or_else(|| MsError::SkillNotFound(reference.skill_id.clone()))?;
+        if resolved.skill.is_deprecated {
+            return Err(MsError::ValidationFailed(format!(
+                "source '{}' is deprecated without an active replacement",
+                reference.skill_id
+            )));
+        }
+        canonical.skill_id = resolved.skill.id;
+        warnings
+            .entry(canonical.skill_id.clone())
+            .or_default()
+            .extend(resolved.warnings);
+        Ok(Some(canonical))
+    }
+
+    fn canonical_pins(&self, pins: &PinStrategy) -> SourcePins {
+        let mut canonical = SourcePins::default();
+        match pins {
+            PinStrategy::ExactVersion(version) => canonical.exact = Some(version.clone()),
+            PinStrategy::PerSkill(versions) => {
+                for (reference, version) in versions {
+                    // Unused or inactive references must not fail a load just
+                    // because their pin names an unavailable alias.
+                    let id = resolve_skill_reference(&self.ctx.db, reference)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| reference.clone(), |resolved| resolved.skill.id);
+                    canonical
+                        .versions
+                        .entry(id)
+                        .or_default()
+                        .push(version.clone());
+                }
+            }
+            PinStrategy::LatestCompatible
+            | PinStrategy::FloatingMajor
+            | PinStrategy::LocalInstalled => {}
+        }
+        canonical
+    }
+
+    fn reference_roots(
+        selection: &SliceSelection,
+        reference: &MetaSkillSliceRef,
+    ) -> Vec<RequestedRoot> {
+        // Use source order, not a HashSet iteration, when several roots share
+        // the same priority and only one complete closure fits.
+        selection
+            .slices
+            .iter()
+            .filter(|slice| {
+                slice.skill_id == reference.skill_id && selection.roots.contains(&slice.slice_id)
+            })
+            .map(|slice| {
+                let key = (slice.skill_id.clone(), slice.slice_id.clone());
+                let prerequisites = reference
+                    .conditions
+                    .iter()
+                    .filter_map(|condition| {
+                        if let SliceCondition::DependsOn { skill_id, slice_id } = condition {
+                            let prerequisite = (skill_id.clone(), slice_id.clone());
+                            Some(prerequisite)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                RequestedRoot {
+                    key,
+                    prerequisites,
+                    required: reference.required,
+                }
+            })
+            .collect()
+    }
+
+    fn expand_reference_requirements(
+        roots: &mut [RequestedRoot],
+        paths: &HashMap<SliceKey, Vec<Vec<SliceKey>>>,
+        previously_loaded: &HashSet<SliceKey>,
+    ) -> Result<()> {
+        fn support(
+            key: &SliceKey,
+            paths: &HashMap<SliceKey, Vec<Vec<SliceKey>>>,
+            loaded: &HashSet<SliceKey>,
+            ancestors: &HashSet<SliceKey>,
+        ) -> Result<HashSet<SliceKey>> {
+            if loaded.contains(key) {
+                return Ok(HashSet::new());
+            }
+            if ancestors.contains(key) || ancestors.len() > 100 {
+                return Err(MsError::ValidationFailed(format!(
+                    "cyclic or excessively deep reference conditions at '{}:{}'",
+                    key.0, key.1
+                )));
+            }
+            let mut alternatives = paths.get(key).cloned().ok_or_else(|| {
+                MsError::ValidationFailed(format!(
+                    "reference condition requires unavailable fragment '{}:{}'",
+                    key.0, key.1
+                ))
+            })?;
+            alternatives.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+            let mut ancestors = ancestors.clone();
+            ancestors.insert(key.clone());
+            let mut last_error = None;
+            for prerequisites in alternatives {
+                let mut required = HashSet::from([key.clone()]);
+                let mut error = None;
+                for prerequisite in prerequisites {
+                    match support(&prerequisite, paths, loaded, &ancestors) {
+                        Ok(closure) => required.extend(closure),
+                        Err(reason) => {
+                            error = Some(reason);
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = error {
+                    last_error = Some(error);
+                } else {
+                    return Ok(required);
+                }
+            }
+            Err(last_error.unwrap_or_else(|| {
+                MsError::ValidationFailed(format!(
+                    "reference condition has no supported loading path for '{}:{}'",
+                    key.0, key.1
+                ))
+            }))
+        }
+
+        for root in roots {
+            let mut required = HashSet::new();
+            for prerequisite in &root.prerequisites {
+                required.extend(support(
+                    prerequisite,
+                    paths,
+                    previously_loaded,
+                    &HashSet::new(),
+                )?);
+            }
+            root.prerequisites = required.into_iter().collect();
+            root.prerequisites.sort();
+        }
+        Ok(())
+    }
+
     fn resolve_slice_ref(
         &self,
         slice_ref: &MetaSkillSliceRef,
-        pin_strategy: &super::types::PinStrategy,
+        pin_strategy: &SourcePins,
         condition_ctx: &ConditionContext,
         loaded_slices: &HashSet<(String, String)>,
         parsed_skills_cache: &mut HashMap<String, SkillSpec>,
@@ -317,96 +755,35 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
-        if !parsed_skills_cache.contains_key(&slice_ref.skill_id) {
-            let skill_record = match self.lookup_skill(&slice_ref.skill_id) {
-                Some(record) => record,
-                None => {
-                    return SliceResolution::Skipped(SkippedSlice {
-                        skill_id: slice_ref.skill_id.clone(),
-                        slice_id: None,
-                        reason: SkipReason::SkillNotFound,
-                    });
-                }
-            };
-
-            if let Some(actual_ver) = skill_record.version.as_deref() {
-                use super::types::PinStrategy;
-                let required_ver = match pin_strategy {
-                    PinStrategy::ExactVersion(v) => Some(v.as_str()),
-                    PinStrategy::PerSkill(map) => map.get(&slice_ref.skill_id).map(String::as_str),
-                    PinStrategy::LatestCompatible
-                    | PinStrategy::FloatingMajor
-                    | PinStrategy::LocalInstalled => None,
-                };
-                if let Some(req) = required_ver {
-                    if !req.is_empty() && !actual_ver.is_empty() && req != actual_ver {
-                        return SliceResolution::Skipped(SkippedSlice {
-                            skill_id: slice_ref.skill_id.clone(),
-                            slice_id: None,
-                            reason: SkipReason::ResolutionError(format!(
-                                "version mismatch: expected {req}, found {actual_ver}"
-                            )),
-                        });
-                    }
-                }
-            }
-
-            let repository = DbSkillRepository::with_archive(&self.ctx.db, &self.ctx.git);
-            let spec = match repository.get(&skill_record.id) {
-                Ok(Some(spec)) => spec,
-                Ok(None) => {
-                    return SliceResolution::Skipped(SkippedSlice {
-                        skill_id: slice_ref.skill_id.clone(),
-                        slice_id: None,
-                        reason: SkipReason::SkillNotFound,
-                    });
-                }
-                Err(e) => {
-                    return SliceResolution::Skipped(SkippedSlice {
-                        skill_id: slice_ref.skill_id.clone(),
-                        slice_id: None,
-                        reason: SkipReason::ResolutionError(e.to_string()),
-                    });
-                }
-            };
-
-            // Kits use the same effective canonical source as an ordinary
-            // load, including inherited blocks, includes, and runtime overlays.
-            let resolved = match resolve_full(&spec, &repository) {
-                Ok(resolved) => resolved,
-                Err(e) => {
-                    return SliceResolution::Skipped(SkippedSlice {
-                        skill_id: slice_ref.skill_id.clone(),
-                        slice_id: None,
-                        reason: SkipReason::ResolutionError(e.to_string()),
-                    });
-                }
-            };
-            warnings.extend(
-                resolved
-                    .warnings
-                    .iter()
-                    .map(|warning| format!("{}: {warning:?}", slice_ref.skill_id)),
-            );
-            let mut spec = resolved.spec;
-            let overlay_report = apply_overlays_from_dir_with_warnings(
-                &mut spec,
-                &self.ctx.ms_root,
-                &OverlayContext::from_env(),
-            );
-            warnings.extend(overlay_report.warnings.iter().map(ToString::to_string));
-            if let Err(error) = crate::core::validation::validate_conditional_blocks(&spec) {
-                return SliceResolution::Skipped(SkippedSlice {
-                    skill_id: slice_ref.skill_id.clone(),
-                    slice_id: None,
-                    reason: SkipReason::ResolutionError(error.to_string()),
-                });
-            }
-            parsed_skills_cache.insert(slice_ref.skill_id.clone(), spec);
+        if let Err(error) =
+            self.cache_source_spec(&slice_ref.skill_id, parsed_skills_cache, warnings)
+        {
+            return SliceResolution::Skipped(SkippedSlice {
+                skill_id: slice_ref.skill_id.clone(),
+                slice_id: None,
+                reason: match error {
+                    MsError::SkillNotFound(_) => SkipReason::SkillNotFound,
+                    _ => SkipReason::ResolutionError(error.to_string()),
+                },
+            });
         }
 
         let spec = &parsed_skills_cache[&slice_ref.skill_id];
-        let all_slices = SkillSlicer::slice(spec).slices;
+        if let Err(message) = Self::check_source_version(spec, pin_strategy) {
+            return SliceResolution::Skipped(SkippedSlice {
+                skill_id: slice_ref.skill_id.clone(),
+                slice_id: None,
+                reason: SkipReason::ResolutionError(message),
+            });
+        }
+        Self::select_source_slices(slice_ref, SkillSlicer::slice(spec).slices, condition_ctx)
+    }
+
+    fn select_source_slices(
+        slice_ref: &MetaSkillSliceRef,
+        all_slices: Vec<SkillSlice>,
+        condition_ctx: &ConditionContext,
+    ) -> SliceResolution {
         let active_ids: HashSet<&str> = all_slices
             .iter()
             .filter(|slice| {
@@ -433,7 +810,7 @@ impl<'a> MetaSkillManager<'a> {
         }
 
         let mut selected_slices = if slice_ref.slice_ids.is_empty() {
-            self.select_by_level(&all_slices, slice_ref.level)
+            Self::select_by_level(&all_slices, slice_ref.level)
         } else {
             all_slices
                 .iter()
@@ -452,14 +829,15 @@ impl<'a> MetaSkillManager<'a> {
 
         let roots = selected_slices
             .iter()
+            .filter(|slice| active_ids.contains(slice.id.as_str()))
             .map(|slice| slice.id.clone())
-            .collect();
+            .collect::<HashSet<_>>();
 
         // Selecting individual rules must not remove the source's safety
         // invariants. Inactive policies still obey their context predicates.
         for policy in all_slices
             .iter()
-            .filter(|slice| slice.slice_type == SliceType::Policy)
+            .filter(|slice| !roots.is_empty() && slice.slice_type == SliceType::Policy)
         {
             if !selected_slices.iter().any(|slice| slice.id == policy.id) {
                 selected_slices.push(policy.clone());
@@ -527,6 +905,11 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
+        selection.roots.retain(|id| selected_ids.contains(id));
+        if selection.roots.is_empty() {
+            selection.slices.clear();
+            selection.dependencies.clear();
+        }
         SliceResolution::Resolved(selection)
     }
 
@@ -586,7 +969,6 @@ impl<'a> MetaSkillManager<'a> {
     }
 
     fn select_by_level(
-        &self,
         slices: &[SkillSlice],
         level: Option<MetaDisclosureLevel>,
     ) -> Vec<SkillSlice> {
@@ -627,6 +1009,282 @@ impl<'a> MetaSkillManager<'a> {
         self.ctx.db.get_skill(skill_id).ok().flatten()
     }
 
+    fn cache_source_spec(
+        &self,
+        skill_id: &str,
+        cache: &mut HashMap<String, SkillSpec>,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
+        if cache.contains_key(skill_id) {
+            return Ok(());
+        }
+        let record = self
+            .lookup_skill(skill_id)
+            .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()))?;
+        let repository = DbSkillRepository::with_archive(&self.ctx.db, &self.ctx.git);
+        let spec = repository
+            .get(&record.id)?
+            .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()))?;
+        let resolved = resolve_full(&spec, &repository)?;
+        warnings.extend(
+            resolved
+                .warnings
+                .iter()
+                .map(|warning| format!("{skill_id}: {warning:?}")),
+        );
+        let mut spec = resolved.spec;
+        let overlay_report = apply_overlays_from_dir_with_warnings(
+            &mut spec,
+            &self.ctx.ms_root,
+            &OverlayContext::from_env(),
+        );
+        warnings.extend(overlay_report.warnings.iter().map(ToString::to_string));
+        crate::core::validation::validate_conditional_blocks(&spec)?;
+        cache.insert(skill_id.to_string(), spec);
+        Ok(())
+    }
+
+    fn check_source_version(
+        spec: &SkillSpec,
+        pins: &SourcePins,
+    ) -> std::result::Result<(), String> {
+        let mut versions: Vec<_> = pins
+            .exact
+            .iter()
+            .chain(pins.versions.get(&spec.metadata.id).into_iter().flatten())
+            .filter(|version| !version.is_empty())
+            .map(String::as_str)
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        if versions.len() > 1 {
+            return Err(format!(
+                "conflicting version pins for '{}': {}",
+                spec.metadata.id,
+                versions.join(", ")
+            ));
+        }
+        if let Some(expected) = versions.first()
+            && !expected.is_empty()
+            && !spec.metadata.version.is_empty()
+            && *expected != spec.metadata.version
+        {
+            return Err(format!(
+                "version mismatch for '{}': expected {expected}, found {}",
+                spec.metadata.id, spec.metadata.version
+            ));
+        }
+        Ok(())
+    }
+
+    fn build_dependency_catalog(
+        &self,
+        cache: &mut HashMap<String, SkillSpec>,
+    ) -> Result<DependencyCatalog> {
+        let mut known = HashSet::new();
+        let mut unavailable = HashMap::new();
+        let mut warnings = HashMap::new();
+        let mut reference_names = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let records = self.ctx.db.list_skills(200, offset)?;
+            if records.is_empty() {
+                break;
+            }
+            offset += records.len();
+            for record in records {
+                reference_names.insert(record.id.clone());
+                known.insert(record.id.clone());
+                if let Ok(metadata) = serde_json::from_str::<SkillMetadata>(&record.metadata_json) {
+                    known.extend(
+                        metadata
+                            .provides
+                            .into_iter()
+                            .map(|name| name.trim().to_string()),
+                    );
+                }
+            }
+        }
+        reference_names.extend(
+            self.ctx
+                .db
+                .list_aliases(None)?
+                .into_iter()
+                .map(|alias| alias.alias),
+        );
+        known.extend(reference_names.iter().cloned());
+        let mut names: Vec<_> = reference_names.into_iter().collect();
+        names.sort();
+        let mut references = HashMap::new();
+        let mut reference_warnings = HashMap::new();
+        for reference in names {
+            match resolve_skill_reference(&self.ctx.db, &reference) {
+                Ok(Some(resolved)) if !resolved.skill.is_deprecated => {
+                    let id = resolved.skill.id;
+                    references.insert(reference.clone(), id.clone());
+                    reference_warnings.insert(reference, resolved.warnings);
+                    let mut source_warnings = Vec::new();
+                    match self.cache_source_spec(&id, cache, &mut source_warnings) {
+                        Ok(()) => warnings
+                            .entry(id)
+                            .or_insert_with(Vec::new)
+                            .extend(source_warnings),
+                        Err(error) => {
+                            unavailable.insert(id, error.to_string());
+                        }
+                    }
+                }
+                Ok(Some(_)) => {
+                    unavailable
+                        .insert(reference, "deprecated without an active replacement".into());
+                }
+                Ok(None) => {
+                    unavailable.insert(reference, "skill reference is unavailable".into());
+                }
+                Err(error) => {
+                    unavailable.insert(reference, error.to_string());
+                }
+            }
+        }
+        let mut catalog = DependencyCatalog::new(cache, known, unavailable, references);
+        catalog.warnings = warnings;
+        catalog.reference_warnings = reference_warnings;
+        Ok(catalog)
+    }
+
+    fn select_prerequisite_slices(
+        spec: &SkillSpec,
+        mode: DependencyLoadMode,
+        condition_ctx: &ConditionContext,
+    ) -> std::result::Result<SliceSelection, String> {
+        let mut slices = SkillSlicer::slice(spec).slices;
+        let active = |slice: &SkillSlice| {
+            slice
+                .condition
+                .as_ref()
+                .is_none_or(|predicate| predicate.evaluate(condition_ctx.working_dir))
+        };
+        if !slices.iter().any(active) {
+            return Err(format!(
+                "prerequisite '{}' has no active content",
+                spec.metadata.id
+            ));
+        }
+        if mode != DependencyLoadMode::Full
+            && !slices
+                .iter()
+                .any(|slice| slice.slice_type == SliceType::Overview && active(slice))
+        {
+            // Rule-only skills still have an overview. Reuse ordinary
+            // disclosure's projected headings and summaries, never an empty
+            // placeholder that claims to have supplied a capability.
+            let disclosed = disclose_in_dir(
+                spec,
+                &SkillAssets::default(),
+                &DisclosurePlan::Level(DisclosureLevel::Overview),
+                condition_ctx.working_dir,
+            )
+            .map_err(|error| error.to_string())?;
+            let summary = disclosed.body.unwrap_or_default();
+            if summary.trim().is_empty() {
+                return Err(format!(
+                    "prerequisite '{}' has no usable overview",
+                    spec.metadata.id
+                ));
+            }
+            let mut id = "meta-dependency-overview".to_string();
+            while slices.iter().any(|slice| slice.id == id) {
+                id.push('-');
+            }
+            let content = format!("{}\n\n{}", spec.metadata.description, summary)
+                .trim()
+                .to_string();
+            let mut tags = spec.metadata.tags.clone();
+            tags.push("overview".to_string());
+            slices.push(SkillSlice {
+                id,
+                slice_type: SliceType::Overview,
+                token_estimate: content.len().div_ceil(4),
+                utility_score: 0.55,
+                coverage_group: Some("overview".to_string()),
+                tags,
+                requires: Vec::new(),
+                condition: None,
+                section_title: None,
+                content,
+            });
+        }
+        let reference = MetaSkillSliceRef {
+            skill_id: spec.metadata.id.clone(),
+            slice_ids: Vec::new(),
+            level: Some(if mode == DependencyLoadMode::Full {
+                MetaDisclosureLevel::Deep
+            } else {
+                MetaDisclosureLevel::Core
+            }),
+            priority: 0,
+            required: true,
+            conditions: Vec::new(),
+        };
+        match Self::select_source_slices(&reference, slices, condition_ctx) {
+            SliceResolution::Resolved(selection) if !selection.slices.is_empty() => Ok(selection),
+            SliceResolution::Resolved(_) => Err(format!(
+                "prerequisite '{}' has no active content",
+                spec.metadata.id
+            )),
+            SliceResolution::Skipped(skip) => Err(format!(
+                "cannot load prerequisite '{}': {:?}",
+                spec.metadata.id, skip.reason
+            )),
+        }
+    }
+
+    fn merge_skill_prerequisites(
+        selection: &mut SliceSelection,
+        plan: &SkillDependencyPlan,
+        reference: &MetaSkillSliceRef,
+    ) {
+        for skill_id in &plan.ordered {
+            if skill_id == &reference.skill_id {
+                continue;
+            }
+            let Some(prerequisite) = plan.selections.get(skill_id) else {
+                continue;
+            };
+            selection
+                .dependencies
+                .extend(prerequisite.dependencies.iter().cloned());
+            selection
+                .skipped
+                .extend(prerequisite.skipped.iter().cloned());
+            selection
+                .slices
+                .extend(prerequisite.slices.iter().cloned().map(|mut slice| {
+                    slice.priority = reference.priority;
+                    slice.required = reference.required;
+                    slice
+                }));
+        }
+        for (dependent, prerequisite) in &plan.edges {
+            for slice in selection
+                .slices
+                .iter()
+                .filter(|slice| &slice.skill_id == dependent)
+            {
+                for required in selection
+                    .slices
+                    .iter()
+                    .filter(|slice| &slice.skill_id == prerequisite)
+                {
+                    selection.dependencies.push(SliceDependency {
+                        dependent: (slice.skill_id.clone(), slice.slice_id.clone()),
+                        prerequisite: (required.skill_id.clone(), required.slice_id.clone()),
+                    });
+                }
+            }
+        }
+    }
+
     /// Source IDs and block IDs may contain separators. Length-prefixing the
     /// source keeps the core packer's identities collision-free.
     fn packing_id(skill_id: &str, slice_id: &str) -> String {
@@ -644,6 +1302,9 @@ impl<'a> MetaSkillManager<'a> {
                     .filter(|slice| {
                         slice.slice_id == *id
                             || format!("{}:{}", slice.skill_id, slice.slice_id) == *id
+                            || slice.packing.source_aliases.iter().any(|alias| {
+                                format!("{alias}:{}", slice.slice_id) == *id
+                            })
                     })
                     .collect();
                 match matching.as_slice() {
@@ -667,6 +1328,7 @@ impl<'a> MetaSkillManager<'a> {
         slices: &[ResolvedSlice],
         dependencies: &[SliceDependency],
         previously_loaded: &HashSet<(String, String)>,
+        requested_roots: &[RequestedRoot],
         budget: &TokenBudget,
         contract: &PackContract,
         skipped: &mut Vec<SkippedSlice>,
@@ -680,6 +1342,14 @@ impl<'a> MetaSkillManager<'a> {
         })?;
         let mut constraints = PackConstraints::new(available, budget.max_per_group);
         constraints.contract = Some(Self::qualify_contract(contract, slices)?);
+        for root in requested_roots.iter().filter(|root| root.required) {
+            let closure = Self::root_closure(root, slices, dependencies, previously_loaded)?;
+            constraints.mandatory_slices.extend(
+                closure
+                    .iter()
+                    .map(|key| MandatorySlice::ById(Self::packing_id(&key.0, &key.1))),
+            );
+        }
 
         let mut prerequisites: HashMap<_, Vec<_>> = HashMap::new();
         for dependency in dependencies {
@@ -769,44 +1439,159 @@ impl<'a> MetaSkillManager<'a> {
                             ids.iter().any(|id| !included_ids.contains(id.as_str()))
                         })
                 });
-            let Some(source) = unsafe_source else {
+            if let Some(source) = unsafe_source {
+                // A policy can itself require ordinary guidance. Reciprocal
+                // "requires policy" edges would create cycles, so refine hard
+                // constraints instead. Each pass protects or removes a source.
+                let mut guarded = constraints.clone();
+                guarded
+                    .mandatory_slices
+                    .extend(policy_ids[source].iter().cloned().map(MandatorySlice::ById));
+                match pack(&candidates, &guarded) {
+                    Ok(safe_pack) => {
+                        constraints = guarded;
+                        packed = safe_pack;
+                    }
+                    Err(error) => {
+                        let required_source = slices
+                            .iter()
+                            .any(|slice| slice.skill_id == source && slice.required)
+                            || constraints.contract.as_ref().is_some_and(|contract| {
+                                contract.mandatory_slices.iter().any(|id| {
+                                    candidate_sources
+                                        .get(id)
+                                        .is_some_and(|candidate| *candidate == source)
+                                })
+                            });
+                        if required_source {
+                            return Err(error);
+                        }
+                        candidates.retain(|slice| {
+                            candidate_sources
+                                .get(&slice.id)
+                                .is_none_or(|candidate| *candidate != source)
+                        });
+                        packed = pack(&candidates, &constraints)?;
+                    }
+                }
+                continue;
+            }
+
+            // Core packing expands mandatory/coverage closures atomically,
+            // but optional selection can leave a provider without a consumer.
+            // Either admit an owning root with its complete safety closure or
+            // withdraw that root and return the unused budget to the packer.
+            let mandatory_roots: Vec<_> = constraints
+                .contract
+                .as_ref()
+                .into_iter()
+                .flat_map(|contract| &contract.mandatory_slices)
+                .filter_map(|id| resolved_by_id.get(id))
+                .map(|slice| (slice.skill_id.clone(), slice.slice_id.clone()))
+                .collect();
+            let selected_keys: HashSet<_> = packed
+                .slices
+                .iter()
+                .filter_map(|slice| resolved_by_id.get(&slice.id))
+                .map(|slice| (slice.skill_id.clone(), slice.slice_id.clone()))
+                .collect();
+            let independent_mandatory: Vec<_> = mandatory_roots
+                .iter()
+                .filter(|key| !requested_roots.iter().any(|root| &root.key == *key))
+                .cloned()
+                .collect();
+            let selected_roots = requested_roots
+                .iter()
+                .filter(|root| {
+                    selected_keys.contains(&root.key)
+                        && root.prerequisites.iter().all(|key| {
+                            selected_keys.contains(key) || previously_loaded.contains(key)
+                        })
+                })
+                .flat_map(|root| {
+                    std::iter::once(root.key.clone()).chain(
+                        root.prerequisites
+                            .iter()
+                            .filter(|key| !previously_loaded.contains(*key))
+                            .cloned(),
+                    )
+                })
+                .chain(independent_mandatory.iter().cloned());
+            let owned =
+                Self::selection_closure(selected_roots, slices, dependencies, previously_loaded)?;
+            let orphan = packed
+                .slices
+                .iter()
+                .filter_map(|slice| resolved_by_id.get(&slice.id))
+                .map(|slice| (slice.skill_id.clone(), slice.slice_id.clone()))
+                .find(|key| !owned.contains(key));
+            let Some(orphan) = orphan else {
                 break;
             };
-
-            // A policy can itself require ordinary guidance. Reciprocal
-            // "requires policy" edges would create cycles, so refine hard
-            // constraints instead. Each pass protects or removes one source.
-            let mut guarded = constraints.clone();
-            guarded
-                .mandatory_slices
-                .extend(policy_ids[source].iter().cloned().map(MandatorySlice::ById));
-            match pack(&candidates, &guarded) {
-                Ok(safe_pack) => {
-                    constraints = guarded;
-                    packed = safe_pack;
+            let candidate_ids: HashSet<_> =
+                candidates.iter().map(|slice| slice.id.clone()).collect();
+            let mut owners = Vec::new();
+            let mut rescued = None;
+            for (index, root) in requested_roots.iter().enumerate() {
+                if !candidate_ids.contains(&Self::packing_id(&root.key.0, &root.key.1)) {
+                    continue;
                 }
-                Err(error) => {
-                    let required_source = slices
+                let Ok(closure) = Self::root_closure(root, slices, dependencies, previously_loaded)
+                else {
+                    continue;
+                };
+                if !closure.contains(&orphan) {
+                    continue;
+                }
+                owners.push(index);
+                let mut guarded = constraints.clone();
+                guarded.mandatory_slices.extend(
+                    closure
                         .iter()
-                        .any(|slice| slice.skill_id == source && slice.required)
-                        || constraints.contract.as_ref().is_some_and(|contract| {
-                            contract.mandatory_slices.iter().any(|id| {
-                                candidate_sources
-                                    .get(id)
-                                    .is_some_and(|candidate| *candidate == source)
-                            })
-                        });
-                    if required_source {
-                        return Err(error);
-                    }
-                    candidates.retain(|slice| {
-                        candidate_sources
-                            .get(&slice.id)
-                            .is_none_or(|candidate| *candidate != source)
-                    });
-                    packed = pack(&candidates, &constraints)?;
+                        .map(|key| MandatorySlice::ById(Self::packing_id(&key.0, &key.1))),
+                );
+                if let Ok(complete_pack) = pack(&candidates, &guarded) {
+                    rescued = Some((guarded, complete_pack));
+                    break;
                 }
             }
+            if let Some((guarded, complete_pack)) = rescued {
+                constraints = guarded;
+                packed = complete_pack;
+                continue;
+            }
+
+            let mut live = Self::selection_closure(
+                independent_mandatory,
+                slices,
+                dependencies,
+                previously_loaded,
+            )?;
+            for (index, root) in requested_roots.iter().enumerate() {
+                if !owners.contains(&index)
+                    && candidate_ids.contains(&Self::packing_id(&root.key.0, &root.key.1))
+                {
+                    if let Ok(closure) =
+                        Self::root_closure(root, slices, dependencies, previously_loaded)
+                    {
+                        live.extend(closure);
+                    }
+                }
+            }
+            let live_ids: HashSet<_> = live
+                .iter()
+                .map(|key| Self::packing_id(&key.0, &key.1))
+                .collect();
+            candidates.retain(|slice| live_ids.contains(&slice.id));
+            constraints
+                .mandatory_slices
+                .retain(|mandatory| match mandatory {
+                    MandatorySlice::ById(id) => live_ids.contains(id),
+                    MandatorySlice::ByPredicate(_) => true,
+                });
+            // Repacking rechecks every required coverage group and group cap;
+            // pruning alone must never turn a contract violation into success.
+            packed = pack(&candidates, &constraints)?;
         }
 
         let mut included = HashSet::new();
@@ -879,6 +1664,230 @@ impl<'a> MetaSkillManager<'a> {
         Ok(())
     }
 
+    /// A source's policies are part of its closure, without reciprocal graph
+    /// edges that could falsely turn a policy prerequisite into a cycle.
+    fn selection_closure(
+        roots: impl IntoIterator<Item = SliceKey>,
+        slices: &[ResolvedSlice],
+        dependencies: &[SliceDependency],
+        previously_loaded: &HashSet<SliceKey>,
+    ) -> Result<HashSet<SliceKey>> {
+        let by_key: HashMap<_, _> = slices
+            .iter()
+            .map(|slice| ((slice.skill_id.clone(), slice.slice_id.clone()), slice))
+            .collect();
+        let mut prerequisites: HashMap<&SliceKey, Vec<&SliceKey>> = HashMap::new();
+        for dependency in dependencies {
+            prerequisites
+                .entry(&dependency.dependent)
+                .or_default()
+                .push(&dependency.prerequisite);
+        }
+        let mut policies: HashMap<&str, Vec<SliceKey>> = HashMap::new();
+        for slice in slices
+            .iter()
+            .filter(|slice| slice.packing.slice_type == SliceType::Policy)
+        {
+            policies
+                .entry(&slice.skill_id)
+                .or_default()
+                .push((slice.skill_id.clone(), slice.slice_id.clone()));
+        }
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        let mut included = HashSet::new();
+        while let Some(key) = pending.pop() {
+            if included.contains(&key) {
+                continue;
+            }
+            let slice = by_key.get(&key).ok_or_else(|| {
+                MsError::ValidationFailed(format!(
+                    "missing prerequisite slice '{}:{}'",
+                    key.0, key.1
+                ))
+            })?;
+            if let Some(required) = prerequisites.get(&key) {
+                pending.extend(
+                    required
+                        .iter()
+                        .filter(|required| !previously_loaded.contains(**required))
+                        .map(|required| (**required).clone()),
+                );
+            }
+            if let Some(source_policies) = policies.get(slice.skill_id.as_str()) {
+                pending.extend(source_policies.iter().cloned());
+            }
+            included.insert(key);
+        }
+        Ok(included)
+    }
+
+    fn root_closure(
+        root: &RequestedRoot,
+        slices: &[ResolvedSlice],
+        dependencies: &[SliceDependency],
+        previously_loaded: &HashSet<SliceKey>,
+    ) -> Result<HashSet<SliceKey>> {
+        Self::selection_closure(
+            std::iter::once(root.key.clone()).chain(
+                root.prerequisites
+                    .iter()
+                    .filter(|key| !previously_loaded.contains(*key))
+                    .cloned(),
+            ),
+            slices,
+            dependencies,
+            previously_loaded,
+        )
+    }
+
+    /// Preserve prerequisites before dependents while keeping ready fragments
+    /// from the same source together. Unlike alphabetical source grouping, this
+    /// also handles a reference to an earlier source's individual fragment.
+    fn order_packed_slices(
+        slices: &mut Vec<ResolvedSlice>,
+        dependencies: &[SliceDependency],
+    ) -> Result<()> {
+        let positions: HashMap<_, _> = slices
+            .iter()
+            .enumerate()
+            .map(|(index, slice)| ((slice.skill_id.clone(), slice.slice_id.clone()), index))
+            .collect();
+        let mut remaining = vec![0_usize; slices.len()];
+        let mut dependents = vec![Vec::new(); slices.len()];
+        let mut edges = HashSet::new();
+        for dependency in dependencies {
+            if let (Some(&dependent), Some(&prerequisite)) = (
+                positions.get(&dependency.dependent),
+                positions.get(&dependency.prerequisite),
+            ) && edges.insert((dependent, prerequisite))
+            {
+                remaining[dependent] += 1;
+                dependents[prerequisite].push(dependent);
+            }
+        }
+        let mut ready: std::collections::BTreeSet<_> = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(index, count)| (*count == 0).then_some(index))
+            .collect();
+        let mut order = Vec::with_capacity(slices.len());
+        let mut current_source: Option<&str> = None;
+        while !ready.is_empty() {
+            let next = ready
+                .iter()
+                .copied()
+                .find(|&index| current_source == Some(slices[index].skill_id.as_str()))
+                .or_else(|| ready.first().copied())
+                .expect("ready is nonempty");
+            ready.remove(&next);
+            current_source = Some(&slices[next].skill_id);
+            order.push(next);
+            for &dependent in &dependents[next] {
+                remaining[dependent] -= 1;
+                if remaining[dependent] == 0 {
+                    ready.insert(dependent);
+                }
+            }
+        }
+        if order.len() != slices.len() {
+            return Err(MsError::ValidationFailed(
+                "meta-skill slice dependency cycle".into(),
+            ));
+        }
+        let mut slots: Vec<_> = std::mem::take(slices).into_iter().map(Some).collect();
+        *slices = order
+            .into_iter()
+            .map(|index| slots[index].take().expect("unique slice"))
+            .collect();
+        Ok(())
+    }
+
+    fn pack_closed_within_budget(
+        meta_skill: &MetaSkill,
+        slices: &[ResolvedSlice],
+        dependencies: &[SliceDependency],
+        previously_loaded: &HashSet<SliceKey>,
+        requested_roots: &[RequestedRoot],
+        budget: usize,
+        skipped: &mut Vec<SkippedSlice>,
+    ) -> Result<Vec<ResolvedSlice>> {
+        let mut included = Self::selection_closure(
+            slices
+                .iter()
+                .filter(|slice| slice.required)
+                .map(|slice| (slice.skill_id.clone(), slice.slice_id.clone()))
+                .chain(
+                    requested_roots
+                        .iter()
+                        .filter(|root| root.required)
+                        .flat_map(|root| root.prerequisites.iter())
+                        .filter(|key| !previously_loaded.contains(*key))
+                        .cloned(),
+                ),
+            slices,
+            dependencies,
+            previously_loaded,
+        )?;
+        let materialize = |included: &HashSet<SliceKey>| -> Result<Vec<ResolvedSlice>> {
+            let mut selected: Vec<_> = slices
+                .iter()
+                .filter(|slice| {
+                    included.contains(&(slice.skill_id.clone(), slice.slice_id.clone()))
+                })
+                .cloned()
+                .collect();
+            Self::order_packed_slices(&mut selected, dependencies)?;
+            Ok(selected)
+        };
+        let mut packed = materialize(&included)?;
+        let required_tokens = Self::render_packed_content(&packed, meta_skill)
+            .len()
+            .div_ceil(4);
+        if required_tokens > budget {
+            return Err(MsError::ValidationFailed(format!(
+                "required meta-skill content and prerequisites need {required_tokens} tokens but budget is {budget}"
+            )));
+        }
+        let mut invalid = HashMap::new();
+        for root in requested_roots {
+            let key = root.key.clone();
+            if included.contains(&key) {
+                continue;
+            }
+            let closure = match Self::root_closure(root, slices, dependencies, previously_loaded) {
+                Ok(closure) => closure,
+                Err(error) => {
+                    invalid.insert(key, error.to_string());
+                    continue;
+                }
+            };
+            let mut candidate = included.clone();
+            candidate.extend(closure);
+            let selected = materialize(&candidate)?;
+            if Self::render_packed_content(&selected, meta_skill)
+                .len()
+                .div_ceil(4)
+                <= budget
+            {
+                included = candidate;
+                packed = selected;
+            }
+        }
+        for slice in slices {
+            let key = (slice.skill_id.clone(), slice.slice_id.clone());
+            if !included.contains(&key) {
+                skipped.push(SkippedSlice {
+                    skill_id: slice.skill_id.clone(),
+                    slice_id: Some(slice.slice_id.clone()),
+                    reason: invalid
+                        .remove(&key)
+                        .map_or(SkipReason::BudgetExceeded, SkipReason::ResolutionError),
+                });
+            }
+        }
+        Ok(Self::pack_within_budget(meta_skill, packed, budget, &mut Vec::new())?.0)
+    }
+
     fn pack_within_budget(
         meta_skill: &MetaSkill,
         slices: Vec<ResolvedSlice>,
@@ -887,11 +1896,12 @@ impl<'a> MetaSkillManager<'a> {
     ) -> Result<(Vec<ResolvedSlice>, usize)> {
         let header_bytes = Self::render_header(meta_skill).len();
         let mut required_bytes = header_bytes;
-        let mut required_sources = HashSet::new();
+        let mut required_source = None;
         for slice in slices.iter().filter(|slice| slice.required) {
-            if required_sources.insert(slice.skill_id.clone()) {
+            if required_source != Some(&slice.skill_id) {
                 required_bytes =
                     required_bytes.saturating_add(Self::source_heading(&slice.skill_id).len());
+                required_source = Some(&slice.skill_id);
             }
             required_bytes = required_bytes
                 .saturating_add(slice.content.len())
@@ -906,10 +1916,10 @@ impl<'a> MetaSkillManager<'a> {
 
         let mut packed = Vec::new();
         let mut used_bytes = header_bytes;
-        let mut included_sources = HashSet::new();
+        let mut current_source = None;
 
         for slice in slices {
-            let heading_bytes = if included_sources.contains(&slice.skill_id) {
+            let heading_bytes = if current_source.as_ref() == Some(&slice.skill_id) {
                 0
             } else {
                 Self::source_heading(&slice.skill_id).len()
@@ -920,7 +1930,7 @@ impl<'a> MetaSkillManager<'a> {
                 .saturating_add(2);
             if candidate_bytes.div_ceil(4) <= budget {
                 used_bytes = candidate_bytes;
-                included_sources.insert(slice.skill_id.clone());
+                current_source = Some(slice.skill_id.clone());
                 packed.push(slice);
             } else if slice.required {
                 return Err(MsError::ValidationFailed(format!(
@@ -1022,28 +2032,258 @@ impl<'a> MetaSkillManager<'a> {
 
     fn render_packed_content(slices: &[ResolvedSlice], meta_skill: &MetaSkill) -> String {
         let mut output = Self::render_header(meta_skill);
-
-        // Group slices by skill for better readability
-        let mut by_skill: std::collections::HashMap<&str, Vec<&ResolvedSlice>> =
-            std::collections::HashMap::new();
+        let mut source = None;
         for slice in slices {
-            by_skill.entry(&slice.skill_id).or_default().push(slice);
-        }
-
-        // Sort skills by ID for deterministic output
-        let mut skill_ids: Vec<&str> = by_skill.keys().copied().collect();
-        skill_ids.sort_unstable();
-
-        for skill_id in skill_ids {
-            let skill_slices = &by_skill[skill_id];
-            output.push_str(&Self::source_heading(skill_id));
-            for slice in skill_slices {
-                output.push_str(&slice.content);
-                output.push_str("\n\n");
+            if source != Some(slice.skill_id.as_str()) {
+                output.push_str(&Self::source_heading(&slice.skill_id));
+                source = Some(slice.skill_id.as_str());
             }
+            output.push_str(&slice.content);
+            output.push_str("\n\n");
         }
 
         output
+    }
+}
+
+impl DependencyCatalog {
+    fn new(
+        specs: &HashMap<String, SkillSpec>,
+        mut known: HashSet<String>,
+        mut unavailable: HashMap<String, String>,
+        mut references: HashMap<String, String>,
+    ) -> Self {
+        let mut providers: HashMap<String, Vec<String>> = HashMap::new();
+        let mut metadata = Vec::new();
+        for id in specs.keys() {
+            references.entry(id.clone()).or_insert_with(|| id.clone());
+        }
+        let mut known_references: HashSet<_> = references.keys().cloned().collect();
+        known_references.extend(unavailable.keys().cloned());
+        known.extend(known_references.iter().cloned());
+        for (id, spec) in specs {
+            let mut source = spec.metadata.clone();
+            source.id = id.clone();
+            source.requires = source
+                .requires
+                .iter()
+                .map(|name| {
+                    let name = name.trim();
+                    if is_environment_requirement(name) {
+                        name.to_string()
+                    } else {
+                        references
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_else(|| name.to_string())
+                    }
+                })
+                .collect();
+            source.provides = source
+                .provides
+                .iter()
+                .map(|name| name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+            for capability in &source.provides {
+                known.insert(capability.clone());
+                providers
+                    .entry(capability.clone())
+                    .or_default()
+                    .push(id.clone());
+            }
+            metadata.push(source);
+        }
+        for ids in providers.values_mut() {
+            ids.sort();
+            ids.dedup();
+        }
+        let excluded = unavailable.keys().cloned().collect();
+        for (id, report) in check_catalog_requirements(&metadata, &excluded, &known) {
+            if !report.satisfied {
+                unavailable.insert(id, report.summary());
+            }
+        }
+        Self {
+            known_references,
+            references,
+            reference_warnings: HashMap::new(),
+            providers,
+            known,
+            unavailable,
+            warnings: HashMap::new(),
+        }
+    }
+}
+
+impl PrerequisiteContext<'_, '_> {
+    fn resolve(
+        &self,
+        source: &str,
+        providers: &HashMap<String, String>,
+    ) -> std::result::Result<SkillDependencyPlan, String> {
+        let mut plan = SkillDependencyPlan {
+            providers: providers.clone(),
+            ..Default::default()
+        };
+        self.visit(source, &mut plan, &[])?;
+        Ok(plan)
+    }
+
+    fn visit(
+        &self,
+        source: &str,
+        plan: &mut SkillDependencyPlan,
+        ancestors: &[String],
+    ) -> std::result::Result<(), String> {
+        if ancestors.iter().any(|ancestor| ancestor == source) {
+            let mut cycle = ancestors.to_vec();
+            cycle.push(source.to_string());
+            return Err(format!("skill dependency cycle: {}", cycle.join(" -> ")));
+        }
+        if plan.ordered.iter().any(|loaded| loaded == source) {
+            return Ok(());
+        }
+        if ancestors.len() > 100 {
+            return Err(format!(
+                "skill dependency depth limit 100 exceeded at '{source}'"
+            ));
+        }
+        if let Some(reason) = self.catalog.unavailable.get(source) {
+            return Err(format!("prerequisite '{source}' is unavailable: {reason}"));
+        }
+        let spec = self
+            .specs
+            .get(source)
+            .ok_or_else(|| format!("required skill '{source}' is unavailable"))?;
+        let mut ancestors = ancestors.to_vec();
+        ancestors.push(source.to_string());
+        let mut requirements: Vec<_> = spec
+            .metadata
+            .requires
+            .iter()
+            .map(|requirement| requirement.trim())
+            .filter(|requirement| {
+                !requirement.is_empty() && !is_environment_requirement(requirement)
+            })
+            .collect();
+        requirements.sort_unstable();
+        requirements.dedup();
+
+        for requirement in requirements {
+            if requirement == source
+                || self
+                    .catalog
+                    .references
+                    .get(requirement)
+                    .is_some_and(|id| id == source)
+            {
+                if let Some(warnings) = self.catalog.reference_warnings.get(requirement) {
+                    plan.warnings
+                        .entry(source.to_string())
+                        .or_default()
+                        .extend(warnings.iter().cloned());
+                }
+                continue;
+            }
+            if !self.catalog.known_references.contains(requirement)
+                && spec
+                    .metadata
+                    .provides
+                    .iter()
+                    .any(|provided| provided.trim() == requirement)
+            {
+                continue;
+            }
+            if !self.catalog.known.contains(requirement)
+                && crate::core::skill::resolve_tool(requirement).is_some()
+            {
+                continue;
+            }
+            let candidates = if let Some(provider) = plan.providers.get(requirement) {
+                vec![provider.clone()]
+            } else if self.catalog.known_references.contains(requirement) {
+                // An exact ID is not interchangeable with a different skill
+                // that happens to provide a capability of the same name.
+                let provider = self.catalog.references.get(requirement).ok_or_else(|| {
+                    format!(
+                        "required reference '{requirement}' is unavailable: {}",
+                        self.catalog
+                            .unavailable
+                            .get(requirement)
+                            .map(String::as_str)
+                            .unwrap_or("invalid alias")
+                    )
+                })?;
+                vec![provider.clone()]
+            } else {
+                self.catalog
+                    .providers
+                    .get(requirement)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            if candidates.is_empty() {
+                return Err(format!(
+                    "'{source}' requires missing skill or capability '{requirement}'"
+                ));
+            }
+
+            let mut selected = None;
+            let mut failures = Vec::new();
+            for provider in candidates {
+                let mut trial = plan.clone();
+                // Recursive requirements must see this choice immediately.
+                // Otherwise a child can pick another provider and have its
+                // choice silently overwritten after returning to this frame.
+                trial
+                    .providers
+                    .insert(requirement.to_string(), provider.clone());
+                let attempt = (|| {
+                    self.visit(&provider, &mut trial, &ancestors)?;
+                    let provider_spec = self
+                        .specs
+                        .get(&provider)
+                        .ok_or_else(|| format!("required skill '{provider}' is unavailable"))?;
+                    MetaSkillManager::check_source_version(provider_spec, self.pins)?;
+                    if !trial.selections.contains_key(&provider) {
+                        let selection = MetaSkillManager::select_prerequisite_slices(
+                            provider_spec,
+                            self.mode,
+                            self.conditions,
+                        )?;
+                        trial.selections.insert(provider.clone(), selection);
+                    }
+                    Ok::<(), String>(())
+                })();
+                match attempt {
+                    Ok(()) => {
+                        if let Some(warnings) = self.catalog.reference_warnings.get(requirement) {
+                            trial
+                                .warnings
+                                .entry(provider.clone())
+                                .or_default()
+                                .extend(warnings.iter().cloned());
+                        }
+                        let edge = (source.to_string(), provider);
+                        if !trial.edges.contains(&edge) {
+                            trial.edges.push(edge);
+                        }
+                        selected = Some(trial);
+                        break;
+                    }
+                    Err(message) => failures.push(format!("{provider}: {message}")),
+                }
+            }
+            *plan = selected.ok_or_else(|| {
+                format!(
+                    "'{source}' requires '{requirement}', but no usable provider is available: {}",
+                    failures.join("; ")
+                )
+            })?;
+        }
+        plan.ordered.push(source.to_string());
+        Ok(())
     }
 }
 
@@ -1083,6 +2323,7 @@ mod tests {
                 utility_score: 1.0,
                 coverage_group: Some("rules".into()),
                 tags: Vec::new(),
+                source_aliases: Vec::new(),
             },
         }
     }
@@ -1198,6 +2439,14 @@ mod tests {
             slices,
             dependencies,
             &HashSet::new(),
+            &slices
+                .iter()
+                .map(|slice| RequestedRoot {
+                    key: (slice.skill_id.clone(), slice.slice_id.clone()),
+                    prerequisites: Vec::new(),
+                    required: slice.required,
+                })
+                .collect::<Vec<_>>(),
             budget,
             budget.contract.as_ref().expect("test contract"),
             &mut Vec::new(),
@@ -1268,6 +2517,22 @@ mod tests {
         contract.mandatory_slices = vec!["a:b:c".into()];
         assert!(
             MetaSkillManager::qualify_contract(&contract, &colliding_display_ids)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+
+        let mut aliased = budget_slice("canonical", "rule:step", "CANONICAL", false);
+        aliased.packing.source_aliases = vec!["retired:source".into()];
+        contract.mandatory_slices = vec!["retired:source:rule:step".into()];
+        let qualified = MetaSkillManager::qualify_contract(&contract, &[aliased.clone()]).unwrap();
+        assert_eq!(
+            qualified.mandatory_slices,
+            [MetaSkillManager::packing_id("canonical", "rule:step")]
+        );
+        let collision = budget_slice("retired:source:rule", "step", "OTHER", false);
+        assert!(
+            MetaSkillManager::qualify_contract(&contract, &[aliased, collision])
                 .unwrap_err()
                 .to_string()
                 .contains("ambiguous")
@@ -1353,6 +2618,605 @@ mod tests {
                 .iter()
                 .any(|slice| slice.slice_id.as_deref() == Some("step"))
         );
+    }
+
+    fn prerequisite_spec(id: &str, requires: &[&str], provides: &[&str]) -> SkillSpec {
+        use crate::core::skill::{BlockType, SkillBlock, SkillSection};
+
+        let mut spec = SkillSpec::new(id, id);
+        spec.metadata.description = format!("Guidance from {id}");
+        spec.metadata.requires = requires.iter().map(|id| (*id).to_string()).collect();
+        spec.metadata.provides = provides.iter().map(|id| (*id).to_string()).collect();
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![SkillBlock {
+                id: "rule".into(),
+                block_type: BlockType::Rule,
+                content: format!("{id} overview line\n{id} full instructions"),
+            }],
+        });
+        spec
+    }
+
+    fn prerequisite_plan(
+        specs: &[SkillSpec],
+        root: &str,
+        mode: DependencyLoadMode,
+        chosen: &HashMap<String, String>,
+    ) -> std::result::Result<SkillDependencyPlan, String> {
+        let specs: HashMap<_, _> = specs
+            .iter()
+            .cloned()
+            .map(|spec| (spec.metadata.id.clone(), spec))
+            .collect();
+        let catalog =
+            DependencyCatalog::new(&specs, HashSet::new(), HashMap::new(), HashMap::new());
+        let conditions = ConditionContext {
+            working_dir: Path::new("."),
+            tech_stacks: &[],
+            loaded_slices: &HashSet::new(),
+        };
+        PrerequisiteContext {
+            specs: &specs,
+            catalog: &catalog,
+            conditions: &conditions,
+            mode,
+            pins: &SourcePins::default(),
+        }
+        .resolve(root, chosen)
+    }
+
+    fn requested_root(skill: &str, slice: &str, required: bool) -> RequestedRoot {
+        RequestedRoot {
+            key: (skill.into(), slice.into()),
+            prerequisites: Vec::new(),
+            required,
+        }
+    }
+
+    #[test]
+    fn meta_prerequisites_pin_provider_choices_before_recursing() {
+        // The first X provider can only work by secretly changing X's
+        // provider inside its own closure. Reject that whole trial, then use
+        // the viable alternative consistently for later roots as well.
+        let specs = vec![
+            prerequisite_spec("consumer", &["x"], &[]),
+            prerequisite_spec("a-provider", &["y"], &["x"]),
+            prerequisite_spec("middle", &["x"], &["y"]),
+            prerequisite_spec("z-provider", &[], &["x"]),
+        ];
+        let plan = prerequisite_plan(
+            &specs,
+            "consumer",
+            DependencyLoadMode::Full,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(plan.providers["x"], "z-provider");
+        assert_eq!(plan.ordered, ["z-provider", "consumer"]);
+        assert!(!plan.selections.contains_key("a-provider"));
+        assert!(!plan.selections.contains_key("middle"));
+        let later =
+            prerequisite_plan(&specs, "middle", DependencyLoadMode::Full, &plan.providers).unwrap();
+        assert_eq!(later.providers["x"], "z-provider");
+        assert_eq!(later.ordered, ["z-provider", "middle"]);
+    }
+
+    #[test]
+    fn meta_prerequisites_prefer_exact_ids_over_self_provided_capabilities() {
+        let mut specs = vec![
+            prerequisite_spec("consumer", &["foundation"], &["foundation"]),
+            prerequisite_spec("foundation", &[], &[]),
+        ];
+        let plan = prerequisite_plan(
+            &specs,
+            "consumer",
+            DependencyLoadMode::Full,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(plan.ordered, ["foundation", "consumer"]);
+        assert_eq!(plan.providers["foundation"], "foundation");
+
+        specs[1].metadata.platforms = vec!["not-a-supported-os".into()];
+        let error = prerequisite_plan(
+            &specs,
+            "consumer",
+            DependencyLoadMode::Full,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("foundation") && error.contains("platform"),
+            "{error}"
+        );
+
+        specs.pop();
+        let plan = prerequisite_plan(
+            &specs,
+            "consumer",
+            DependencyLoadMode::Full,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(plan.ordered, ["consumer"]);
+    }
+
+    #[test]
+    fn meta_prerequisites_try_viable_providers_and_supply_rule_only_overviews() {
+        use crate::core::skill::{BlockType, SkillBlock};
+
+        let mut unavailable = prerequisite_spec("a-unavailable", &[], &["capability"]);
+        unavailable.metadata.platforms = vec!["not-a-supported-os".into()];
+        let mut invalid = prerequisite_spec("b-invalid", &[], &["capability"]);
+        invalid.sections[0].blocks[0].content = "::: requires missing :::\nINVALID_GUIDANCE".into();
+        let mut valid = prerequisite_spec("z-valid", &[], &["capability"]);
+        valid.sections[0].blocks.extend([
+            SkillBlock {
+                id: "setup".into(),
+                block_type: BlockType::Command,
+                content: "SETUP_CHECK".into(),
+            },
+            SkillBlock {
+                id: "policy-confirm".into(),
+                block_type: BlockType::Rule,
+                content: "::: requires setup :::\nCOMPLETE_SAFETY_POLICY".into(),
+            },
+        ]);
+        let specs = vec![
+            prerequisite_spec("consumer", &["capability"], &[]),
+            unavailable,
+            invalid,
+            valid,
+        ];
+        let plan = prerequisite_plan(
+            &specs,
+            "consumer",
+            DependencyLoadMode::Auto,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(plan.providers["capability"], "z-valid");
+        let selected = &plan.selections["z-valid"].slices;
+        assert!(
+            selected
+                .iter()
+                .any(|slice| slice.packing.slice_type == SliceType::Overview
+                    && slice.content.contains("z-valid overview line"))
+        );
+        assert!(selected.iter().any(|slice| slice.slice_id == "setup"));
+        assert!(
+            selected
+                .iter()
+                .any(|slice| slice.content == "COMPLETE_SAFETY_POLICY")
+        );
+        assert!(
+            !selected
+                .iter()
+                .any(|slice| slice.content.contains("z-valid full instructions"))
+        );
+
+        let full = prerequisite_plan(
+            &specs,
+            "consumer",
+            DependencyLoadMode::Full,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(
+            full.selections["z-valid"]
+                .slices
+                .iter()
+                .any(|slice| slice.content.contains("z-valid full instructions"))
+        );
+    }
+
+    #[test]
+    fn meta_prerequisites_fail_on_missing_capabilities_and_real_cycles() {
+        let missing = vec![prerequisite_spec(
+            "consumer",
+            &["ms-nonexistent-capability-for-test"],
+            &[],
+        )];
+        let error = prerequisite_plan(
+            &missing,
+            "consumer",
+            DependencyLoadMode::Full,
+            &HashMap::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("ms-nonexistent-capability-for-test"),
+            "{error}"
+        );
+        let cyclic = vec![
+            prerequisite_spec("alpha", &["bravo"], &[]),
+            prerequisite_spec("bravo", &["alpha"], &[]),
+        ];
+        let error = prerequisite_plan(&cyclic, "alpha", DependencyLoadMode::Full, &HashMap::new())
+            .unwrap_err();
+        assert!(error.contains("dependency cycle"), "{error}");
+    }
+
+    #[test]
+    fn meta_prerequisite_closures_share_budget_without_orphaning_optional_providers() {
+        let meta = budget_meta_skill();
+        let slices = vec![
+            budget_slice("a-consumer", "root", "REQUIRED_CONSUMER", true),
+            budget_slice("z-provider", "base", "SHARED_PROVIDER", false),
+            budget_slice("zz-foundation", "setup", "TRANSITIVE_SETUP", false),
+            budget_slice("optional", "large", &"TOO_LARGE ".repeat(200), false),
+            budget_slice("orphan", "detail", "ORPHAN_PROVIDER", false),
+            budget_slice("small", "rule", "USE_REMAINING_BUDGET", false),
+        ];
+        let dependencies = vec![
+            SliceDependency {
+                dependent: ("a-consumer".into(), "root".into()),
+                prerequisite: ("z-provider".into(), "base".into()),
+            },
+            SliceDependency {
+                dependent: ("z-provider".into(), "base".into()),
+                prerequisite: ("zz-foundation".into(), "setup".into()),
+            },
+            SliceDependency {
+                dependent: ("optional".into(), "large".into()),
+                prerequisite: ("z-provider".into(), "base".into()),
+            },
+            SliceDependency {
+                dependent: ("optional".into(), "large".into()),
+                prerequisite: ("orphan".into(), "detail".into()),
+            },
+        ];
+        let roots = vec![
+            requested_root("a-consumer", "root", true),
+            requested_root("optional", "large", false),
+            requested_root("small", "rule", false),
+        ];
+        let mut expected = vec![
+            slices[0].clone(),
+            slices[1].clone(),
+            slices[2].clone(),
+            slices[5].clone(),
+        ];
+        MetaSkillManager::order_packed_slices(&mut expected, &dependencies).unwrap();
+        let budget = MetaSkillManager::render_packed_content(&expected, &meta)
+            .len()
+            .div_ceil(4);
+        let packed = MetaSkillManager::pack_closed_within_budget(
+            &meta,
+            &slices,
+            &dependencies,
+            &HashSet::new(),
+            &roots,
+            budget,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let content = MetaSkillManager::render_packed_content(&packed, &meta);
+        assert_eq!(packed.len(), 4);
+        assert!(content.contains("USE_REMAINING_BUDGET"));
+        assert!(!content.contains("ORPHAN_PROVIDER") && !content.contains("TOO_LARGE"));
+        assert_eq!(content.matches("SHARED_PROVIDER").count(), 1);
+        assert!(content.find("TRANSITIVE_SETUP") < content.find("SHARED_PROVIDER"));
+        assert!(content.find("SHARED_PROVIDER") < content.find("REQUIRED_CONSUMER"));
+        assert_eq!(content.len().div_ceil(4), budget);
+    }
+
+    #[test]
+    fn meta_contract_reclaims_orphan_budget_and_rechecks_coverage() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let mut root = budget_slice("large", "root", &"UNAFFORDABLE ".repeat(200), false);
+        root.packing.coverage_group = Some("examples".into());
+        let provider = budget_slice("provider", "rule", "P", false);
+        let independent = budget_slice("independent", "rule", "INDEPENDENT_RULE", false);
+        let slices = vec![root, provider, independent];
+        let dependencies = vec![SliceDependency {
+            dependent: ("large".into(), "root".into()),
+            prerequisite: ("provider".into(), "rule".into()),
+        }];
+        let roots = vec![
+            requested_root("large", "root", false),
+            requested_root("independent", "rule", false),
+        ];
+        let mut contract = PackContractPreset::Complete.contract();
+        contract.required_groups = vec!["rules".into()];
+        contract.max_per_group = Some(1);
+        let budget = contract_budget(150, contract.clone());
+        let packed = MetaSkillManager::pack_with_contract(
+            &budget_meta_skill(),
+            &slices,
+            &dependencies,
+            &HashSet::new(),
+            &roots,
+            &budget,
+            &contract,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].skill_id, "independent");
+        assert!(
+            MetaSkillManager::pack_with_contract(
+                &budget_meta_skill(),
+                &slices[..2],
+                &dependencies,
+                &HashSet::new(),
+                &roots[..1],
+                &budget,
+                &contract,
+                &mut Vec::new(),
+            )
+            .is_err(),
+            "coverage supplied only by an orphan must not count"
+        );
+    }
+
+    #[test]
+    fn meta_conditional_provider_references_keep_presence_without_false_ordering_cycles() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let meta = budget_meta_skill();
+        let mut slices = vec![
+            budget_slice("a-consumer", "root", "CONSUMER_GUIDANCE", false),
+            budget_slice("z-provider", "rule", "PROVIDER_GUIDANCE", false),
+        ];
+        let dependencies = vec![SliceDependency {
+            dependent: ("a-consumer".into(), "root".into()),
+            prerequisite: ("z-provider".into(), "rule".into()),
+        }];
+        let mut provider_ref = requested_root("z-provider", "rule", false);
+        provider_ref
+            .prerequisites
+            .push(("a-consumer".into(), "root".into()));
+        let mut roots = vec![requested_root("a-consumer", "root", false), provider_ref];
+        let budget = contract_budget(1000, PackContractPreset::Complete.contract());
+        for contracted in [false, true] {
+            let mut packed = if contracted {
+                MetaSkillManager::pack_with_contract(
+                    &meta,
+                    &slices,
+                    &dependencies,
+                    &HashSet::new(),
+                    &roots,
+                    &budget,
+                    budget.contract.as_ref().unwrap(),
+                    &mut Vec::new(),
+                )
+                .unwrap()
+            } else {
+                MetaSkillManager::pack_closed_within_budget(
+                    &meta,
+                    &slices,
+                    &dependencies,
+                    &HashSet::new(),
+                    &roots,
+                    1000,
+                    &mut Vec::new(),
+                )
+                .unwrap()
+            };
+            MetaSkillManager::order_packed_slices(&mut packed, &dependencies).unwrap();
+            assert_eq!(packed.len(), 2);
+            assert_eq!(packed[0].skill_id, "z-provider");
+        }
+
+        slices[0].content = "UNAFFORDABLE_CONSUMER ".repeat(100);
+        let tight = contract_budget(100, PackContractPreset::Complete.contract());
+        let packed = MetaSkillManager::pack_with_contract(
+            &meta,
+            &slices,
+            &dependencies,
+            &HashSet::new(),
+            &roots,
+            &tight,
+            tight.contract.as_ref().unwrap(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(
+            packed.is_empty(),
+            "a conditional reference cannot orphan its provider"
+        );
+
+        // Another consumer is an independent reason to retain the provider;
+        // the optional reference's reverse condition must not poison it.
+        slices.push(budget_slice("independent", "root", "OTHER_CONSUMER", true));
+        let mut dependencies = dependencies;
+        dependencies.push(SliceDependency {
+            dependent: ("independent".into(), "root".into()),
+            prerequisite: ("z-provider".into(), "rule".into()),
+        });
+        roots.push(requested_root("independent", "root", true));
+        let packed = MetaSkillManager::pack_closed_within_budget(
+            &meta,
+            &slices,
+            &dependencies,
+            &HashSet::new(),
+            &roots,
+            100,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(packed.iter().any(|slice| slice.skill_id == "z-provider"));
+        assert!(!packed.iter().any(|slice| slice.skill_id == "a-consumer"));
+
+        roots[1].required = true;
+        assert!(
+            MetaSkillManager::pack_closed_within_budget(
+                &meta,
+                &slices,
+                &dependencies,
+                &HashSet::new(),
+                &roots,
+                100,
+                &mut Vec::new(),
+            )
+            .is_err(),
+            "a required conditional reference must retain its condition"
+        );
+    }
+
+    #[test]
+    fn meta_reference_presence_closes_transitively_and_accepts_independent_paths() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let slices = vec![
+            budget_slice("a", "root", "REQUIRED_A", true),
+            budget_slice("b", "rule", "CONDITIONAL_B", false),
+            budget_slice("c", "large", &"UNAFFORDABLE_C ".repeat(150), false),
+        ];
+        let a = ("a".to_string(), "root".to_string());
+        let b = ("b".to_string(), "rule".to_string());
+        let c = ("c".to_string(), "large".to_string());
+        let roots = vec![
+            RequestedRoot {
+                key: a.clone(),
+                prerequisites: vec![b.clone()],
+                required: true,
+            },
+            RequestedRoot {
+                key: b.clone(),
+                prerequisites: vec![c.clone()],
+                required: false,
+            },
+            requested_root("c", "large", false),
+        ];
+        let mut paths = HashMap::from([
+            (a, vec![vec![b.clone()]]),
+            (b.clone(), vec![vec![c.clone()]]),
+            (c.clone(), vec![Vec::new()]),
+        ]);
+        let mut dependent = roots.clone();
+        MetaSkillManager::expand_reference_requirements(&mut dependent, &paths, &HashSet::new())
+            .unwrap();
+        assert!(dependent[0].prerequisites.contains(&c));
+        let budget = contract_budget(100, PackContractPreset::Complete.contract());
+        assert!(
+            MetaSkillManager::pack_closed_within_budget(
+                &budget_meta_skill(),
+                &slices,
+                &[],
+                &HashSet::new(),
+                &dependent,
+                100,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+        assert!(
+            MetaSkillManager::pack_with_contract(
+                &budget_meta_skill(),
+                &slices,
+                &[],
+                &HashSet::new(),
+                &dependent,
+                &budget,
+                budget.contract.as_ref().unwrap(),
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+
+        // A later unconditional reference or intrinsic provider path is an
+        // independent justification for B. Its earlier condition must not
+        // become a global requirement attached to every use of B.
+        paths.get_mut(&b).unwrap().push(Vec::new());
+        let mut independent = roots;
+        independent.push(requested_root("b", "rule", false));
+        MetaSkillManager::expand_reference_requirements(&mut independent, &paths, &HashSet::new())
+            .unwrap();
+        assert_eq!(independent[0].prerequisites, [b]);
+        let packed = MetaSkillManager::pack_closed_within_budget(
+            &budget_meta_skill(),
+            &slices,
+            &[],
+            &HashSet::new(),
+            &independent,
+            100,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(packed.len(), 2);
+        assert!(!packed.iter().any(|slice| slice.skill_id == "c"));
+        let packed = MetaSkillManager::pack_with_contract(
+            &budget_meta_skill(),
+            &slices,
+            &[],
+            &HashSet::new(),
+            &independent,
+            &budget,
+            budget.contract.as_ref().unwrap(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(packed.len(), 2);
+    }
+
+    #[test]
+    fn meta_dependency_aliases_outrank_capabilities_and_broken_aliases_stay_unavailable() {
+        let specs: HashMap<_, _> = [
+            prerequisite_spec("consumer", &["legacy"], &[]),
+            prerequisite_spec("canonical", &[], &[]),
+            prerequisite_spec("unrelated", &[], &["legacy"]),
+        ]
+        .into_iter()
+        .map(|spec| (spec.metadata.id.clone(), spec))
+        .collect();
+        let mut catalog = DependencyCatalog::new(
+            &specs,
+            HashSet::new(),
+            HashMap::new(),
+            HashMap::from([("legacy".into(), "canonical".into())]),
+        );
+        catalog
+            .reference_warnings
+            .insert("legacy".into(), vec!["using canonical replacement".into()]);
+        let conditions = ConditionContext {
+            working_dir: Path::new("."),
+            tech_stacks: &[],
+            loaded_slices: &HashSet::new(),
+        };
+        let context = PrerequisiteContext {
+            specs: &specs,
+            catalog: &catalog,
+            conditions: &conditions,
+            mode: DependencyLoadMode::Full,
+            pins: &SourcePins::default(),
+        };
+        let plan = context.resolve("consumer", &HashMap::new()).unwrap();
+        assert_eq!(plan.ordered, ["canonical", "consumer"]);
+        assert_eq!(plan.providers["legacy"], "canonical");
+        assert_eq!(plan.warnings["canonical"], ["using canonical replacement"]);
+
+        let unavailable = DependencyCatalog::new(
+            &specs,
+            HashSet::from(["legacy".into()]),
+            HashMap::from([("legacy".into(), "dangling alias".into())]),
+            HashMap::new(),
+        );
+        let context = PrerequisiteContext {
+            catalog: &unavailable,
+            ..context
+        };
+        let error = context.resolve("consumer", &HashMap::new()).unwrap_err();
+        assert!(
+            error.contains("dangling alias"),
+            "must not select unrelated capability: {error}"
+        );
+    }
+
+    #[test]
+    fn meta_canonical_source_pins_preserve_conflicts() {
+        let mut spec = prerequisite_spec("canonical", &[], &[]);
+        spec.metadata.version = "2.0.0".into();
+        let pins = SourcePins {
+            exact: None,
+            versions: HashMap::from([("canonical".into(), vec!["1.0.0".into(), "2.0.0".into()])]),
+        };
+        let error = MetaSkillManager::check_source_version(&spec, &pins).unwrap_err();
+        assert!(error.contains("conflicting version pins"), "{error}");
     }
 
     #[test]
