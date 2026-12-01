@@ -6,7 +6,12 @@
 //! - Dedup alias creation (resolution)
 //! - Dedup scan reporting (status, pair count, filter)
 
+use std::collections::BTreeMap;
+use std::fs;
+
 use super::fixture::E2EFixture;
+use ms::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
+use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
 use ms::error::Result;
 
 // Skill definitions intentionally similar to trigger dedup detection
@@ -446,6 +451,274 @@ fn alias_commands_resolve_targets_and_reject_direct_id_collisions() -> Result<()
     assert_eq!(
         aliases, 2,
         "invalid assignments must not change the alias table"
+    );
+    Ok(())
+}
+
+#[test]
+fn merged_sources_remain_canonical_through_inheritance_includes_and_prerequisites() -> Result<()> {
+    fn source(id: &str, marker: &str) -> SkillSpec {
+        let mut spec = SkillSpec::new(id, id);
+        spec.metadata.description = format!("Canonical composition source {id}");
+        spec.metadata.version = "1.0.0".into();
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![SkillBlock {
+                id: format!("{id}-rule"),
+                block_type: BlockType::Rule,
+                content: marker.into(),
+            }],
+        });
+        spec
+    }
+
+    fn write_source(fixture: &E2EFixture, spec: &SkillSpec) -> Result<()> {
+        fixture.create_skill(
+            &spec.metadata.id,
+            &ms::core::spec_lens::compile_markdown(spec),
+        )?;
+        fs::write(
+            fixture.skills_dirs["project"]
+                .join(&spec.metadata.id)
+                .join("skill.spec.json"),
+            serde_json::to_vec_pretty(spec)?,
+        )?;
+        Ok(())
+    }
+
+    let mut fixture = E2EFixture::new("dedup_canonical_composition");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let mut replacement = source("active-procedure", "CANONICAL_PROCEDURE_GUIDANCE");
+    replacement.metadata.requires = vec!["foundation".into()];
+    for spec in [
+        replacement,
+        source("retired-procedure", "MERGED_LEGACY_PROCEDURE_GUIDANCE"),
+        source("foundation", "PREPARE_CANONICAL_FOUNDATION"),
+    ] {
+        write_source(&fixture, &spec)?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index original procedure packages");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "procedure-shortcut",
+        "--target",
+        "retired-procedure",
+    ]);
+    fixture.assert_success(&output, "create a reference before retiring its target");
+
+    let mut derived = source("derived-procedure", "DERIVED_PROCEDURE_TASK");
+    derived.extends = Some("retired-procedure".into());
+    let mut included = source("included-procedure", "INCLUDED_PROCEDURE_TASK");
+    included.includes.push(SkillInclude {
+        skill: "procedure-shortcut".into(),
+        into: IncludeTarget::Rules,
+        prefix: None,
+        sections: None,
+        position: IncludePosition::Prepend,
+    });
+    let mut consumer = source("procedure-consumer", "CONSUMER_AFTER_CANONICAL_PREPARATION");
+    consumer.metadata.requires = vec![
+        "retired-procedure".into(),
+        "procedure-shortcut".into(),
+        "active-procedure".into(),
+    ];
+    for spec in [derived, included, consumer] {
+        write_source(&fixture, &spec)?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index existing composition references");
+
+    // A tracked load exercises the persisted inheritance cache. The merge must
+    // invalidate the old parent's effective content even though it is preserved.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "derived-procedure",
+        "--full",
+        "--deps",
+        "full",
+    ]);
+    fixture.assert_success(&output, "load the original inherited procedure");
+    let before = output.json();
+    let content = before["data"]["content"].as_str().unwrap();
+    assert!(content.contains("MERGED_LEGACY_PROCEDURE_GUIDANCE"));
+    assert!(!content.contains("CANONICAL_PROCEDURE_GUIDANCE"));
+    assert_eq!(before["data"]["dependencies_loaded"], serde_json::json!([]));
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "dedup",
+        "merge",
+        "active-procedure",
+        "retired-procedure",
+    ]);
+    fixture.assert_success(
+        &output,
+        "replace the legacy package with the complete merged source",
+    );
+
+    for (id, own_marker, provenance, reference) in [
+        (
+            "derived-procedure",
+            "DERIVED_PROCEDURE_TASK",
+            "inheritance_chain",
+            "retired-procedure",
+        ),
+        (
+            "included-procedure",
+            "INCLUDED_PROCEDURE_TASK",
+            "included_from",
+            "procedure-shortcut",
+        ),
+    ] {
+        let output = fixture.run_ms(&["--robot", "load", id, "--full", "--deps", "full"]);
+        fixture.assert_success(&output, "compose content from the canonical replacement");
+        let json = output.json();
+        let data = &json["data"];
+        assert_eq!(data["skill_id"], id);
+        let content = data["content"].as_str().unwrap();
+        for marker in [
+            "CANONICAL_PROCEDURE_GUIDANCE",
+            "MERGED_LEGACY_PROCEDURE_GUIDANCE",
+            own_marker,
+        ] {
+            assert_eq!(
+                content.matches(marker).count(),
+                1,
+                "{id}: {marker}: {content}"
+            );
+        }
+        assert!(
+            content.find("CANONICAL_PROCEDURE_GUIDANCE").unwrap()
+                < content.find(own_marker).unwrap()
+        );
+        let expected = if id == "derived-procedure" {
+            serde_json::json!(["active-procedure", "derived-procedure"])
+        } else {
+            serde_json::json!(["active-procedure"])
+        };
+        assert_eq!(data[provenance], expected, "{json}");
+        assert!(
+            json["warnings"].as_array().unwrap().iter().any(|warning| {
+                warning.as_str().is_some_and(|warning| {
+                    warning.contains(reference) && warning.contains("active-procedure")
+                })
+            }),
+            "{json}"
+        );
+        if id == "derived-procedure" {
+            assert_eq!(
+                data["frontmatter"]["requires"],
+                serde_json::json!(["foundation"])
+            );
+            assert_eq!(
+                data["dependencies_loaded"],
+                serde_json::json!(["foundation"])
+            );
+            assert!(
+                data["dependencies"][0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("PREPARE_CANONICAL_FOUNDATION")
+            );
+        } else {
+            assert_eq!(data["dependencies_loaded"], serde_json::json!([]));
+        }
+    }
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "procedure-consumer",
+        "--full",
+        "--deps",
+        "full",
+    ]);
+    fixture.assert_success(
+        &output,
+        "deduplicate canonical prerequisites across old references",
+    );
+    let json = output.json();
+    let data = &json["data"];
+    assert_eq!(
+        data["dependencies_loaded"],
+        serde_json::json!(["foundation", "active-procedure"])
+    );
+    let dependencies = data["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 2);
+    assert_eq!(dependencies[0]["skill_id"], "foundation");
+    assert_eq!(dependencies[1]["skill_id"], "active-procedure");
+    assert!(
+        dependencies[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("PREPARE_CANONICAL_FOUNDATION")
+    );
+    let prerequisite = dependencies[1]["content"].as_str().unwrap();
+    assert_eq!(
+        prerequisite.matches("CANONICAL_PROCEDURE_GUIDANCE").count(),
+        1
+    );
+    assert_eq!(
+        prerequisite
+            .matches("MERGED_LEGACY_PROCEDURE_GUIDANCE")
+            .count(),
+        1
+    );
+    assert_eq!(
+        dependencies[1]["frontmatter"]["requires"],
+        serde_json::json!(["foundation"])
+    );
+    assert!(
+        data["content"]
+            .as_str()
+            .unwrap()
+            .contains("CONSUMER_AFTER_CANONICAL_PREPARATION")
+    );
+
+    let output = fixture.run_ms(&[
+        "load",
+        "procedure-consumer",
+        "--full",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(
+        &output,
+        "render canonical prerequisites before the consumer",
+    );
+    let foundation = output.stdout.find("PREPARE_CANONICAL_FOUNDATION").unwrap();
+    let procedure = output.stdout.find("CANONICAL_PROCEDURE_GUIDANCE").unwrap();
+    let consumer = output
+        .stdout
+        .find("CONSUMER_AFTER_CANONICAL_PREPARATION")
+        .unwrap();
+    assert!(foundation < procedure && procedure < consumer);
+
+    let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+    let mut statement = connection
+        .prepare("SELECT skill_id, COUNT(*) FROM skill_usage GROUP BY skill_id ORDER BY skill_id")
+        .unwrap();
+    let usage: BTreeMap<String, u64> = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        usage,
+        BTreeMap::from([
+            ("active-procedure".into(), 1),
+            ("derived-procedure".into(), 2),
+            ("foundation".into(), 2),
+            ("included-procedure".into(), 1),
+            ("procedure-consumer".into(), 1),
+        ])
     );
     Ok(())
 }

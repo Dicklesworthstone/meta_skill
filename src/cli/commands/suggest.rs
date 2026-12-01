@@ -534,8 +534,11 @@ pub(crate) fn recommend(
 
     // 15c. Auto-load top suggested skills if --load is requested
     let loaded_skills = if args.load {
-        let indexes =
-            super::load::DependencyIndexes::new(catalog.eligible_metadata(), catalog.known);
+        let indexes = super::load::DependencyIndexes::new(
+            catalog.eligible_metadata(),
+            catalog.known,
+            catalog.references,
+        );
         auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd, &indexes)
     } else {
         Vec::new()

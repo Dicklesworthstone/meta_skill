@@ -152,10 +152,54 @@ pub fn validate_skill_alias(
     Ok(resolved)
 }
 
-/// A trait for resolving skill references during inheritance resolution
+/// A repository lookup with an explicit canonical identity and redirect history.
+#[derive(Debug, Clone)]
+pub struct RepositorySkillReference {
+    pub canonical_id: String,
+    pub spec: SkillSpec,
+    pub chain: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl RepositorySkillReference {
+    fn from_spec(reference: &str, spec: SkillSpec) -> Self {
+        let canonical_id = spec.metadata.id.clone();
+        let mut chain = vec![reference.to_string()];
+        if reference != canonical_id {
+            chain.push(canonical_id.clone());
+        }
+        Self {
+            canonical_id,
+            spec,
+            chain,
+            warnings: Vec::new(),
+        }
+    }
+
+    fn diagnostic(&self, reference: &str) -> Option<ResolutionWarning> {
+        (reference != self.canonical_id || self.chain.len() > 1 || !self.warnings.is_empty()).then(
+            || ResolutionWarning::ReferenceResolved {
+                reference: reference.to_string(),
+                canonical_id: self.canonical_id.clone(),
+                chain: self.chain.clone(),
+                messages: self.warnings.clone(),
+            },
+        )
+    }
+}
+
+/// A trait for resolving exact skill references during inheritance and composition.
 pub trait SkillRepository {
-    /// Get a skill spec by ID
+    /// Get a skill spec by an exact ID or a repository-supported alias.
     fn get(&self, skill_id: &str) -> Result<Option<SkillSpec>>;
+
+    /// Resolve identity before cycle checks, provenance, and source-local links.
+    /// Repositories without aliases retain their existing `get` implementation.
+    fn resolve_reference(&self, reference: &str) -> Result<Option<RepositorySkillReference>> {
+        Ok(self
+            .get(reference)?
+            .map(|spec| RepositorySkillReference::from_spec(reference, spec)))
+    }
 }
 
 /// A `SkillRepository` backed by a Git archive.
@@ -216,18 +260,16 @@ impl<'a> DbSkillRepository<'a> {
     }
 }
 
-impl<'a> SkillRepository for DbSkillRepository<'a> {
-    fn get(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
-        let Some(record) = self.db.get_skill(skill_id)? else {
-            return Ok(None);
-        };
+impl<'a> DbSkillRepository<'a> {
+    fn load_indexed_spec(&self, record: crate::storage::sqlite::SkillRecord) -> Result<SkillSpec> {
+        let skill_id = record.id.clone();
         if record.content_hash == "pending" || record.source_path == "pending" {
             return Err(MsError::ValidationFailed(format!(
                 "skill '{skill_id}' has not finished indexing; run ms index before loading it"
             )));
         }
         if let Some(archive) = self.archive {
-            if let Some(spec) = archive.read_committed_skill(skill_id)? {
+            if let Some(spec) = archive.read_committed_skill(&skill_id)? {
                 if spec.metadata.id != skill_id || spec.format_version != SkillSpec::FORMAT_VERSION
                 {
                     return Err(MsError::ValidationFailed(format!(
@@ -248,9 +290,9 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
                     )));
                 }
                 super::validation::validate_conditional_blocks(&spec)?;
-                return Ok(Some(spec));
+                return Ok(spec);
             }
-            if archive.skill_exists(skill_id) {
+            if archive.skill_exists(&skill_id) {
                 return Err(MsError::ValidationFailed(format!(
                     "canonical spec for '{skill_id}' has not been committed; run ms index before loading it"
                 )));
@@ -271,7 +313,29 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
         metadata.author = record.author.or_else(|| spec.metadata.author.clone());
         spec.metadata = metadata;
         super::validation::validate_conditional_blocks(&spec)?;
-        Ok(Some(spec))
+        Ok(spec)
+    }
+}
+
+impl<'a> SkillRepository for DbSkillRepository<'a> {
+    fn get(&self, skill_id: &str) -> Result<Option<SkillSpec>> {
+        Ok(self
+            .resolve_reference(skill_id)?
+            .map(|reference| reference.spec))
+    }
+
+    fn resolve_reference(&self, reference: &str) -> Result<Option<RepositorySkillReference>> {
+        let Some(resolved) = resolve_skill_reference(self.db, reference)? else {
+            return Ok(None);
+        };
+        let canonical_id = resolved.skill.id.clone();
+        let spec = self.load_indexed_spec(resolved.skill)?;
+        Ok(Some(RepositorySkillReference {
+            canonical_id,
+            spec,
+            chain: resolved.chain,
+            warnings: resolved.warnings,
+        }))
     }
 }
 
@@ -280,9 +344,9 @@ impl<'a> SkillRepository for DbSkillRepository<'a> {
 pub struct ResolvedSkillSpec {
     /// The final resolved spec
     pub spec: SkillSpec,
-    /// Chain of skill IDs from root to this skill (oldest first)
+    /// Chain of canonical skill IDs from root to this skill (oldest first).
     pub inheritance_chain: Vec<String>,
-    /// Skill IDs that were included (composed) into this skill
+    /// Canonical skill IDs that were included (composed) into this skill.
     pub included_from: Vec<String>,
     /// Warnings encountered during resolution
     pub warnings: Vec<ResolutionWarning>,
@@ -309,6 +373,13 @@ pub enum ResolutionWarning {
         skill_id: String,
         included_by: String,
     },
+    /// A source reference resolved through aliases or carried a deprecation warning.
+    ReferenceResolved {
+        reference: String,
+        canonical_id: String,
+        chain: Vec<String>,
+        messages: Vec<String>,
+    },
 }
 
 /// Result of cycle detection
@@ -320,90 +391,120 @@ pub enum CycleDetectionResult {
     CycleFound(Vec<String>),
 }
 
+/// Resolve a repository reference once and reject inconsistent identities before
+/// they can bypass cycle checks or disconnect source-local prerequisites.
+fn resolve_repository_reference<R: SkillRepository + ?Sized>(
+    repository: &R,
+    reference: &str,
+) -> Result<Option<RepositorySkillReference>> {
+    let resolved = repository.resolve_reference(reference)?;
+    if let Some(resolved) = &resolved
+        && (resolved.canonical_id.is_empty() || resolved.canonical_id != resolved.spec.metadata.id)
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "repository reference '{reference}' has inconsistent canonical identity '{}' for skill '{}'",
+            resolved.canonical_id, resolved.spec.metadata.id
+        )));
+    }
+    Ok(resolved)
+}
+
 /// Detect if there's a cycle in the inheritance chain starting from a skill.
 /// Only checks the `extends` chain (single inheritance).
 pub fn detect_inheritance_cycle<R: SkillRepository + ?Sized>(
     skill_id: &str,
     repository: &R,
 ) -> Result<CycleDetectionResult> {
-    let mut visited = HashSet::new();
+    let mut visited = HashMap::new();
     let mut chain = Vec::new();
-
-    let mut current_id = skill_id.to_string();
+    let mut reference = skill_id.to_string();
 
     loop {
-        // Check if we've seen this skill before
-        if visited.contains(&current_id) {
-            // Find where the cycle starts in our chain
-            let cycle_start = chain.iter().position(|id| id == &current_id).unwrap();
-            let mut cycle_path = chain[cycle_start..].to_vec();
-            cycle_path.push(current_id);
-            return Ok(CycleDetectionResult::CycleFound(cycle_path));
+        let Some(resolved) = resolve_repository_reference(repository, &reference)? else {
+            return Ok(CycleDetectionResult::NoCycle);
+        };
+        let canonical_id = resolved.canonical_id;
+        if let Some(&start) = visited.get(&canonical_id) {
+            let mut cycle = chain[start..].to_vec();
+            cycle.push(canonical_id);
+            return Ok(CycleDetectionResult::CycleFound(cycle));
         }
-
-        visited.insert(current_id.clone());
-        chain.push(current_id.clone());
-
-        // Get the skill and check for parent
-        let skill = repository.get(&current_id)?;
-        match skill.and_then(|s| s.extends) {
-            Some(parent_id) => current_id = parent_id,
-            None => return Ok(CycleDetectionResult::NoCycle),
-        }
+        visited.insert(canonical_id.clone(), chain.len());
+        chain.push(canonical_id);
+        let Some(parent) = resolved.spec.extends else {
+            return Ok(CycleDetectionResult::NoCycle);
+        };
+        reference = parent;
     }
 }
 
-/// Detect if there's a cycle involving both extends and includes.
-/// This performs a full DFS to detect cycles in the dependency graph.
-pub fn detect_full_cycle<R: SkillRepository + ?Sized>(
-    skill_id: &str,
+/// Detect cycles from a supplied root, including unsaved changes to that root.
+/// The repository may still contain an older root spec, or no root at all.
+fn detect_full_cycle_from_spec<R: SkillRepository + ?Sized>(
+    skill: &SkillSpec,
     repository: &R,
 ) -> Result<CycleDetectionResult> {
     fn visit<R: SkillRepository + ?Sized>(
-        id: &str,
+        skill: &SkillSpec,
+        root_id: &str,
         repo: &R,
         visited: &mut HashSet<String>,
         path: &mut Vec<String>,
     ) -> Result<Option<Vec<String>>> {
-        // Check for cycle
-        if visited.contains(id) {
-            if let Some(start) = path.iter().position(|p| p == id) {
-                let mut cycle = path[start..].to_vec();
-                cycle.push(id.to_string());
-                return Ok(Some(cycle));
-            }
-            // Already visited but not in current path - no cycle through this node
+        let id = &skill.metadata.id;
+        if let Some(start) = path.iter().position(|previous| previous == id) {
+            let mut cycle = path[start..].to_vec();
+            cycle.push(id.clone());
+            return Ok(Some(cycle));
+        }
+        if !visited.insert(id.clone()) {
             return Ok(None);
         }
+        path.push(id.clone());
 
-        visited.insert(id.to_string());
-        path.push(id.to_string());
-
-        // Get the skill
-        if let Some(skill) = repo.get(id)? {
-            // Check extends
-            if let Some(parent) = &skill.extends {
-                if let Some(cycle) = visit(parent, repo, visited, path)? {
-                    return Ok(Some(cycle));
-                }
+        for reference in skill
+            .extends
+            .iter()
+            .chain(skill.includes.iter().map(|include| &include.skill))
+        {
+            // A supplied root is authoritative even before it is indexed.
+            if reference == root_id {
+                let mut cycle = path.clone();
+                cycle.push(root_id.to_string());
+                return Ok(Some(cycle));
             }
-
-            // Check includes
-            for include in &skill.includes {
-                if let Some(cycle) = visit(&include.skill, repo, visited, path)? {
-                    return Ok(Some(cycle));
-                }
+            if let Some(resolved) = resolve_repository_reference(repo, reference)?
+                && let Some(cycle) = visit(&resolved.spec, root_id, repo, visited, path)?
+            {
+                return Ok(Some(cycle));
             }
         }
-
         path.pop();
         Ok(None)
     }
 
-    match visit(skill_id, repository, &mut HashSet::new(), &mut Vec::new())? {
+    match visit(
+        skill,
+        &skill.metadata.id,
+        repository,
+        &mut HashSet::new(),
+        &mut Vec::new(),
+    )? {
         Some(cycle) => Ok(CycleDetectionResult::CycleFound(cycle)),
         None => Ok(CycleDetectionResult::NoCycle),
     }
+}
+
+/// Detect if there's a cycle involving both extends and includes.
+/// Canonical identities, rather than alias spellings, identify graph nodes.
+pub fn detect_full_cycle<R: SkillRepository + ?Sized>(
+    skill_id: &str,
+    repository: &R,
+) -> Result<CycleDetectionResult> {
+    let Some(resolved) = resolve_repository_reference(repository, skill_id)? else {
+        return Ok(CycleDetectionResult::NoCycle);
+    };
+    detect_full_cycle_from_spec(&resolved.spec, repository)
 }
 
 /// Resolve a skill's inheritance, applying the parent's fully composed content.
@@ -428,8 +529,9 @@ pub fn resolve_extends<R: SkillRepository + ?Sized>(
         unreachable!("checked has_parent");
     };
 
-    // Check for cycles first
-    match detect_inheritance_cycle(&skill.metadata.id, repository)? {
+    // Parents contribute their includes too. Check the supplied root's full
+    // graph before following either kind of edge through a canonical alias.
+    match detect_full_cycle_from_spec(skill, repository)? {
         CycleDetectionResult::NoCycle => {}
         CycleDetectionResult::CycleFound(cycle) => {
             return Err(MsError::CyclicInheritance {
@@ -439,17 +541,19 @@ pub fn resolve_extends<R: SkillRepository + ?Sized>(
         }
     }
 
-    // Get parent skill
-    let parent = repository
-        .get(parent_id)?
-        .ok_or_else(|| MsError::ParentSkillNotFound {
+    // Preserve the requested spelling in diagnostics while composing the
+    // canonical parent's current content and metadata.
+    let parent = resolve_repository_reference(repository, parent_id)?.ok_or_else(|| {
+        MsError::ParentSkillNotFound {
             parent_id: parent_id.clone(),
             child_id: skill.metadata.id.clone(),
-        })?;
+        }
+    })?;
+    warnings.extend(parent.diagnostic(parent_id));
 
     // A complete load inherits the parent's effective content, including its
     // includes. Resolve those before applying the child's replacement flags.
-    let resolved_parent = resolve_full(&parent, repository)?;
+    let resolved_parent = resolve_full(&parent.spec, repository)?;
 
     // Check inheritance depth
     let depth = resolved_parent.inheritance_chain.len() + 1;
@@ -729,7 +833,7 @@ pub fn resolve_full<R: SkillRepository + ?Sized>(
     super::validation::validate_conditional_blocks(skill)?;
     // Check the complete graph before resolving a parent's includes. Otherwise
     // an includes/extends cycle could recurse before inheritance detects it.
-    match detect_full_cycle(&skill.metadata.id, repository)? {
+    match detect_full_cycle_from_spec(skill, repository)? {
         CycleDetectionResult::NoCycle => {}
         CycleDetectionResult::CycleFound(cycle) => {
             return Err(MsError::CyclicInheritance {
@@ -791,7 +895,7 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
     // Process includes in order
     for include in &resolved.spec.includes.clone() {
         // Get the included skill
-        let included_skill = match repository.get(&include.skill)? {
+        let included_skill = match resolve_repository_reference(repository, &include.skill)? {
             Some(skill) => skill,
             None => {
                 resolved
@@ -804,8 +908,12 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
             }
         };
 
-        // Resolve the included skill first (recursively)
-        let resolved_included = resolve_full(&included_skill, repository)?;
+        resolved
+            .warnings
+            .extend(included_skill.diagnostic(&include.skill));
+
+        // Resolve the canonical included skill first (recursively).
+        let resolved_included = resolve_full(&included_skill.spec, repository)?;
 
         // Apply the include
         projections.push(apply_include(
@@ -814,8 +922,9 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
             include,
         ));
 
-        // Track included skill
-        resolved.included_from.push(include.skill.clone());
+        // Attribution follows the actual source; user-authored prefixes and
+        // collision suffixes still use the include's original spelling.
+        resolved.included_from.push(included_skill.canonical_id);
 
         // Collect warnings from included skill resolution
         resolved.warnings.extend(resolved_included.warnings);
@@ -831,7 +940,7 @@ fn apply_include(
     include: &SkillInclude,
 ) -> IncludeProjection {
     let mut projection = IncludeProjection {
-        source_skill: include.skill.clone(),
+        source_skill: source.metadata.id.clone(),
         source_ids: source
             .sections
             .iter()
@@ -1043,34 +1152,38 @@ fn check_include_conflicts(skill: &SkillSpec, warnings: &mut Vec<ResolutionWarni
     }
 }
 
-/// Get the full inheritance chain for a skill (root to leaf)
+/// Get the canonical inheritance chain for a skill (root to leaf).
 pub fn get_inheritance_chain<R: SkillRepository + ?Sized>(
     skill_id: &str,
     repository: &R,
 ) -> Result<Vec<String>> {
     let mut chain = Vec::new();
-    let mut visited = HashSet::new();
-    let mut current_id = skill_id.to_string();
+    let mut visited = HashMap::new();
+    let mut reference = skill_id.to_string();
 
-    // First, collect the chain going up to root
     loop {
-        if visited.contains(&current_id) {
+        let Some(resolved) = resolve_repository_reference(repository, &reference)? else {
+            // Preserve the existing helper's missing-parent attribution.
+            chain.push(reference);
+            break;
+        };
+        let canonical_id = resolved.canonical_id;
+        if let Some(&start) = visited.get(&canonical_id) {
+            let mut cycle = chain[start..].to_vec();
+            cycle.push(canonical_id);
             return Err(MsError::CyclicInheritance {
                 skill_id: skill_id.to_string(),
-                cycle: chain,
+                cycle,
             });
         }
-        visited.insert(current_id.clone());
-        chain.push(current_id.clone());
-
-        let skill = repository.get(&current_id)?;
-        match skill.and_then(|s| s.extends) {
-            Some(parent_id) => current_id = parent_id,
-            None => break,
-        }
+        visited.insert(canonical_id.clone(), chain.len());
+        chain.push(canonical_id);
+        let Some(parent) = resolved.spec.extends else {
+            break;
+        };
+        reference = parent;
     }
 
-    // Reverse to get root-to-leaf order
     chain.reverse();
     Ok(chain)
 }
@@ -1291,6 +1404,62 @@ mod tests {
         }
     }
 
+    /// Supplies resolved lookup outcomes without simulating a database or alias walker.
+    #[derive(Default)]
+    struct ReferenceRepository {
+        skills: HashMap<String, SkillSpec>,
+        references: HashMap<String, (String, Vec<String>, Vec<String>)>,
+        failures: HashMap<String, String>,
+    }
+
+    impl ReferenceRepository {
+        fn add(&mut self, spec: SkillSpec) {
+            self.skills.insert(spec.metadata.id.clone(), spec);
+        }
+
+        fn redirect(&mut self, reference: &str, canonical_id: &str, chain: &[&str]) {
+            self.references.insert(
+                reference.to_string(),
+                (
+                    canonical_id.to_string(),
+                    chain.iter().map(|id| (*id).to_string()).collect(),
+                    vec![format!(
+                        "'{reference}' was consolidated into '{canonical_id}'"
+                    )],
+                ),
+            );
+        }
+    }
+
+    impl SkillRepository for ReferenceRepository {
+        fn get(&self, reference: &str) -> Result<Option<SkillSpec>> {
+            Ok(self
+                .resolve_reference(reference)?
+                .map(|resolved| resolved.spec))
+        }
+
+        fn resolve_reference(&self, reference: &str) -> Result<Option<RepositorySkillReference>> {
+            if let Some(message) = self.failures.get(reference) {
+                return Err(MsError::ValidationFailed(message.clone()));
+            }
+            if let Some((canonical_id, chain, warnings)) = self.references.get(reference) {
+                return Ok(self.skills.get(canonical_id).cloned().map(|spec| {
+                    RepositorySkillReference {
+                        canonical_id: canonical_id.clone(),
+                        spec,
+                        chain: chain.clone(),
+                        warnings: warnings.clone(),
+                    }
+                }));
+            }
+            Ok(self
+                .skills
+                .get(reference)
+                .cloned()
+                .map(|spec| RepositorySkillReference::from_spec(reference, spec)))
+        }
+    }
+
     fn make_skill(id: &str, name: &str) -> SkillSpec {
         SkillSpec::new(id, name)
     }
@@ -1299,6 +1468,276 @@ mod tests {
         let mut spec = SkillSpec::new(id, name);
         spec.extends = Some(parent.to_string());
         spec
+    }
+
+    #[test]
+    fn canonical_references_inherit_replacement_content_metadata_and_diagnostics() {
+        let mut repo = ReferenceRepository::default();
+        let mut current = make_skill_with_rules(
+            "current-parent",
+            "Current",
+            vec!["CURRENT_GUIDANCE", "PRESERVED_LEGACY_GUIDANCE"],
+        );
+        current.metadata.requires = vec!["foundation".into()];
+        repo.add(current);
+        repo.add(make_skill_with_rules(
+            "retired-parent",
+            "Retired",
+            vec!["OBSOLETE_SNAPSHOT"],
+        ));
+        repo.redirect(
+            "retired-parent",
+            "current-parent",
+            &["retired-parent", "current-parent"],
+        );
+        repo.redirect(
+            "parent-shortcut",
+            "current-parent",
+            &["parent-shortcut", "retired-parent", "current-parent"],
+        );
+
+        for reference in ["retired-parent", "parent-shortcut"] {
+            let child = make_skill_with_parent("child", "Child", reference);
+            repo.add(child.clone());
+            repo.redirect("child-shortcut", "child", &["child-shortcut", "child"]);
+            let resolved = resolve_full(&child, &repo).unwrap();
+            assert_eq!(resolved.spec.metadata.id, "child");
+            assert_eq!(resolved.spec.metadata.requires, vec!["foundation"]);
+            assert_eq!(resolved.inheritance_chain, vec!["current-parent", "child"]);
+            assert_eq!(
+                get_inheritance_chain("child-shortcut", &repo).unwrap(),
+                vec!["current-parent", "child"],
+            );
+            let content = packed_body(&resolved.spec);
+            assert!(content.contains("CURRENT_GUIDANCE"));
+            assert!(content.contains("PRESERVED_LEGACY_GUIDANCE"));
+            assert!(!content.contains("OBSOLETE_SNAPSHOT"));
+            assert!(resolved.warnings.iter().any(|warning| matches!(
+                warning,
+                ResolutionWarning::ReferenceResolved {
+                    reference: requested,
+                    canonical_id,
+                    chain,
+                    messages,
+                } if requested == reference
+                    && canonical_id == "current-parent"
+                    && chain.first().is_some_and(|id| id == reference)
+                    && chain.last().is_some_and(|id| id == "current-parent")
+                    && !messages.is_empty()
+            )));
+        }
+    }
+
+    #[test]
+    fn canonical_include_projections_share_prerequisites_without_renaming_requested_suffixes() {
+        let mut repo = ReferenceRepository::default();
+        let mut source = make_skill("current-source", "Current");
+        source.sections.push(SkillSection {
+            id: "guide".into(),
+            title: "Guide".into(),
+            blocks: vec![
+                SkillBlock {
+                    id: "rule".into(),
+                    block_type: BlockType::Rule,
+                    content: "::: requires sample :::\nCANONICAL_RULE".into(),
+                },
+                SkillBlock {
+                    id: "sample".into(),
+                    block_type: BlockType::Code,
+                    content: "```text\nCANONICAL_SAMPLE\n```".into(),
+                },
+            ],
+        });
+        repo.add(source);
+        repo.add(make_skill_with_rules(
+            "retired-source",
+            "Retired",
+            vec!["OBSOLETE_SOURCE"],
+        ));
+        repo.redirect(
+            "retired-source",
+            "current-source",
+            &["retired-source", "current-source"],
+        );
+
+        for reverse in [false, true] {
+            let mut target = make_skill("target", "Target");
+            target.sections.push(SkillSection {
+                id: "existing".into(),
+                title: "Existing".into(),
+                blocks: vec![
+                    SkillBlock {
+                        id: "rule".into(),
+                        block_type: BlockType::Rule,
+                        content: "ROOT_RULE".into(),
+                    },
+                    SkillBlock {
+                        id: "sample".into(),
+                        block_type: BlockType::Code,
+                        content: "```text\nROOT_SAMPLE\n```".into(),
+                    },
+                ],
+            });
+            target.includes = vec![
+                include_rules("retired-source", Some("Legacy label: ")),
+                SkillInclude {
+                    skill: "current-source".into(),
+                    into: IncludeTarget::Examples,
+                    sections: None,
+                    prefix: None,
+                    position: IncludePosition::Append,
+                },
+            ];
+            if reverse {
+                target.includes.reverse();
+            }
+            let resolved = resolve_full(&target, &repo).unwrap();
+            assert_eq!(
+                resolved.included_from,
+                vec!["current-source", "current-source"],
+            );
+            let slices = crate::core::slicing::SkillSlicer::slice(&resolved.spec).slices;
+            let rule = slices
+                .iter()
+                .find(|slice| slice.id == "rule--from-retired-source")
+                .unwrap();
+            assert_eq!(rule.requires, vec!["sample--from-current-source"]);
+            assert!(rule.content.contains("Legacy label: CANONICAL_RULE"));
+            assert!(slices.iter().any(|slice| {
+                slice.id == "sample--from-current-source"
+                    && slice.content.contains("CANONICAL_SAMPLE")
+            }));
+            let content = packed_body(&resolved.spec);
+            assert!(content.contains("CANONICAL_RULE"));
+            assert!(content.contains("CANONICAL_SAMPLE"));
+            assert!(!content.contains("OBSOLETE_SOURCE"));
+            assert!(resolved.warnings.iter().any(|warning| matches!(
+                warning,
+                ResolutionWarning::ReferenceResolved { reference, canonical_id, .. }
+                    if reference == "retired-source" && canonical_id == "current-source"
+            )));
+        }
+    }
+
+    #[test]
+    fn canonical_reference_cycles_report_actual_skill_identities() {
+        for mixed_edges in [false, true] {
+            let mut repo = ReferenceRepository::default();
+            let mut a = make_skill("a", "A");
+            if mixed_edges {
+                a.includes.push(include_rules("retired-b", None));
+            } else {
+                a.extends = Some("retired-b".into());
+            }
+            let b = make_skill_with_parent("b", "B", "retired-a");
+            repo.add(a.clone());
+            repo.add(b);
+            repo.add(make_skill("retired-a", "Stale A"));
+            repo.add(make_skill("retired-b", "Stale B"));
+            repo.redirect("retired-a", "a", &["retired-a", "a"]);
+            repo.redirect("retired-b", "b", &["retired-b", "b"]);
+
+            assert!(matches!(
+                detect_full_cycle("retired-a", &repo).unwrap(),
+                CycleDetectionResult::CycleFound(cycle)
+                    if cycle == vec!["a", "b", "a"]
+            ));
+            assert!(matches!(
+                resolve_full(&a, &repo).unwrap_err(),
+                MsError::CyclicInheritance { cycle, .. }
+                    if cycle == vec!["a", "b", "a"]
+            ));
+            if !mixed_edges {
+                assert!(matches!(
+                    detect_inheritance_cycle("retired-a", &repo).unwrap(),
+                    CycleDetectionResult::CycleFound(cycle)
+                        if cycle == vec!["a", "b", "a"]
+                ));
+                assert!(matches!(
+                    get_inheritance_chain("retired-a", &repo).unwrap_err(),
+                    MsError::CyclicInheritance { cycle, .. }
+                        if cycle == vec!["a", "b", "a"]
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn supplied_root_cycles_are_checked_even_when_the_index_is_missing_or_stale() {
+        for indexed in [false, true] {
+            let mut repo = ReferenceRepository::default();
+            let child = make_skill_with_parent("child", "Child", "parent");
+            let mut parent = make_skill("parent", "Parent");
+            if indexed {
+                // The caller's new extends edge must not be replaced by this
+                // previously indexed root while checking a canonical back-edge.
+                repo.add(make_skill("child", "Old child"));
+                repo.redirect("child-alias", "child", &["child-alias", "child"]);
+                parent.includes.push(include_rules("child-alias", None));
+            } else {
+                parent.includes.push(include_rules("child", None));
+            }
+            repo.add(parent);
+            for result in [resolve_full(&child, &repo), resolve_extends(&child, &repo)] {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    MsError::CyclicInheritance { cycle, .. }
+                        if cycle == vec!["child", "parent", "child"]
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn composition_keeps_broken_references_and_identity_mismatches_as_errors() {
+        let mut repo = ReferenceRepository::default();
+        repo.failures.insert(
+            "broken-alias".into(),
+            "dangling skill alias chain: broken-alias -> absent".into(),
+        );
+        let mut target = make_skill("target", "Target");
+        target.includes.push(include_rules("unknown", None));
+        let unresolved = resolve_full(&target, &repo).unwrap();
+        assert!(unresolved.warnings.iter().any(|warning| matches!(
+            warning,
+            ResolutionWarning::IncludedSkillNotFound { skill_id, .. }
+                if skill_id == "unknown"
+        )));
+        target.includes[0].skill = "broken-alias".into();
+        assert!(
+            resolve_full(&target, &repo)
+                .unwrap_err()
+                .to_string()
+                .contains("dangling skill alias chain")
+        );
+        target.includes.clear();
+        target.extends = Some("broken-alias".into());
+        assert!(
+            resolve_full(&target, &repo)
+                .unwrap_err()
+                .to_string()
+                .contains("dangling skill alias chain")
+        );
+        target.extends = Some("unknown".into());
+        assert!(matches!(
+            resolve_full(&target, &repo).unwrap_err(),
+            MsError::ParentSkillNotFound { parent_id, .. } if parent_id == "unknown"
+        ));
+
+        repo.skills
+            .insert("wrong-identity".into(), make_skill("actual", "Actual"));
+        repo.redirect(
+            "mismatched",
+            "wrong-identity",
+            &["mismatched", "wrong-identity"],
+        );
+        target.extends = Some("mismatched".into());
+        assert!(
+            resolve_full(&target, &repo)
+                .unwrap_err()
+                .to_string()
+                .contains("inconsistent canonical identity")
+        );
     }
 
     #[test]

@@ -469,7 +469,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         args.pack
     };
 
-    let indexes = DependencyIndexes::new(skills, catalog.known);
+    let indexes = DependencyIndexes::new(skills, catalog.known, catalog.references);
     for candidate in &candidates {
         // Failed disclosures and declined confirmations do not consume a slot.
         if loaded_results.len() + preview.len() >= max_skills {
@@ -784,6 +784,7 @@ pub(super) struct PreparedRequirementCatalog {
     pub skills: Vec<SkillRecord>,
     pub reports: HashMap<String, SkillRequirementReport>,
     pub known: HashSet<String>,
+    pub references: DependencyReferences,
 }
 
 impl PreparedRequirementCatalog {
@@ -808,7 +809,8 @@ pub(super) fn prepare_requirement_catalog(
     mut skills: Vec<SkillRecord>,
     hidden: &HashSet<String>,
 ) -> Result<PreparedRequirementCatalog> {
-    let mut known = HashSet::new();
+    let references = DependencyReferences::read(ctx, &skills)?;
+    let mut known: HashSet<_> = references.names().cloned().collect();
     let mut excluded = hidden.clone();
     for skill in &skills {
         known.insert(skill.id.clone());
@@ -821,7 +823,10 @@ pub(super) fn prepare_requirement_catalog(
     let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
     let mut resolution_reports = HashMap::new();
     for skill in &mut skills {
-        match effective_dependency_metadata(ctx, &repo, skill) {
+        match effective_dependency_metadata(ctx, &repo, skill).and_then(|metadata| {
+            references.normalize_metadata(&metadata)?;
+            Ok(metadata)
+        }) {
             Ok(metadata) => {
                 known.extend(metadata.provides.iter().cloned());
                 // These are local records, never writes to the indexed catalog.
@@ -850,13 +855,22 @@ pub(super) fn prepare_requirement_catalog(
         }
     }
 
-    let metadata: Vec<_> = skills.iter().map(skill_record_to_metadata).collect();
+    let metadata: Vec<_> = skills
+        .iter()
+        .map(skill_record_to_metadata)
+        .map(|metadata| {
+            // Failed normalizations are already excluded and have a precise
+            // report. Their names remain known for downstream diagnostics.
+            references.normalize_metadata(&metadata).unwrap_or(metadata)
+        })
+        .collect();
     let mut reports = check_catalog_requirements(&metadata, &excluded, &known);
     reports.extend(resolution_reports);
     Ok(PreparedRequirementCatalog {
         skills,
         reports,
         known,
+        references,
     })
 }
 
@@ -1221,7 +1235,12 @@ pub(super) fn load_skill_with_indexes(
     // for each reference without reading any unrelated skill or archive.
     let direct_ids =
         if indexes.is_none() && needs_indexes && !args.auto && matches!(args.deps, DepsMode::Off) {
-            direct_requirement_ids(&spec, |id| Ok(ctx.db.get_skill_candidate(id)?.is_some()))?
+            direct_requirement_ids(&spec, |id| {
+                // Resolve aliases here too. Missing/retired references need
+                // the full catalog to distinguish capabilities from binaries.
+                Ok(resolve_skill_reference(&ctx.db, id)?
+                    .is_some_and(|resolved| !resolved.skill.is_deprecated))
+            })?
         } else {
             None
         };
@@ -1289,7 +1308,12 @@ pub(super) fn load_skill_with_indexes(
             .map(|indexes| &indexes.available)
             .or(direct_ids.as_ref())
             .unwrap_or(&empty);
-        let req_report = crate::core::requirements::check_skill_requirements(&spec, available);
+        let mut requirement_spec = spec.clone();
+        if let Some(indexes) = indexes {
+            requirement_spec.metadata = indexes.references.normalize_metadata(&spec.metadata)?;
+        }
+        let req_report =
+            crate::core::requirements::check_skill_requirements(&requirement_spec, available);
         for check in req_report.checks {
             if check.required && !check.satisfied {
                 warnings.push(format!(
@@ -1881,23 +1905,23 @@ fn load_dependencies(
     working_dir: &Path,
     indexes: &DependencyIndexes,
 ) -> Result<(Vec<LoadResult>, Vec<String>)> {
-    let mut requires: Vec<_> = metadata
+    let normalized = indexes.references.normalize_metadata(metadata)?;
+    let mut requires: Vec<_> = normalized
         .requires
         .iter()
         .filter(|requirement| !is_environment_requirement(requirement))
-        .map(|requirement| requirement.trim().to_string())
         .filter(|requirement| !requirement.is_empty())
+        .cloned()
         .collect();
 
     if requires.is_empty() && !args.auto {
         return Ok((vec![], vec![]));
     }
-
     let DependencyIndexes {
         skills: skill_index,
-        providers: provider_index,
         available,
         known,
+        ..
     } = indexes;
     if args.auto {
         let unavailable: Vec<_> = requires
@@ -1912,9 +1936,8 @@ fn load_dependencies(
                 unavailable.join(", ")
             )));
         }
-        // Recheck resolved/overlaid metadata as well as the catalog snapshot:
-        // inheritance may introduce requirements absent from the raw record.
-        let report = MetadataRequirementChecker::default().check(metadata, available);
+        // Check canonical targets from the effective metadata, without probes.
+        let report = MetadataRequirementChecker::default().check(&normalized, available);
         if !report.satisfied {
             return Err(MsError::ValidationFailed(format!(
                 "cannot automatically load '{}': {}",
@@ -1929,65 +1952,23 @@ fn load_dependencies(
             )));
         }
     }
-    // A bare executable is an environment requirement only when no catalog
-    // skill or capability claims its name. Preserve excluded names so an
-    // inherited dependency cannot silently fall back to an unrelated binary.
+    // Catalog-owned names never silently become executable requirements.
     requires.retain(|requirement| {
         known.contains(requirement) || crate::core::skill::resolve_tool(requirement).is_none()
     });
     if requires.is_empty() || matches!(args.deps, DepsMode::Off) {
-        return Ok((vec![], vec![]));
+        return Ok((vec![], indexes.references.warnings_for(metadata)));
     }
 
-    // Build dependency graph with available skills
-    let mut graph = DependencyGraph::new();
-
-    // Add root skill
-    let mut provides = metadata.provides.clone();
-    if !provides.contains(&skill.id) {
-        provides.push(skill.id.clone());
-    }
-
-    graph.add_skill(skill.id.clone(), requires.clone(), provides);
-
-    // Resolve required capabilities using provides mappings (transitive).
-    let mut seen_caps = HashSet::new();
-    let mut queue: VecDeque<String> = requires.into_iter().collect();
-
-    while let Some(cap) = queue.pop_front() {
-        if !seen_caps.insert(cap.clone()) {
-            continue;
-        }
-
-        // Direct skill-id match (capability equals skill id).
-        if let Some(dep_skill) = skill_index.get(&cap) {
-            add_dependency_node(&mut graph, dep_skill, &mut queue, known);
-            continue;
-        }
-
-        // Otherwise, resolve providers by capability.
-        if let Some(provider_ids) = provider_index.get(&cap) {
-            for provider_id in provider_ids {
-                if let Some(dep_skill) = skill_index.get(provider_id) {
-                    add_dependency_node(&mut graph, dep_skill, &mut queue, known);
-                }
-            }
-        }
-    }
-
-    graph.build_edges();
-
-    // Resolve and return dependency list
+    let (graph, mut warnings) = build_load_dependency_graph(&skill.id, metadata, indexes)?;
     let dep_disclosure = match args.deps {
         DepsMode::Auto => DepDisclosure::Overview,
         DepsMode::Full => DepDisclosure::Full,
-        DepsMode::Off => return Ok((vec![], vec![])),
+        DepsMode::Off => return Ok((vec![], warnings)),
     };
-
     let resolver = DependencyResolver::new(&graph);
     let plan = resolver.resolve(&skill.id, dep_disclosure, args.deps.into())?;
 
-    let mut warnings = Vec::new();
     if !plan.missing.is_empty() {
         let mut missing = plan
             .missing
@@ -2082,6 +2063,108 @@ fn direct_requirement_ids(
     Ok(Some(names))
 }
 
+/// Exact references remain distinct from capability names. Invalid aliases are
+/// retained so they cannot fall through to an unrelated provider or executable.
+#[derive(Debug, Default)]
+pub(super) struct DependencyReferences {
+    canonical: HashMap<String, String>,
+    unavailable: HashMap<String, String>,
+    warnings: HashMap<String, Vec<String>>,
+}
+
+impl DependencyReferences {
+    fn read(ctx: &AppContext, records: &[SkillRecord]) -> Result<Self> {
+        let mut names: HashSet<_> = records.iter().map(|record| record.id.clone()).collect();
+        names.extend(
+            ctx.db
+                .list_aliases(None)?
+                .into_iter()
+                .map(|alias| alias.alias),
+        );
+        let mut names: Vec<_> = names.into_iter().collect();
+        names.sort();
+        let mut references = Self::default();
+        for name in names {
+            match resolve_skill_reference(&ctx.db, &name) {
+                Ok(Some(resolved)) if !resolved.skill.is_deprecated => {
+                    references.canonical.insert(name.clone(), resolved.skill.id);
+                    references.warnings.insert(name, resolved.warnings);
+                }
+                Ok(Some(_)) => {
+                    references
+                        .unavailable
+                        .insert(name, "deprecated without an active replacement".into());
+                }
+                Ok(None) => {
+                    references
+                        .unavailable
+                        .insert(name, "reference is not indexed".into());
+                }
+                Err(error) => {
+                    references.unavailable.insert(name, error.to_string());
+                }
+            }
+        }
+        Ok(references)
+    }
+
+    fn names(&self) -> impl Iterator<Item = &String> {
+        self.canonical.keys().chain(self.unavailable.keys())
+    }
+
+    fn is_exact(&self, name: &str) -> bool {
+        self.canonical.contains_key(name) || self.unavailable.contains_key(name)
+    }
+
+    fn normalize_metadata(&self, metadata: &SkillMetadata) -> Result<SkillMetadata> {
+        let mut normalized = metadata.clone();
+        normalized.requires = metadata
+            .requires
+            .iter()
+            .map(|requirement| {
+                let requirement = requirement.trim();
+                if is_environment_requirement(requirement) {
+                    return Ok(requirement.to_string());
+                }
+                if let Some(reason) = self.unavailable.get(requirement) {
+                    return Err(MsError::ValidationFailed(format!(
+                        "skill '{}' requires unavailable reference '{requirement}': {reason}",
+                        metadata.id
+                    )));
+                }
+                Ok(self
+                    .canonical
+                    .get(requirement)
+                    .cloned()
+                    .unwrap_or_else(|| requirement.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // An exact ID/alias is owned by its canonical record. Another skill's
+        // advertised capability must not satisfy it during eligibility checks
+        // or become a second edge when both nodes enter the graph.
+        normalized.provides = metadata
+            .provides
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter(|name| !self.is_exact(name) || *name == metadata.id)
+            .map(str::to_string)
+            .collect();
+        Ok(normalized)
+    }
+
+    fn warnings_for(&self, metadata: &SkillMetadata) -> Vec<String> {
+        metadata
+            .requires
+            .iter()
+            .filter(|name| !is_environment_requirement(name))
+            .filter_map(|name| self.warnings.get(name.trim()))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+}
+
 /// Effective providers and eligibility for one load request, including child loads.
 pub(super) struct DependencyIndexes {
     skills: HashMap<String, SkillMetadata>,
@@ -2089,19 +2172,33 @@ pub(super) struct DependencyIndexes {
     available: HashSet<String>,
     /// Includes excluded records so their names remain skill/capability references.
     known: HashSet<String>,
+    references: DependencyReferences,
 }
 
 impl DependencyIndexes {
-    pub(super) fn new(metadata: Vec<SkillMetadata>, mut known: HashSet<String>) -> Self {
+    pub(super) fn new(
+        metadata: Vec<SkillMetadata>,
+        mut known: HashSet<String>,
+        references: DependencyReferences,
+    ) -> Self {
         let mut skills = HashMap::new();
         let mut providers: HashMap<String, Vec<String>> = HashMap::new();
         let mut available = HashSet::new();
-        for skill in metadata {
+        for mut skill in metadata {
+            // Preserve raw requires for redirect diagnostics at actual load
+            // time. Eligibility has already checked their canonical targets.
+            skill
+                .provides
+                .retain(|name| !references.is_exact(name.trim()) || name.trim() == skill.id);
             available.insert(skill.id.clone());
             for capability in &skill.provides {
-                available.insert(capability.clone());
+                let capability = capability.trim();
+                if capability.is_empty() {
+                    continue;
+                }
+                available.insert(capability.to_string());
                 providers
-                    .entry(capability.clone())
+                    .entry(capability.to_string())
                     .or_default()
                     .push(skill.id.clone());
             }
@@ -2111,12 +2208,21 @@ impl DependencyIndexes {
             ids.sort();
             ids.dedup();
         }
+        // Manual diagnostics use the original requires spellings, while the
+        // graph uses canonical IDs. Both refer to the same eligible record.
+        for (name, canonical) in &references.canonical {
+            if skills.contains_key(canonical) {
+                available.insert(name.clone());
+            }
+        }
         known.extend(available.iter().cloned());
+        known.extend(references.names().cloned());
         Self {
             skills,
             providers,
             available,
             known,
+            references,
         }
     }
 }
@@ -2129,21 +2235,28 @@ fn build_dependency_indexes(ctx: &AppContext, automatic: bool) -> Result<Depende
         return Ok(DependencyIndexes::new(
             catalog.eligible_metadata(),
             catalog.known,
+            catalog.references,
         ));
     }
 
-    // Manual loads may explicitly request deprecated, hidden or inapplicable
-    // skills. Keep their declared names discoverable if a record cannot be
-    // resolved, so an explicitly selected bad provider reports its load error.
+    let references = DependencyReferences::read(ctx, &skills)?;
+    let mut known: HashSet<_> = references.names().cloned().collect();
+    for skill in &skills {
+        known.extend(skill_record_to_metadata(skill).provides);
+    }
+    // Replacements are already active catalog records. Read each once, using
+    // its effective metadata, instead of planning with a retired record and
+    // discovering the replacement only when rendering the child load.
     let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
     let metadata = skills
         .iter()
+        .filter(|skill| references.canonical.get(&skill.id) == Some(&skill.id))
         .map(|skill| {
             effective_dependency_metadata(ctx, &repo, skill)
                 .unwrap_or_else(|_| skill_record_to_metadata(skill))
         })
         .collect();
-    Ok(DependencyIndexes::new(metadata, HashSet::new()))
+    Ok(DependencyIndexes::new(metadata, known, references))
 }
 
 fn effective_dependency_metadata(
@@ -2168,36 +2281,72 @@ fn effective_dependency_metadata(
     Ok(spec.metadata)
 }
 
+fn build_load_dependency_graph(
+    root_id: &str,
+    metadata: &SkillMetadata,
+    indexes: &DependencyIndexes,
+) -> Result<(DependencyGraph, Vec<String>)> {
+    let mut graph = DependencyGraph::new();
+    let mut queue = VecDeque::new();
+    let mut warnings = Vec::new();
+    let mut root = metadata.clone();
+    root.id = root_id.to_string();
+    add_dependency_node(&mut graph, &root, &mut queue, indexes, &mut warnings)?;
+
+    let mut seen = HashSet::new();
+    while let Some(requirement) = queue.pop_front() {
+        if !seen.insert(requirement.clone()) {
+            continue;
+        }
+        if let Some(skill) = indexes.skills.get(&requirement) {
+            add_dependency_node(&mut graph, skill, &mut queue, indexes, &mut warnings)?;
+        } else if indexes.references.is_exact(&requirement) {
+            return Err(MsError::ValidationFailed(format!(
+                "required skill '{requirement}' is unavailable for dependency loading"
+            )));
+        } else if let Some(providers) = indexes.providers.get(&requirement) {
+            // Preserve ordinary loads' existing all-provider capability policy.
+            for provider in providers {
+                if let Some(skill) = indexes.skills.get(provider) {
+                    add_dependency_node(&mut graph, skill, &mut queue, indexes, &mut warnings)?;
+                }
+            }
+        }
+    }
+    graph.build_edges();
+    warnings.sort();
+    warnings.dedup();
+    Ok((graph, warnings))
+}
+
 fn add_dependency_node(
     graph: &mut DependencyGraph,
     skill: &SkillMetadata,
     queue: &mut VecDeque<String>,
-    known: &HashSet<String>,
-) {
+    indexes: &DependencyIndexes,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
     if graph.get_node(&skill.id).is_some() {
-        return;
+        return Ok(());
     }
-    let mut provides = skill.provides.clone();
+    warnings.extend(indexes.references.warnings_for(skill));
+    let normalized = indexes.references.normalize_metadata(skill)?;
+    let mut provides = normalized.provides;
     if !provides.contains(&skill.id) {
         provides.push(skill.id.clone());
     }
-
-    let requires: Vec<_> = skill
+    let requires: Vec<_> = normalized
         .requires
-        .iter()
-        .filter(|requirement| !is_environment_requirement(requirement))
-        .map(|requirement| requirement.trim().to_string())
-        .filter(|requirement| !requirement.is_empty())
+        .into_iter()
+        .filter(|requirement| !requirement.is_empty() && !is_environment_requirement(requirement))
         .filter(|requirement| {
-            known.contains(requirement) || crate::core::skill::resolve_tool(requirement).is_none()
+            indexes.known.contains(requirement)
+                || crate::core::skill::resolve_tool(requirement).is_none()
         })
         .collect();
-
-    for required in &requires {
-        queue.push_back(required.clone());
-    }
-
+    queue.extend(requires.iter().cloned());
     graph.add_skill(skill.id.clone(), requires, provides);
+    Ok(())
 }
 
 pub(crate) fn output_human(_ctx: &AppContext, result: &LoadResult, _args: &LoadArgs) -> Result<()> {
@@ -2439,6 +2588,148 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    fn dependency_metadata(id: &str, requires: &[&str], provides: &[&str]) -> SkillMetadata {
+        SkillMetadata {
+            id: id.into(),
+            name: id.into(),
+            requires: requires.iter().map(|name| (*name).to_string()).collect(),
+            provides: provides.iter().map(|name| (*name).to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn reference_index(ids: &[&str], aliases: &[(&str, &str)]) -> DependencyReferences {
+        let mut references = DependencyReferences::default();
+        for id in ids {
+            references.canonical.insert((*id).into(), (*id).into());
+        }
+        for (alias, canonical) in aliases {
+            references
+                .canonical
+                .insert((*alias).into(), (*canonical).into());
+        }
+        references
+    }
+
+    #[test]
+    fn ordinary_dependency_graph_uses_replacement_metadata_and_canonical_identity() {
+        let root = dependency_metadata(
+            "consumer",
+            &["retired", "shortcut", "replacement", "other-capability"],
+            &[],
+        );
+        let replacement = dependency_metadata("replacement", &["foundation"], &[]);
+        let foundation = dependency_metadata("foundation", &[], &[]);
+        let unrelated = dependency_metadata(
+            "unrelated",
+            &[],
+            &["retired", "replacement", "other-capability"],
+        );
+        let mut references = reference_index(
+            &["consumer", "replacement", "foundation", "unrelated"],
+            &[("retired", "replacement"), ("shortcut", "replacement")],
+        );
+        references
+            .warnings
+            .insert("retired".into(), vec!["using replacement".into()]);
+        let indexes = DependencyIndexes::new(
+            vec![root.clone(), replacement, foundation, unrelated],
+            HashSet::new(),
+            references,
+        );
+        let (graph, warnings) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        assert_eq!(warnings, ["using replacement"]);
+        assert!(graph.get_node("retired").is_none());
+        assert!(graph.get_node("shortcut").is_none());
+        assert_eq!(graph.direct_dependencies("replacement"), ["foundation"]);
+        assert_eq!(
+            graph.find_providers("replacement").unwrap(),
+            &vec!["replacement".to_string()]
+        );
+        assert!(!indexes.providers.contains_key("retired"));
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok());
+        let ids: Vec<_> = plan
+            .ordered
+            .iter()
+            .map(|planned| planned.skill_id.as_str())
+            .collect();
+        assert_eq!(ids.iter().filter(|&&id| id == "replacement").count(), 1);
+        let position = |name| ids.iter().position(|id| *id == name).unwrap();
+        assert!(position("foundation") < position("replacement"));
+        assert!(position("replacement") < position("consumer"));
+        assert!(position("unrelated") < position("consumer"));
+    }
+
+    #[test]
+    fn ordinary_alias_eligibility_checks_the_canonical_provider_and_hidden_state() {
+        let root = dependency_metadata("consumer", &["shortcut"], &[]);
+        let replacement = dependency_metadata("replacement", &[], &[]);
+        let unrelated = dependency_metadata("unrelated", &[], &["shortcut", "replacement"]);
+        let references = reference_index(
+            &["consumer", "replacement", "unrelated"],
+            &[("shortcut", "replacement")],
+        );
+        let normalized: Vec<_> = [&root, &replacement, &unrelated]
+            .into_iter()
+            .map(|metadata| references.normalize_metadata(metadata).unwrap())
+            .collect();
+        assert_eq!(normalized[0].requires, ["replacement"]);
+        assert!(normalized[2].provides.is_empty());
+        let known = references.names().cloned().collect();
+        let allowed = check_catalog_requirements(&normalized, &HashSet::new(), &known);
+        assert!(allowed["consumer"].satisfied);
+        let hidden = check_catalog_requirements(
+            &normalized,
+            &HashSet::from(["replacement".to_string()]),
+            &known,
+        );
+        assert!(
+            !hidden["consumer"].satisfied,
+            "an alias must not bypass hidden prerequisites"
+        );
+        let indexes = DependencyIndexes::new(vec![root, unrelated], known, references);
+        assert!(!indexes.available.contains("shortcut"));
+        assert!(!indexes.available.contains("replacement"));
+    }
+
+    #[test]
+    fn ordinary_broken_exact_references_never_fall_back_to_capabilities() {
+        let root = dependency_metadata("consumer", &["broken"], &[]);
+        let unrelated = dependency_metadata("unrelated", &[], &["broken"]);
+        let mut references = reference_index(&["consumer", "unrelated"], &[]);
+        references
+            .unavailable
+            .insert("broken".into(), "cyclic skill alias chain".into());
+        let indexes =
+            DependencyIndexes::new(vec![root.clone(), unrelated], HashSet::new(), references);
+        assert!(!indexes.available.contains("broken"));
+        let error = build_load_dependency_graph("consumer", &root, &indexes).unwrap_err();
+        assert!(
+            error.to_string().contains("cyclic skill alias chain"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn ordinary_unknown_capabilities_retain_missing_plan_diagnostics() {
+        let root = dependency_metadata("consumer", &["ms-missing-capability-for-test"], &[]);
+        let indexes = DependencyIndexes::new(
+            vec![root.clone()],
+            HashSet::new(),
+            reference_index(&["consumer"], &[]),
+        );
+        let (graph, _) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].capability, "ms-missing-capability-for-test");
+        assert!(plan.cycles.is_empty());
     }
 
     #[test]
