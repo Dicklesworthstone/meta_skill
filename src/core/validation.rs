@@ -94,6 +94,33 @@ pub(crate) fn read_skill_package(
     )
 }
 
+/// Load the source of a formatting operation. A package's canonical spec may
+/// regenerate stale Markdown. Standalone Markdown must survive a round trip.
+pub(crate) fn formatting_source(
+    path: &std::path::Path,
+    markdown: &str,
+) -> Result<(SkillSpec, Option<crate::core::SkillEvidenceIndex>)> {
+    let (spec_json, evidence_json) = if path.file_name().is_some_and(|name| name == "SKILL.md") {
+        (
+            read_package_sidecar(path, "skill.spec.json")?,
+            read_package_sidecar(path, "evidence.json")?,
+        )
+    } else {
+        (None, None)
+    };
+    let rendered = spec_json.is_none().then_some(markdown);
+    let (spec, evidence) = decode_skill_package(
+        path,
+        rendered,
+        spec_json.as_deref(),
+        evidence_json.as_deref(),
+    )?;
+    if rendered.is_some() {
+        super::spec_lens::SpecLens.verify_roundtrip(&spec)?;
+    }
+    Ok((spec, evidence))
+}
+
 /// Validate a complete package before callers publish any of its files.
 pub(crate) fn parse_skill_package(
     skill_path: &std::path::Path,
@@ -104,9 +131,18 @@ pub(crate) fn parse_skill_package(
     crate::core::SkillSpec,
     Option<crate::core::SkillEvidenceIndex>,
 )> {
+    decode_skill_package(skill_path, Some(markdown), spec_json, evidence_json)
+}
+
+fn decode_skill_package(
+    skill_path: &std::path::Path,
+    markdown: Option<&str>,
+    spec_json: Option<&str>,
+    evidence_json: Option<&str>,
+) -> Result<(SkillSpec, Option<crate::core::SkillEvidenceIndex>)> {
     let invalid =
         |reason: String| MsError::InvalidSkill(format!("{}: {reason}", skill_path.display()));
-    if let Some(error) = crate::core::spec_lens::frontmatter_error(markdown) {
+    if let Some(error) = markdown.and_then(crate::core::spec_lens::frontmatter_error) {
         return Err(invalid(format!("invalid YAML frontmatter: {error}")));
     }
     let spec = if let Some(raw) = spec_json {
@@ -120,14 +156,16 @@ pub(crate) fn parse_skill_package(
         }
         validate(&spec)?;
         validate_canonical_identities(&spec).map_err(invalid)?;
-        if crate::core::spec_lens::compile_markdown(&spec).trim_end()
-            != markdown.replace("\r\n", "\n").trim_end()
-        {
+        if markdown.is_some_and(|markdown| {
+            crate::core::spec_lens::compile_markdown(&spec).trim_end()
+                != markdown.replace("\r\n", "\n").trim_end()
+        }) {
             return Err(invalid("skill.spec.json does not compile to SKILL.md; reconcile the spec and markdown before indexing".to_string()));
         }
         spec
     } else {
-        super::spec_lens::parse_markdown(markdown).map_err(|err| invalid(err.to_string()))?
+        let raw = markdown.ok_or_else(|| invalid("missing skill spec and Markdown".into()))?;
+        super::spec_lens::parse_markdown(raw).map_err(|err| invalid(err.to_string()))?
     };
     let Some(raw) = evidence_json else {
         return Ok((spec, None));

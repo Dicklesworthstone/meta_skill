@@ -599,9 +599,33 @@ fn edit_meta_preserves_canonical_blocks_in_the_source_package() {
 
     let editor = source.path().join("editor.sh");
     std::fs::write(&editor, "sed 's/^description: Before$/description: After/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let guard = root.path().join("dcg");
+    std::fs::write(
+        &guard,
+        r#"#!/bin/sh
+case "$1" in
+    --version) echo 'dcg fixture' ;;
+    explain) [ "$4" = "$EXPECTED_EDITOR" ] || exit 1
+             echo '{"decision":"allow"}' ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&guard, std::fs::Permissions::from_mode(0o700)).unwrap();
     Command::cargo_bin("ms")
         .unwrap()
         .env("MS_ROOT", root.path())
+        .env("MS_SAFETY_DCG_BIN", guard)
+        .env(
+            "EXPECTED_EDITOR",
+            format!(
+                "sh {} {}",
+                editor.display(),
+                source.path().join(".ms/spec_edit.yaml").display()
+            ),
+        )
         .arg("edit")
         .arg(&markdown)
         .arg("--meta")

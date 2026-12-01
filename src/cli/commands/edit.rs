@@ -2,7 +2,8 @@
 
 use clap::Args;
 
-use std::path::{Path, PathBuf};
+use crate::core::recovery::write_source_files;
+use std::path::PathBuf;
 use std::process::Command;
 
 use crate::app::AppContext;
@@ -115,19 +116,7 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
             "edited ID already belongs to an indexed skill".into(),
         ));
     }
-    let archive_dir = ctx
-        .git
-        .skill_path(&spec.metadata.id)
-        .and_then(|path| path.canonicalize().ok());
-    let editing_archive = archive_dir.as_ref() == Some(&skill_dir.canonicalize()?);
-    let active_origin = editing_archive
-        || ctx.db.get_skill_origin(&spec.metadata.id)?.is_none()
-        || ctx.db.skill_came_from(&spec.metadata.id, &skill_md)?;
-    let existing = existing.filter(|_| active_origin);
-    if existing.is_some() {
-        ctx.require_writable_search()?;
-    }
-    if existing.is_none() || !editing_archive {
+    if !publish_indexed_skill(ctx, &skill_md, &updated_spec, next_evidence.as_ref())? {
         let mut files = vec![(skill_md.clone(), formatted.as_bytes())];
         if package {
             files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
@@ -137,81 +126,65 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
         }
         write_source_files(&files)?;
     }
-    if let Some(existing) = existing {
-        let tx_mgr =
-            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
-        let layer = match existing.source_layer.to_ascii_lowercase().as_str() {
-            "base" | "system" => crate::core::SkillLayer::Base,
-            "org" | "global" => crate::core::SkillLayer::Org,
-            "user" | "local" | "session" => crate::core::SkillLayer::User,
-            _ => crate::core::SkillLayer::Project,
-        };
-        tx_mgr.recover()?;
-        let archive_evidence = match next_evidence {
-            Some(evidence) => Some(evidence),
-            None => match (
-                ctx.git.read_committed_skill(&spec.metadata.id)?,
-                ctx.git.read_committed_evidence(&spec.metadata.id)?,
-            ) {
-                (Some(previous), Some(mut evidence)) => {
-                    reconcile_evidence(&previous, &updated_spec, &mut evidence);
-                    Some(evidence)
-                }
-                _ => None,
-            },
-        };
-        tx_mgr.write_skills_batch_with_evidence(&[(
-            &updated_spec,
-            layer,
-            archive_evidence.as_ref(),
-        )])?;
-        if let Some(updated_record) = ctx.db.get_skill(&updated_spec.metadata.id)? {
-            ctx.search.index_skill(&updated_record)?;
-            ctx.search.commit()?;
-        }
-    }
     record_field_history(skill_dir, &spec, &updated_spec)?;
     Ok(())
 }
 
-/// Stage every file and preserve its permissions before publishing any source changes.
-fn write_source_files(files: &[(PathBuf, &[u8])]) -> Result<()> {
-    use std::io::Write;
-    let mut staged = Vec::new();
-    for (path, contents) in files {
-        let previous = match std::fs::read(path) {
-            Ok(bytes) if bytes == *contents => continue,
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err.into()),
-        };
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        if let Some(metadata) = previous
-            .as_ref()
-            .map(|_| std::fs::metadata(path))
-            .transpose()?
-        {
-            temp.as_file().set_permissions(metadata.permissions())?;
-        }
-        temp.write_all(contents)?;
-        temp.as_file().sync_all()?;
-        staged.push((path, temp, previous));
+/// Publish an active source through the archive transaction. Returns true when
+/// the transaction has also regenerated the caller's Markdown file.
+pub(super) fn publish_indexed_skill(
+    ctx: &AppContext,
+    markdown: &std::path::Path,
+    spec: &SkillSpec,
+    source_evidence: Option<&SkillEvidenceIndex>,
+) -> Result<bool> {
+    let id = &spec.metadata.id;
+    let Some(existing) = ctx.db.get_skill(id)? else {
+        return Ok(false);
+    };
+    let editing_archive = ctx
+        .git
+        .skill_path(id)
+        .and_then(|dir| dir.join("SKILL.md").canonicalize().ok())
+        == Some(markdown.canonicalize()?);
+    if !editing_archive
+        && ctx.db.get_skill_origin(id)?.is_some()
+        && !ctx.db.skill_came_from(id, markdown)?
+    {
+        return Ok(false);
     }
-    let mut published = Vec::new();
-    for (path, temp, previous) in staged {
-        if let Err(err) = temp.persist(path) {
-            for (path, original) in published.into_iter().rev() {
-                match original {
-                    Some(bytes) => std::fs::write(path, bytes)?,
-                    None => std::fs::remove_file(path)?,
-                }
-            }
-            return Err(err.error.into());
-        }
-        published.push((path, previous));
+    ctx.require_writable_search()?;
+    let tx_mgr =
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+    tx_mgr.recover()?;
+    let layer = match existing.source_layer.to_ascii_lowercase().as_str() {
+        "base" | "system" => crate::core::SkillLayer::Base,
+        "org" | "global" => crate::core::SkillLayer::Org,
+        "user" | "local" | "session" => crate::core::SkillLayer::User,
+        _ => crate::core::SkillLayer::Project,
+    };
+    let mut archived = None;
+    if source_evidence.is_none()
+        && let (Some(previous), Some(mut evidence)) = (
+            ctx.git.read_committed_skill(id)?,
+            ctx.git.read_committed_evidence(id)?,
+        )
+    {
+        reconcile_evidence(&previous, spec, &mut evidence);
+        archived = Some(evidence);
     }
-    Ok(())
+    tx_mgr.write_skills_batch_with_evidence(&[(
+        spec,
+        layer,
+        source_evidence.or(archived.as_ref()),
+    )])?;
+    let record = ctx
+        .db
+        .get_skill(id)?
+        .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
+    ctx.search.index_skill(&record)?;
+    ctx.search.commit()?;
+    Ok(editing_archive)
 }
 
 /// Keep source references only for instructions whose stable ID, type and content survived.

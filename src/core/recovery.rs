@@ -854,6 +854,46 @@ impl Checkpoint {
     }
 }
 
+/// Stage every file and preserve its permissions before publishing any source changes.
+pub(crate) fn write_source_files(files: &[(PathBuf, &[u8])]) -> Result<()> {
+    use std::io::Write;
+    let mut staged = Vec::new();
+    for (path, contents) in files {
+        let previous = match std::fs::read(path) {
+            Ok(bytes) if bytes == *contents => continue,
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        if let Some(metadata) = previous
+            .as_ref()
+            .map(|_| std::fs::metadata(path))
+            .transpose()?
+        {
+            temp.as_file().set_permissions(metadata.permissions())?;
+        }
+        temp.write_all(contents)?;
+        temp.as_file().sync_all()?;
+        staged.push((path, temp, previous));
+    }
+    let mut published = Vec::new();
+    for (path, temp, previous) in staged {
+        if let Err(err) = temp.persist(path) {
+            for (path, original) in published.into_iter().rev() {
+                match original {
+                    Some(bytes) => std::fs::write(path, bytes)?,
+                    None => std::fs::remove_file(path)?,
+                }
+            }
+            return Err(err.error.into());
+        }
+        published.push((path, previous));
+    }
+    Ok(())
+}
+
 /// Atomically publish an artifact in the destination filesystem.
 ///
 /// Each writer owns a unique sibling temporary file. A crash or failed write
