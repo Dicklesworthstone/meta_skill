@@ -9,7 +9,7 @@ use git2::{Commit, ErrorCode, Oid, Repository, Signature};
 use serde::{Deserialize, Serialize};
 
 use crate::core::assets::{AssetSnapshot, MAX_ASSET_SNAPSHOT_BYTES};
-use crate::core::{SkillMetadata, SkillSpec, spec_lens::compile_markdown};
+use crate::core::{SkillMetadata, SkillSpec, spec_lens::compile_with_lens};
 use crate::error::{MsError, Result};
 
 /// Git archive for skill versioning and audit trail
@@ -398,8 +398,7 @@ impl GitArchive {
         let slices_path = skill_dir.join("slices.json");
         let usage_log_path = skill_dir.join("usage-log.jsonl");
 
-        let compiled_markdown = compile_markdown(spec);
-        let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
+        let (compiled_markdown, lens_mapping) = compile_with_lens(spec)?;
         let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
         let evidence_index = self
             .read_committed_evidence(skill_id)?
@@ -505,8 +504,7 @@ impl GitArchive {
             let slices_path = skill_dir.join("slices.json");
             let usage_log_path = skill_dir.join("usage-log.jsonl");
 
-            let compiled_markdown = compile_markdown(spec);
-            let lens_mapping = build_spec_lens_mapping(spec, &compiled_markdown);
+            let (compiled_markdown, lens_mapping) = compile_with_lens(spec)?;
             let slice_index = crate::core::slicing::SkillSlicer::slice(spec);
             let evidence_index = match evidence.cloned() {
                 Some(evidence) => evidence,
@@ -634,45 +632,6 @@ fn tombstone_skill_dir(root: &Path, skill_dir: &Path) -> Result<PathBuf> {
     let tombstone = tombstones.join(format!("{}_{}", name.to_string_lossy(), stamp));
     fs::rename(skill_dir, &tombstone)?;
     Ok(tombstone)
-}
-
-fn build_spec_lens_mapping(
-    spec: &SkillSpec,
-    compiled_markdown: &str,
-) -> crate::core::skill::SpecLensMapping {
-    let mut blocks = Vec::new();
-    let mut search_from = 0usize;
-
-    for section in &spec.sections {
-        for block in &section.blocks {
-            let needle = block.content.trim();
-            let (start, end) = if !needle.is_empty()
-                && let Some(rel) = compiled_markdown[search_from..].find(needle)
-            {
-                let start = search_from + rel;
-                let end = start + needle.len();
-                search_from = end;
-                (start as u32, end as u32)
-            } else {
-                (search_from as u32, search_from as u32)
-            };
-            let block_type_str = serde_json::to_value(&block.block_type)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| "text".to_string());
-            blocks.push(crate::core::skill::BlockLens {
-                block_id: block.id.clone(),
-                section: section.title.clone(),
-                block_type: block_type_str,
-                byte_range: (start, end),
-            });
-        }
-    }
-
-    crate::core::skill::SpecLensMapping {
-        format_version: spec.format_version.clone(),
-        blocks,
-    }
 }
 
 fn build_default_evidence_index(spec: &SkillSpec) -> crate::core::skill::SkillEvidenceIndex {

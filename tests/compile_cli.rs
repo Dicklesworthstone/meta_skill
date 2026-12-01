@@ -78,7 +78,13 @@ fn agent_exports_have_native_frontmatter_and_apply_the_selected_project_context(
             if enabled {
                 std::fs::write(context.join("enabled"), "").unwrap();
             }
-            let result = run(&["--context-dir", context.to_str().unwrap()]).success();
+            let result = run(&[
+                "--context-dir",
+                context.to_str().unwrap(),
+                "--lens",
+                "map.json",
+            ])
+            .success();
             let md = std::str::from_utf8(&result.get_output().stdout).unwrap();
             let (yaml, body) = md
                 .strip_prefix("---\n")
@@ -95,6 +101,16 @@ fn agent_exports_have_native_frontmatter_and_apply_the_selected_project_context(
             assert!(body.contains("ALWAYS_VISIBLE"));
             assert_eq!(body.contains("ONLY_WHEN_ENABLED"), enabled);
             assert!(!body.contains("::: if"));
+            let map: ms::core::skill::SpecLensMapping =
+                serde_json::from_slice(&std::fs::read(dir.path().join("map.json")).unwrap())
+                    .unwrap();
+            let gated_id = &spec.sections[0].blocks[0].id;
+            let gated = map.blocks.iter().find(|block| &block.block_id == gated_id);
+            assert_eq!(gated.is_some(), enabled);
+            if let Some(block) = gated {
+                let (start, end) = block.byte_range;
+                assert_eq!(&md[start as usize..end as usize], "ONLY_WHEN_ENABLED");
+            }
         }
     }
 }
@@ -140,12 +156,26 @@ fn exporting_composed_specs_resolves_nested_inputs_and_leaves_files_intact_on_er
         "common.json",
         "--out",
         "SKILL.md",
+        "--lens",
+        "map.json",
     ])
     .success();
     let document = std::fs::read_to_string(path).unwrap();
-    for marker in ["CHILD_RULE", "PARENT_RULE", "COMMON_RULE"] {
-        assert!(document.contains(marker), "missing {marker}: {document}");
+    let map: ms::core::skill::SpecLensMapping =
+        serde_json::from_slice(&std::fs::read(dir.path().join("map.json")).unwrap()).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    let mut mapped_text = Vec::new();
+    for block in &map.blocks {
+        assert!(
+            ids.insert(&block.block_id),
+            "duplicate resolved ID: {}",
+            block.block_id
+        );
+        let (start, end) = block.byte_range;
+        mapped_text.push(&document[start as usize..end as usize]);
     }
+    mapped_text.sort_unstable();
+    assert_eq!(mapped_text, ["CHILD_RULE", "COMMON_RULE", "PARENT_RULE"]);
     let before = std::fs::read(dir.path().join("parent.json")).unwrap();
     export(&[
         "--with-spec",
@@ -167,4 +197,49 @@ fn exporting_composed_specs_resolves_nested_inputs_and_leaves_files_intact_on_er
     )
     .unwrap();
     export(&["--with-spec", "parent.json", "--with-spec", "common.json"]).failure();
+}
+
+#[test]
+fn exported_lens_addresses_the_exact_output_and_respects_file_boundaries() {
+    let dir = tempdir().unwrap();
+    let spec =
+        ms::core::spec_lens::parse_markdown("# Repeated\n\nCafé.\n\n## Rules\n\nCafé.\n").unwrap();
+    std::fs::write(
+        dir.path().join("input.json"),
+        serde_json::to_vec(&spec).unwrap(),
+    )
+    .unwrap();
+    for target in ["generic-md", "openai", "claude", "cursor"] {
+        let run = |lens: &str| {
+            Command::cargo_bin("ms")
+                .unwrap()
+                .current_dir(dir.path())
+                .args([
+                    "compile",
+                    "input.json",
+                    "--target",
+                    target,
+                    "--out",
+                    "doc",
+                    "--lens",
+                    lens,
+                ])
+                .assert()
+        };
+        run("lens.json").success();
+        let mapping: ms::core::skill::SpecLensMapping =
+            serde_json::from_slice(&std::fs::read(dir.path().join("lens.json")).unwrap()).unwrap();
+        let doc = std::fs::read_to_string(dir.path().join("doc")).unwrap();
+        let block = &mapping.blocks[0];
+        let (start, end) = block.byte_range;
+        assert_eq!(block.block_id, spec.sections[0].blocks[0].id);
+        assert!(start as usize > doc.find("## Rules").unwrap());
+        assert_eq!(&doc[start as usize..end as usize], "Café.");
+        run("./doc").failure();
+        run("./input.json").failure();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("doc")).unwrap(),
+            doc
+        );
+    }
 }

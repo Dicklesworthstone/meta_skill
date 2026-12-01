@@ -510,6 +510,52 @@ pub fn parse_markdown(content: &str) -> Result<SkillSpec> {
 /// Compile a `SkillSpec` back to markdown.
 #[must_use]
 pub fn compile_markdown(spec: &SkillSpec) -> String {
+    let mut output = markdown_header(spec);
+    render_body(&mut output, spec, |_, _, _| {});
+    output
+}
+
+/// Produce archive source maps during rendering, before identical text can be
+/// confused with frontmatter, headings, earlier blocks or generated fences.
+pub(crate) fn compile_with_lens(
+    spec: &SkillSpec,
+) -> Result<(String, super::skill::SpecLensMapping)> {
+    render_with_lens(markdown_header(spec), spec)
+}
+
+pub(crate) fn render_with_lens(
+    mut output: String,
+    spec: &SkillSpec,
+) -> Result<(String, super::skill::SpecLensMapping)> {
+    let mut ranges = Vec::new();
+    render_body(&mut output, spec, |section, block, range| {
+        ranges.push((section, block, range));
+    });
+    let offset = |value: usize| {
+        u32::try_from(value.min(output.len())).map_err(|_| {
+            MsError::ValidationFailed("compiled document exceeds the spec lens offset limit".into())
+        })
+    };
+    let mut blocks = Vec::with_capacity(ranges.len());
+    for (section, block, range) in ranges {
+        let block_type = serde_json::to_value(&block.block_type)?;
+        blocks.push(super::skill::BlockLens {
+            block_id: block.id.clone(),
+            section: section.title.clone(),
+            block_type: block_type.as_str().unwrap_or("text").to_owned(),
+            byte_range: (offset(range.start)?, offset(range.end)?),
+        });
+    }
+    Ok((
+        output,
+        super::skill::SpecLensMapping {
+            format_version: spec.format_version.clone(),
+            blocks,
+        },
+    ))
+}
+
+fn markdown_header(spec: &SkillSpec) -> String {
     let mut output = String::new();
 
     // Serialize metadata and composition fields to YAML frontmatter
@@ -528,12 +574,20 @@ pub fn compile_markdown(spec: &SkillSpec) -> String {
         output.push_str("\n---\n\n");
     }
 
-    output.push_str(&markdown_body(spec));
     output
 }
 
 pub(crate) fn markdown_body(spec: &SkillSpec) -> String {
     let mut output = String::new();
+    render_body(&mut output, spec, |_, _, _| {});
+    output
+}
+
+fn render_body<'a>(
+    output: &mut String,
+    spec: &'a SkillSpec,
+    mut record: impl FnMut(&'a SkillSection, &'a SkillBlock, std::ops::Range<usize>),
+) {
     output.push_str(&format!("# {}\n\n", spec.metadata.name));
 
     if !spec.metadata.description.is_empty() {
@@ -546,36 +600,33 @@ pub(crate) fn markdown_body(spec: &SkillSpec) -> String {
             output.push_str(&format!("## {}\n\n", section.title));
         }
         for block in &section.blocks {
-            if matches!(block.block_type, BlockType::Code | BlockType::Command) {
-                let content = block.content.trim_end();
-                let first_line = content.lines().next().unwrap_or("");
-                let starts_with_directive = first_line
-                    .trim()
-                    .strip_prefix(":::")
-                    .and_then(|rest| rest.strip_suffix(":::"))
-                    .map(str::trim)
-                    .is_some_and(|inner| {
-                        inner.starts_with("if ") || inner.starts_with("requires ")
-                    });
-                if code_fence_start(first_line).is_some()
-                    || content.starts_with("$ ")
-                    || starts_with_directive
-                {
-                    output.push_str(content);
-                    output.push_str("\n\n");
-                } else {
-                    output.push_str("```\n");
-                    output.push_str(content);
-                    output.push_str("\n```\n\n");
-                }
-            } else {
-                output.push_str(block.content.trim_end());
-                output.push_str("\n\n");
+            let content = block.content.trim_end();
+            let first_line = content.lines().next().unwrap_or("");
+            let starts_with_directive = first_line
+                .trim()
+                .strip_prefix(":::")
+                .and_then(|rest| rest.strip_suffix(":::"))
+                .map(str::trim)
+                .is_some_and(|inner| inner.starts_with("if ") || inner.starts_with("requires "));
+            let wrap = matches!(block.block_type, BlockType::Code | BlockType::Command)
+                && code_fence_start(first_line).is_none()
+                && !content.starts_with("$ ")
+                && !starts_with_directive;
+            if wrap {
+                output.push_str("```\n");
             }
+            let start = output.len() + content.len() - content.trim_start().len();
+            output.push_str(content);
+            record(section, block, start..output.len());
+            if wrap {
+                output.push_str("\n```");
+            }
+            output.push_str("\n\n");
         }
     }
 
-    output.trim_end().to_string() + "\n"
+    output.truncate(output.trim_end().len());
+    output.push('\n');
 }
 
 pub(crate) fn slugify(input: &str) -> String {
@@ -615,6 +666,41 @@ fn json_equivalent(left: &JsonValue, right: &JsonValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BlockType, PREAMBLE_SECTION_ID, compile_markdown, parse_markdown};
+
+    #[test]
+    fn source_map_points_to_each_emitted_block_despite_repeated_unicode_text() {
+        let mut spec =
+            parse_markdown("# Résumé\n\nRepeated café.\n\n## Rules\n\nRepeated café.\n").unwrap();
+        let section = &mut spec.sections[0];
+        let mut duplicate = section.blocks[0].clone();
+        duplicate.id = "second".into();
+        duplicate.block_type = BlockType::Code;
+        duplicate.content = "  Repeated café.  ".into();
+        section.blocks.push(duplicate);
+        let mut empty = section.blocks[0].clone();
+        empty.id = "empty".into();
+        empty.content = " \n".into();
+        section.blocks.push(empty);
+        let (compiled, mapping) = super::compile_with_lens(&spec).unwrap();
+        assert_eq!(compiled, compile_markdown(&spec));
+        let body_start = compiled.find("## Rules\n").unwrap();
+        let ranges: Vec<_> = mapping
+            .blocks
+            .iter()
+            .map(|block| {
+                let (start, end) = block.byte_range;
+                start as usize..end as usize
+            })
+            .collect();
+        assert_eq!(ranges.len(), 3);
+        assert!(ranges[0].start > body_start);
+        assert!(ranges[1].start > ranges[0].end);
+        assert_eq!(&compiled[ranges[0].clone()], "Repeated café.");
+        assert_eq!(&compiled[ranges[1].clone()], "Repeated café.");
+        assert!(ranges[2].is_empty() && ranges[2].end <= compiled.len());
+        assert_eq!(mapping.blocks[1].block_id, "second");
+        assert_eq!(mapping.blocks[1].block_type, "code");
+    }
 
     #[test]
     fn conditional_scopes_preserve_paragraphs_code_and_inner_headings() {

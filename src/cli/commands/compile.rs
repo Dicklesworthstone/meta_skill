@@ -12,8 +12,11 @@ use crate::cli::output::{OutputFormat, emit_json_for_format};
 use crate::core::SkillSpec;
 use crate::core::recovery::write_source_files;
 use crate::core::resolution::{SkillRepository, resolve_full};
+use crate::core::skill::SpecLensMapping;
 use crate::core::slicing::project_sections;
-use crate::core::spec_lens::{compile_markdown, markdown_body, slugify};
+use crate::core::spec_lens::{
+    compile_markdown, compile_with_lens, markdown_body, render_with_lens, slugify,
+};
 use crate::core::validation::parse_canonical_spec;
 use crate::error::{MsError, Result};
 
@@ -48,6 +51,10 @@ pub struct CompileArgs {
     #[arg(long, value_name = "DIR")]
     pub context_dir: Option<PathBuf>,
 
+    /// Write a JSON map from block IDs to byte ranges in the emitted document
+    #[arg(long, value_name = "FILE")]
+    pub lens: Option<PathBuf>,
+
     /// Destination file (default: write the document to stdout)
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
@@ -55,21 +62,51 @@ pub struct CompileArgs {
 
 pub fn run(format: OutputFormat, args: &CompileArgs) -> Result<()> {
     let spec = input_spec(args)?;
-    let document = render(&spec, args.target, args.context_dir.as_deref())?;
+    let (document, mapping) = render(
+        &spec,
+        args.target,
+        args.context_dir.as_deref(),
+        args.lens.is_some(),
+    )?;
+    let lens_json = mapping
+        .as_ref()
+        .map(serde_json::to_vec_pretty)
+        .transpose()?;
+    let mut files = Vec::new();
     if let Some(out) = &args.out {
-        if out.try_exists()? {
-            let destination = out.canonicalize()?;
-            for input in std::iter::once(&args.spec).chain(&args.with_spec) {
-                if input.canonicalize()? == destination {
-                    return Err(MsError::ValidationFailed(format!(
-                        "output would overwrite input specification {}",
-                        input.display()
-                    )));
-                }
+        files.push((std::path::absolute(out)?, document.as_bytes()));
+    }
+    if let (Some(lens), Some(bytes)) = (&args.lens, &lens_json) {
+        files.push((std::path::absolute(lens)?, bytes.as_slice()));
+    }
+    let mut destinations = std::collections::HashSet::new();
+    for (path, _) in &files {
+        let destination = if path.try_exists()? {
+            path.canonicalize()?
+        } else {
+            let name = path.file_name().ok_or_else(|| {
+                MsError::ValidationFailed(format!("output needs a filename: {}", path.display()))
+            })?;
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .canonicalize()?
+                .join(name)
+        };
+        if !destinations.insert(destination.clone()) {
+            return Err(MsError::ValidationFailed(
+                "document and lens need distinct destinations".into(),
+            ));
+        }
+        for input in std::iter::once(&args.spec).chain(&args.with_spec) {
+            if input.canonicalize()? == destination {
+                return Err(MsError::ValidationFailed(format!(
+                    "output would overwrite input specification {}",
+                    input.display()
+                )));
             }
         }
-        write_source_files(&[(std::path::absolute(out)?, document.as_bytes())])?;
     }
+    write_source_files(&files)?;
     if matches!(format, OutputFormat::Human | OutputFormat::Plain) {
         if args.out.is_none() {
             io::stdout().lock().write_all(document.as_bytes())?;
@@ -86,6 +123,9 @@ pub fn run(format: OutputFormat, args: &CompileArgs) -> Result<()> {
         report["output"] = json!(path);
     } else {
         report["markdown"] = json!(document);
+    }
+    if let Some(path) = &args.lens {
+        report["lens"] = json!(path);
     }
     emit_json_for_format(&report, format)
 }
@@ -130,14 +170,23 @@ fn input_spec(args: &CompileArgs) -> Result<SkillSpec> {
     Ok(resolve_full(&root, &inputs)?.spec)
 }
 
-fn render(spec: &SkillSpec, target: CompileTarget, working_dir: Option<&Path>) -> Result<String> {
+fn render(
+    spec: &SkillSpec,
+    target: CompileTarget,
+    working_dir: Option<&Path>,
+    with_lens: bool,
+) -> Result<(String, Option<SpecLensMapping>)> {
     if target == CompileTarget::GenericMd {
         if working_dir.is_some() {
             return Err(MsError::ValidationFailed(
                 "--context-dir applies to agent exports; generic-md preserves conditions".into(),
             ));
         }
-        return Ok(compile_markdown(spec));
+        return if with_lens {
+            compile_with_lens(spec).map(|(markdown, map)| (markdown, Some(map)))
+        } else {
+            Ok((compile_markdown(spec), None))
+        };
     }
     if let Some(dir) = working_dir
         && !dir.is_dir()
@@ -201,6 +250,10 @@ fn render(spec: &SkillSpec, target: CompileTarget, working_dir: Option<&Path>) -
         sections,
         ..spec.clone()
     };
-    output.push_str(&markdown_body(&exported));
-    Ok(output)
+    if with_lens {
+        render_with_lens(output, &exported).map(|(markdown, map)| (markdown, Some(map)))
+    } else {
+        output.push_str(&markdown_body(&exported));
+        Ok((output, None))
+    }
 }
