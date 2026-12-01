@@ -100,6 +100,119 @@ fn write_doc(fixture: &E2EFixture, filename: &str, content: &str) -> std::path::
     path
 }
 
+/// No second command may repair the store before these publication assertions.
+fn assert_imports_are_searchable(fixture: &E2EFixture, expected: usize) -> Result<()> {
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    let skills = db.list_skills(100, 0)?;
+    assert_eq!(skills.len(), expected);
+    for skill in skills {
+        let embedding = db.get_embedding(&skill.id)?.expect("import embedding");
+        assert_eq!(
+            embedding.content_hash.as_deref(),
+            Some(skill.content_hash.as_str())
+        );
+        assert!(embedding.embedding.iter().any(|value| *value != 0.0));
+    }
+    assert!(ms::storage::TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_indexed_import_finishes_search_publication_before_success() -> Result<()> {
+    let mut fixture = setup_import_fixture("import_search_publication")?;
+    let source = write_doc(&fixture, "import-source.md", MARKDOWN_DOC);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "import",
+        source.to_str().unwrap(),
+        "--non-interactive",
+        "--index",
+        "--id",
+        "imported-kubernetes",
+    ]);
+    fixture.assert_success(&output, "indexed import");
+    assert_eq!(output.json()["indexed"], true);
+    assert_imports_are_searchable(&fixture, 1)
+}
+
+#[test]
+fn test_indexed_batch_import_finishes_each_search_publication() -> Result<()> {
+    let mut fixture = setup_import_fixture("batch_import_search_publication")?;
+    let sources = fixture.root.join("import-sources");
+    let destination = fixture.root.join("imported-skills");
+    std::fs::create_dir_all(&sources)?;
+    std::fs::write(sources.join("kubernetes.md"), MARKDOWN_DOC)?;
+    std::fs::write(sources.join("review.md"), SYSTEM_PROMPT_DOC)?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "import",
+        sources.to_str().unwrap(),
+        "--non-interactive",
+        "--batch",
+        "--index",
+        "--output",
+        destination.to_str().unwrap(),
+    ]);
+    fixture.assert_success(&output, "indexed batch import");
+    assert_eq!(output.json()["imported"], 2);
+    assert_imports_are_searchable(&fixture, 2)
+}
+
+#[test]
+fn test_indexed_import_preflight_preserves_output_and_batch_directory() -> Result<()> {
+    let mut fixture = setup_import_fixture("import_search_preflight")?;
+    let source = write_doc(&fixture, "import-source.md", MARKDOWN_DOC);
+    let destination = write_doc(&fixture, "previous.skill.md", "previous output");
+    let writer = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "import",
+        source.to_str().unwrap(),
+        "--non-interactive",
+        "--index",
+        "--output",
+        destination.to_str().unwrap(),
+    ]);
+    assert!(!output.success, "indexed import needs the search writer");
+    assert_eq!(std::fs::read_to_string(&destination)?, "previous output");
+
+    let batch_destination = fixture.root.join("unwritten-batch");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "import",
+        fixture.root.to_str().unwrap(),
+        "--non-interactive",
+        "--batch",
+        "--index",
+        "--output",
+        batch_destination.to_str().unwrap(),
+    ]);
+    assert!(!output.success);
+    assert!(!batch_destination.exists());
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(db.list_skills(100, 0)?.is_empty());
+    assert!(ms::storage::TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+
+    // A preview needs neither the writer nor an output directory.
+    let output = fixture.run_ms(&[
+        "--robot",
+        "import",
+        fixture.root.to_str().unwrap(),
+        "--non-interactive",
+        "--batch",
+        "--index",
+        "--dry-run",
+        "--pattern",
+        "import-source.md",
+        "--output",
+        batch_destination.to_str().unwrap(),
+    ]);
+    fixture.assert_success(&output, "batch preview with locked index");
+    assert!(!batch_destination.exists());
+    drop(writer);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

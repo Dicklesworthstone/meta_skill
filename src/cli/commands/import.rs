@@ -144,6 +144,10 @@ pub struct ImportArgs {
 // =============================================================================
 
 pub fn run(ctx: &AppContext, args: &ImportArgs) -> Result<()> {
+    if args.index && !args.dry_run {
+        // Refuse a held search writer before creating or replacing output files.
+        ctx.require_writable_search()?;
+    }
     if args.batch {
         run_batch(ctx, args)
     } else {
@@ -248,31 +252,8 @@ fn run_single(ctx: &AppContext, args: &ImportArgs) -> Result<()> {
     // Write output and optionally index unless dry run
     let mut indexed = false;
     if !args.dry_run {
-        let output_content = format_skill(&generated, args.skill_format);
-        std::fs::write(&output_path, &output_content).map_err(|e| {
-            MsError::Config(format!("Failed to write {}: {e}", output_path.display()))
-        })?;
-
-        if args.index {
-            let tx_mgr = crate::storage::TxManager::new(
-                ctx.db.clone(),
-                ctx.git.clone(),
-                ctx.ms_root.clone(),
-            )?;
-            tx_mgr.write_skill_with_layer(&generated.skill, crate::core::SkillLayer::Project)?;
-            let record = ctx
-                .db
-                .get_skill(&generated.skill.metadata.id)?
-                .ok_or_else(|| {
-                    MsError::TransactionFailed(format!(
-                        "imported skill '{}' missing from database after write",
-                        generated.skill.metadata.id
-                    ))
-                })?;
-            ctx.search.index_skill(&record)?;
-            ctx.search.commit()?;
-            indexed = true;
-        }
+        publish_import(ctx, args, &generated, &output_path)?;
+        indexed = args.index;
     }
 
     // Output based on mode
@@ -339,7 +320,7 @@ fn run_batch(ctx: &AppContext, args: &ImportArgs) -> Result<()> {
 
     // Determine output directory
     let output_dir = args.output.clone().unwrap_or_else(|| args.path.clone());
-    if !output_dir.exists() {
+    if !args.dry_run && !output_dir.exists() {
         std::fs::create_dir_all(&output_dir).map_err(|e| {
             MsError::Config(format!(
                 "Failed to create output directory {}: {e}",
@@ -492,30 +473,7 @@ fn import_single_for_batch(
 
     // Write unless dry run
     if !args.dry_run {
-        let output_content = format_skill(&generated, args.skill_format);
-        std::fs::write(&output_path, &output_content).map_err(|e| {
-            MsError::Config(format!("Failed to write {}: {e}", output_path.display()))
-        })?;
-
-        if args.index {
-            let tx_mgr = crate::storage::TxManager::new(
-                ctx.db.clone(),
-                ctx.git.clone(),
-                ctx.ms_root.clone(),
-            )?;
-            tx_mgr.write_skill_with_layer(&generated.skill, crate::core::SkillLayer::Project)?;
-            let record = ctx
-                .db
-                .get_skill(&generated.skill.metadata.id)?
-                .ok_or_else(|| {
-                    MsError::TransactionFailed(format!(
-                        "imported skill '{}' missing from database after write",
-                        generated.skill.metadata.id
-                    ))
-                })?;
-            ctx.search.index_skill(&record)?;
-            ctx.search.commit()?;
-        }
+        publish_import(ctx, args, &generated, &output_path)?;
 
         if ctx.output_format == OutputFormat::Human {
             println!(
@@ -541,6 +499,42 @@ fn import_single_for_batch(
 // =============================================================================
 // HELPERS
 // =============================================================================
+
+/// Publish one import and all derived views under the same writer lock.
+/// Batch mode remains per-file: a failed file does not roll back earlier imports.
+fn publish_import(
+    ctx: &AppContext,
+    args: &ImportArgs,
+    generated: &GeneratedSkill,
+    output_path: &std::path::Path,
+) -> Result<()> {
+    let _lock = if args.index {
+        ctx.require_writable_search()?;
+        Some(crate::storage::GlobalLock::acquire(&ctx.ms_root)?)
+    } else {
+        None
+    };
+    let transaction = if args.index {
+        let transaction =
+            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+        transaction.recover()?;
+        Some(transaction)
+    } else {
+        None
+    };
+    let output_content = format_skill(generated, args.skill_format);
+    crate::core::recovery::atomic_write(output_path, output_content.as_bytes())?;
+    if let Some(transaction) = transaction {
+        transaction.write_skill_with_layer(&generated.skill, crate::core::SkillLayer::Project)?;
+        // This also refreshes inherited dependents, embeddings and resolution
+        // caches, and acknowledges the durable search-recovery journal.
+        super::index::refresh_published_skill(
+            ctx,
+            std::slice::from_ref(&generated.skill.metadata.id),
+        )?;
+    }
+    Ok(())
+}
 
 fn build_hints(args: &ImportArgs) -> ImportHints {
     ImportHints {

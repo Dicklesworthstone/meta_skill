@@ -185,6 +185,19 @@ fn test_template_generate() -> Result<()> {
         json["skill_id"].as_str().unwrap_or("?")
     );
 
+    // Inspect immediately: another CLI invocation could repair an unfinished
+    // search journal and conceal a broken template publication.
+    {
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        let skill = db.get_skill("debug-rust-builds")?.unwrap();
+        let embedding = db.get_embedding(&skill.id)?.expect("template embedding");
+        assert_eq!(
+            embedding.content_hash.as_deref(),
+            Some(skill.content_hash.as_str())
+        );
+        assert!(ms::storage::TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+    }
+
     // Verify the skill was actually created
     fixture.log_step("checkpoint:template:verify");
     let output = fixture.run_ms(&["--robot", "show", "debug-rust-builds"]);
@@ -390,6 +403,36 @@ fn test_template_overwrite() -> Result<()> {
     fixture.log_step("checkpoint:template:teardown");
     fixture.checkpoint("template_overwrite_done");
 
+    Ok(())
+}
+
+#[test]
+fn test_template_refuses_locked_search_before_creating_a_skill() -> Result<()> {
+    let mut fixture = setup_template_fixture("template_search_preflight")?;
+    let writer = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "template",
+        "apply",
+        "debugging",
+        "--id",
+        "locked-template",
+        "--name",
+        "Locked Template",
+        "--description",
+        "Diagnose compiler failures.",
+    ]);
+    assert!(!output.success, "publication needs the search writer");
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("locked-template")?.is_none());
+    assert!(
+        !fixture
+            .ms_root
+            .join("archive/skills/by-id/locked-template")
+            .exists()
+    );
+    assert!(ms::storage::TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+    drop(writer);
     Ok(())
 }
 

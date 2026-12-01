@@ -8,7 +8,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::core::{SkillLayer, spec_lens::parse_markdown};
 use crate::error::{MsError, Result};
-use crate::storage::TxManager;
+use crate::storage::{GlobalLock, TxManager};
 use crate::templates::{TemplateContext, find_template, list_templates, render_template};
 
 #[derive(Args, Debug)]
@@ -152,24 +152,30 @@ fn run_apply(ctx: &AppContext, args: &TemplateApplyArgs) -> Result<()> {
             "template produced empty skill id".to_string(),
         ));
     }
-    if ctx.git.skill_exists(&spec.metadata.id) {
+    crate::core::validation::validate(&spec)?;
+    ctx.require_writable_search()?;
+    let _lock = GlobalLock::acquire(&ctx.ms_root)?;
+    let tx_mgr = TxManager::new(
+        Arc::clone(&ctx.db),
+        Arc::clone(&ctx.git),
+        ctx.ms_root.clone(),
+    )?;
+    tx_mgr.recover()?;
+    if ctx
+        .git
+        .skill_path(&spec.metadata.id)
+        .is_some_and(|path| path.exists())
+        || ctx.db.get_skill(&spec.metadata.id)?.is_some()
+        || ctx.db.resolve_alias(&spec.metadata.id)?.is_some()
+    {
         return Err(MsError::ValidationFailed(format!(
             "skill already exists: {}",
             spec.metadata.id
         )));
     }
 
-    let tx_mgr = TxManager::new(
-        Arc::clone(&ctx.db),
-        Arc::clone(&ctx.git),
-        ctx.ms_root.clone(),
-    )?;
     tx_mgr.write_skill_with_layer(&spec, layer)?;
-
-    if let Some(record) = ctx.db.get_skill(&spec.metadata.id)? {
-        ctx.search.index_skill(&record)?;
-        ctx.search.commit()?;
-    }
+    super::index::refresh_published_skill(ctx, std::slice::from_ref(&spec.metadata.id))?;
 
     let skill_path = ctx
         .git
