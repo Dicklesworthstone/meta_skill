@@ -77,6 +77,10 @@ pub struct LoadArgs {
     #[arg(long, value_delimiter = ',')]
     pub tech_stacks: Vec<String>,
 
+    /// Do not record usage telemetry or feedback (keeps store read-only)
+    #[arg(long)]
+    pub no_track: bool,
+
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
@@ -319,6 +323,10 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         contract: None,
     };
     let result = manager.load(&meta_skill, &budget, &condition_ctx)?;
+    let source_skill_ids = super::load::meta_source_skill_ids(&result);
+    if !args.no_track {
+        super::load::record_meta_usage(ctx, &source_skill_ids, &working_dir, true);
+    }
 
     if args.json || ctx.output_format != OutputFormat::Human {
         let json_output = serde_json::json!({
@@ -327,6 +335,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             "budget": args.budget,
             "slices_loaded": result.slices.len(),
             "slices_skipped": result.skipped.len(),
+            "source_skill_ids": source_skill_ids,
             "content": result.packed_content,
             "warnings": result.warnings,
         });

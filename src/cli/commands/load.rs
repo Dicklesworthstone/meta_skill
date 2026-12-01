@@ -28,7 +28,9 @@ use crate::core::requirements::{
 use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
-use crate::meta_skills::{ConditionContext, MetaSkillManager, MetaSkillRegistry};
+use crate::meta_skills::{
+    ConditionContext, MetaSkillLoadResult, MetaSkillManager, MetaSkillRegistry,
+};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::{
     ContextualBandit, DefaultFeatureExtractor, FeatureExtractor, SkillFeedback, UserHistory,
@@ -1111,18 +1113,20 @@ pub(super) fn load_skill_with_indexes(
         .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
 
     // Resolve inheritance and composition (using persistent SQLite ResolutionCache)
-    let resolved = if !args.dry_run && (spec.extends.is_some() || !spec.includes.is_empty()) {
-        let resolution_cache = crate::core::ResolutionCache::new();
-        let _ = resolution_cache.load_from_db(ctx.db.conn());
-        resolution_cache.get_or_resolve(ctx.db.conn(), &skill.id, &spec, &repo, |dep_id| {
-            let hash = repo.content_hash(dep_id).ok().flatten();
-            // Recompute entries created before conditional scopes and include
-            // prefixes were validated, even when source content is unchanged.
-            hash.map(|value| format!("canonical-spec-v2:{value}"))
-        })?
-    } else {
-        resolve_full(&spec, &repo)?
-    };
+    let resolved =
+        if !args.no_track && !args.dry_run && (spec.extends.is_some() || !spec.includes.is_empty())
+        {
+            let resolution_cache = crate::core::ResolutionCache::new();
+            let _ = resolution_cache.load_from_db(ctx.db.conn());
+            resolution_cache.get_or_resolve(ctx.db.conn(), &skill.id, &spec, &repo, |dep_id| {
+                let hash = repo.content_hash(dep_id).ok().flatten();
+                // Recompute entries created before conditional scopes and include
+                // prefixes were validated, even when source content is unchanged.
+                hash.map(|value| format!("canonical-spec-v2:{value}"))
+            })?
+        } else {
+            resolve_full(&spec, &repo)?
+        };
     let mut spec = resolved.spec;
 
     let experiment_usage = validate_experiment_usage(
@@ -1313,7 +1317,7 @@ pub(super) fn load_skill_with_indexes(
     }
 
     // Tracking begins only after the complete load has passed validation.
-    if !args.no_track {
+    if !args.no_track && !args.dry_run {
         for dependency in &result.dependencies {
             record_usage(
                 ctx,
@@ -1367,6 +1371,7 @@ pub struct MetaSkillLoadResultWrapper {
     pub tokens_used: usize,
     pub slices_loaded: usize,
     pub slices_skipped: usize,
+    pub source_skill_ids: Vec<String>,
     pub packed_content: String,
     pub warnings: Vec<String>,
 }
@@ -1423,6 +1428,10 @@ pub(crate) fn try_load_meta_skill_in_dir(
     };
 
     let result = manager.load(&meta_skill, &budget, &condition_ctx)?;
+    let source_skill_ids = meta_source_skill_ids(&result);
+    if !args.no_track && !args.dry_run {
+        record_meta_usage(ctx, &source_skill_ids, working_dir, !args.auto);
+    }
 
     Ok(Some(MetaSkillLoadResultWrapper {
         meta_skill_id: result.meta_skill_id,
@@ -1430,9 +1439,44 @@ pub(crate) fn try_load_meta_skill_in_dir(
         tokens_used: result.tokens_used,
         slices_loaded: result.slices.len(),
         slices_skipped: result.skipped.len(),
+        source_skill_ids,
         packed_content: result.packed_content,
         warnings: result.warnings,
     }))
+}
+
+/// Attribute a composed load to the distinct sources that survived packing.
+/// Requested but omitted sources and the kit definition itself are not loads.
+pub(super) fn meta_source_skill_ids(result: &MetaSkillLoadResult) -> Vec<String> {
+    let mut ids: Vec<_> = result
+        .slices
+        .iter()
+        .map(|slice| slice.skill_id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Record only a completed load. Callers must honor no-track and dry-run before
+/// entering this helper: acquiring the learning guard can replay pending writes.
+pub(super) fn record_meta_usage(
+    ctx: &AppContext,
+    source_skill_ids: &[String],
+    working_dir: &Path,
+    learn_from_selection: bool,
+) {
+    for skill_id in source_skill_ids {
+        record_usage(
+            ctx,
+            skill_id,
+            &DisclosurePlan::Level(DisclosureLevel::Standard),
+            working_dir,
+            None,
+            None,
+            learn_from_selection,
+        );
+    }
 }
 
 /// Get meta-skill directories
@@ -1536,6 +1580,7 @@ fn output_robot_meta(
             "budget": args.pack,
             "slices_loaded": result.slices_loaded,
             "slices_skipped": result.slices_skipped,
+            "source_skill_ids": result.source_skill_ids,
             "content": result.packed_content,
         },
         "warnings": result.warnings

@@ -217,21 +217,32 @@ impl AppContext {
 
         // Outside recovery, read-only commands avoid writer locks, eager table
         // loads and unnecessary fsyncs (issues #193, #249).
-        let db_readonly_preferred = matches!(
-            cli.command,
-            crate::cli::Commands::List(_)
-                | crate::cli::Commands::Show(_)
-                | crate::cli::Commands::Search(_)
-        ) || matches!(
-            &cli.command,
-            crate::cli::Commands::Load(load_args) if load_args.no_track && !load_args.auto
-        );
+        let load_without_tracking = match &cli.command {
+            crate::cli::Commands::Load(args) => (args.no_track || args.dry_run) && !args.auto,
+            crate::cli::Commands::Meta(args) => matches!(
+                &args.command,
+                crate::cli::commands::meta::MetaCommand::Load(load_args) if load_args.no_track
+            ),
+            _ => false,
+        };
+        let db_readonly_preferred = load_without_tracking
+            || matches!(
+                cli.command,
+                crate::cli::Commands::List(_)
+                    | crate::cli::Commands::Show(_)
+                    | crate::cli::Commands::Search(_)
+            );
         // MCP acquires a temporary writer only during an indexing request;
         // neither it nor `ms load` needs to hold a writer lock between requests.
         let search_readonly_preferred = db_readonly_preferred
             || matches!(
                 cli.command,
                 crate::cli::Commands::Mcp(_) | crate::cli::Commands::Load(_)
+            )
+            || matches!(
+                &cli.command,
+                crate::cli::Commands::Meta(args)
+                    if matches!(&args.command, crate::cli::commands::meta::MetaCommand::Load(_))
             );
         let db = if db_readonly_preferred && !needs_write_recovery {
             Database::open_readonly(ms_root.join("ms.db"))?
