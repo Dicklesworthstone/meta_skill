@@ -291,51 +291,44 @@ impl<'a> DependencyResolver<'a> {
 
     /// Expand dependency closure using BFS
     fn expand_closure(&self, root: &str) -> Result<(HashSet<String>, Vec<MissingCapability>)> {
-        let mut closure = HashSet::new();
+        let mut closure = HashSet::from([root.to_string()]);
         let mut missing = Vec::new();
-        let mut queue = VecDeque::new();
-        let mut depth = 0;
+        let mut queue = VecDeque::from([(root.to_string(), 0_usize)]);
 
-        queue.push_back(root.to_string());
-        closure.insert(root.to_string());
+        while let Some((skill_id, depth)) = queue.pop_front() {
+            let Some(node) = self.graph.get_node(&skill_id) else {
+                continue;
+            };
+            let mut requirements: Vec<_> = node.requires.iter().collect();
+            requirements.sort_unstable();
 
-        while !queue.is_empty() && depth < self.max_depth {
-            let level_size = queue.len();
-
-            // Collect level nodes to process them deterministically if needed,
-            // but BFS queue order is already determined by insertion order.
-            // We just need to ensure insertion order is deterministic.
-
-            for _ in 0..level_size {
-                if let Some(skill_id) = queue.pop_front() {
-                    if let Some(node) = self.graph.get_node(&skill_id) {
-                        // Sort requirements for deterministic processing
-                        let mut requires = node.requires.clone();
-                        requires.sort();
-
-                        for required_cap in &requires {
-                            if let Some(providers) = self.graph.find_providers(required_cap) {
-                                // Sort providers for deterministic queue insertion
-                                let mut sorted_providers = providers.clone();
-                                sorted_providers.sort();
-
-                                for provider in sorted_providers {
-                                    if !closure.contains(&provider) {
-                                        closure.insert(provider.clone());
-                                        queue.push_back(provider);
-                                    }
-                                }
-                            } else {
-                                missing.push(MissingCapability {
-                                    required_by: skill_id.clone(),
-                                    capability: required_cap.clone(),
-                                });
-                            }
-                        }
+            for capability in requirements {
+                let Some(providers) = self.graph.find_providers(capability) else {
+                    missing.push(MissingCapability {
+                        required_by: skill_id.clone(),
+                        capability: capability.clone(),
+                    });
+                    continue;
+                };
+                let mut providers: Vec<_> = providers.iter().collect();
+                providers.sort_unstable();
+                for provider in providers {
+                    if closure.contains(provider) {
+                        continue;
                     }
+                    // Inspect boundary nodes too. A leaf fits exactly, a known
+                    // provider is already covered, and a new node would make
+                    // the requested plan incomplete.
+                    if depth == self.max_depth {
+                        return Err(MsError::ValidationFailed(format!(
+                            "dependency depth limit {} exceeded while resolving '{root}': '{skill_id}' requires '{capability}' from '{provider}'",
+                            self.max_depth
+                        )));
+                    }
+                    closure.insert(provider.clone());
+                    queue.push_back((provider.clone(), depth + 1));
                 }
             }
-            depth += 1;
         }
 
         Ok((closure, missing))
@@ -502,6 +495,52 @@ impl<'a> DependencyResolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_limit_never_returns_a_truncated_plan() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill("root".into(), vec!["a".into()], vec!["root".into()]);
+        graph.add_skill("a".into(), vec!["b".into()], vec!["a".into()]);
+        graph.add_skill("b".into(), vec![], vec!["b".into()]);
+        graph.build_edges();
+
+        let resolve = |limit| {
+            DependencyResolver::new(&graph)
+                .with_max_depth(limit)
+                .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+        };
+        let error = resolve(1).unwrap_err();
+        assert!(matches!(error, MsError::ValidationFailed(reason)
+            if reason.contains("depth limit 1") && reason.contains("'a' requires 'b'")));
+        let plan = resolve(2).unwrap();
+        assert!(plan.is_ok());
+        let ids: Vec<_> = plan
+            .ordered
+            .iter()
+            .map(|step| step.skill_id.as_str())
+            .collect();
+        assert_eq!(ids, ["b", "a", "root"]);
+    }
+
+    #[test]
+    fn boundary_requirements_keep_missing_and_cycle_diagnostics() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill("root".into(), vec!["leaf".into()], vec!["root".into()]);
+        graph.add_skill(
+            "leaf".into(),
+            vec!["root".into(), "absent".into()],
+            vec!["leaf".into()],
+        );
+        graph.build_edges();
+        let plan = DependencyResolver::new(&graph)
+            .with_max_depth(1)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap();
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].required_by, "leaf");
+        assert_eq!(plan.missing[0].capability, "absent");
+        assert_eq!(plan.cycles.len(), 1);
+    }
 
     #[test]
     fn test_empty_graph() {
