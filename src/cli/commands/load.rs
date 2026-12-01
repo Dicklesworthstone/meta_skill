@@ -1173,8 +1173,16 @@ pub(super) fn load_skill_with_indexes(
             .iter()
             .any(|req| !is_environment_requirement(req))
         || (checks_requirements && (spec.extends.is_some() || !spec.includes.is_empty()));
+    // With expansion disabled, a primary-key lookup can establish availability
+    // for each reference without reading any unrelated skill or archive.
+    let direct_ids =
+        if indexes.is_none() && needs_indexes && !args.auto && matches!(args.deps, DepsMode::Off) {
+            direct_requirement_ids(&spec, |id| Ok(ctx.db.get_skill_candidate(id)?.is_some()))?
+        } else {
+            None
+        };
     let owned_indexes;
-    let indexes = if indexes.is_none() && needs_indexes {
+    let indexes = if indexes.is_none() && direct_ids.is_none() && needs_indexes {
         owned_indexes = build_dependency_indexes(ctx, args.auto)?;
         Some(&owned_indexes)
     } else {
@@ -1231,7 +1239,10 @@ pub(super) fn load_skill_with_indexes(
     // Keep version-probing diagnostics confined to explicit manual loads.
     if !args.auto && checks_requirements {
         let empty = HashSet::new();
-        let available = indexes.map_or(&empty, |indexes| &indexes.available);
+        let available = indexes
+            .map(|indexes| &indexes.available)
+            .or(direct_ids.as_ref())
+            .unwrap_or(&empty);
         let req_report = crate::core::requirements::check_skill_requirements(&spec, available);
         for check in req_report.checks {
             if check.required && !check.satisfied {
@@ -1943,6 +1954,28 @@ fn load_dependencies(
     Ok((dependencies, warnings))
 }
 
+/// A missing direct ID may still be a capability inherited by an indexed skill.
+fn direct_requirement_ids(
+    spec: &crate::core::skill::SkillSpec,
+    mut is_indexed: impl FnMut(&str) -> Result<bool>,
+) -> Result<Option<HashSet<String>>> {
+    let mut names = HashSet::new();
+    let references = spec
+        .metadata
+        .requires
+        .iter()
+        .map(|req| req.trim())
+        .filter(|req| !req.is_empty() && !is_environment_requirement(req))
+        .chain(spec.extends.as_deref())
+        .chain(spec.includes.iter().map(|include| include.skill.as_str()));
+    for name in references {
+        if names.insert(name.to_string()) && !is_indexed(name)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(names))
+}
+
 /// Effective providers and eligibility for one load request, including child loads.
 pub(super) struct DependencyIndexes {
     skills: HashMap<String, SkillMetadata>,
@@ -2275,6 +2308,32 @@ fn terminal_width() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_diagnostics_probe_unique_skill_ids_and_fall_back_for_capabilities() {
+        let mut spec = crate::core::skill::SkillSpec::new("root", "Root");
+        spec.metadata.requires = vec![" base ".into(), "tool:git".into(), "base".into()];
+        spec.extends = Some("parent".into());
+        let mut probed = Vec::new();
+        let available = direct_requirement_ids(&spec, |id| {
+            probed.push(id.to_string());
+            Ok(true)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(probed, ["base", "parent"]);
+        assert_eq!(
+            available,
+            HashSet::from(["base".to_string(), "parent".to_string()])
+        );
+
+        spec.metadata.requires.push("inherited-capability".into());
+        assert!(
+            direct_requirement_ids(&spec, |id| Ok(id != "inherited-capability"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn test_load_result_struct() {
