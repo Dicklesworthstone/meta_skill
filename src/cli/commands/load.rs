@@ -1108,6 +1108,28 @@ pub(crate) fn load_skill_in_dir(
     load_skill_with_indexes(ctx, args, skill_ref, working_dir, None)
 }
 
+/// The complete package shared by disclosure and experiment content pinning.
+/// `spec` is the canonical, unresolved source so no composition edge is lost.
+pub(crate) fn complete_skill_assets(ctx: &AppContext, spec: &SkillSpec) -> Result<SkillAssets> {
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    crate::core::composed_assets::resolve_composed_assets(spec, &repository, |source_id| {
+        let source = ctx
+            .db
+            .get_skill(source_id)?
+            .ok_or_else(|| MsError::SkillNotFound(source_id.to_string()))?;
+        let source_assets = serde_json::from_str(&source.assets_json).map_err(|err| {
+            MsError::ValidationFailed(format!(
+                "invalid companion metadata for '{source_id}': {err}; re-index the skill",
+            ))
+        })?;
+        crate::core::composed_assets::complete_snapshot(
+            source_id,
+            &source_assets,
+            ctx.git.read_committed_assets(source_id)?,
+        )
+    })
+}
+
 pub(super) fn load_skill_with_indexes(
     ctx: &AppContext,
     args: &LoadArgs,
@@ -1145,6 +1167,7 @@ pub(super) fn load_skill_with_indexes(
         } else {
             resolve_full(&spec, &repo)?
         };
+    let canonical_spec = spec;
     let mut spec = resolved.spec;
 
     let experiment_usage = validate_experiment_usage(
@@ -1194,8 +1217,8 @@ pub(super) fn load_skill_with_indexes(
         )?;
     }
 
-    // Complete disclosure uses the same committed snapshot as the indexed
-    // skill, even if its source files move or change after indexing.
+    // Complete disclosure includes committed companions from every canonical
+    // composition source, even if those source files move after indexing.
     let mut assets: SkillAssets = serde_json::from_str(&skill.assets_json).map_err(|err| {
         MsError::ValidationFailed(format!(
             "invalid companion metadata for '{}': {err}; re-index the skill",
@@ -1206,18 +1229,7 @@ pub(super) fn load_skill_with_indexes(
         disclosure_plan,
         DisclosurePlan::Level(DisclosureLevel::Complete)
     ) {
-        if let Some(snapshot) = ctx.git.read_committed_assets(&skill.id)? {
-            assets = snapshot.with_contents();
-        } else if !assets.scripts.is_empty()
-            || !assets.references.is_empty()
-            || !assets.tests.is_empty()
-            || !assets.files.is_empty()
-        {
-            return Err(MsError::ValidationFailed(format!(
-                "skill '{}' has companion files without a committed snapshot; re-index the skill before complete disclosure",
-                skill.id
-            )));
-        }
+        assets = complete_skill_assets(ctx, &canonical_spec)?;
     }
 
     // Materialize the dependency plan before packing the root. Merely reporting

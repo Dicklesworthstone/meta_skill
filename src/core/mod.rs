@@ -1,6 +1,7 @@
 //! Core skill types and logic
 
 pub mod assets;
+pub mod composed_assets;
 pub mod dependencies;
 pub mod disclosure;
 pub mod layering;

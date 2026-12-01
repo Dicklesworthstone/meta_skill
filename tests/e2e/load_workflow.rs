@@ -822,6 +822,151 @@ fn test_complete_load_delivers_committed_companions_after_source_moves() -> Resu
     Ok(())
 }
 
+#[test]
+fn test_complete_load_hydrates_composed_companions_from_canonical_snapshots() -> Result<()> {
+    let mut fixture = E2EFixture::new("load_composed_companion_snapshots");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    for (id, composition, rule, path, payload) in [
+        (
+            "asset-base",
+            "",
+            "Run scripts/base.sh.",
+            "scripts/base.sh",
+            "echo BASE_CAPTURED\n",
+        ),
+        (
+            "asset-shared",
+            "",
+            "Run scripts/shared.sh.",
+            "scripts/shared.sh",
+            "echo SHARED_CAPTURED\n",
+        ),
+        (
+            "asset-parent",
+            "extends: asset-base\nincludes:\n  - skill: asset-shared\n    into: rules\n",
+            "Follow the inherited checks.",
+            "scripts/shared.sh",
+            "echo SHARED_CAPTURED\n",
+        ),
+        (
+            "asset-helper-base",
+            "",
+            "Run scripts/helper.sh.",
+            "scripts/helper.sh",
+            "echo HELPER_CAPTURED\n",
+        ),
+        (
+            "asset-helper",
+            "extends: asset-helper-base\nincludes:\n  - skill: asset-shared\n    into: rules\n",
+            "Follow the helper checks.",
+            "",
+            "",
+        ),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: Composed companion regression\n{composition}---\n\n# {id}\n\n## Rules\n\n- {rule}\n",
+        ))?;
+        if !path.is_empty() {
+            let file = fixture.skills_dirs["project"].join(id).join(path);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, payload)?;
+        }
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index composition source packages");
+    for (alias, target) in [
+        ("parent-shortcut", "asset-parent"),
+        ("helper-shortcut", "asset-helper"),
+    ] {
+        let aliased = fixture.run_ms(&["--robot", "alias", "add", alias, "--target", target]);
+        fixture.assert_success(&aliased, "alias a composition source");
+    }
+    fixture.create_skill("asset-child", "---\nid: asset-child\nname: Asset Child\ndescription: Inherits captured companions\nextends: parent-shortcut\nincludes:\n  - skill: helper-shortcut\n    into: rules\n  - skill: optional-missing\n    into: rules\n---\n\n# Asset Child\n\n## Rules\n\n- Complete the shared checks.\n")?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index an asset-free composing child");
+
+    // Every companion must come from the same committed source as its rules.
+    // A moved source and a dirty archive worktree cannot alter those bytes.
+    for id in [
+        "asset-base",
+        "asset-shared",
+        "asset-parent",
+        "asset-helper-base",
+        "asset-helper",
+        "asset-child",
+    ] {
+        std::fs::rename(
+            fixture.skills_dirs["project"].join(id),
+            fixture.root.join(format!("moved-{id}")),
+        )?;
+    }
+    std::fs::write(
+        fixture
+            .ms_root
+            .join("archive/skills/by-id/asset-base/assets.json"),
+        "uncommitted invalid snapshot",
+    )?;
+    let output = fixture.run_ms(&["--robot", "load", "asset-child", "--complete", "--no-track"]);
+    fixture.assert_success(&output, "load transitive composed companions");
+    let data = output.json()["data"].clone();
+    let files = data["assets"].as_array().unwrap();
+    assert_eq!(
+        files.len(),
+        3,
+        "shared source and identical paths must be emitted once"
+    );
+    for (path, content) in [
+        ("scripts/base.sh", "echo BASE_CAPTURED\n"),
+        ("scripts/shared.sh", "echo SHARED_CAPTURED\n"),
+        ("scripts/helper.sh", "echo HELPER_CAPTURED\n"),
+    ] {
+        assert_eq!(
+            files.iter().find(|file| file["path"] == path).unwrap()["content"],
+            content
+        );
+        assert!(data["content"].as_str().unwrap().contains(path));
+    }
+    assert_eq!(data["scripts"].as_array().unwrap().len(), 3);
+    Ok(())
+}
+
+#[test]
+fn test_complete_load_rejects_ambiguous_composed_companion_paths() -> Result<()> {
+    let mut fixture = E2EFixture::new("load_composed_companion_conflict");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    for (id, parent, payload) in [
+        ("asset-parent", "", "echo PARENT\n"),
+        ("asset-child", "extends: asset-parent\n", "echo CHILD\n"),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: Ambiguous companion regression\n{parent}---\n\n# {id}\n\n## Rules\n\n- Run scripts/check.sh.\n",
+        ))?;
+        let scripts = fixture.skills_dirs["project"].join(id).join("scripts");
+        std::fs::create_dir_all(&scripts)?;
+        std::fs::write(scripts.join("check.sh"), payload)?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index conflicting source companions");
+    let output = fixture.run_ms(&["--robot", "load", "asset-child", "--complete", "--no-track"]);
+    assert!(
+        !output.success,
+        "Complete must not silently choose the wrong source file"
+    );
+    for expected in [
+        "scripts/check.sh",
+        "asset-parent",
+        "asset-child",
+        "conflicting companion",
+    ] {
+        fixture.assert_output_contains(&output, expected);
+    }
+    let full = fixture.run_ms(&["--robot", "load", "asset-child", "--full", "--no-track"]);
+    fixture.assert_success(&full, "ordinary disclosure does not hydrate companions");
+    Ok(())
+}
+
 /// Test loading with a token budget via --pack.
 #[test]
 fn test_load_with_pack_budget() -> Result<()> {

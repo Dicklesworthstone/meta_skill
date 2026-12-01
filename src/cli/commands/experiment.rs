@@ -1101,25 +1101,11 @@ fn resolved_variant_spec(ctx: &AppContext, skill_id: &str) -> Result<SkillSpec> 
 }
 
 fn variant_assets(ctx: &AppContext, skill_id: &str) -> Result<SkillAssets> {
-    let assets = if let Some(snapshot) = ctx.git.read_committed_assets(skill_id)? {
-        snapshot.with_contents()
-    } else {
-        let skill = ctx.db.get_skill(skill_id)?.ok_or_else(|| {
-            MsError::SkillNotFound(format!("experiment variant skill not found: {skill_id}"))
-        })?;
-        let assets: SkillAssets = serde_json::from_str(&skill.assets_json)?;
-        if !assets.scripts.is_empty()
-            || !assets.references.is_empty()
-            || !assets.tests.is_empty()
-            || !assets.files.is_empty()
-        {
-            return Err(MsError::ValidationFailed(format!(
-                "experiment variant skill '{skill_id}' has companion files without a committed snapshot; re-index the skill"
-            )));
-        }
-        assets
-    };
-    Ok(assets)
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let spec = repository.get(skill_id)?.ok_or_else(|| {
+        MsError::SkillNotFound(format!("experiment variant skill not found: {skill_id}"))
+    })?;
+    super::load::complete_skill_assets(ctx, &spec)
 }
 
 fn validate_selected_variant(
@@ -2270,6 +2256,73 @@ mod tests {
         )])
         .unwrap();
         assert_ne!(first, variant_content_hash(&ctx, "child").unwrap());
+    }
+
+    #[test]
+    fn variant_fingerprints_include_composed_assets_but_not_slice_donor_companions() {
+        let (dir, ctx) = test_context();
+        let parent = test_skill(&ctx, "parent", "Parent rule.");
+        let mut child = test_skill(&ctx, "child", "Child rule.");
+        child.extends = Some("parent".into());
+        let donor = test_skill(&ctx, "donor", "Alternative child rule.");
+        let tx =
+            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+                .unwrap();
+        tx.write_skill(&child).unwrap();
+        let source = dir.path().join("parent-source");
+        std::fs::create_dir_all(source.join("scripts")).unwrap();
+        std::fs::write(source.join("SKILL.md"), "# Parent\n").unwrap();
+        let whole_before = variant_content_hash(&ctx, "child").unwrap();
+        let slice_before = slice_variant_content(&ctx, "child", "donor", "rules-block-1", None)
+            .unwrap()
+            .0;
+        for revision in ["echo first\n", "echo revised\n"] {
+            let whole_previous = variant_content_hash(&ctx, "child").unwrap();
+            let slice_previous =
+                slice_variant_content(&ctx, "child", "donor", "rules-block-1", None)
+                    .unwrap()
+                    .0;
+            std::fs::write(source.join("scripts/check.sh"), revision).unwrap();
+            let assets = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+            tx.write_skill_packages(&[(
+                &parent,
+                crate::core::SkillLayer::Project,
+                None,
+                Some(&assets),
+            )])
+            .unwrap();
+            assert_ne!(whole_previous, variant_content_hash(&ctx, "child").unwrap());
+            assert_ne!(
+                slice_previous,
+                slice_variant_content(&ctx, "child", "donor", "rules-block-1", None)
+                    .unwrap()
+                    .0
+            );
+        }
+        let whole_pinned = variant_content_hash(&ctx, "child").unwrap();
+        let slice_pinned = slice_variant_content(&ctx, "child", "donor", "rules-block-1", None)
+            .unwrap()
+            .0;
+        assert_ne!(whole_before, whole_pinned);
+        assert_ne!(slice_before, slice_pinned);
+        // A slice experiment substitutes only a block; the donor's package is
+        // not exposed, so donor-only companion edits must not invalidate it.
+        std::fs::write(source.join("scripts/check.sh"), "echo donor-only\n").unwrap();
+        let donor_assets = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        tx.write_skill_packages(&[(
+            &donor,
+            crate::core::SkillLayer::Project,
+            None,
+            Some(&donor_assets),
+        )])
+        .unwrap();
+        assert_eq!(whole_pinned, variant_content_hash(&ctx, "child").unwrap());
+        assert_eq!(
+            slice_pinned,
+            slice_variant_content(&ctx, "child", "donor", "rules-block-1", None)
+                .unwrap()
+                .0
+        );
     }
 
     #[test]
