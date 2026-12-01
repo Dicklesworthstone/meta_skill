@@ -3,6 +3,7 @@
 pub mod bandit;
 pub mod cooldown;
 pub mod cooldown_storage;
+pub(crate) mod learning;
 pub mod tracking;
 
 pub use bandit::{BanditConfig, SignalBandit};

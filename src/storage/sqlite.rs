@@ -153,7 +153,7 @@ pub struct QuarantineReview {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkillFeedbackRecord {
     pub id: String,
     pub skill_id: String,
@@ -1733,23 +1733,61 @@ impl Database {
         rating: Option<i64>,
         comment: Option<&str>,
     ) -> Result<SkillFeedbackRecord> {
-        let id = Uuid::new_v4().to_string();
-        let created_at = chrono::Utc::now().to_rfc3339();
-
-        self.conn.execute_compat(
-            "INSERT INTO skill_feedback (id, skill_id, feedback_type, rating, comment, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-            params![id, skill_id, feedback_type, rating, comment, created_at],
-        )?;
-
-        Ok(SkillFeedbackRecord {
-            id,
+        let record = SkillFeedbackRecord {
+            id: Uuid::new_v4().to_string(),
             skill_id: skill_id.to_string(),
             feedback_type: feedback_type.to_string(),
             rating,
             comment: comment.map(std::string::ToString::to_string),
-            created_at,
-        })
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        self.store_skill_feedback(&record)?;
+        Ok(record)
+    }
+
+    /// A journaled feedback ID is inserted once even after a partial publication.
+    pub(crate) fn store_skill_feedback(&self, record: &SkillFeedbackRecord) -> Result<()> {
+        self.conn.execute_compat(
+            "INSERT OR IGNORE INTO skill_feedback (id, skill_id, feedback_type, rating, comment, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            params![record.id, record.skill_id, record.feedback_type, record.rating, record.comment, record.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn latest_skill_usage_id(&self, skill_id: &str) -> Result<Option<i64>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT id FROM skill_usage WHERE skill_id = ? ORDER BY used_at DESC, id DESC LIMIT 1",
+                params![skill_id],
+                |row| row.get_typed(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Recovery addresses the originally observed use, never a later load.
+    pub(crate) fn store_skill_outcome(
+        &self,
+        id: &str,
+        skill_id: &str,
+        usage_id: Option<i64>,
+        success: bool,
+        created_at: &str,
+    ) -> Result<()> {
+        self.conn.execute_compat(
+            "INSERT OR IGNORE INTO skill_usage_events (id, skill_id, session_id, loaded_at, disclosure_level, discovery_method, outcome, feedback)
+             VALUES (?, ?, 'manual', ?, 'full', 'manual', ?, 'null')",
+            params![id, skill_id, created_at, if success { "success" } else { "failure" }],
+        )?;
+        if let Some(usage_id) = usage_id {
+            self.conn.execute_compat(
+                "UPDATE skill_usage SET success_signal = ? WHERE id = ? AND skill_id = ?",
+                params![i32::from(success), usage_id, skill_id],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn list_skill_feedback(
@@ -3280,6 +3318,68 @@ mod tests {
         assert!(db.get_skill("origin-used").unwrap().is_none());
         assert_eq!(db.count_skill_usage("origin-used").unwrap(), 0);
         assert_eq!(db.count_skill_feedback("origin-used").unwrap(), 0);
+    }
+
+    #[test]
+    fn outcome_replay_updates_only_the_original_usage() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("observed")).unwrap();
+        assert_eq!(db.latest_skill_usage_id("observed").unwrap(), None);
+
+        db.record_skill_usage("observed", None, 2, None, None, None)
+            .unwrap();
+        let captured = db.latest_skill_usage_id("observed").unwrap();
+        db.record_skill_usage("observed", None, 2, None, None, None)
+            .unwrap();
+        let later = db.latest_skill_usage_id("observed").unwrap();
+        assert_ne!(captured, later);
+
+        for _ in 0..2 {
+            db.store_skill_outcome(
+                "stable-outcome",
+                "observed",
+                captured,
+                true,
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        }
+        let uses: Vec<(i64, Option<i64>)> = db
+            .conn()
+            .query_map_collect(
+                "SELECT id, success_signal FROM skill_usage WHERE skill_id = ? ORDER BY id",
+                params!["observed"],
+                |row| Ok((row.get_typed(0)?, row.get_typed(1)?)),
+            )
+            .unwrap();
+        assert_eq!(uses, vec![(captured.unwrap(), Some(1)), (later.unwrap(), None)]);
+        let count: i64 = db
+            .conn()
+            .query_row_map(
+                "SELECT COUNT(*) FROM skill_usage_events WHERE id = ?",
+                params!["stable-outcome"],
+                |row| row.get_typed(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn feedback_replay_keeps_one_observation_with_its_original_id() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("observed")).unwrap();
+        let record = db
+            .record_skill_feedback("observed", "positive", None, Some("helped"))
+            .unwrap();
+        db.store_skill_feedback(&record).unwrap();
+        db.store_skill_feedback(&record).unwrap();
+        let feedback = db.list_skill_feedback(Some("observed"), 20, 0).unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].id, record.id);
+        assert_eq!(feedback[0].created_at, record.created_at);
+        assert_eq!(feedback[0].comment.as_deref(), Some("helped"));
     }
 
     #[test]

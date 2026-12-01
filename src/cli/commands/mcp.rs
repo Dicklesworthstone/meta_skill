@@ -1890,17 +1890,14 @@ fn handle_tool_feedback(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 
     let comment = args.get("comment").and_then(|v| v.as_str());
 
-    // Record feedback using record_skill_feedback
     let feedback_type = if helpful { "positive" } else { "negative" };
-    ctx.db
-        .record_skill_feedback(skill_id, feedback_type, None, comment)?;
-
-    // Also update SignalBandit and ContextualBandit under ms_root
-    let _ = super::feedback::update_bandits(ctx, skill_id, feedback_type, None, comment);
+    let record =
+        crate::suggestions::learning::record_feedback(ctx, skill_id, feedback_type, None, comment)?;
 
     let output = serde_json::json!({
         "recorded": true,
-        "skill_id": skill_id,
+        "skill_id": record.skill_id,
+        "feedback_id": record.id,
         "helpful": helpful,
         "comment": comment,
     });

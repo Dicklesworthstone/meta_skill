@@ -6,7 +6,6 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
 use crate::error::{MsError, Result};
-use crate::suggestions::bandit::{ContextualBandit, SkillFeedback};
 
 #[derive(Args, Debug)]
 pub struct FeedbackArgs {
@@ -67,7 +66,6 @@ pub fn run(ctx: &AppContext, args: &FeedbackArgs) -> Result<()> {
 }
 
 fn run_add(ctx: &AppContext, args: &FeedbackAddArgs) -> Result<()> {
-    let skill_id = resolve_skill_id(ctx, &args.skill)?;
     let feedback_type = select_feedback_type(args)?;
 
     if let Some(rating) = args.rating {
@@ -78,24 +76,13 @@ fn run_add(ctx: &AppContext, args: &FeedbackAddArgs) -> Result<()> {
         }
     }
 
-    let record = ctx.db.record_skill_feedback(
-        &skill_id,
+    let record = crate::suggestions::learning::record_feedback(
+        ctx,
+        &args.skill,
         &feedback_type,
         args.rating,
         args.comment.as_deref(),
     )?;
-
-    // Update the contextual and signal bandits with this feedback
-    if let Err(e) = update_bandits(
-        ctx,
-        &skill_id,
-        &feedback_type,
-        args.rating,
-        args.comment.as_deref(),
-    ) {
-        // Log but don't fail - bandit update is best-effort
-        eprintln!("Warning: Failed to update bandit: {e}");
-    }
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
@@ -125,6 +112,7 @@ fn run_add(ctx: &AppContext, args: &FeedbackAddArgs) -> Result<()> {
 }
 
 fn run_list(ctx: &AppContext, args: &FeedbackListArgs) -> Result<()> {
+    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     let skill_id = match &args.skill {
         Some(skill) => Some(resolve_skill_id(ctx, skill)?),
         None => None,
@@ -191,68 +179,6 @@ fn resolve_skill_id(ctx: &AppContext, input: &str) -> Result<String> {
         }
     }
     Err(MsError::SkillNotFound(format!("skill not found: {input}")))
-}
-
-/// Update both the contextual bandit and signal bandit with skill feedback.
-pub(crate) fn update_bandits(
-    ctx: &AppContext,
-    skill_id: &str,
-    feedback_type: &str,
-    rating: Option<i64>,
-    comment: Option<&str>,
-) -> Result<()> {
-    use crate::suggestions::bandit::{Reward, SignalBandit, SignalType};
-    use crate::suggestions::tracking::FeedbackCollector;
-
-    let tracking_path = FeedbackCollector::default_path(&ctx.ms_root);
-    let mut collector = FeedbackCollector::load_checked(&tracking_path)?;
-    // Untracked/legacy feedback still updates global preferences, but must not
-    // invent a project attribution from the directory receiving the feedback.
-    let context = collector
-        .context_for_skill(skill_id)
-        .cloned()
-        .unwrap_or_default();
-
-    let contextual_path = ctx.ms_root.join("contextual_bandit.json");
-    let mut bandit = ContextualBandit::load(&contextual_path)?;
-    bandit.register_skill(skill_id);
-
-    let feedback = match feedback_type {
-        "positive" => SkillFeedback::helpful(),
-        "negative" => SkillFeedback::not_helpful(comment.map(str::to_string)),
-        "rating" => {
-            let stars = rating.unwrap_or(3) as u8;
-            SkillFeedback::rating(stars.clamp(1, 5))
-        }
-        _ => SkillFeedback::LoadedOnly,
-    };
-
-    bandit.update(skill_id, &context.features, &feedback);
-    bandit.save(&contextual_path)?;
-
-    collector.on_explicit_feedback(skill_id);
-    collector.save(&tracking_path)?;
-
-    let signal_path = ctx.ms_root.join("bandit.json");
-    let mut signal_bandit = SignalBandit::load(&signal_path)?;
-    let reward = match feedback_type {
-        "positive" => Some(Reward::Success),
-        "negative" => Some(Reward::Failure),
-        "rating" => match rating.unwrap_or(3) {
-            4..=5 => Some(Reward::Success),
-            1..=2 => Some(Reward::Failure),
-            _ => None,
-        },
-        _ => None,
-    };
-    if let Some(reward) = reward {
-        for signal in SignalType::all() {
-            signal_bandit.update(*signal, reward, &context.signals);
-        }
-        signal_bandit.save(&signal_path)?;
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

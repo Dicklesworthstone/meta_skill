@@ -75,6 +75,7 @@ pub struct TuneArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &RecommendArgs) -> Result<()> {
+    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     match &args.command {
         RecommendCommand::Stats(args) => stats(ctx, args),
         RecommendCommand::History(args) => history(ctx, args),

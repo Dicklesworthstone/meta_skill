@@ -38,6 +38,7 @@ pub struct ResetArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &BanditArgs) -> Result<()> {
+    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     match &args.command {
         BanditCommand::Stats(args) => stats(ctx, args),
         BanditCommand::Reset(args) => reset(ctx, args),

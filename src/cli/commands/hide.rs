@@ -93,6 +93,7 @@ fn resolve_skill_id(ctx: &AppContext, input: &str) -> Result<String> {
 }
 
 fn add_hidden(ctx: &AppContext, skill: &str) -> Result<()> {
+    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     let skill_id = resolve_skill_id(ctx, skill)?;
 
     // Check if already hidden

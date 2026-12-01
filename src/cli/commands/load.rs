@@ -378,7 +378,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     // Blend in bandit scores from historical learning
     let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
-    let bandit_scores = get_bandit_scores(&ctx.ms_root, &collected, &skill_ids);
+    let bandit_scores = get_bandit_scores(ctx, &collected, &skill_ids);
 
     // Apply learned relevance and the same favorite boost used by suggestions.
     for candidate in &mut candidates {
@@ -543,7 +543,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     // Register those loads for later feedback without inventing an outcome.
     if !args.no_track && ctx.config.auto_load.learning_enabled {
         record_auto_load_events(
-            &ctx.ms_root,
+            ctx,
             &loaded_results,
             &ctx.config.auto_load,
             ctx.verbosity.into(),
@@ -630,7 +630,7 @@ fn default_bandit_path(ms_root: &std::path::Path) -> PathBuf {
 /// Register emitted auto-loads and update history without treating selection as
 /// a completed outcome. The load tracker retains context for later feedback.
 fn record_auto_load_events(
-    ms_root: &std::path::Path,
+    ctx: &AppContext,
     loaded_skills: &[LoadResult],
     config: &crate::config::AutoLoadConfig,
     verbosity: i32,
@@ -641,7 +641,14 @@ fn record_auto_load_events(
         return;
     }
 
-    let bandit_path = default_bandit_path(ms_root);
+    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover learning state; skipping auto-load registration");
+            return;
+        }
+    };
+    let bandit_path = default_bandit_path(&ctx.ms_root);
     let mut bandit = if bandit_path.exists() {
         match ContextualBandit::load(&bandit_path) {
             Ok(bandit) => bandit,
@@ -711,15 +718,22 @@ fn record_auto_load_events(
 /// when context and feedback state are unchanged. Unobserved arms do not affect
 /// automatic selection merely because they were registered during an earlier load.
 fn get_bandit_scores(
-    ms_root: &std::path::Path,
+    ctx: &AppContext,
     collected: &CollectedContext,
     skill_ids: &[String],
 ) -> HashMap<String, f32> {
+    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover learning state; skipping learned load scores");
+            return HashMap::new();
+        }
+    };
     let extractor = DefaultFeatureExtractor::new();
     let history = UserHistory::load(&UserHistory::default_path());
     let features = extractor.extract_from_collected(collected, &history);
 
-    let bandit_path = default_bandit_path(ms_root);
+    let bandit_path = default_bandit_path(&ctx.ms_root);
     let bandit = match ContextualBandit::load(&bandit_path) {
         Ok(bandit) => bandit,
         Err(_) => return HashMap::new(),
@@ -1666,6 +1680,13 @@ fn record_usage(
     variant_id: Option<&str>,
     learn_from_selection: bool,
 ) {
+    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+        Ok(guard) => guard,
+        Err(err) => {
+            tracing::warn!(error = %err, "could not recover learning state; skipping usage recording");
+            return;
+        }
+    };
     let disclosure_level = match plan {
         DisclosurePlan::Level(level) => level.level_num(),
         DisclosurePlan::Pack(_) => DisclosureLevel::Standard.level_num(),

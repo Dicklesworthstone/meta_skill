@@ -170,6 +170,8 @@ pub(crate) fn recommend(
         },
     );
 
+    let learning_guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
+
     // 2. Load cooldown cache (preserve corrupt files on disk unless --reset-cooldowns)
     let cache_path = ctx.ms_root.join("cooldowns.json");
     let mut cache_corrupt = false;
@@ -529,6 +531,7 @@ pub(crate) fn recommend(
     }
 
     // 15c. Auto-load top suggested skills if --load is requested
+    drop(learning_guard);
     let loaded_skills = if args.load {
         let indexes =
             super::load::DependencyIndexes::new(catalog.eligible_metadata(), catalog.known);

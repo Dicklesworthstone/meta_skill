@@ -1531,6 +1531,90 @@ fn test_suggest_explain_mode() -> Result<()> {
 }
 
 #[test]
+fn test_feedback_preserves_corrupt_models_without_acknowledging_learning() -> Result<()> {
+    let mut fixture = setup_suggest_fixture("feedback_preserves_corrupt_model")?;
+    let path = fixture.ms_root.join("bandit.json");
+    std::fs::write(&path, b"incomplete state")?;
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "feedback",
+        "add",
+        "rust-error-handling",
+        "--positive",
+    ]);
+    assert!(
+        !output.success,
+        "feedback must not acknowledge an unlearned observation"
+    );
+    assert_eq!(std::fs::read(&path)?, b"incomplete state");
+    assert!(!fixture.ms_root.join("pending-feedback.json").exists());
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "feedback",
+        "list",
+        "--skill",
+        "rust-error-handling",
+    ]);
+    fixture.assert_success(&output, "feedback list after failed preparation");
+    assert!(output.json()["records"].as_array().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_concurrent_feedback_preserves_every_observation() -> Result<()> {
+    let mut fixture = setup_suggest_fixture("feedback_concurrent_observations")?;
+    let mut processes = Vec::new();
+    for _ in 0..4 {
+        processes.push(
+            std::process::Command::new(env!("CARGO_BIN_EXE_ms"))
+                .args([
+                    "--robot",
+                    "feedback",
+                    "add",
+                    "rust-error-handling",
+                    "--positive",
+                ])
+                .env("HOME", &fixture.root)
+                .env("MS_ROOT", &fixture.ms_root)
+                .env("MS_CONFIG", &fixture.config_path)
+                .current_dir(&fixture.root)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?,
+        );
+    }
+    for process in processes {
+        let output = process.wait_with_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture.ms_root.join("contextual_bandit.json"),
+    )?)?;
+    assert_eq!(state["total_updates"], 4);
+    assert_eq!(state["arms"]["rust-error-handling"]["pulls"], 4);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "feedback",
+        "list",
+        "--skill",
+        "rust-error-handling",
+    ]);
+    fixture.assert_success(&output, "feedback list after concurrent writes");
+    assert_eq!(output.json()["records"].as_array().unwrap().len(), 4);
+    let pending: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        fixture.ms_root.join("pending-feedback.json"),
+    )?)?;
+    assert!(pending.is_null());
+    Ok(())
+}
+
+#[test]
 fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
     use ms::suggestions::bandit::{ContextKey, SignalBandit};
     use ms::suggestions::tracking::FeedbackCollector;
