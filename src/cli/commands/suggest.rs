@@ -313,12 +313,6 @@ pub(crate) fn recommend(
     } else {
         let weights = signal_bandit.select_weights(&feedback_context.signals);
         let recs = contextual_bandit.recommend(&context_features, fetch_limit);
-        if !contextual_bandit_corrupt {
-            let _ = contextual_bandit.save(&contextual_bandit_path);
-        }
-        if !signal_bandit_corrupt {
-            let _ = signal_bandit.save(&signal_bandit_path);
-        }
         (recs, suggestion_scorer(&weights))
     };
     let bandit_blend = ctx.config.auto_load.bandit_blend.clamp(0.0, 1.0);
@@ -472,7 +466,7 @@ pub(crate) fn recommend(
     // 15. Record suggestions for closed-loop implicit bandit learning
     // (never overwrite corrupt tracking or bandit files on disk)
     let tracking_path = FeedbackCollector::default_path(&ctx.ms_root);
-    match FeedbackCollector::load_checked(&tracking_path) {
+    let tracking = match FeedbackCollector::load_checked(&tracking_path) {
         Ok(mut feedback_collector) => {
             let ignored_prior = feedback_collector.suggestions.end_tracking();
             if !ignored_prior.is_empty() && !args.no_bandit {
@@ -486,9 +480,6 @@ pub(crate) fn recommend(
                         .unwrap_or(&unknown_context);
                     contextual_bandit.update(ignored_id, &original_context.features, fb);
                 }
-                if !contextual_bandit_corrupt {
-                    let _ = contextual_bandit.save(&contextual_bandit_path);
-                }
             }
             let all_suggested_ids: Vec<String> = suggestions
                 .iter()
@@ -500,7 +491,7 @@ pub(crate) fn recommend(
                 Some(fingerprint.as_u64()),
                 Some(feedback_context),
             );
-            let _ = feedback_collector.save(&tracking_path);
+            Some(feedback_collector)
         }
         Err(err) => {
             tracing::warn!(
@@ -513,8 +504,9 @@ pub(crate) fn recommend(
                     "Warning: Failed to load suggestion tracking state: {err}. Leaving file intact."
                 );
             }
+            None
         }
-    }
+    };
 
     // 15b. Update cooldowns for shown suggestions using configured cooldown_seconds and purge expired
     if !cache_corrupt {
@@ -527,11 +519,20 @@ pub(crate) fn recommend(
             );
         }
         cache.purge_expired();
-        cache.save(&cache_path)?;
     }
 
+    // Settle ignored recommendations and publish the next round together.
+    // Retrying an interrupted publication replays the exact model snapshots,
+    // rather than penalizing the still-pending prior suggestions a second time.
+    learning_guard.publish_recommendations(
+        ctx,
+        (!args.no_bandit && !contextual_bandit_corrupt).then_some(contextual_bandit),
+        (!args.no_bandit && !signal_bandit_corrupt).then_some(signal_bandit),
+        tracking,
+        (!cache_corrupt).then_some(cache),
+    )?;
+
     // 15c. Auto-load top suggested skills if --load is requested
-    drop(learning_guard);
     let loaded_skills = if args.load {
         let indexes =
             super::load::DependencyIndexes::new(catalog.eligible_metadata(), catalog.known);

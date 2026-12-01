@@ -8,6 +8,7 @@ use crate::error::{MsError, Result};
 use crate::storage::{GlobalLock, sqlite::SkillFeedbackRecord};
 
 use super::bandit::{ContextualBandit, Reward, SignalBandit, SignalType, SkillFeedback};
+use super::cooldown::SuggestionCooldownCache;
 use super::tracking::FeedbackCollector;
 
 const JOURNAL: &str = "pending-feedback.json";
@@ -33,6 +34,33 @@ impl LearningGuard {
         }
         Ok(guard)
     }
+
+    /// Publish a suggestion round while holding the learning lock. The models,
+    /// settled prior observations, newly shown suggestions and cooldowns form
+    /// one recoverable update: no reward may be persisted without its tracking
+    /// state. Missing snapshots preserve corrupt files or disabled learning.
+    pub(crate) fn publish_recommendations(
+        self,
+        ctx: &AppContext,
+        contextual: Option<ContextualBandit>,
+        signals: Option<SignalBandit>,
+        tracking: Option<FeedbackCollector>,
+        cooldowns: Option<SuggestionCooldownCache>,
+    ) -> Result<()> {
+        if contextual.is_none() && signals.is_none() && tracking.is_none() && cooldowns.is_none() {
+            return Ok(());
+        }
+        let result = LearningUpdate {
+            observation: Observation::Recommendations,
+            contextual,
+            signals,
+            tracking,
+            cooldowns,
+        }
+        .commit(ctx);
+        drop(self);
+        result
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,14 +73,18 @@ enum Observation {
         success: bool,
         created_at: String,
     },
+    Recommendations,
 }
 
 #[derive(Serialize, Deserialize)]
 struct LearningUpdate {
     observation: Observation,
-    contextual: ContextualBandit,
-    signals: SignalBandit,
-    tracking: FeedbackCollector,
+    // Option also accepts the non-null objects written by older journals.
+    contextual: Option<ContextualBandit>,
+    signals: Option<SignalBandit>,
+    tracking: Option<FeedbackCollector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cooldowns: Option<SuggestionCooldownCache>,
 }
 
 impl LearningUpdate {
@@ -105,6 +137,11 @@ impl LearningUpdate {
                     )
                 }
             }
+            Observation::Recommendations => {
+                return Err(MsError::ValidationFailed(
+                    "suggestion rounds require prepared learning snapshots".into(),
+                ));
+            }
         };
         let context = tracking
             .context_for_skill(skill_id)
@@ -120,13 +157,23 @@ impl LearningUpdate {
         tracking.on_explicit_feedback(skill_id);
         Ok(Self {
             observation,
-            contextual,
-            signals,
-            tracking,
+            contextual: Some(contextual),
+            signals: Some(signals),
+            tracking: Some(tracking),
+            cooldowns: None,
         })
     }
 
     fn publish(&self, ctx: &AppContext) -> Result<()> {
+        // Explicit observations must still have every post-update snapshot.
+        // Do not acknowledge a malformed legacy journal as a partial success.
+        if !matches!(self.observation, Observation::Recommendations)
+            && (self.contextual.is_none() || self.signals.is_none() || self.tracking.is_none())
+        {
+            return Err(MsError::ValidationFailed(
+                "feedback recovery journal is missing learned state".into(),
+            ));
+        }
         match &self.observation {
             Observation::Feedback(record) => ctx.db.store_skill_feedback(record)?,
             Observation::Outcome {
@@ -138,14 +185,25 @@ impl LearningUpdate {
             } => ctx
                 .db
                 .store_skill_outcome(id, skill_id, *usage_id, *success, created_at)?,
+            Observation::Recommendations => {}
         }
         // Replay publishes these exact post-update snapshots. It never applies
         // the reward twice, even if a previous process wrote only one model.
-        self.contextual
-            .save(&ctx.ms_root.join("contextual_bandit.json"))?;
-        self.signals.save(&ctx.ms_root.join("bandit.json"))?;
-        self.tracking
-            .save(&FeedbackCollector::default_path(&ctx.ms_root))?;
+        if let Some(contextual) = &self.contextual {
+            contextual.save(&ctx.ms_root.join("contextual_bandit.json"))?;
+        }
+        if let Some(signals) = &self.signals {
+            signals.save(&ctx.ms_root.join("bandit.json"))?;
+        }
+        if let Some(tracking) = &self.tracking {
+            tracking.save(&FeedbackCollector::default_path(&ctx.ms_root))?;
+        }
+        if let Some(cooldowns) = &self.cooldowns {
+            atomic_write(
+                &ctx.ms_root.join("cooldowns.json"),
+                &serde_json::to_vec_pretty(cooldowns)?,
+            )?;
+        }
         atomic_write(&ctx.ms_root.join(JOURNAL), b"null\n")
     }
 
@@ -153,7 +211,7 @@ impl LearningUpdate {
         atomic_write(&ctx.ms_root.join(JOURNAL), &serde_json::to_vec(&self)?)?;
         self.publish(ctx).map_err(|err| {
             MsError::TransactionFailed(format!(
-                "feedback is saved for recovery, but learning publication failed: {err}; the next feedback, outcome, suggestion or load retries it"
+                "learning update is saved for recovery, but publication failed: {err}; the next feedback, outcome, suggestion or load retries it"
             ))
         })
     }
@@ -346,6 +404,160 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_recommendation_round_replays_reward_tracking_and_cooldowns_once() {
+        for blocked_file in ["suggestion_tracking.json", "cooldowns.json"] {
+            let (_dir, ctx) = fixture();
+            let mut original_context = FeedbackContext::default();
+            original_context.features.project_type[0] = 1.0;
+            let mut tracking = FeedbackCollector::new();
+            tracking.on_suggestions_shown(
+                &["subject".to_string()],
+                Some(123),
+                Some(original_context.clone()),
+            );
+            let mut contextual = ContextualBandit::default();
+            contextual.register_skill("subject");
+            for (id, feedback) in tracking.suggestions.end_tracking() {
+                contextual.update(&id, &original_context.features, &feedback);
+            }
+            tracking.on_suggestions_shown(&["next".to_string()], Some(456), None);
+            let mut cooldowns = SuggestionCooldownCache::new();
+            cooldowns.record(456, "next".to_string(), 3600);
+            let expected_model = serde_json::to_value(&contextual).unwrap();
+            let expected_tracking = serde_json::to_value(&tracking).unwrap();
+            let expected_cooldowns = serde_json::to_value(&cooldowns).unwrap();
+
+            let guard = LearningGuard::acquire(&ctx).unwrap();
+            let blocked_path = ctx.ms_root.join(blocked_file);
+            std::fs::create_dir(&blocked_path).unwrap();
+            let error = guard
+                .publish_recommendations(
+                    &ctx,
+                    Some(contextual),
+                    Some(SignalBandit::new()),
+                    Some(tracking),
+                    Some(cooldowns),
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("saved for recovery"));
+            assert_eq!(contextual_pulls(&ctx), 1);
+            assert_eq!(feedback_count(&ctx), 0);
+
+            // Repeated failures must preserve the recovery intent and must
+            // never reapply the prior suggestion's implicit negative reward.
+            assert!(LearningGuard::acquire(&ctx).is_err());
+            assert_eq!(contextual_pulls(&ctx), 1);
+            let journal = ctx.ms_root.join(JOURNAL);
+            assert!(
+                serde_json::from_slice::<Option<LearningUpdate>>(&std::fs::read(&journal).unwrap())
+                    .unwrap()
+                    .is_some()
+            );
+
+            std::fs::rename(&blocked_path, ctx.ms_root.join("blocked-directory")).unwrap();
+            drop(LearningGuard::acquire(&ctx).unwrap());
+            drop(LearningGuard::acquire(&ctx).unwrap());
+            let restored_model =
+                ContextualBandit::load(&ctx.ms_root.join("contextual_bandit.json")).unwrap();
+            assert_eq!(
+                serde_json::to_value(&restored_model).unwrap(),
+                expected_model
+            );
+            assert!(
+                expected_model["arms"]["subject"]["feature_weights"][0]
+                    .as_f64()
+                    .unwrap()
+                    < 0.0
+            );
+            assert_eq!(expected_model["arms"]["subject"]["feature_weights"][2], 0.0);
+
+            let mut restored_tracking =
+                FeedbackCollector::load_checked(&FeedbackCollector::default_path(&ctx.ms_root))
+                    .unwrap();
+            assert_eq!(
+                serde_json::to_value(&restored_tracking).unwrap(),
+                expected_tracking
+            );
+            let next_round = restored_tracking.suggestions.end_tracking();
+            assert_eq!(next_round.len(), 1);
+            assert_eq!(next_round[0].0, "next");
+            let restored_cooldowns =
+                SuggestionCooldownCache::load(&ctx.ms_root.join("cooldowns.json")).unwrap();
+            assert_eq!(
+                serde_json::to_value(restored_cooldowns).unwrap(),
+                expected_cooldowns,
+                "recovery must not reset the original cooldown timestamps"
+            );
+            assert_eq!(std::fs::read(journal).unwrap(), b"null\n");
+        }
+    }
+
+    #[test]
+    fn recommendation_publication_preserves_omitted_corrupt_snapshots() {
+        let (_dir, ctx) = fixture();
+        for name in [
+            "contextual_bandit.json",
+            "bandit.json",
+            "suggestion_tracking.json",
+        ] {
+            std::fs::write(ctx.ms_root.join(name), b"unreadable prior state").unwrap();
+        }
+        let mut cooldowns = SuggestionCooldownCache::new();
+        cooldowns.record(123, "subject".into(), 3600);
+        LearningGuard::acquire(&ctx)
+            .unwrap()
+            .publish_recommendations(&ctx, None, None, None, Some(cooldowns))
+            .unwrap();
+        drop(LearningGuard::acquire(&ctx).unwrap());
+        for name in [
+            "contextual_bandit.json",
+            "bandit.json",
+            "suggestion_tracking.json",
+        ] {
+            assert_eq!(
+                std::fs::read(ctx.ms_root.join(name)).unwrap(),
+                b"unreadable prior state"
+            );
+        }
+        assert!(matches!(
+            SuggestionCooldownCache::load(&ctx.ms_root.join("cooldowns.json"))
+                .unwrap()
+                .status(123, "subject"),
+            crate::suggestions::CooldownStatus::Active { .. }
+        ));
+    }
+
+    #[test]
+    fn explicit_journal_without_new_cooldown_field_still_recovers() {
+        let (_dir, ctx) = fixture();
+        let pending = LearningUpdate::prepare(&ctx, positive()).unwrap();
+        let raw = serde_json::to_value(pending).unwrap();
+        assert!(raw.get("cooldowns").is_none());
+        assert!(raw["contextual"].is_object());
+        assert!(raw["signals"].is_object());
+        assert!(raw["tracking"].is_object());
+        std::fs::write(ctx.ms_root.join(JOURNAL), serde_json::to_vec(&raw).unwrap()).unwrap();
+        drop(LearningGuard::acquire(&ctx).unwrap());
+        assert_eq!(feedback_count(&ctx), 1);
+        assert_eq!(contextual_pulls(&ctx), 1);
+    }
+
+    #[test]
+    fn incomplete_explicit_journal_cannot_commit_only_the_database_observation() {
+        let (_dir, ctx) = fixture();
+        let pending = LearningUpdate::prepare(&ctx, positive()).unwrap();
+        let mut raw = serde_json::to_value(pending).unwrap();
+        raw.as_object_mut().unwrap().remove("tracking");
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let journal = ctx.ms_root.join(JOURNAL);
+        std::fs::write(&journal, &bytes).unwrap();
+        assert!(LearningGuard::acquire(&ctx).is_err());
+        assert_eq!(feedback_count(&ctx), 0);
+        assert!(!ctx.ms_root.join("contextual_bandit.json").exists());
+        assert_eq!(std::fs::read(journal).unwrap(), bytes);
+    }
+
+    #[test]
     fn corrupt_state_prevents_new_observations_and_preserves_the_bad_file() {
         for filename in [
             "bandit.json",
@@ -429,7 +641,9 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
         match pending.observation {
             Observation::Outcome { usage_id, .. } => assert_eq!(usage_id, original),
-            Observation::Feedback(_) => panic!("expected pending outcome"),
+            Observation::Feedback(_) | Observation::Recommendations => {
+                panic!("expected pending outcome")
+            }
         }
         std::fs::rename(&blocked, ctx.ms_root.join("blocked-model-directory")).unwrap();
         drop(LearningGuard::acquire(&ctx).unwrap());
