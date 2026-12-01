@@ -446,27 +446,7 @@ impl ContextualBandit {
 
     /// Save the bandit state to a file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(MsError::Io)?;
-        }
-
-        let json = serde_json::to_string_pretty(self)?;
-        let temp_path = path.with_extension("tmp");
-        std::fs::write(&temp_path, json).map_err(MsError::Io)?;
-
-        // Atomic rename
-        match std::fs::rename(&temp_path, path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::remove_file(path).map_err(MsError::Io)?;
-                std::fs::rename(&temp_path, path).map_err(MsError::Io)?;
-                Ok(())
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&temp_path);
-                Err(MsError::Io(err))
-            }
-        }
+        crate::core::recovery::atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Load bandit state from a file.

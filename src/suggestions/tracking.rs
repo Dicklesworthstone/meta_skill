@@ -517,12 +517,7 @@ impl FeedbackCollector {
 
     /// Save the `FeedbackCollector` to disk.
     pub fn save(&self, path: &std::path::Path) -> crate::error::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
-        Ok(())
+        crate::core::recovery::atomic_write(path, &serde_json::to_vec_pretty(self)?)
     }
 
     /// Record skill load event.
