@@ -143,7 +143,7 @@ pub struct LoadArgs {
     #[arg(long)]
     pub pack: Option<usize>,
 
-    /// Pack mode when using --pack
+    /// Pack mode for individual skills or contracted meta-skills when using --pack
     #[arg(long, value_enum, default_value = "balanced")]
     pub mode: CliPackMode,
 
@@ -155,7 +155,7 @@ pub struct LoadArgs {
     #[arg(long)]
     pub contract_id: Option<String>,
 
-    /// Max slices per coverage group
+    /// Max slices per coverage group for individual skills or contracted meta-skills
     #[arg(long, default_value = "2")]
     pub max_per_group: usize,
 
@@ -1099,15 +1099,6 @@ pub(super) fn load_skill_with_indexes(
     // Resolve skill by ID or alias
     let skill = resolve_skill(ctx, skill_ref)?;
 
-    if args.contract.is_some() && args.contract_id.is_some() {
-        return Err(MsError::Config(
-            "use either --contract or --contract-id".to_string(),
-        ));
-    }
-    if (args.contract.is_some() || args.contract_id.is_some()) && args.pack.is_none() {
-        return Err(MsError::Config("--contract requires --pack".to_string()));
-    }
-
     let contract = resolve_contract(ctx, args)?;
 
     // Determine disclosure plan
@@ -1411,11 +1402,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
         None => return Ok(None),
     };
 
-    if args.contract.is_some() || args.contract_id.is_some() {
-        return Err(MsError::ValidationFailed(
-            "pack contracts are not supported for meta-skills; apply --contract or --contract-id when loading an individual source skill".to_string(),
-        ));
-    }
+    let contract = resolve_contract(ctx, args)?;
 
     // Found a meta-skill, load it
     let manager = MetaSkillManager::new(ctx);
@@ -1428,9 +1415,14 @@ pub(crate) fn try_load_meta_skill_in_dir(
     };
 
     // Use pack budget if specified, otherwise use meta-skill's recommended tokens
-    let budget = args.pack.unwrap_or(meta_skill.recommended_context_tokens);
+    let budget = TokenBudget {
+        tokens: args.pack.unwrap_or(meta_skill.recommended_context_tokens),
+        mode: args.mode.into(),
+        max_per_group: args.max_per_group,
+        contract,
+    };
 
-    let result = manager.load(&meta_skill, budget, &condition_ctx)?;
+    let result = manager.load(&meta_skill, &budget, &condition_ctx)?;
 
     Ok(Some(MetaSkillLoadResultWrapper {
         meta_skill_id: result.meta_skill_id,
@@ -1641,6 +1633,14 @@ fn determine_disclosure_plan(
 }
 
 fn resolve_contract(ctx: &AppContext, args: &LoadArgs) -> Result<Option<PackContract>> {
+    if args.contract.is_some() && args.contract_id.is_some() {
+        return Err(MsError::Config(
+            "use either --contract or --contract-id".to_string(),
+        ));
+    }
+    if (args.contract.is_some() || args.contract_id.is_some()) && args.pack.is_none() {
+        return Err(MsError::Config("--contract requires --pack".to_string()));
+    }
     if let Some(contract) = args.contract {
         return Ok(Some(contract.preset().contract()));
     }

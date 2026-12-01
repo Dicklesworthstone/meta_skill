@@ -4,9 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::app::AppContext;
+use crate::core::disclosure::TokenBudget;
 use crate::core::overlay::{OverlayContext, apply_overlays_from_dir_with_warnings};
+use crate::core::packing::{ConstrainedPacker, MandatorySlice, PackConstraints};
 use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
-use crate::core::skill::{SkillSlice, SkillSpec};
+use crate::core::skill::{PackContract, SkillSlice, SkillSpec, SliceType};
 use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
 use crate::storage::sqlite::SkillRecord;
@@ -39,6 +41,28 @@ pub struct ResolvedSlice {
     pub token_estimate: usize,
     pub priority: u8,
     pub required: bool,
+    packing: SlicePackingMetadata,
+}
+
+/// Canonical scoring metadata retained when a source becomes part of a task kit.
+/// The rendered content remains in `ResolvedSlice`, without a second copy here.
+#[derive(Debug, Clone)]
+struct SlicePackingMetadata {
+    slice_type: SliceType,
+    utility_score: f32,
+    coverage_group: Option<String>,
+    tags: Vec<String>,
+}
+
+impl From<&SkillSlice> for SlicePackingMetadata {
+    fn from(slice: &SkillSlice) -> Self {
+        Self {
+            slice_type: slice.slice_type,
+            utility_score: slice.utility_score,
+            coverage_group: slice.coverage_group.clone(),
+            tags: slice.tags.clone(),
+        }
+    }
 }
 
 /// A slice that was skipped during loading.
@@ -57,6 +81,7 @@ struct SliceDependency {
 
 struct SliceSelection {
     slices: Vec<ResolvedSlice>,
+    roots: HashSet<String>,
     dependencies: Vec<SliceDependency>,
     skipped: Vec<SkippedSlice>,
 }
@@ -139,7 +164,7 @@ impl<'a> MetaSkillManager<'a> {
     pub fn load(
         &self,
         meta_skill: &MetaSkill,
-        token_budget: usize,
+        budget: &TokenBudget,
         condition_ctx: &ConditionContext,
     ) -> Result<MetaSkillLoadResult> {
         let mut resolved_slices: Vec<ResolvedSlice> = Vec::new();
@@ -166,7 +191,13 @@ impl<'a> MetaSkillManager<'a> {
                     skipped.extend(selection.skipped);
                     for slice in selection.slices {
                         for condition in &slice_ref.conditions {
-                            if let SliceCondition::DependsOn { skill_id, slice_id } = condition {
+                            if let SliceCondition::DependsOn { skill_id, slice_id } = condition
+                                && selection.roots.contains(&slice.slice_id)
+                                && (slice.skill_id != *skill_id || slice.slice_id != *slice_id)
+                            {
+                                // Only requested roots inherit the reference's
+                                // conditions. Applying them to auto-included
+                                // prerequisites can invent dependency cycles.
                                 slice_dependencies.push(SliceDependency {
                                     dependent: (slice.skill_id.clone(), slice.slice_id.clone()),
                                     prerequisite: (skill_id.clone(), slice_id.clone()),
@@ -206,17 +237,43 @@ impl<'a> MetaSkillManager<'a> {
                 .then_with(|| b.priority.cmp(&a.priority))
         });
 
-        let (mut packed_slices, _) =
-            Self::pack_within_budget(meta_skill, resolved_slices, token_budget, &mut skipped)?;
+        let mut packed_slices = if let Some(contract) = &budget.contract {
+            Self::pack_with_contract(
+                meta_skill,
+                &resolved_slices,
+                &slice_dependencies,
+                condition_ctx.loaded_slices,
+                budget,
+                contract,
+                &mut skipped,
+            )?
+        } else {
+            // Uncontracted kits retain their curated priority ordering and
+            // exact rendered-budget accounting.
+            Self::pack_within_budget(
+                meta_skill,
+                resolved_slices.clone(),
+                budget.tokens,
+                &mut skipped,
+            )?
+            .0
+        };
 
-        // Optional fragments whose prerequisites did not fit must not ship on
-        // their own. Required fragments still fail closed in validation.
-        Self::omit_incomplete_optional_slices(
-            &mut packed_slices,
-            &slice_dependencies,
-            condition_ctx.loaded_slices,
-            &mut skipped,
-        );
+        // Never leave optional guidance without its source policies or
+        // transitive prerequisites. Removing one can make another incomplete.
+        loop {
+            let previous_count = packed_slices.len();
+            Self::omit_unsafe_optional_sources(&resolved_slices, &mut packed_slices, &mut skipped)?;
+            Self::omit_incomplete_optional_slices(
+                &mut packed_slices,
+                &slice_dependencies,
+                condition_ctx.loaded_slices,
+                &mut skipped,
+            );
+            if previous_count == packed_slices.len() {
+                break;
+            }
+        }
         Self::validate_packed_dependencies(
             &packed_slices,
             &slice_dependencies,
@@ -375,7 +432,7 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
-        let selected_slices = if slice_ref.slice_ids.is_empty() {
+        let mut selected_slices = if slice_ref.slice_ids.is_empty() {
             self.select_by_level(&all_slices, slice_ref.level)
         } else {
             all_slices
@@ -393,8 +450,25 @@ impl<'a> MetaSkillManager<'a> {
             });
         }
 
+        let roots = selected_slices
+            .iter()
+            .map(|slice| slice.id.clone())
+            .collect();
+
+        // Selecting individual rules must not remove the source's safety
+        // invariants. Inactive policies still obey their context predicates.
+        for policy in all_slices
+            .iter()
+            .filter(|slice| slice.slice_type == SliceType::Policy)
+        {
+            if !selected_slices.iter().any(|slice| slice.id == policy.id) {
+                selected_slices.push(policy.clone());
+            }
+        }
+
         let mut selection = SliceSelection {
             slices: Vec::new(),
+            roots,
             dependencies: Vec::new(),
             skipped: Vec::new(),
         };
@@ -423,7 +497,7 @@ impl<'a> MetaSkillManager<'a> {
                         slice_id: Some(slice.id.clone()),
                         reason: SkipReason::ResolutionError(message),
                     };
-                    if slice_ref.required {
+                    if slice_ref.required || slice.slice_type == SliceType::Policy {
                         return SliceResolution::Skipped(skip);
                     }
                     selection.skipped.push(skip);
@@ -448,6 +522,7 @@ impl<'a> MetaSkillManager<'a> {
                     token_estimate: selected.token_estimate,
                     priority: slice_ref.priority,
                     required: slice_ref.required,
+                    packing: SlicePackingMetadata::from(selected),
                 });
             }
         }
@@ -550,6 +625,258 @@ impl<'a> MetaSkillManager<'a> {
         // and safe dependency loading. Fuzzy search (FTS) is appropriate for
         // user queries but not for spec resolution.
         self.ctx.db.get_skill(skill_id).ok().flatten()
+    }
+
+    /// Source IDs and block IDs may contain separators. Length-prefixing the
+    /// source keeps the core packer's identities collision-free.
+    fn packing_id(skill_id: &str, slice_id: &str) -> String {
+        format!("slice:{}:{skill_id}:{slice_id}", skill_id.len())
+    }
+
+    fn qualify_contract(contract: &PackContract, slices: &[ResolvedSlice]) -> Result<PackContract> {
+        let mut qualified = contract.clone();
+        qualified.mandatory_slices = contract
+            .mandatory_slices
+            .iter()
+            .map(|id| {
+                let matching: Vec<_> = slices
+                    .iter()
+                    .filter(|slice| {
+                        slice.slice_id == *id
+                            || format!("{}:{}", slice.skill_id, slice.slice_id) == *id
+                    })
+                    .collect();
+                match matching.as_slice() {
+                    [slice] => Ok(Self::packing_id(&slice.skill_id, &slice.slice_id)),
+                    [] => Err(MsError::ValidationFailed(format!(
+                        "meta-skill contract '{}' requires missing or inactive slice '{id}'",
+                        contract.id
+                    ))),
+                    _ => Err(MsError::ValidationFailed(format!(
+                        "meta-skill contract '{}' has ambiguous mandatory slice '{id}'; use a unique skill_id:slice_id reference",
+                        contract.id
+                    ))),
+                }
+            })
+            .collect::<Result<_>>()?;
+        Ok(qualified)
+    }
+
+    fn pack_with_contract(
+        meta_skill: &MetaSkill,
+        slices: &[ResolvedSlice],
+        dependencies: &[SliceDependency],
+        previously_loaded: &HashSet<(String, String)>,
+        budget: &TokenBudget,
+        contract: &PackContract,
+        skipped: &mut Vec<SkippedSlice>,
+    ) -> Result<Vec<ResolvedSlice>> {
+        let header_tokens = Self::render_header(meta_skill).len().div_ceil(4);
+        let available = budget.tokens.checked_sub(header_tokens).ok_or_else(|| {
+            MsError::ValidationFailed(format!(
+                "meta-skill header needs {header_tokens} tokens but budget is {}",
+                budget.tokens
+            ))
+        })?;
+        let mut constraints = PackConstraints::new(available, budget.max_per_group);
+        constraints.contract = Some(Self::qualify_contract(contract, slices)?);
+
+        let mut prerequisites: HashMap<_, Vec<_>> = HashMap::new();
+        for dependency in dependencies {
+            if !previously_loaded.contains(&dependency.prerequisite) {
+                prerequisites
+                    .entry(dependency.dependent.clone())
+                    .or_default()
+                    .push(Self::packing_id(
+                        &dependency.prerequisite.0,
+                        &dependency.prerequisite.1,
+                    ));
+            }
+        }
+
+        let mut candidates = Vec::new();
+        let mut resolved_by_id = HashMap::new();
+        let mut candidate_sources = HashMap::new();
+        let mut policy_ids: HashMap<&str, Vec<String>> = HashMap::new();
+        for slice in slices {
+            let id = Self::packing_id(&slice.skill_id, &slice.slice_id);
+            let mut requires = prerequisites
+                .remove(&(slice.skill_id.clone(), slice.slice_id.clone()))
+                .unwrap_or_default();
+            requires.sort();
+            requires.dedup();
+            if slice.required {
+                constraints
+                    .mandatory_slices
+                    .push(MandatorySlice::ById(id.clone()));
+            }
+            if slice.packing.slice_type == SliceType::Policy {
+                policy_ids
+                    .entry(slice.skill_id.as_str())
+                    .or_default()
+                    .push(id.clone());
+            }
+            // As in ordinary disclosure, reserve an independent rendering
+            // upper bound per slice. Shared headings may use fewer tokens,
+            // but changing selection order can never exceed the hard budget.
+            let rendered_bytes = Self::source_heading(&slice.skill_id)
+                .len()
+                .saturating_add(slice.content.len())
+                .saturating_add(2);
+            candidates.push(SkillSlice {
+                id: id.clone(),
+                slice_type: slice.packing.slice_type,
+                token_estimate: rendered_bytes.div_ceil(4),
+                utility_score: slice.packing.utility_score * (1.0 + f32::from(slice.priority)),
+                coverage_group: slice.packing.coverage_group.clone(),
+                tags: slice.packing.tags.clone(),
+                requires,
+                condition: None,
+                section_title: None,
+                content: slice.content.clone(),
+            });
+            candidate_sources.insert(id.clone(), slice.skill_id.as_str());
+            resolved_by_id.insert(id, slice);
+        }
+
+        let pack = |candidates: &[SkillSlice], constraints: &PackConstraints| {
+            ConstrainedPacker
+                .pack(candidates, constraints, budget.mode)
+                .map_err(|error| {
+                    MsError::ValidationFailed(format!(
+                        "meta-skill contract '{}': {error}",
+                        contract.id
+                    ))
+                })
+        };
+        let mut packed = pack(&candidates, &constraints)?;
+        loop {
+            let included_ids: HashSet<_> = packed
+                .slices
+                .iter()
+                .map(|slice| slice.id.as_str())
+                .collect();
+            let included_sources: HashSet<_> = included_ids
+                .iter()
+                .filter_map(|id| resolved_by_id.get(*id).map(|slice| slice.skill_id.as_str()))
+                .collect();
+            let unsafe_source = slices
+                .iter()
+                .map(|slice| slice.skill_id.as_str())
+                .find(|source| {
+                    included_sources.contains(*source)
+                        && policy_ids.get(*source).is_some_and(|ids| {
+                            ids.iter().any(|id| !included_ids.contains(id.as_str()))
+                        })
+                });
+            let Some(source) = unsafe_source else {
+                break;
+            };
+
+            // A policy can itself require ordinary guidance. Reciprocal
+            // "requires policy" edges would create cycles, so refine hard
+            // constraints instead. Each pass protects or removes one source.
+            let mut guarded = constraints.clone();
+            guarded
+                .mandatory_slices
+                .extend(policy_ids[source].iter().cloned().map(MandatorySlice::ById));
+            match pack(&candidates, &guarded) {
+                Ok(safe_pack) => {
+                    constraints = guarded;
+                    packed = safe_pack;
+                }
+                Err(error) => {
+                    let required_source = slices
+                        .iter()
+                        .any(|slice| slice.skill_id == source && slice.required)
+                        || constraints.contract.as_ref().is_some_and(|contract| {
+                            contract.mandatory_slices.iter().any(|id| {
+                                candidate_sources
+                                    .get(id)
+                                    .is_some_and(|candidate| *candidate == source)
+                            })
+                        });
+                    if required_source {
+                        return Err(error);
+                    }
+                    candidates.retain(|slice| {
+                        candidate_sources
+                            .get(&slice.id)
+                            .is_none_or(|candidate| *candidate != source)
+                    });
+                    packed = pack(&candidates, &constraints)?;
+                }
+            }
+        }
+
+        let mut included = HashSet::new();
+        let mut selected = Vec::new();
+        for slice in packed.slices {
+            if let Some(resolved) = resolved_by_id.get(&slice.id) {
+                included.insert((resolved.skill_id.as_str(), resolved.slice_id.as_str()));
+                selected.push((*resolved).clone());
+            }
+        }
+        for slice in slices {
+            if !included.contains(&(slice.skill_id.as_str(), slice.slice_id.as_str())) {
+                skipped.push(SkippedSlice {
+                    skill_id: slice.skill_id.clone(),
+                    slice_id: Some(slice.slice_id.clone()),
+                    reason: SkipReason::ResolutionError(
+                        "omitted by the contract's budget or group constraints".into(),
+                    ),
+                });
+            }
+        }
+        Ok(selected)
+    }
+
+    fn omit_unsafe_optional_sources(
+        all_slices: &[ResolvedSlice],
+        selected: &mut Vec<ResolvedSlice>,
+        skipped: &mut Vec<SkippedSlice>,
+    ) -> Result<()> {
+        let included: HashSet<_> = selected
+            .iter()
+            .map(|slice| (slice.skill_id.as_str(), slice.slice_id.as_str()))
+            .collect();
+        let included_sources: HashSet<_> = selected
+            .iter()
+            .map(|slice| slice.skill_id.as_str())
+            .collect();
+        let unsafe_sources: HashSet<_> = all_slices
+            .iter()
+            .filter(|slice| {
+                slice.packing.slice_type == SliceType::Policy
+                    && included_sources.contains(slice.skill_id.as_str())
+                    && !included.contains(&(slice.skill_id.as_str(), slice.slice_id.as_str()))
+            })
+            .map(|slice| slice.skill_id.clone())
+            .collect();
+        if let Some(required) = selected
+            .iter()
+            .find(|slice| slice.required && unsafe_sources.contains(&slice.skill_id))
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "required source '{}' cannot be loaded without its active policies",
+                required.skill_id
+            )));
+        }
+        selected.retain(|slice| {
+            if unsafe_sources.contains(&slice.skill_id) {
+                skipped.push(SkippedSlice {
+                    skill_id: slice.skill_id.clone(),
+                    slice_id: Some(slice.slice_id.clone()),
+                    reason: SkipReason::ResolutionError(
+                        "the source's active policies did not fit the token budget".into(),
+                    ),
+                });
+                false
+            } else {
+                true
+            }
+        });
+        Ok(())
     }
 
     fn pack_within_budget(
@@ -751,6 +1078,12 @@ mod tests {
             token_estimate: 1, // Deliberately stale: packing must count rendered content.
             priority: 10,
             required,
+            packing: SlicePackingMetadata {
+                slice_type: SliceType::Rule,
+                utility_score: 1.0,
+                coverage_group: Some("rules".into()),
+                tags: Vec::new(),
+            },
         }
     }
 
@@ -843,6 +1176,182 @@ mod tests {
         assert!(
             MetaSkillManager::validate_packed_dependencies(&packed, &dependencies, &HashSet::new())
                 .is_ok()
+        );
+    }
+
+    fn contract_budget(tokens: usize, contract: PackContract) -> TokenBudget {
+        TokenBudget {
+            tokens,
+            mode: crate::core::disclosure::PackMode::Balanced,
+            max_per_group: 10,
+            contract: Some(contract),
+        }
+    }
+
+    fn pack_contract_slices(
+        slices: &[ResolvedSlice],
+        dependencies: &[SliceDependency],
+        budget: &TokenBudget,
+    ) -> Result<Vec<ResolvedSlice>> {
+        MetaSkillManager::pack_with_contract(
+            &budget_meta_skill(),
+            slices,
+            dependencies,
+            &HashSet::new(),
+            budget,
+            budget.contract.as_ref().expect("test contract"),
+            &mut Vec::new(),
+        )
+    }
+
+    #[test]
+    fn meta_contract_requires_collective_coverage_and_counts_rendered_output() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let rule = budget_slice("rules-source", "rule", "Check the inputs.", false);
+        let mut command = budget_slice("commands-source", "command", "Run the check.", false);
+        command.packing.slice_type = SliceType::Command;
+        command.packing.coverage_group = Some("commands".into());
+        let mut pitfall = budget_slice("pitfalls-source", "pitfall", "Avoid stale output.", false);
+        pitfall.packing.slice_type = SliceType::Pitfall;
+        pitfall.packing.coverage_group = Some("pitfalls".into());
+        let slices = vec![rule, command, pitfall];
+        let budget = contract_budget(500, PackContractPreset::Debug.contract());
+        let packed = pack_contract_slices(&slices, &[], &budget).unwrap();
+        assert_eq!(packed.len(), 3);
+        let content = MetaSkillManager::render_packed_content(&packed, &budget_meta_skill());
+        assert!(content.len().div_ceil(4) <= budget.tokens);
+
+        let error = pack_contract_slices(&slices[..2], &[], &budget).unwrap_err();
+        assert!(error.to_string().contains("pitfalls"));
+    }
+
+    #[test]
+    fn meta_contract_qualifies_mandatory_ids_and_rejects_ambiguity() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let slices = vec![
+            budget_slice("alpha", "rule", "ALPHA", false),
+            budget_slice("bravo", "rule", "BRAVO", false),
+        ];
+        let mut contract = PackContractPreset::Complete.contract();
+        contract.mandatory_slices = vec!["alpha:rule".into()];
+        contract.max_per_group = Some(1);
+        let budget = contract_budget(200, contract.clone());
+        let packed = pack_contract_slices(&slices, &[], &budget).unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].skill_id, "alpha");
+
+        contract.mandatory_slices = vec!["rule".into()];
+        assert!(
+            MetaSkillManager::qualify_contract(&contract, &slices)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        contract.mandatory_slices = vec!["alpha:absent".into()];
+        assert!(
+            MetaSkillManager::qualify_contract(&contract, &slices)
+                .unwrap_err()
+                .to_string()
+                .contains("missing or inactive")
+        );
+
+        let colliding_display_ids = vec![
+            budget_slice("a:b", "c", "FIRST", false),
+            budget_slice("a", "b:c", "SECOND", false),
+        ];
+        assert_ne!(
+            MetaSkillManager::packing_id("a:b", "c"),
+            MetaSkillManager::packing_id("a", "b:c")
+        );
+        contract.mandatory_slices = vec!["a:b:c".into()];
+        assert!(
+            MetaSkillManager::qualify_contract(&contract, &colliding_display_ids)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+    }
+
+    #[test]
+    fn meta_contract_preserves_source_tags_and_group_limits() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let ordinary = budget_slice("alpha", "rule", "EQUAL_CONTENT", false);
+        let mut preferred = budget_slice("bravo", "rule", "EQUAL_CONTENT", false);
+        preferred.packing.tags.push("preferred".into());
+        let slices = vec![ordinary, preferred];
+        let mut contract = PackContractPreset::Complete.contract();
+        contract.max_per_group = Some(1);
+        contract.tag_weights = Some(HashMap::from([("preferred".into(), 5.0)]));
+        let budget = contract_budget(200, contract);
+        let packed = pack_contract_slices(&slices, &[], &budget).unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].skill_id, "bravo");
+    }
+
+    #[test]
+    fn meta_contract_drops_optional_source_when_its_policy_closure_cannot_fit() {
+        use crate::core::pack_contracts::PackContractPreset;
+
+        let optional = budget_slice("optional", "step", "OPTIONAL_STEP", false);
+        let mut policy = budget_slice(
+            "optional",
+            "policy-confirm",
+            &"SAFETY_POLICY ".repeat(100),
+            false,
+        );
+        policy.packing.slice_type = SliceType::Policy;
+        policy.packing.coverage_group = Some("policy".into());
+        let mut prerequisite = budget_slice("optional", "preflight", "PREFLIGHT", false);
+        prerequisite.packing.slice_type = SliceType::Command;
+        prerequisite.packing.coverage_group = Some("commands".into());
+        let required = budget_slice("foundation", "rule", "REQUIRED_FOUNDATION", true);
+        let mut slices = vec![optional, policy, prerequisite, required];
+        let dependencies = vec![SliceDependency {
+            dependent: ("optional".into(), "policy-confirm".into()),
+            prerequisite: ("optional".into(), "preflight".into()),
+        }];
+        let budget = contract_budget(100, PackContractPreset::Complete.contract());
+        let packed = pack_contract_slices(&slices, &dependencies, &budget).unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].skill_id, "foundation");
+
+        let generous = contract_budget(1000, PackContractPreset::Complete.contract());
+        let packed = pack_contract_slices(&slices, &dependencies, &generous).unwrap();
+        for id in ["step", "policy-confirm", "preflight"] {
+            assert!(packed.iter().any(|slice| slice.slice_id == id));
+        }
+        let rendered = MetaSkillManager::render_packed_content(&packed, &budget_meta_skill());
+        assert!(rendered.len().div_ceil(4) <= generous.tokens);
+
+        slices[0].required = true;
+        assert!(pack_contract_slices(&slices, &dependencies, &budget).is_err());
+    }
+
+    #[test]
+    fn uncontracted_meta_pack_never_emits_optional_guidance_without_its_policy() {
+        let optional = budget_slice("optional", "step", "OPTIONAL_STEP", false);
+        let mut policy = budget_slice("optional", "policy", &"SAFETY_POLICY ".repeat(100), false);
+        policy.packing.slice_type = SliceType::Policy;
+        let foundation = budget_slice("foundation", "rule", "REQUIRED_FOUNDATION", true);
+        let slices = vec![foundation, optional, policy];
+        let mut skipped = Vec::new();
+        let (mut packed, _) = MetaSkillManager::pack_within_budget(
+            &budget_meta_skill(),
+            slices.clone(),
+            100,
+            &mut skipped,
+        )
+        .unwrap();
+        MetaSkillManager::omit_unsafe_optional_sources(&slices, &mut packed, &mut skipped).unwrap();
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].skill_id, "foundation");
+        assert!(
+            skipped
+                .iter()
+                .any(|slice| slice.slice_id.as_deref() == Some("step"))
         );
     }
 
@@ -1084,14 +1593,8 @@ mod tests {
 
     #[test]
     fn resolved_slice_clone() {
-        let slice = ResolvedSlice {
-            skill_id: "skill-a".to_string(),
-            slice_id: "slice-1".to_string(),
-            content: "content".to_string(),
-            token_estimate: 100,
-            priority: 5,
-            required: true,
-        };
+        let mut slice = budget_slice("skill-a", "slice-1", "content", true);
+        slice.token_estimate = 100;
         let cloned = slice.clone();
         assert_eq!(cloned.skill_id, "skill-a");
         assert_eq!(cloned.token_estimate, 100);
@@ -1099,14 +1602,7 @@ mod tests {
 
     #[test]
     fn resolved_slice_debug() {
-        let slice = ResolvedSlice {
-            skill_id: "skill-a".to_string(),
-            slice_id: "slice-1".to_string(),
-            content: "content".to_string(),
-            token_estimate: 100,
-            priority: 5,
-            required: true,
-        };
+        let slice = budget_slice("skill-a", "slice-1", "content", true);
         let debug = format!("{:?}", slice);
         assert!(debug.contains("ResolvedSlice"));
         assert!(debug.contains("skill-a"));

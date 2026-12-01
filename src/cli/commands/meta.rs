@@ -312,7 +312,13 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         loaded_slices: &HashSet::new(),
     };
 
-    let result = manager.load(&meta_skill, args.budget, &condition_ctx)?;
+    let budget = crate::core::disclosure::TokenBudget {
+        tokens: args.budget,
+        mode: crate::core::disclosure::PackMode::Balanced,
+        max_per_group: usize::MAX,
+        contract: None,
+    };
+    let result = manager.load(&meta_skill, &budget, &condition_ctx)?;
 
     if args.json || ctx.output_format != OutputFormat::Human {
         let json_output = serde_json::json!({

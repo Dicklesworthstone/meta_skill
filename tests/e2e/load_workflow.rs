@@ -1417,7 +1417,7 @@ fn manual_load_finds_inherited_capability_providers() -> Result<()> {
 }
 
 #[test]
-fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Result<()> {
+fn test_meta_pack_enforces_rendered_budget_and_applies_contracts() -> Result<()> {
     use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
 
     let mut fixture = E2EFixture::new("meta_pack_budget");
@@ -1494,7 +1494,20 @@ fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Re
         );
         assert!(!output.stdout.contains("REQUIRED_META_PAYLOAD"));
     }
-    for contract_arg in ["--contract", "--contract-id"] {
+    std::fs::write(
+        fixture.ms_root.join("contracts.json"),
+        serde_json::to_string_pretty(&serde_json::json!([{
+            "id": "meta-required",
+            "description": "Preserve the canonical deployment rule",
+            "required_groups": ["rules"],
+            "mandatory_slices": ["meta-source:preserved-meta-rule"],
+            "max_per_group": 1
+        }]))?,
+    )?;
+    for (contract_arg, contract_id) in [
+        ("--contract", "complete"),
+        ("--contract-id", "meta-required"),
+    ] {
         let output = fixture.run_ms(&[
             "--robot",
             "load",
@@ -1502,12 +1515,34 @@ fn test_meta_pack_enforces_rendered_budget_and_rejects_ignored_contracts() -> Re
             "--pack",
             "500",
             contract_arg,
-            "complete",
+            contract_id,
             "--no-track",
         ]);
-        assert!(!output.success);
-        fixture.assert_output_contains(&output, "pack contracts are not supported for meta-skills");
+        fixture.assert_success(&output, "apply meta-skill pack contract");
+        let result = output.json();
+        assert!(
+            result["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("REQUIRED_META_PAYLOAD")
+        );
     }
+    let output = fixture.run_ms(&["--robot", "load", "required-meta", "--contract", "complete"]);
+    assert!(!output.success);
+    fixture.assert_output_contains(&output, "--contract requires --pack");
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "required-meta",
+        "--pack",
+        "500",
+        "--contract",
+        "complete",
+        "--contract-id",
+        "meta-required",
+    ]);
+    assert!(!output.success);
+    fixture.assert_output_contains(&output, "use either --contract or --contract-id");
 
     std::fs::write(
         &meta_path,
@@ -2069,6 +2104,348 @@ mod meta_source_resolution {
         assert_eq!(result["data"]["slices_loaded"], 1);
         assert_eq!(result["data"]["slices_skipped"], 2);
         assert_eq!(result["data"]["tokens_used"].as_u64().unwrap(), used);
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_contract_combines_coverage_and_preserves_active_policies() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_contract_collective_coverage");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let mut source = source_spec(
+            "contract-source",
+            &[
+                ("ship", "SHIP_GUIDANCE"),
+                ("preflight", "PREFLIGHT_CHECK"),
+                (
+                    "policy-approval",
+                    "::: requires preflight :::\nAPPROVAL_REQUIRED",
+                ),
+                (
+                    "policy-inactive",
+                    "::: if file:absent.flag :::\nINACTIVE_POLICY_MUST_STAY_OUT\n::: endif :::",
+                ),
+            ],
+        );
+        source.sections[0].blocks[1].block_type = BlockType::Command;
+        let mut cautions = source_spec("contract-cautions", &[("warning", "CAUTION_GUIDANCE")]);
+        cautions.sections[0].blocks[0].block_type = BlockType::Pitfall;
+        index_spec(&mut fixture, &source)?;
+        index_spec(&mut fixture, &cautions)?;
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("contract-source", &["ship"], true),
+                source_ref("contract-cautions", &["warning"], false),
+            ],
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            "1000",
+            "--contract",
+            "debug",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "satisfy debug coverage across source skills");
+        let result = output.json();
+        let content = result["data"]["content"].as_str().unwrap();
+        for expected in [
+            "SHIP_GUIDANCE",
+            "PREFLIGHT_CHECK",
+            "APPROVAL_REQUIRED",
+            "CAUTION_GUIDANCE",
+        ] {
+            assert!(content.contains(expected), "missing {expected}: {content}");
+        }
+        assert!(!content.contains("INACTIVE_POLICY_MUST_STAY_OUT"));
+        assert!(!content.contains(":::"));
+        assert_eq!(result["data"]["slices_loaded"], 4);
+        let used = result["data"]["tokens_used"].as_u64().unwrap() as usize;
+        assert_eq!(used, content.len().div_ceil(4));
+        assert!(used <= 1000);
+
+        let too_small = (used - 1).to_string();
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            &too_small,
+            "--contract",
+            "debug",
+            "--no-track",
+        ]);
+        assert!(!output.success, "required contract and policies must fit");
+        assert!(!output.stdout.contains("SHIP_GUIDANCE"));
+
+        std::fs::write(
+            fixture.ms_root.join("contracts.json"),
+            serde_json::to_string_pretty(&serde_json::json!([{
+                "id": "inactive-policy",
+                "description": "Must not reactivate context-filtered content",
+                "required_groups": [],
+                "mandatory_slices": ["contract-source:policy-inactive"]
+            }]))?,
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            "1000",
+            "--contract-id",
+            "inactive-policy",
+            "--no-track",
+        ]);
+        assert!(!output.success);
+        fixture.assert_output_contains(&output, "missing or inactive");
+        assert!(!output.stdout.contains("INACTIVE_POLICY_MUST_STAY_OUT"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_contract_namespaces_ids_and_uses_source_tag_weights() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_contract_ids_and_weights");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let alpha = source_spec("alpha", &[("shared", "ALPHA_PAYLOAD")]);
+        let mut bravo = source_spec("bravo", &[("shared", "BRAVO_PAYLOAD")]);
+        bravo.metadata.tags.push("preferred".into());
+        index_spec(&mut fixture, &alpha)?;
+        index_spec(&mut fixture, &bravo)?;
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("alpha", &["shared"], false),
+                source_ref("bravo", &["shared"], false),
+            ],
+        )?;
+        std::fs::write(
+            fixture.ms_root.join("contracts.json"),
+            serde_json::to_string_pretty(&serde_json::json!([
+                {
+                    "id": "pick-alpha",
+                    "description": "Require one exact source block",
+                    "required_groups": ["rules"],
+                    "mandatory_slices": ["alpha:shared"],
+                    "max_per_group": 1
+                },
+                {
+                    "id": "weighted",
+                    "description": "Choose the source with the preferred tag",
+                    "required_groups": [],
+                    "mandatory_slices": [],
+                    "max_per_group": 1,
+                    "tag_weights": {"preferred": 5.0}
+                },
+                {
+                    "id": "ambiguous",
+                    "description": "A shared bare block ID must be rejected",
+                    "required_groups": [],
+                    "mandatory_slices": ["shared"]
+                },
+                {
+                    "id": "missing",
+                    "description": "Unavailable mandatory content must fail closed",
+                    "required_groups": [],
+                    "mandatory_slices": ["alpha:absent"]
+                }
+            ]))?,
+        )?;
+        for (contract, expected, excluded) in [
+            ("pick-alpha", "ALPHA_PAYLOAD", "BRAVO_PAYLOAD"),
+            ("weighted", "BRAVO_PAYLOAD", "ALPHA_PAYLOAD"),
+        ] {
+            let output = fixture.run_ms(&[
+                "--robot",
+                "load",
+                "resolution-kit",
+                "--pack",
+                "1000",
+                "--contract-id",
+                contract,
+                "--no-track",
+            ]);
+            fixture.assert_success(&output, "apply cross-source contract constraints");
+            let result = output.json();
+            let content = result["data"]["content"].as_str().unwrap();
+            assert!(content.contains(expected));
+            assert!(!content.contains(excluded));
+            assert_eq!(result["data"]["slices_loaded"], 1);
+        }
+        for (contract, diagnostic) in [
+            ("ambiguous", "ambiguous mandatory slice"),
+            ("missing", "missing or inactive slice"),
+        ] {
+            let output = fixture.run_ms(&[
+                "--robot",
+                "load",
+                "resolution-kit",
+                "--pack",
+                "1000",
+                "--contract-id",
+                contract,
+                "--no-track",
+            ]);
+            assert!(!output.success);
+            fixture.assert_output_contains(&output, diagnostic);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_optional_source_can_drop_but_cannot_lose_its_policy() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_optional_source_policy");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let large_policy = "REQUIRED_SAFETY_TEXT ".repeat(200);
+        let optional = source_spec(
+            "optional-source",
+            &[
+                ("step", "UNSAFE_WITHOUT_POLICY"),
+                ("policy-safety", &large_policy),
+            ],
+        );
+        let required = source_spec("foundation", &[("rule", "FOUNDATION_GUIDANCE")]);
+        index_spec(&mut fixture, &optional)?;
+        index_spec(&mut fixture, &required)?;
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("optional-source", &["step"], false),
+                source_ref("missing-source", &["unknown"], false),
+                source_ref("foundation", &["rule"], true),
+            ],
+        )?;
+        for contracted in [false, true] {
+            let mut args = vec![
+                "--robot",
+                "load",
+                "resolution-kit",
+                "--pack",
+                "150",
+                "--no-track",
+            ];
+            if contracted {
+                args.extend(["--contract", "complete"]);
+            }
+            let output = fixture.run_ms(&args);
+            fixture.assert_success(&output, "skip optional source with unaffordable policies");
+            let result = output.json();
+            let content = result["data"]["content"].as_str().unwrap();
+            assert!(content.contains("FOUNDATION_GUIDANCE"));
+            assert!(!content.contains("UNSAFE_WITHOUT_POLICY"));
+            assert!(!content.contains("REQUIRED_SAFETY_TEXT"));
+            assert_eq!(result["data"]["slices_loaded"], 1);
+            assert_eq!(
+                result["data"]["tokens_used"].as_u64().unwrap() as usize,
+                content.len().div_ceil(4)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_contract_preserves_repeated_conditional_prerequisites() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_contract_conditional_prerequisite");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let source = source_spec(
+            "conditional-source",
+            &[
+                ("preflight", "PREFLIGHT_GUIDANCE"),
+                ("step", "::: requires preflight :::\nDEPENDENT_GUIDANCE"),
+            ],
+        );
+        index_spec(&mut fixture, &source)?;
+        let mut dependent = source_ref("conditional-source", &["step"], true);
+        dependent
+            .conditions
+            .push(ms::meta_skills::SliceCondition::DependsOn {
+                skill_id: "conditional-source".into(),
+                slice_id: "preflight".into(),
+            });
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("conditional-source", &["preflight"], false),
+                dependent,
+            ],
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            "1000",
+            "--contract",
+            "complete",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "preserve the previously selected prerequisite");
+        let result = output.json();
+        let content = result["data"]["content"].as_str().unwrap();
+        assert!(content.contains("PREFLIGHT_GUIDANCE"));
+        assert!(content.contains("DEPENDENT_GUIDANCE"));
+        assert_eq!(result["data"]["slices_loaded"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_meta_contract_does_not_apply_root_conditions_to_policy_prerequisites() -> Result<()> {
+        let mut fixture = E2EFixture::new("meta_contract_policy_condition_scope");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let source = source_spec(
+            "policy-source",
+            &[
+                ("preflight", "PREFLIGHT_GUIDANCE"),
+                (
+                    "policy-approval",
+                    "::: requires preflight :::\nAPPROVAL_POLICY",
+                ),
+                ("step", "DEPENDENT_GUIDANCE"),
+            ],
+        );
+        index_spec(&mut fixture, &source)?;
+        let mut dependent = source_ref("policy-source", &["step"], true);
+        dependent
+            .conditions
+            .push(ms::meta_skills::SliceCondition::DependsOn {
+                skill_id: "policy-source".into(),
+                slice_id: "policy-approval".into(),
+            });
+        write_meta(
+            &fixture,
+            vec![
+                source_ref("policy-source", &["policy-approval"], false),
+                dependent,
+            ],
+        )?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "resolution-kit",
+            "--pack",
+            "1000",
+            "--contract",
+            "complete",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "preserve the policy prerequisite DAG");
+        let result = output.json();
+        let content = result["data"]["content"].as_str().unwrap();
+        for expected in [
+            "PREFLIGHT_GUIDANCE",
+            "APPROVAL_POLICY",
+            "DEPENDENT_GUIDANCE",
+        ] {
+            assert!(content.contains(expected), "missing {expected}: {content}");
+        }
+        assert_eq!(result["data"]["slices_loaded"], 3);
         Ok(())
     }
 }
