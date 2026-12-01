@@ -3,6 +3,8 @@
 //! Provides commands to view evidence linking skills to CASS sessions,
 //! export provenance graphs, and navigate to source sessions.
 
+use std::collections::HashMap;
+
 use clap::{Args, Subcommand};
 use tracing::debug;
 
@@ -43,7 +45,7 @@ pub struct ShowEvidenceArgs {
     #[arg(long)]
     pub excerpts: bool,
 
-    /// Expand full session context via CASS
+    /// Show three surrounding messages of source context via CASS
     #[arg(long)]
     pub expand: bool,
 }
@@ -86,51 +88,63 @@ pub fn run(ctx: &AppContext, args: &EvidenceArgs) -> Result<()> {
     result
 }
 
-fn hydrate_evidence_from_cass(
-    ctx: &AppContext,
-    refs: &mut [EvidenceRef],
-    want_excerpts: bool,
-    want_expand: bool,
-) {
-    if !want_excerpts && !want_expand {
-        return;
-    }
-    let client = crate::cass::CassClient::from_config(&ctx.config.cass);
-    if !client.is_available() {
-        return;
-    }
-    for eref in refs.iter_mut() {
-        if want_expand {
-            if let Ok(expanded) = client.expand_session(&eref.session_id, 3) {
-                let text = expanded
-                    .context_before
-                    .iter()
-                    .chain(expanded.session.messages.iter())
-                    .chain(expanded.context_after.iter())
-                    .map(|m| m.content.as_str())
-                    .filter(|s| !s.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !text.is_empty() {
-                    eref.excerpt = Some(text);
-                    eref.level = EvidenceLevel::Expanded;
-                    continue;
-                }
-            }
+/// Resolve and export each source once per invocation so different rules see
+/// the same snapshot and use the same normalized message indices as mining.
+struct EvidenceHydrator {
+    client: crate::cass::CassClient,
+    sessions: HashMap<String, crate::cass::Session>,
+}
+
+impl EvidenceHydrator {
+    fn new(client: crate::cass::CassClient) -> Self {
+        Self {
+            client,
+            sessions: HashMap::new(),
         }
-        if want_excerpts && eref.excerpt.is_none() {
-            if let Ok(txt) = client.view_excerpt(
-                &eref.session_id,
-                eref.message_range.0 as usize,
-                eref.message_range.1 as usize,
-            ) {
-                let trimmed = txt.trim();
-                if !trimmed.is_empty() {
-                    eref.excerpt = Some(trimmed.to_string());
-                    eref.level = EvidenceLevel::Excerpt;
-                }
+    }
+
+    fn hydrate(&mut self, refs: &mut [EvidenceRef], expand: bool) -> Result<()> {
+        for reference in refs {
+            // Cached excerpts remain useful offline. An explicit expansion
+            // needs its source, so failure must not masquerade as success.
+            if !expand && reference.excerpt.is_some() {
+                continue;
             }
+            if !self.sessions.contains_key(&reference.session_id) {
+                let session = self
+                    .client
+                    .resolve_session_reference(&reference.session_id)?;
+                self.sessions.insert(reference.session_id.clone(), session);
+            }
+            let session = &self.sessions[&reference.session_id];
+            let selected = session.expand_messages(
+                reference.message_range.0 as usize,
+                reference.message_range.1 as usize,
+                if expand { 3 } else { 0 },
+            )?;
+            let text = selected
+                .context_before
+                .iter()
+                .chain(&selected.session.messages)
+                .chain(&selected.context_after)
+                .map(crate::cass::SessionMessage::evidence_text)
+                .filter(|content| !content.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.trim().is_empty() {
+                return Err(MsError::ValidationFailed(format!(
+                    "evidence session {:?} has no text in the requested message range",
+                    reference.session_id
+                )));
+            }
+            reference.excerpt = Some(crate::security::redact_secrets(&text));
+            reference.level = if expand {
+                EvidenceLevel::Expanded
+            } else {
+                EvidenceLevel::Excerpt
+            };
         }
+        Ok(())
     }
 }
 
@@ -147,7 +161,10 @@ fn run_show(ctx: &AppContext, args: &ShowEvidenceArgs) -> Result<()> {
     if let Some(ref rule_id) = args.rule {
         // Show evidence for specific rule
         let mut evidence = ctx.db.get_rule_evidence(&args.skill_id, rule_id)?;
-        hydrate_evidence_from_cass(ctx, &mut evidence, args.excerpts, args.expand);
+        if show_excerpts {
+            EvidenceHydrator::new(crate::cass::CassClient::from_context(ctx))
+                .hydrate(&mut evidence, args.expand)?;
+        }
         if ctx.output_format != OutputFormat::Human {
             show_rule_evidence_robot(&skill.id, rule_id, &evidence)
         } else {
@@ -157,8 +174,9 @@ fn run_show(ctx: &AppContext, args: &ShowEvidenceArgs) -> Result<()> {
         // Show all evidence for skill
         let mut index = ctx.db.get_evidence(&args.skill_id)?;
         if show_excerpts {
+            let mut hydrator = EvidenceHydrator::new(crate::cass::CassClient::from_context(ctx));
             for refs in index.rules.values_mut() {
-                hydrate_evidence_from_cass(ctx, refs, args.excerpts, args.expand);
+                hydrator.hydrate(refs, args.expand)?;
             }
         }
         if ctx.output_format != OutputFormat::Human {
@@ -642,6 +660,155 @@ mod tests {
             evidence: vec![make_evidence_ref("sess-001", 0.85)],
             updated_at: "2025-06-15T10:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn cached_evidence_remains_available_without_cass() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut hydrator = EvidenceHydrator::new(crate::cass::CassClient::with_binary(
+            directory.path().join("cass-unavailable"),
+        ));
+        let mut refs = vec![make_evidence_ref("session", 0.9)];
+        hydrator.hydrate(&mut refs, false).unwrap();
+        assert_eq!(refs[0].excerpt.as_deref(), Some("Example excerpt content"));
+        assert!(hydrator.hydrate(&mut refs, true).is_err());
+        assert_eq!(refs[0].level, EvidenceLevel::Excerpt);
+        refs[0].excerpt = None;
+        refs[0].level = EvidenceLevel::Pointer;
+        assert!(hydrator.hydrate(&mut refs, false).is_err());
+        assert!(refs[0].excerpt.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expanded_evidence_uses_the_requested_range_redacts_and_reuses_the_export() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let records: Vec<_> = (0..9)
+            .map(|index| {
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": if index == 6 {
+                        "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE".to_string()
+                    } else {
+                        format!("SOURCE_MESSAGE_{index}")
+                    }
+                })
+            })
+            .collect();
+        let export = directory.path().join("export.json");
+        std::fs::write(&export, serde_json::to_vec(&records).unwrap()).unwrap();
+        let log = directory.path().join("calls.log");
+        let binary = directory.path().join("cass");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n\
+                 --version) echo 'cass 0.6.0' ;;\n\
+                 export) [ \"$2\" = '/sessions/source.jsonl' ] || exit 7; \
+                 echo export >> '{}'; cat '{}' ;;\n\
+                 *) exit 8 ;;\nesac\n",
+                log.display(),
+                export.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut hydrator = EvidenceHydrator::new(crate::cass::CassClient::with_binary(binary));
+        let mut first = make_evidence_ref("/sessions/source.jsonl", 0.9);
+        first.message_range = (4, 4);
+        let mut second = first.clone();
+        second.message_range = (2, 2);
+        let mut refs = vec![first, second];
+        hydrator.hydrate(&mut refs, true).unwrap();
+        let expanded = refs[0].excerpt.as_deref().unwrap();
+        assert_eq!(refs[0].level, EvidenceLevel::Expanded);
+        assert!(expanded.contains("SOURCE_MESSAGE_1"));
+        assert!(expanded.contains("SOURCE_MESSAGE_4"));
+        assert!(expanded.contains("SOURCE_MESSAGE_7"));
+        assert!(!expanded.contains("SOURCE_MESSAGE_0"));
+        assert!(!expanded.contains("SOURCE_MESSAGE_8"));
+        assert!(!expanded.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(expanded.contains("[REDACTED]"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "export\n");
+
+        let mut pointer = refs[0].clone();
+        pointer.excerpt = None;
+        pointer.level = EvidenceLevel::Pointer;
+        hydrator
+            .hydrate(std::slice::from_mut(&mut pointer), false)
+            .unwrap();
+        assert_eq!(pointer.level, EvidenceLevel::Excerpt);
+        assert_eq!(pointer.excerpt.as_deref(), Some("SOURCE_MESSAGE_4"));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "export\n");
+
+        pointer.message_range = (0, 99);
+        let original = pointer.excerpt.clone();
+        assert!(
+            hydrator
+                .hydrate(std::slice::from_mut(&mut pointer), true)
+                .is_err()
+        );
+        assert_eq!(pointer.excerpt, original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_hydration_preserves_native_tool_only_messages() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let export = directory.path().join("native-export.json");
+        std::fs::write(
+            &export,
+            serde_json::json!([
+                {"type":"assistant", "message":{"role":"assistant", "content":[
+                    {"type":"tool_use", "id":"run-tests", "name":"Bash", "input":{
+                        "command":"cargo test", "token":"AKIAIOSFODNN7EXAMPLE"
+                    }}
+                ]}},
+                {"type":"user", "message":{"role":"user", "content":[
+                    {"type":"tool_result", "tool_use_id":"run-tests", "content":"All tests passed"}
+                ]}}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let binary = directory.path().join("cass");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n\
+                 --version) echo 'cass 0.6.0' ;;\n\
+                 export) cat '{}' ;;\n\
+                 *) exit 8 ;;\nesac\n",
+                export.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut hydrator = EvidenceHydrator::new(crate::cass::CassClient::with_binary(binary));
+        let mut reference = make_evidence_ref("/sessions/native.jsonl", 0.9);
+        reference.message_range = (0, 0);
+        reference.excerpt = None;
+        reference.level = EvidenceLevel::Pointer;
+        hydrator
+            .hydrate(std::slice::from_mut(&mut reference), false)
+            .unwrap();
+        let excerpt = reference.excerpt.as_deref().unwrap();
+        assert!(excerpt.contains("cargo test"));
+        assert!(excerpt.contains("[Tool: Bash]"));
+        assert!(!excerpt.contains("All tests passed"));
+        assert!(!excerpt.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(excerpt.contains("[REDACTED]"));
+        hydrator
+            .hydrate(std::slice::from_mut(&mut reference), true)
+            .unwrap();
+        let expanded = reference.excerpt.as_deref().unwrap();
+        assert!(expanded.contains("cargo test"));
+        assert!(expanded.contains("All tests passed"));
+        assert!(!expanded.contains("AKIAIOSFODNN7EXAMPLE"));
     }
 
     // ── 1. test_evidence_render_empty ───────────────────────────────

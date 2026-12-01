@@ -111,6 +111,342 @@ echo '{"decision":"allow","reason":"stand-in test guard"}'
 
 #[cfg(unix)]
 #[test]
+fn test_incremental_build_refills_after_quality_and_mark_exclusions() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = E2EFixture::new("incremental_build_refill");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    fs::write(
+        fixture.root.join("low-quality.json"),
+        serde_json::json!([{ "role": "user", "content": "hello" }]).to_string(),
+    )?;
+    fs::write(
+        fixture.root.join("useful.json"),
+        serde_json::json!([
+            {"role":"user", "content":"Run the project checks."},
+            {
+                "role":"assistant", "content":"Always run the recorded validation command.",
+                "tool_calls":[{"id":"check", "name":"Bash", "arguments":{"command":"cargo test --workspace"}}],
+            },
+        ])
+        .to_string(),
+    )?;
+    let cass = fixture.root.join("refill-cass");
+    fs::write(
+        &cass,
+        r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    if [ "$2" != '*' ]; then echo '{"hits":[]}'; exit 0; fi
+    case " $* " in
+      *' --cursor next-page '*)
+        echo '{"hits":[{"source_path":"/sessions/useful.jsonl"}],"_meta":{"next_cursor":null}}' ;;
+      *)
+        echo '{"hits":[{"source_path":"/sessions/low-one.jsonl"},{"source_path":"/sessions/low-two.jsonl"},{"source_path":"/sessions/excluded.jsonl"}],"_meta":{"next_cursor":"next-page"}}' ;;
+    esac ;;
+  export)
+    printf '%s\n' "$2" >> "$task_root/export.log"
+    case "$2" in
+      /sessions/low-one.jsonl|/sessions/low-two.jsonl) cat "$task_root/low-quality.json" ;;
+      /sessions/useful.jsonl) cat "$task_root/useful.json" ;;
+      *) exit 64 ;;
+    esac ;;
+  *) exit 64 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let marked = fixture.run_ms(&["--robot", "mark", "excluded", "--anti-pattern"]);
+    fixture.assert_success(&marked, "exclude the last source in the first batch");
+    let marked = fixture.run_ms(&["--robot", "mark", "useful", "--exemplary"]);
+    fixture.assert_success(&marked, "prioritize the useful later source");
+    let built = fixture.root.join("refilled-skill");
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "*",
+            "--sessions",
+            "1",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0.9",
+            "--min-confidence",
+            "0.1",
+            "--no-antipatterns",
+            "--name",
+            "refilled-skill",
+            "--output",
+            built.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(&output, "refill past the rejected candidate batch");
+    assert_eq!(output.json()["status"], "complete");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(built.join("build-manifest.json"))?)?;
+    assert_eq!(manifest["sessions_used"][0]["id"], "useful");
+    assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
+    let exported = fs::read_to_string(fixture.root.join("export.log"))?;
+    for path in ["/sessions/low-one.jsonl", "/sessions/low-two.jsonl"] {
+        assert_eq!(exported.lines().filter(|line| *line == path).count(), 1);
+    }
+    assert!(!exported.contains("/sessions/excluded.jsonl"));
+    let fingerprints =
+        ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+    assert_eq!(
+        fingerprints.count()?,
+        1,
+        "only the published source is consumed"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn test_incremental_build_advances_pages_preserves_output_and_detects_changes() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut fixture = E2EFixture::new("incremental_build_progression");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let records = |command: &str| {
+        serde_json::json!([
+            {"role":"user", "content":"Run the project checks."},
+            {
+                "role":"assistant", "content":"Run the recorded validation command.",
+                "tool_calls":[{"id":"check", "name":"Bash", "arguments":{"command":command}}],
+            },
+        ])
+    };
+    fs::write(
+        fixture.root.join("one.json"),
+        records("cargo test").to_string(),
+    )?;
+    fs::write(
+        fixture.root.join("two.json"),
+        records("cargo check").to_string(),
+    )?;
+    fs::write(
+        fixture.root.join("first-page.json"),
+        serde_json::json!({
+            "hits":[
+                {"source_path":"/sessions/one.jsonl"},
+                {"source_path":"/sessions/one.jsonl"},
+                {"source_path":"/sessions/one.jsonl"},
+            ],
+            "_meta":{"next_cursor":"second-page"},
+        })
+        .to_string(),
+    )?;
+    fs::write(
+        fixture.root.join("second-page.json"),
+        serde_json::json!({
+            "hits":[{"source_path":"/sessions/two.jsonl", "content_hash":"search-domain-hash"}],
+            "_meta":{"next_cursor":null},
+        })
+        .to_string(),
+    )?;
+    let cass = fixture.root.join("incremental-cass");
+    fs::write(
+        &cass,
+        r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    if [ "$2" != '*' ]; then echo '{"hits":[]}'; exit 0; fi
+    shift 2
+    cursor=first-page
+    metadata=false
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --robot) shift ;;
+        --robot-meta) metadata=true; shift ;;
+        --limit|--data-dir) shift 2 ;;
+        --cursor) cursor="$2"; shift 2 ;;
+        *) echo "unexpected search option: $1" >&2; exit 64 ;;
+      esac
+    done
+    [ "$metadata" = true ] || exit 64
+    printf '%s\n' "$cursor" >> "$task_root/scan.log"
+    case "$cursor" in
+      first-page|second-page) cat "$task_root/$cursor.json" ;;
+      *) exit 64 ;;
+    esac
+    ;;
+  export)
+    [ ! -f "$task_root/export-unavailable" ] || { echo 'export unavailable' >&2; exit 1; }
+    case "$2" in
+      /sessions/one.jsonl) cat "$task_root/one.json" ;;
+      /sessions/two.jsonl) cat "$task_root/two.json" ;;
+      *) exit 64 ;;
+    esac
+    ;;
+  *) exit 64 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let built = fixture.root.join("incremental-skill");
+    let args = [
+        "--robot",
+        "build",
+        "--auto",
+        "--from-cass",
+        "*",
+        "--sessions",
+        "1",
+        "--min-sessions",
+        "1",
+        "--min-patterns",
+        "1",
+        "--min-session-quality",
+        "0",
+        "--min-confidence",
+        "0.1",
+        "--no-antipatterns",
+        "--name",
+        "incremental-skill",
+        "--output",
+        built.to_str().unwrap(),
+    ];
+    let environment = [
+        ("MS_CASS_PATH", cass.to_str().unwrap()),
+        ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+    ];
+    for expected_source in ["one", "two"] {
+        let output = fixture.run_ms_with_env(&args, &environment);
+        fixture.assert_success(&output, "build next unconsumed source");
+        assert_eq!(output.json()["status"], "complete");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(built.join("build-manifest.json"))?)?;
+        assert_eq!(manifest["sessions_used"][0]["id"], expected_source);
+        assert_eq!(manifest["sessions_used"].as_array().unwrap().len(), 1);
+    }
+    assert!(fs::read_to_string(fixture.root.join("scan.log"))?.contains("second-page"));
+    let artifacts = [
+        "SKILL.md",
+        "skill.spec.json",
+        "patterns.json",
+        "evidence.json",
+        "build-manifest.json",
+    ];
+    let prior: Vec<_> = artifacts
+        .iter()
+        .map(|name| fs::read(built.join(name)))
+        .collect::<std::io::Result<_>>()?;
+    let output = fixture.run_ms_with_env(&args, &environment);
+    fixture.assert_success(&output, "exhausted scan is a no-op");
+    let summary = output.json();
+    assert_eq!(summary["status"], "no_new_sessions");
+    assert_eq!(summary["sessions_used"], 0);
+    assert!(
+        ms::core::recovery::Checkpoint::load(
+            &fixture.ms_root,
+            summary["session_id"].as_str().unwrap(),
+        )?
+        .is_none()
+    );
+    for (name, before) in artifacts.iter().zip(&prior) {
+        assert_eq!(
+            &fs::read(built.join(name))?,
+            before,
+            "no-op modified {name}"
+        );
+    }
+
+    fs::write(
+        fixture.root.join("one.json"),
+        records("cargo test --workspace").to_string(),
+    )?;
+    let output = fixture.run_ms_with_env(&args, &environment);
+    fixture.assert_success(&output, "rebuild changed source");
+    assert_eq!(output.json()["status"], "complete");
+    assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
+    let manifest_before_failure = fs::read(built.join("build-manifest.json"))?;
+    fs::write(fixture.root.join("export-unavailable"), "unavailable")?;
+    let output = fixture.run_ms_with_env(&args, &environment);
+    assert!(
+        !output.success,
+        "A failed fingerprint comparison must not become a full build or no-op"
+    );
+    assert_eq!(
+        fs::read(built.join("build-manifest.json"))?,
+        manifest_before_failure
+    );
+
+    fs::write(
+        &cass,
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    if [ "$2" = '*' ]; then echo '{"hits":[],"_meta":{"next_cursor":null}}';
+    else echo 'secondary search unavailable' >&2; exit 1; fi ;;
+  *) exit 64 ;;
+esac
+"#,
+    )?;
+    let cm = stand_in_cm_context(
+        &fixture,
+        &serde_json::json!({
+            "success":true, "task":"*", "relevantBullets":[], "antiPatterns":[],
+            "historySnippets":[], "suggestedCassQueries":["deployment sessions"],
+        }),
+    )?;
+    let mut cm_args = args.to_vec();
+    cm_args.push("--with-cm");
+    let mut cm_environment = environment.to_vec();
+    cm_environment.push(("MS_CM_PATH", cm.to_str().unwrap()));
+    let output = fixture.run_ms_with_env(&cm_args, &cm_environment);
+    assert!(
+        !output.success,
+        "An incomplete secondary scan must not report no_new_sessions"
+    );
+    assert_eq!(
+        fs::read(built.join("build-manifest.json"))?,
+        manifest_before_failure
+    );
+
+    fs::write(
+        &cass,
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search) echo '{"hits":[{"session_id":"first-alias","source_path":"/project-a/shared.jsonl"},{"session_id":"second-alias","source_path":"/project-b/shared.jsonl"}],"_meta":{"next_cursor":null}}' ;;
+  *) echo 'ambiguous sources must be rejected before extraction' >&2; exit 64 ;;
+esac
+"#,
+    )?;
+    let output = fixture.run_ms_with_env(&args, &environment);
+    assert!(
+        !output.success,
+        "Different sources with the same derived ID must not be silently collapsed"
+    );
+    assert!(format!("{}{}", output.stdout, output.stderr).contains("multiple source paths"));
+    assert_eq!(
+        fs::read(built.join("build-manifest.json"))?,
+        manifest_before_failure
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
     let mut fixture = E2EFixture::new("auto_build_canonical_spec");
     let output = fixture.init();
@@ -615,11 +951,11 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
     let fingerprint = snapshot["sources"][0]["session"]["content_hash"]
         .as_str()
         .unwrap();
-    let source_id = snapshot["sources"][0]["session"]["id"].as_str().unwrap();
+    let source_path = snapshot["sources"][0]["session"]["path"].as_str().unwrap();
     {
         let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
         assert!(
-            cache.is_new_or_changed(source_id, fingerprint)?,
+            cache.is_new_or_changed(source_path, fingerprint)?,
             "An interrupted build must not consume its input fingerprint"
         );
     }
@@ -704,7 +1040,7 @@ fn test_auto_build_resumes_extracted_inputs_offline_with_original_options() -> R
         );
     }
     let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
-    assert!(!cache.is_new_or_changed(source_id, fingerprint)?);
+    assert!(!cache.is_new_or_changed(source_path, fingerprint)?);
     Ok(())
 }
 

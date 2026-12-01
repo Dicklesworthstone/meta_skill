@@ -412,7 +412,7 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 #[derive(Args, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BuildArgs {
-    /// Build from CASS sessions matching this query
+    /// Build from matching CASS sessions; "*" scans new or changed sources in --auto mode
     #[arg(long)]
     pub from_cass: Option<String>,
 
@@ -962,18 +962,25 @@ fn extend_with_cm_queries(
     limit: usize,
     context: Option<&CmBuildContext>,
     matches: &mut Vec<crate::cass::SessionMatch>,
-) -> Vec<String> {
+    excluded_paths: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
     let mut used = Vec::new();
     if let Some(context) = context {
         for suggested in &context.suggested_queries {
             if cm_normalized(suggested) == cm_normalized(query) {
                 continue;
             }
-            match client.search(suggested, limit) {
+            let search = if query == "*" {
+                client.incremental_search_excluding(suggested, limit, excluded_paths)
+            } else {
+                client.search(suggested, limit)
+            };
+            match search {
                 Ok(found) => {
                     matches.extend(found);
                     used.push(suggested.clone());
                 }
+                Err(error) if query == "*" => return Err(error),
                 Err(_) => {
                     tracing::warn!(
                         "CM-suggested CASS query failed; retaining other search results"
@@ -982,9 +989,33 @@ fn extend_with_cm_queries(
             }
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    matches.retain(|matched| seen.insert(matched.session_id.clone()));
-    used
+    validate_session_match_sources(matches.iter())?;
+    let mut seen_paths = std::collections::HashSet::new();
+    matches.retain(|matched| seen_paths.insert(matched.path.clone()));
+    Ok(used)
+}
+
+fn validate_session_match_sources<'a>(
+    matches: impl IntoIterator<Item = &'a crate::cass::SessionMatch>,
+) -> Result<()> {
+    let mut seen_ids = std::collections::HashMap::new();
+    for matched in matches {
+        // The build/checkpoint/evidence model uses session IDs. Never silently
+        // collapse two different files that CASS names with the same basename.
+        for id in [
+            matched.session_id.clone(),
+            crate::cass::client::session_id_from_path(&matched.path),
+        ] {
+            if let Some(prior_path) = seen_ids.insert(id.clone(), &matched.path) {
+                if prior_path != &matched.path {
+                    return Err(MsError::ValidationFailed(format!(
+                        "CASS session ID '{id}' identifies multiple source paths; narrow cass.session_pattern before building",
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -1781,7 +1812,8 @@ fn run_guided_wizard(
                     wizard.search_limit(),
                     settings.cm_context.as_ref(),
                     &mut matches,
-                );
+                    &std::collections::HashSet::new(),
+                )?;
                 for query in used {
                     if !settings.cm_queries_used.contains(&query) {
                         settings.cm_queries_used.push(query);
@@ -2161,6 +2193,71 @@ fn source_phase_summary(source: &crate::cass::Session) -> serde_json::Value {
     })
 }
 
+/// Append one discovery batch without reordering candidates already assessed.
+fn append_auto_candidates(
+    ctx: &AppContext,
+    saved: &mut AutoBuildCheckpoint,
+    matches: Vec<crate::cass::SessionMatch>,
+) -> Result<usize> {
+    validate_session_match_sources(
+        saved
+            .candidates
+            .iter()
+            .map(|candidate| &candidate.matched)
+            .chain(matches.iter()),
+    )?;
+    let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
+    saved.excluded_positive_sources.extend(
+        marks
+            .iter()
+            .filter(|mark| mark.mark_type == "anti_pattern")
+            .map(|mark| mark.session_id.clone()),
+    );
+    saved.excluded_positive_sources.sort();
+    saved.excluded_positive_sources.dedup();
+    let mut seen_paths: std::collections::HashSet<_> = saved
+        .candidates
+        .iter()
+        .map(|candidate| candidate.matched.path.clone())
+        .collect();
+    let mut candidates = Vec::new();
+    for mut matched in matches {
+        if !seen_paths.insert(matched.path.clone()) {
+            continue;
+        }
+        let mark = marks
+            .iter()
+            .filter(|mark| {
+                [matched.session_id.as_str(), matched.path.as_str()]
+                    .contains(&mark.session_id.as_str())
+            })
+            // A negative mark wins over an exemplary mark under another key.
+            .min_by_key(|mark| mark.mark_type != "anti_pattern");
+        // Search snippets are not needed to replay a fetch and may contain secrets.
+        matched.snippet = None;
+        candidates.push(BuildCandidate {
+            matched,
+            mark: mark.map(|mark| mark.mark_type.clone()),
+            mark_reason: mark
+                .and_then(|mark| mark.reason.as_deref())
+                .and_then(|reason| safe_build_text(reason, &saved.options)),
+            mark_topics: mark
+                .map(|mark| {
+                    mark.topics
+                        .iter()
+                        .filter_map(|topic| safe_build_text(topic, &saved.options))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        });
+    }
+    // Preserve CASS order within each group while prioritizing exemplary sources.
+    candidates.sort_by_key(|candidate| candidate.mark.as_deref() != Some("exemplary"));
+    let added = candidates.len();
+    saved.candidates.extend(candidates);
+    Ok(added)
+}
+
 /// Continue only unfinished work. Sources and patterns always come from the saved snapshot
 /// once their cursor has advanced, even if CASS files or configuration have since changed.
 fn run_auto_session(
@@ -2189,9 +2286,9 @@ fn run_auto_session(
         if custom_dcg || gate.status().dcg_version.is_some() {
             client = client.with_safety(gate);
         }
-        if let Ok(cache) =
-            crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))
-        {
+        if query == "*" {
+            let cache =
+                crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
             client = client.with_fingerprint_cache(cache);
         }
         Some(client)
@@ -2213,11 +2310,7 @@ fn run_auto_session(
             .checked_mul(3)
             .ok_or_else(|| MsError::Config("--sessions is too large".into()))?;
         let mut matches = if query == "*" {
-            client
-                .incremental_sessions(search_limit)
-                .ok()
-                .filter(|items| !items.is_empty())
-                .map_or_else(|| client.search(query, search_limit), Ok)?
+            client.incremental_sessions(search_limit)?
         } else {
             client.search(query, search_limit)?
         };
@@ -2227,53 +2320,17 @@ fn run_auto_session(
             search_limit,
             saved.cm_context.as_ref(),
             &mut matches,
-        );
-        let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
-        saved.excluded_positive_sources = marks
-            .iter()
-            .filter(|mark| mark.mark_type == "anti_pattern")
-            .map(|mark| mark.session_id.clone())
-            .collect();
-        saved.excluded_positive_sources.sort();
-        saved.excluded_positive_sources.dedup();
-        let mut seen = std::collections::HashSet::new();
-        for mut matched in matches {
-            if !seen.insert(matched.session_id.clone()) {
-                continue;
-            }
-            let mark = marks
-                .iter()
-                .filter(|mark| {
-                    [matched.session_id.as_str(), matched.path.as_str()]
-                        .contains(&mark.session_id.as_str())
-                })
-                // Marks can exist under both the ID and its path. A negative mark
-                // must not be hidden by an earlier exemplary mark under the other key.
-                .min_by_key(|mark| mark.mark_type != "anti_pattern");
-            // Search snippets are not needed to replay a fetch, and may contain raw secrets.
-            matched.snippet = None;
-            saved.candidates.push(BuildCandidate {
-                matched,
-                mark: mark.map(|mark| mark.mark_type.clone()),
-                mark_reason: mark
-                    .and_then(|mark| mark.reason.as_deref())
-                    .and_then(|reason| safe_build_text(reason, &args)),
-                mark_topics: mark
-                    .map(|mark| {
-                        mark.topics
-                            .iter()
-                            .filter_map(|topic| safe_build_text(topic, &args))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            });
-        }
-        // Keep CASS relevance order within each group, but don't let the positive quota
-        // consume unmarked sessions before an explicitly exemplary result is considered.
-        saved
-            .candidates
-            .sort_by_key(|candidate| candidate.mark.as_deref() != Some("exemplary"));
+            &std::collections::HashSet::new(),
+        )?;
+        append_auto_candidates(ctx, saved, matches)?;
         if saved.candidates.is_empty() {
+            if query == "*" {
+                // An exhausted incremental scan is a successful no-op. In particular,
+                // keep a previous published build intact instead of rebuilding its
+                // already consumed inputs or leaving an unusable failure checkpoint.
+                Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+                return output_no_new_sessions(ctx, session);
+            }
             save_auto_failure(ctx, session, saved, "No matching sessions found")?;
             if let Some(tracker) = &tracker {
                 tracker.on_failure("No matching sessions found")?;
@@ -2294,21 +2351,63 @@ fn run_auto_session(
         if ctx.output_format == OutputFormat::Human {
             println!("\nPhase 2: Filtering and caching source sessions...");
         }
-        while saved.quality_cursor < saved.candidates.len() {
-            if session.is_timed_out() {
-                return output_auto_timeout(ctx, session, saved);
-            }
-            let candidate = saved.candidates[saved.quality_cursor].clone();
-            if candidate.mark.as_deref() == Some("anti_pattern") {
-                if !args.no_antipatterns {
+        loop {
+            while saved.quality_cursor < saved.candidates.len() {
+                if session.is_timed_out() {
+                    return output_auto_timeout(ctx, session, saved);
+                }
+                let candidate = saved.candidates[saved.quality_cursor].clone();
+                if candidate.mark.as_deref() == Some("anti_pattern") {
+                    if !args.no_antipatterns {
+                        let client = cass_client.as_ref().expect("quality client");
+                        let source = match client.get_session(&candidate.matched.path) {
+                            Ok(source) => source,
+                            Err(error) => {
+                                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                                return Err(error);
+                            }
+                        };
+                        let already_saved = saved
+                            .sources
+                            .iter()
+                            .any(|prior| prior.session.id == source.id)
+                            || saved
+                                .counterexamples
+                                .iter()
+                                .any(|prior| prior.session.id == source.id);
+                        if !already_saved {
+                            // Failed sessions need not pass a success-oriented quality gate.
+                            // They are cached under the same taint/redaction policy, but never
+                            // contribute positive commands, session counts, or pattern counts.
+                            let clean = crate::cass::mining::without_tainted_messages(
+                                &source,
+                                args.no_injection_filter,
+                            );
+                            let cached = if args.no_redact {
+                                clean
+                            } else {
+                                crate::cass::mining::with_secrets_redacted(&clean)
+                            };
+                            saved.counterexamples.push(CounterexampleSource {
+                                candidate_id: candidate.matched.session_id,
+                                session: cached,
+                            });
+                        }
+                    }
+                } else if saved.sources.len() < args.sessions {
                     let client = cass_client.as_ref().expect("quality client");
-                    let source = match client.get_session(&candidate.matched.path) {
+                    let mut source = match client.get_session(&candidate.matched.path) {
                         Ok(source) => source,
                         Err(error) => {
+                            // Leave the failing candidate pending; never silently lose a source
+                            // merely because CASS went away partway through a long build.
                             session.save_auto_checkpoint(&ctx.ms_root, saved)?;
                             return Err(error);
                         }
                     };
+                    if source.metadata.message_count == 0 {
+                        source.metadata.message_count = source.messages.len();
+                    }
                     let already_saved = saved
                         .sources
                         .iter()
@@ -2318,122 +2417,123 @@ fn run_auto_session(
                             .iter()
                             .any(|prior| prior.session.id == source.id);
                     if !already_saved {
-                        // Failed sessions need not pass a success-oriented quality gate.
-                        // They are cached under the same taint/redaction policy, but never
-                        // contribute positive commands, session counts, or pattern counts.
-                        let clean = crate::cass::mining::without_tainted_messages(
-                            &source,
-                            args.no_injection_filter,
-                        );
-                        let cached = if args.no_redact {
-                            clean
-                        } else {
-                            crate::cass::mining::with_secrets_redacted(&clean)
-                        };
-                        saved.counterexamples.push(CounterexampleSource {
-                            candidate_id: candidate.matched.session_id,
-                            session: cached,
-                        });
-                    }
-                }
-            } else if saved.sources.len() < args.sessions {
-                let client = cass_client.as_ref().expect("quality client");
-                let mut source = match client.get_session(&candidate.matched.path) {
-                    Ok(source) => source,
-                    Err(error) => {
-                        // Leave the failing candidate pending; never silently lose a source
-                        // merely because CASS went away partway through a long build.
-                        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
-                        return Err(error);
-                    }
-                };
-                if source.metadata.message_count == 0 {
-                    source.metadata.message_count = source.messages.len();
-                }
-                let already_saved = saved
-                    .sources
-                    .iter()
-                    .any(|prior| prior.session.id == source.id)
-                    || saved
-                        .counterexamples
-                        .iter()
-                        .any(|prior| prior.session.id == source.id);
-                if !already_saved {
-                    let mut quality = match ctx.db.get_session_quality(&source.id) {
-                        Ok(Some(cached)) if cached.content_hash == source.content_hash => {
-                            crate::cass::SessionQuality {
-                                score: cached.score,
-                                signals: cached.signals,
-                                missing: Vec::new(),
-                                computed_at: chrono::Utc::now(),
+                        let mut quality = match ctx.db.get_session_quality(&source.id) {
+                            Ok(Some(cached)) if cached.content_hash == source.content_hash => {
+                                crate::cass::SessionQuality {
+                                    score: cached.score,
+                                    signals: cached.signals,
+                                    missing: Vec::new(),
+                                    computed_at: chrono::Utc::now(),
+                                }
                             }
+                            _ => {
+                                let quality = scorer.score(&source);
+                                let _ = ctx.db.upsert_session_quality(
+                                    &crate::storage::sqlite::SessionQualityRecord {
+                                        session_id: source.id.clone(),
+                                        content_hash: source.content_hash.clone(),
+                                        score: quality.score,
+                                        signals: quality.signals.clone(),
+                                        missing: quality
+                                            .missing
+                                            .iter()
+                                            .map(|signal| signal.description().to_string())
+                                            .collect(),
+                                        computed_at: quality.computed_at.to_rfc3339(),
+                                    },
+                                );
+                                quality
+                            }
+                        };
+                        let exemplary = candidate.mark.as_deref() == Some("exemplary");
+                        if exemplary {
+                            quality.score = (quality.score + 0.25).min(1.0);
                         }
-                        _ => {
-                            let quality = scorer.score(&source);
-                            let _ = ctx.db.upsert_session_quality(
-                                &crate::storage::sqlite::SessionQualityRecord {
-                                    session_id: source.id.clone(),
-                                    content_hash: source.content_hash.clone(),
-                                    score: quality.score,
-                                    signals: quality.signals.clone(),
-                                    missing: quality
-                                        .missing
-                                        .iter()
-                                        .map(|signal| signal.description().to_string())
-                                        .collect(),
-                                    computed_at: quality.computed_at.to_rfc3339(),
-                                },
+                        if exemplary || quality.passes_threshold(&quality_config) {
+                            // Extract from the original input so redaction cannot erase taint.
+                            let extracted = if args.no_redact {
+                                extract_from_session_unredacted(&source)
+                            } else {
+                                extract_from_session(&source)
+                            };
+                            let patterns = match extracted {
+                                Ok(patterns) => patterns,
+                                Err(error) => {
+                                    session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                                    return Err(error);
+                                }
+                            };
+                            let phase_summary = source_phase_summary(&source);
+                            let clean = crate::cass::mining::without_tainted_messages(
+                                &source,
+                                args.no_injection_filter,
                             );
-                            quality
+                            let cached = if args.no_redact {
+                                clean
+                            } else {
+                                crate::cass::mining::with_secrets_redacted(&clean)
+                            };
+                            saved.sources.push(QualifiedSource {
+                                candidate_id: candidate.matched.session_id,
+                                session: cached,
+                                quality,
+                                patterns,
+                                phase_summary,
+                            });
+                        } else {
+                            saved
+                                .skipped_sessions
+                                .push((candidate.matched.session_id, quality.score));
                         }
-                    };
-                    let exemplary = candidate.mark.as_deref() == Some("exemplary");
-                    if exemplary {
-                        quality.score = (quality.score + 0.25).min(1.0);
-                    }
-                    if exemplary || quality.passes_threshold(&quality_config) {
-                        // Extract from the original input so redaction cannot erase taint.
-                        let extracted = if args.no_redact {
-                            extract_from_session_unredacted(&source)
-                        } else {
-                            extract_from_session(&source)
-                        };
-                        let patterns = match extracted {
-                            Ok(patterns) => patterns,
-                            Err(error) => {
-                                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
-                                return Err(error);
-                            }
-                        };
-                        let phase_summary = source_phase_summary(&source);
-                        let clean = crate::cass::mining::without_tainted_messages(
-                            &source,
-                            args.no_injection_filter,
-                        );
-                        let cached = if args.no_redact {
-                            clean
-                        } else {
-                            crate::cass::mining::with_secrets_redacted(&clean)
-                        };
-                        saved.sources.push(QualifiedSource {
-                            candidate_id: candidate.matched.session_id,
-                            session: cached,
-                            quality,
-                            patterns,
-                            phase_summary,
-                        });
-                    } else {
-                        saved
-                            .skipped_sessions
-                            .push((candidate.matched.session_id, quality.score));
                     }
                 }
+                saved.quality_cursor += 1;
+                session.phase_progress =
+                    saved.quality_cursor as f64 / saved.candidates.len() as f64;
+                if session.should_checkpoint() {
+                    session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                }
             }
-            saved.quality_cursor += 1;
+            if query != "*" || saved.sources.len() >= args.sessions {
+                break;
+            }
+            if session.is_timed_out() {
+                return output_auto_timeout(ctx, session, saved);
+            }
+            // Rejected or excluded sources must not fill every future discovery
+            // window. Continue in bounded batches while keeping those inputs
+            // unconsumed for builds with different quality or exclusion settings.
+            session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+            let assessed_paths = saved
+                .candidates
+                .iter()
+                .map(|candidate| candidate.matched.path.clone())
+                .collect();
+            let client = cass_client.as_ref().expect("quality client");
+            let search_limit = args
+                .sessions
+                .checked_mul(3)
+                .ok_or_else(|| MsError::Config("--sessions is too large".into()))?;
+            let mut matches =
+                client.incremental_search_excluding(query, search_limit, &assessed_paths)?;
+            let used = extend_with_cm_queries(
+                client,
+                query,
+                search_limit,
+                saved.cm_context.as_ref(),
+                &mut matches,
+                &assessed_paths,
+            )?;
+            for query in used {
+                if !saved.cm_queries_used.contains(&query) {
+                    saved.cm_queries_used.push(query);
+                }
+            }
+            if append_auto_candidates(ctx, saved, matches)? == 0 {
+                break;
+            }
             session.phase_progress = saved.quality_cursor as f64 / saved.candidates.len() as f64;
-            if session.should_checkpoint() {
-                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
-            }
+            session.save_auto_checkpoint(&ctx.ms_root, saved)?;
         }
         if saved.sources.is_empty() {
             save_auto_failure(ctx, session, saved, "No sessions passed quality threshold")?;
@@ -2582,14 +2682,12 @@ fn run_auto_session(
         )));
     }
     publish_auto_build(saved)?;
-    if let Ok(cache) = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))
-    {
-        for source in &saved.sources {
-            cache.update(&source.session.id, &source.session.content_hash)?;
-        }
-        for source in &saved.counterexamples {
-            cache.update(&source.session.id, &source.session.content_hash)?;
-        }
+    let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
+    for source in &saved.sources {
+        cache.update(&source.session.path, &source.session.content_hash)?;
+    }
+    for source in &saved.counterexamples {
+        cache.update(&source.session.path, &source.session.content_hash)?;
     }
     session.phase = BuildPhase::Complete;
     session.phase_progress = 1.0;
@@ -3153,6 +3251,25 @@ fn output_timeout(
         println!("  Progress: {:.0}%", session.overall_progress() * 100.0);
         println!("  Checkpoint saved. Resume with:");
         println!("    ms build --resume {}", session.session_id);
+    }
+    Ok(())
+}
+
+/// Output helper for a successfully exhausted incremental scan.
+fn output_no_new_sessions(ctx: &AppContext, session: &BuildSession) -> Result<()> {
+    if ctx.output_format != OutputFormat::Human {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "status": "no_new_sessions",
+                "session_id": session.session_id,
+                "query": session.query,
+                "sessions_used": 0,
+                "message": "No new or changed sessions found; existing build artifacts were preserved",
+            }))?
+        );
+    } else {
+        println!("No new or changed sessions found. Existing build artifacts were preserved.");
     }
     Ok(())
 }

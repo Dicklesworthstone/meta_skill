@@ -246,79 +246,231 @@ impl CassClient {
             .map_err(|e| MsError::CassUnavailable(format!("Failed to parse session export: {e}")))
     }
 
-    /// Expand a session with context window
-    pub fn expand_session(
-        &self,
-        session_id: &str,
-        context_lines: usize,
-    ) -> Result<SessionExpanded> {
-        let output = self.run_command(&[
-            "expand",
-            session_id,
-            "--robot",
-            "--context",
-            &context_lines.to_string(),
-        ])?;
-        serde_json::from_slice(&output)
-            .map_err(|e| MsError::CassUnavailable(format!("Failed to expand session: {e}")))
+    /// Resolve a stored evidence reference to an exported session.
+    ///
+    /// Evidence from older builds contains a filename stem, while CASS export
+    /// requires the full source path. Search all pages and reject ambiguous
+    /// stems rather than quietly attributing a rule to the wrong conversation.
+    pub fn resolve_session_reference(&self, session_ref: &str) -> Result<Session> {
+        if session_ref.contains('/')
+            || session_ref.contains('\\')
+            || session_ref.ends_with(".jsonl")
+            || session_ref.ends_with(".json")
+            || std::path::Path::new(session_ref).exists()
+        {
+            return self.get_session(session_ref);
+        }
+
+        let mut cursor = None::<String>;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut source_path = None::<String>;
+        let mut hits_seen = 0usize;
+        loop {
+            let mut args = vec!["search", "*", "--robot", "--robot-meta", "--limit", "100"];
+            if let Some(value) = &cursor {
+                args.extend(["--cursor", value.as_str()]);
+            }
+            let output = self.run_command(&args)?;
+            let results: CassSearchResults = serde_json::from_slice(&output).map_err(|error| {
+                MsError::CassUnavailable(format!("Failed to resolve evidence source: {error}"))
+            })?;
+            let returned = results.hits.len();
+            hits_seen = hits_seen.saturating_add(returned);
+            for hit in results.hits.into_iter().map(normalize_match) {
+                if hit.session_id != session_ref && session_id_from_path(&hit.path) != session_ref {
+                    continue;
+                }
+                if source_path.as_ref().is_some_and(|path| path != &hit.path) {
+                    return Err(MsError::CassUnavailable(format!(
+                        "Evidence session ID {session_ref:?} matches multiple source paths; use an exact session path"
+                    )));
+                }
+                source_path = Some(hit.path);
+            }
+            let has_cursor_metadata = results
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.cursor_present);
+            let next = results
+                .metadata
+                .and_then(|metadata| metadata.next_cursor)
+                .filter(|value| !value.is_empty());
+            match next {
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(MsError::CassUnavailable(
+                            "CASS evidence search returned a repeated pagination cursor".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                None if !has_cursor_metadata
+                    && (results.truncated
+                        || results.total_count > hits_seen
+                        || returned == 100) =>
+                {
+                    return Err(MsError::CassUnavailable(
+                        "CASS evidence search was truncated without a next cursor".into(),
+                    ));
+                }
+                None => break,
+            }
+        }
+        let path = source_path.ok_or_else(|| {
+            MsError::CassUnavailable(format!(
+                "Evidence session {session_ref:?} was not found in the CASS index"
+            ))
+        })?;
+        self.get_session(&path)
     }
 
-    /// Get targeted excerpt from session
+    /// Expand an inclusive, zero-based normalized message range with context.
+    /// Uses the same export normalization as mining, never raw JSONL line numbers.
+    pub fn expand_session(
+        &self,
+        session_ref: &str,
+        start_message: usize,
+        end_message: usize,
+        context_messages: usize,
+    ) -> Result<SessionExpanded> {
+        self.resolve_session_reference(session_ref)?
+            .expand_messages(start_message, end_message, context_messages)
+    }
+
+    /// Get the inclusive, zero-based normalized message excerpt used by mining.
     pub fn view_excerpt(
         &self,
-        session_id: &str,
-        start_line: usize,
-        end_line: usize,
+        session_ref: &str,
+        start_message: usize,
+        end_message: usize,
     ) -> Result<String> {
-        let output = self.run_command(&[
-            "view",
-            session_id,
-            "--robot",
-            "--start",
-            &start_line.to_string(),
-            "--end",
-            &end_line.to_string(),
-        ])?;
-        String::from_utf8(output)
-            .map_err(|e| MsError::CassUnavailable(format!("Invalid UTF-8 in excerpt: {e}")))
+        let expanded = self.expand_session(session_ref, start_message, end_message, 0)?;
+        Ok(expanded
+            .session
+            .messages
+            .iter()
+            .map(SessionMessage::evidence_text)
+            .filter(|content| !content.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"))
     }
 
     /// Incremental scan: only return sessions not seen or changed since last scan
     pub fn incremental_sessions(&self, limit: usize) -> Result<Vec<SessionMatch>> {
-        let output =
-            self.run_command(&["search", "*", "--robot", "--limit", &limit.to_string()])?;
-
-        let results: CassSearchResults = serde_json::from_slice(&output)
-            .map_err(|e| MsError::CassUnavailable(format!("Failed to parse search output: {e}")))?;
-        let hits: Vec<SessionMatch> = results
-            .hits
-            .into_iter()
-            .map(normalize_match)
-            .filter(|m| self.matches_filters(m))
-            .collect();
-
-        // If no fingerprint cache, return all results
-        let cache = match &self.fingerprint_cache {
-            Some(c) => c,
-            None => return Ok(hits),
-        };
-
-        // Filter to only new or changed sessions
-        let mut delta = Vec::new();
-        for m in hits {
-            let content_hash = m.content_hash.as_deref().unwrap_or("");
-            if cache.is_new_or_changed(&m.session_id, content_hash)? {
-                delta.push(m);
-            }
-        }
-
-        Ok(delta)
+        self.incremental_search("*", limit)
     }
 
-    /// Update fingerprint cache after processing a session
-    pub fn mark_session_processed(&self, session_id: &str, content_hash: &str) -> Result<()> {
+    /// Scan pages until enough distinct, unconsumed sessions are found. Search
+    /// hashes are not export fingerprints: current CASS omits them altogether.
+    /// Re-export known sources before comparing with the bytes committed by a
+    /// successful build. Merely discovering a source never consumes it.
+    pub(crate) fn incremental_search(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SessionMatch>> {
+        self.incremental_search_excluding(query, limit, &std::collections::HashSet::new())
+    }
+
+    /// Continue a bounded discovery pass without returning sources already
+    /// assessed by the current build. Rejected sources remain unconsumed so a
+    /// future build can reassess them under different quality settings.
+    pub(crate) fn incremental_search_excluding(
+        &self,
+        query: &str,
+        limit: usize,
+        excluded_paths: &std::collections::HashSet<String>,
+    ) -> Result<Vec<SessionMatch>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let page_limit = limit.min(100);
+        let page_size = page_limit.to_string();
+        let mut cursor = None::<String>;
+        let mut seen_cursors = std::collections::HashSet::new();
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut hits_seen = 0usize;
+        let mut delta = Vec::new();
+        loop {
+            let mut args = vec![
+                "search",
+                query,
+                "--robot",
+                "--robot-meta",
+                "--limit",
+                &page_size,
+            ];
+            if let Some(value) = &cursor {
+                args.extend(["--cursor", value.as_str()]);
+            }
+            let output = self.run_command(&args)?;
+            let results: CassSearchResults = serde_json::from_slice(&output).map_err(|error| {
+                MsError::CassUnavailable(format!(
+                    "Failed to parse incremental search output: {error}"
+                ))
+            })?;
+            let returned = results.hits.len();
+            hits_seen = hits_seen.saturating_add(returned);
+            let has_metadata = results
+                .metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata.cursor_present);
+            let next_cursor = results
+                .metadata
+                .and_then(|metadata| metadata.next_cursor)
+                .filter(|value| !value.is_empty());
+            for mut matched in results.hits.into_iter().map(normalize_match) {
+                if excluded_paths.contains(&matched.path)
+                    || !self.matches_filters(&matched)
+                    || !seen_paths.insert(matched.path.clone())
+                {
+                    continue;
+                }
+                if let Some(cache) = &self.fingerprint_cache {
+                    // Basenames can collide across projects. Only a completed
+                    // build of this exact source path consumes its fingerprint.
+                    if let Some(cached_hash) = cache.content_hash(&matched.path)? {
+                        let source = self.get_session(&matched.path)?;
+                        if source.content_hash == cached_hash {
+                            continue;
+                        }
+                        matched.content_hash = Some(source.content_hash);
+                    }
+                }
+                delta.push(matched);
+                if delta.len() == limit {
+                    return Ok(delta);
+                }
+            }
+            match next_cursor {
+                Some(next) => {
+                    if !seen_cursors.insert(next.clone()) {
+                        return Err(MsError::CassUnavailable(
+                            "CASS incremental search returned a repeated pagination cursor".into(),
+                        ));
+                    }
+                    cursor = Some(next);
+                }
+                // An explicit terminal cursor wins over a total-count estimate.
+                // Without metadata a full/clamped page cannot prove exhaustion.
+                None if !has_metadata
+                    && (results.truncated
+                        || results.total_count > hits_seen
+                        || returned == page_limit) =>
+                {
+                    return Err(MsError::CassUnavailable(
+                        "CASS incremental search was truncated without a next cursor".into(),
+                    ));
+                }
+                None => return Ok(delta),
+            }
+        }
+    }
+
+    /// Update the cache after processing this exact source path successfully.
+    pub fn mark_session_processed(&self, source_path: &str, content_hash: &str) -> Result<()> {
         if let Some(cache) = &self.fingerprint_cache {
-            cache.update(session_id, content_hash)?;
+            cache.update(source_path, content_hash)?;
         }
         Ok(())
     }
@@ -451,7 +603,7 @@ fn classify_cass_error(exit_code: i32, stderr: &str) -> MsError {
 
 /// Derive a stable session id from a session file path: the file stem
 /// (e.g. `/…/<uuid>.jsonl` → `<uuid>`).
-fn session_id_from_path(path: &str) -> String {
+pub(crate) fn session_id_from_path(path: &str) -> String {
     std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -890,6 +1042,37 @@ pub struct CassSearchResults {
     pub total_count: usize,
     #[serde(default, alias = "hits_clamped")]
     pub truncated: bool,
+    /// Opaque page cursor requested with `--robot-meta`.
+    #[serde(default, rename = "_meta")]
+    pub metadata: Option<CassSearchMetadata>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CassSearchMetadata {
+    pub next_cursor: Option<String>,
+    /// Only an explicitly returned cursor field can establish exhaustion.
+    /// Other robot metadata may be present even when pagination is unavailable.
+    pub cursor_present: bool,
+}
+
+impl<'de> Deserialize<'de> for CassSearchMetadata {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut fields = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let cursor = fields.remove("next_cursor");
+        let cursor_present = cursor.is_some();
+        let next_cursor = cursor
+            .map(serde_json::from_value::<Option<String>>)
+            .transpose()
+            .map_err(serde::de::Error::custom)?
+            .flatten();
+        Ok(Self {
+            next_cursor,
+            cursor_present,
+        })
+    }
 }
 
 /// A match from CASS search.
@@ -938,6 +1121,40 @@ pub struct Session {
     pub content_hash: String,
 }
 
+impl Session {
+    /// Select source messages without changing their original positional indices.
+    /// Refuse stale or inverted evidence ranges instead of silently showing an
+    /// unrelated prefix or the entire conversation.
+    pub fn expand_messages(
+        &self,
+        start: usize,
+        end: usize,
+        context: usize,
+    ) -> Result<SessionExpanded> {
+        if start > end || end >= self.messages.len() {
+            return Err(MsError::ValidationFailed(format!(
+                "evidence range {start}-{end} is outside session {:?} ({} messages)",
+                self.id,
+                self.messages.len()
+            )));
+        }
+        let after_start = end + 1;
+        Ok(SessionExpanded {
+            session: Self {
+                id: self.id.clone(),
+                path: self.path.clone(),
+                messages: self.messages[start..=end].to_vec(),
+                metadata: self.metadata.clone(),
+                content_hash: self.content_hash.clone(),
+            },
+            context_before: self.messages[start.saturating_sub(context)..start].to_vec(),
+            context_after: self.messages
+                [after_start..after_start.saturating_add(context).min(self.messages.len())]
+                .to_vec(),
+        })
+    }
+}
+
 /// A message within a session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMessage {
@@ -951,6 +1168,30 @@ pub struct SessionMessage {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default)]
     pub tool_results: Vec<ToolResult>,
+}
+
+impl SessionMessage {
+    /// Render source evidence, including structured commands and tool results
+    /// that native agent exports keep outside their prose content. Callers
+    /// exposing this text must apply the same redaction as mined excerpts.
+    pub fn evidence_text(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.content.trim().is_empty() {
+            parts.push(self.content.clone());
+        }
+        for call in &self.tool_calls {
+            parts.push(format!("[Tool: {}]\n{}", call.name, call.arguments));
+        }
+        for result in &self.tool_results {
+            parts.push(format!(
+                "[Tool result{}: {}]\n{}",
+                if result.is_error { " (error)" } else { "" },
+                result.tool_call_id,
+                result.content
+            ));
+        }
+        parts.join("\n")
+    }
 }
 
 /// Tool call within a message
@@ -1081,20 +1322,24 @@ impl FingerprintCache {
 
     /// Check if a session is new or has changed since last scan
     pub fn is_new_or_changed(&self, session_id: &str, content_hash: &str) -> Result<bool> {
-        let cached_hash: Option<String> = self
-            .conn
-            .query_row_map(
-                "SELECT content_hash FROM cass_fingerprints WHERE session_id = ?",
-                params![session_id],
-                |row| row.get_typed::<String>(0),
-            )
-            .optional()?;
+        let cached_hash = self.content_hash(session_id)?;
 
         match cached_hash {
             None => Ok(true),                             // New session
             Some(ref h) if h != content_hash => Ok(true), // Changed
             _ => Ok(false),                               // Unchanged
         }
+    }
+
+    fn content_hash(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row_map(
+                "SELECT content_hash FROM cass_fingerprints WHERE session_id = ?",
+                params![session_id],
+                |row| row.get_typed::<String>(0),
+            )
+            .optional()?)
     }
 
     /// Update the fingerprint for a session
@@ -1152,6 +1397,314 @@ mod tests {
         let client = CassClient::with_binary("/usr/local/bin/cass").with_data_dir("/data/cass");
         assert_eq!(client.cass_bin, PathBuf::from("/usr/local/bin/cass"));
         assert_eq!(client.data_dir, Some(PathBuf::from("/data/cass")));
+    }
+
+    #[test]
+    fn evidence_expansion_uses_inclusive_normalized_message_ranges() {
+        let records: Vec<_> = (0..9)
+            .map(|index| serde_json::json!({"role": "assistant", "content": format!("message {index}")}))
+            .collect();
+        let session = session_from_export(
+            "/sessions/source.jsonl",
+            &serde_json::to_vec(&records).unwrap(),
+        )
+        .unwrap();
+        let expanded = session.expand_messages(4, 5, 2).unwrap();
+        let indices = |messages: &[SessionMessage]| {
+            messages
+                .iter()
+                .map(|message| message.index)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(indices(&expanded.context_before), vec![2, 3]);
+        assert_eq!(indices(&expanded.session.messages), vec![4, 5]);
+        assert_eq!(indices(&expanded.context_after), vec![6, 7]);
+        assert_eq!(expanded.session.messages[0].content, "message 4");
+        assert_eq!(expanded.session.path, session.path);
+        assert_eq!(expanded.session.content_hash, session.content_hash);
+        let all = session.expand_messages(0, 0, usize::MAX).unwrap();
+        assert!(all.context_before.is_empty());
+        assert_eq!(all.context_after.len(), 8);
+        assert!(session.expand_messages(2, 1, 0).is_err());
+        assert!(session.expand_messages(0, 9, 3).is_err());
+        assert!(session.expand_messages(0, usize::MAX, 3).is_err());
+        let empty = session_from_export("empty.jsonl", b"[]").unwrap();
+        assert!(empty.expand_messages(0, 0, 0).is_err());
+    }
+
+    #[cfg(unix)]
+    fn evidence_source_client(
+        directory: &std::path::Path,
+        final_hits: &serde_json::Value,
+    ) -> CassClient {
+        use std::os::unix::fs::PermissionsExt;
+
+        let last_page = directory.join("last-page.json");
+        std::fs::write(
+            &last_page,
+            serde_json::json!({
+                "hits": final_hits,
+                "total_matches": 1000,
+                "_meta": {"next_cursor": null}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let script = directory.join("evidence-cass");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    case " $* " in
+      *' --cursor next-page '*) cat '{}' ;;
+      *) echo '{{"hits":[{{"source_path":"/sessions/other.jsonl"}}],"_meta":{{"next_cursor":"next-page"}}}}' ;;
+    esac ;;
+  export)
+    [ "$2" = '/sessions/target.jsonl' ] || exit 7
+    [ "$3 $4 $5" = '--format json --include-tools' ] || exit 8
+    echo '[{{"role":"assistant","content":"before"}},{{"role":"assistant","content":"matched"}},{{"role":"user","content":"after"}}]' ;;
+  *) exit 9 ;;
+esac
+"#,
+                last_page.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        CassClient::with_binary(script)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_source_resolution_follows_pages_and_exports_exact_messages() {
+        let directory = tempdir().unwrap();
+        let client = evidence_source_client(
+            directory.path(),
+            &serde_json::json!([
+                {"source_path": "/sessions/target.jsonl", "session_id": "reported-alias"},
+                {"source_path": "/sessions/target.jsonl", "session_id": "reported-alias"}
+            ]),
+        );
+        assert_eq!(client.view_excerpt("target", 1, 1).unwrap(), "matched");
+        assert_eq!(
+            client.view_excerpt("reported-alias", 1, 1).unwrap(),
+            "matched"
+        );
+        let expanded = client.expand_session("target", 1, 1, 1).unwrap();
+        assert_eq!(expanded.context_before[0].content, "before");
+        assert_eq!(expanded.context_after[0].content, "after");
+        assert_eq!(
+            client.view_excerpt("/sessions/target.jsonl", 0, 1).unwrap(),
+            "before\nmatched"
+        );
+        assert!(client.resolve_session_reference("missing").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_source_resolution_rejects_ambiguous_session_ids() {
+        let directory = tempdir().unwrap();
+        let client = evidence_source_client(
+            directory.path(),
+            &serde_json::json!([
+                {"source_path": "/sessions/target.jsonl"},
+                {"source_path": "/other-project/target.jsonl"}
+            ]),
+        );
+        let error = client.resolve_session_reference("target").unwrap_err();
+        assert!(error.to_string().contains("multiple source paths"));
+    }
+
+    #[test]
+    fn test_incremental_scan_with_zero_limit_does_not_spawn_cass() {
+        let client = CassClient::with_binary("/nonexistent/cass");
+        assert!(client.incremental_sessions(0).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_incremental_scan_excludes_assessed_sources_without_consuming_them() {
+        let directory = tempdir().unwrap();
+        let client = evidence_source_client(
+            directory.path(),
+            &serde_json::json!([{ "source_path": "/sessions/target.jsonl" }]),
+        )
+        .with_fingerprint_cache(
+            FingerprintCache::open(directory.path().join("fingerprints.db")).unwrap(),
+        );
+        let assessed = std::collections::HashSet::from(["/sessions/other.jsonl".to_string()]);
+        let next = client
+            .incremental_search_excluding("*", 1, &assessed)
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].path, "/sessions/target.jsonl");
+        // Exclusion is local to the current build, not a successful-publication mark.
+        assert_eq!(
+            client.incremental_sessions(1).unwrap()[0].session_id,
+            "other"
+        );
+        assert_eq!(
+            client.fingerprint_cache.as_ref().unwrap().count().unwrap(),
+            0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_incremental_scan_continues_past_filtered_pages_and_rejects_bad_pagination() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let first_page = dir.path().join("first.json");
+        let second_page = dir.path().join("second.json");
+        std::fs::write(
+            &first_page,
+            serde_json::json!({
+                "hits":[
+                    {"source_path":"/sessions/excluded.md"},
+                    {"source_path":"/sessions/old.jsonl", "created_at":"2020-01-01"},
+                ],
+                "_meta":{"next_cursor":"second"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let second = serde_json::json!({
+            "hits":[{"source_path":"/sessions/kept.jsonl", "created_at":"2026-01-01"}],
+            "_meta":{"next_cursor":null},
+        });
+        std::fs::write(&second_page, second.to_string()).unwrap();
+        let binary = dir.path().join("cass");
+        std::fs::write(
+            &binary,
+            r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    shift 2
+    cursor=first
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --robot|--robot-meta) shift ;;
+        --limit) shift 2 ;;
+        --cursor) cursor="$2"; shift 2 ;;
+        *) exit 64 ;;
+      esac
+    done
+    case "$cursor" in
+      first|second) cat "$task_root/$cursor.json" ;;
+      *) exit 64 ;;
+    esac
+    ;;
+  *) echo 'new sessions should not be exported during discovery' >&2; exit 64 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = CassClient::with_binary(binary)
+            .with_session_pattern("*.jsonl")
+            .with_since(parse_session_timestamp("2025-01-01"));
+        let matches = client.incremental_sessions(2).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].session_id, "kept");
+
+        let mut repeated = second;
+        repeated["_meta"]["next_cursor"] = serde_json::json!("second");
+        std::fs::write(&second_page, repeated.to_string()).unwrap();
+        let error = client.incremental_sessions(2).unwrap_err();
+        assert!(error.to_string().contains("repeated pagination cursor"));
+
+        // CASS counts may be estimated or calculated before source filtering.
+        // An explicit terminal cursor, rather than the count, ends the scan.
+        std::fs::write(
+            &first_page,
+            serde_json::json!({
+                "hits":[{"source_path":"/sessions/excluded.md"}],
+                "total_matches":99,
+                "_meta":{"next_cursor":null},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(client.incremental_sessions(2).unwrap().is_empty());
+
+        std::fs::write(
+            &first_page,
+            serde_json::json!({
+                "hits":[{"source_path":"/sessions/excluded.md"}],
+                "total_matches":2,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let error = client.incremental_sessions(2).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("truncated without a next cursor")
+        );
+
+        // Timing or cache metadata does not establish pagination completeness.
+        // Both discovery and evidence resolution must reject a truncated page
+        // whose metadata omits the cursor field entirely.
+        for metadata in [serde_json::json!({}), serde_json::json!({"elapsed_ms": 1})] {
+            std::fs::write(
+                &first_page,
+                serde_json::json!({
+                    "hits":[{"source_path":"/sessions/excluded.md"}],
+                    "truncated":true,
+                    "_meta":metadata,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            for error in [
+                client.incremental_sessions(2).unwrap_err(),
+                client.resolve_session_reference("target").unwrap_err(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("truncated without a next cursor")
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_incremental_fingerprints_are_scoped_to_full_source_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let cache = FingerprintCache::open(dir.path().join("fp.db")).unwrap();
+        cache
+            .update("/project-a/same.jsonl", "identical-content")
+            .unwrap();
+        // Old unscoped entries must not consume an unrelated new source either.
+        cache.update("same", "identical-content").unwrap();
+        let binary = dir.path().join("cass");
+        std::fs::write(&binary, r#"#!/bin/sh
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search) echo '{"hits":[{"source_path":"/project-b/same.jsonl","content_hash":"identical-content"}],"_meta":{"next_cursor":null}}' ;;
+  *) echo 'an unconsumed source does not need a comparison export' >&2; exit 64 ;;
+esac
+"#).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let client = CassClient::with_binary(binary).with_fingerprint_cache(cache);
+        let matches = client.incremental_sessions(2).unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].path, "/project-b/same.jsonl");
+        assert_eq!(
+            client.fingerprint_cache.as_ref().unwrap().count().unwrap(),
+            2
+        );
     }
 
     #[test]
