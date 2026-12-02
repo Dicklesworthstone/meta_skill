@@ -104,6 +104,103 @@ fn setup_index_fixture(scenario: &str) -> Result<E2EFixture> {
 }
 
 #[test]
+fn quality_updates_and_reindex_preserve_observed_effectiveness() -> Result<()> {
+    let mut fixture = E2EFixture::new("quality_observed_effectiveness");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for id in ["successful", "unsuccessful", "unobserved"] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {id}\ndescription: Outcome evaluation examples\n---\n\n# Outcome evaluation\n\nUse the same workflow and record its outcome.\n\n## Workflow\n\nCheck the result before proceeding.\n"
+            ),
+        )?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index comparable skills");
+
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["successful", "unsuccessful", "unobserved"] {
+        for _ in 0..6 {
+            db.record_skill_usage(id, None, 2, None, None, None)?;
+            if id != "unobserved" {
+                db.record_skill_outcome(id, id == "successful")?;
+            }
+        }
+    }
+    drop(db);
+
+    let output = fixture.run_ms(&["--robot", "quality", "--all", "--update"]);
+    fixture.assert_success(&output, "update quality using actual outcomes");
+    let report = output.json();
+    let results = report["results"].as_array().unwrap();
+    let successful = results
+        .iter()
+        .find(|row| row["skill_id"] == "successful")
+        .unwrap();
+    let unsuccessful = results
+        .iter()
+        .find(|row| row["skill_id"] == "unsuccessful")
+        .unwrap();
+    let unobserved = results
+        .iter()
+        .find(|row| row["skill_id"] == "unobserved")
+        .unwrap();
+    assert!(
+        successful["quality_score"].as_f64().unwrap()
+            > unsuccessful["quality_score"].as_f64().unwrap()
+    );
+    assert_eq!(successful["breakdown"]["effectiveness"]["observed_uses"], 6);
+    assert_eq!(
+        successful["breakdown"]["effectiveness"]["success_rate"],
+        1.0
+    );
+    assert_eq!(
+        unsuccessful["breakdown"]["effectiveness"]["success_rate"],
+        0.0
+    );
+    assert!(unobserved["breakdown"]["effectiveness"].is_null());
+    let prior_unknown_score = unobserved["quality_score"].as_f64().unwrap();
+
+    let output = fixture.run_ms(&["--robot", "feedback", "add", "unobserved", "--negative"]);
+    fixture.assert_success(&output, "record explicit negative feedback");
+    let output = fixture.run_ms(&["--robot", "quality", "unobserved", "--update"]);
+    fixture.assert_success(&output, "include explicit feedback in quality");
+    let report = output.json();
+    let updated = &report["results"][0];
+    assert!(updated["quality_score"].as_f64().unwrap() < prior_unknown_score);
+    assert_eq!(updated["breakdown"]["effectiveness"]["observed_uses"], 0);
+    assert_eq!(updated["breakdown"]["effectiveness"]["feedback_count"], 1);
+
+    let output = fixture.run_ms(&["--robot", "index", "--force"]);
+    fixture.assert_success(&output, "force reindex without discarding learned quality");
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let good_score = db.get_skill("successful")?.unwrap().quality_score;
+    let bad_score = db.get_skill("unsuccessful")?.unwrap().quality_score;
+    assert!(good_score > bad_score);
+    let unknown_score = db.get_skill("unobserved")?.unwrap().quality_score;
+    assert!(good_score > unknown_score && unknown_score > bad_score);
+    drop(db);
+
+    let threshold = ((good_score + bad_score) / 2.0).to_string();
+    let output = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "outcome",
+        "--search-type",
+        "bm25",
+        "--min-quality",
+        &threshold,
+    ]);
+    fixture.assert_success(&output, "filter search by evidence-informed quality");
+    let report = output.json();
+    let hits = report["results"].as_array().unwrap();
+    assert!(hits.iter().any(|row| row["id"] == "successful"));
+    assert!(!hits.iter().any(|row| row["id"] == "unsuccessful"));
+    Ok(())
+}
+
+#[test]
 fn test_index_workspace() -> Result<()> {
     let mut fixture = setup_index_fixture("index_workspace")?;
 
@@ -1036,6 +1133,89 @@ fn canonical_package(
         serde_json::to_string_pretty(&evidence)?,
     )?;
     Ok((package, spec, evidence))
+}
+
+#[test]
+fn quality_scores_archive_only_canonical_packages_once() -> Result<()> {
+    let mut fixture = E2EFixture::new("quality_archive_only_canonical");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let (package, mut spec, _) = canonical_package(&fixture)?;
+    // A Code block under Commands reparses as Command. Quality must use the
+    // canonical type, not infer it again from the compiled Markdown heading.
+    spec.sections[0].blocks[0].block_type = ms::core::BlockType::Code;
+    let markdown = ms::core::spec_lens::compile_markdown(&spec);
+    std::fs::write(package.join("SKILL.md"), &markdown)?;
+    std::fs::write(
+        package.join("skill.spec.json"),
+        serde_json::to_string_pretty(&spec)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index", package.to_str().unwrap()]);
+    fixture.assert_success(&output, "index a package outside configured skill roots");
+    let scorer = ms::quality::QualityScorer::default();
+    let expected_content = scorer
+        .score_spec(&spec, &ms::quality::QualityContext::default())
+        .breakdown
+        .content;
+    let reparsed_content = scorer
+        .score_spec(
+            &ms::core::spec_lens::parse_markdown(&markdown)?,
+            &ms::quality::QualityContext::default(),
+        )
+        .breakdown
+        .content;
+    assert!(expected_content > reparsed_content);
+
+    fixture.create_skill(
+        "shadowed-source",
+        "---\nid: mined-tests\nname: Mined Tests\n---\n\n# Mined Tests\n\nUnindexed conflicting source.\n",
+    )?;
+    std::fs::write(
+        fixture
+            .ms_root
+            .join("archive/skills/by-id/mined-tests/SKILL.md"),
+        "uncommitted archive edit",
+    )?;
+    let output = fixture.run_ms(&["--robot", "quality", "--all", "--update"]);
+    fixture.assert_success(&output, "score the registered committed package once");
+    let report = output.json();
+    assert_eq!(report["count"], 1);
+    assert_eq!(report["results"][0]["skill_id"], "mined-tests");
+    assert!(
+        (report["results"][0]["breakdown"]["content"]
+            .as_f64()
+            .unwrap()
+            - f64::from(expected_content))
+        .abs()
+            < 1e-6
+    );
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    let stored_score = db.get_skill("mined-tests")?.unwrap().quality_score;
+    assert!((stored_score - report["results"][0]["quality_score"].as_f64().unwrap()).abs() < 1e-6);
+    drop(db);
+
+    let shadow = fixture.skills_dirs["project"].join("shadowed-source/SKILL.md");
+    let output = fixture.run_ms(&["--robot", "quality", shadow.to_str().unwrap(), "--update"]);
+    assert!(
+        !output.success,
+        "an unindexed conflicting source must not overwrite canonical quality"
+    );
+
+    let preview = fixture.root.join("unindexed-preview.md");
+    std::fs::write(
+        &preview,
+        "# Unindexed preview\n\nA standalone source.\n\n## Rules\n\nCheck the result.\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "quality", preview.to_str().unwrap()]);
+    fixture.assert_success(&output, "preview an unindexed source");
+    let output = fixture.run_ms(&["--robot", "quality", preview.to_str().unwrap(), "--update"]);
+    assert!(
+        !output.success,
+        "an unregistered preview cannot report a successful stored update"
+    );
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    assert!((db.get_skill("mined-tests")?.unwrap().quality_score - stored_score).abs() < 1e-6);
+    Ok(())
 }
 
 #[test]

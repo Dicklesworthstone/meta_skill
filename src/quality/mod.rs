@@ -4,5 +4,6 @@ pub mod skill;
 pub mod ubs;
 
 pub use skill::{
-    QualityBreakdown, QualityContext, QualityIssue, QualityScore, QualityScorer, QualityWeights,
+    EffectivenessBreakdown, EffectivenessEvidence, QualityBreakdown, QualityContext, QualityIssue,
+    QualityScore, QualityScorer, QualityWeights,
 };

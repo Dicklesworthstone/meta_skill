@@ -235,6 +235,7 @@ fn score_spec_rich_produces_high_score() {
         evidence_count: Some(5),
         modified_at: Some(Utc::now()),
         toolchain_match: true,
+        ..Default::default()
     };
     let score = scorer.score_spec(&rich_spec(), &context);
 
@@ -263,12 +264,14 @@ fn score_spec_always_in_range() {
                 evidence_count: Some(0),
                 modified_at: Some(Utc::now() - Duration::days(365)),
                 toolchain_match: false,
+                ..Default::default()
             },
             QualityContext {
                 usage_count: Some(100),
                 evidence_count: Some(50),
                 modified_at: Some(Utc::now()),
                 toolchain_match: true,
+                ..Default::default()
             },
         ] {
             let score = scorer.score_spec(&spec, &context);
@@ -687,6 +690,7 @@ fn no_issues_for_rich_spec_with_good_context() {
         evidence_count: Some(10),
         modified_at: Some(Utc::now()),
         toolchain_match: true,
+        ..Default::default()
     };
     let score = scorer.score_spec(&rich_spec(), &context);
 
@@ -859,6 +863,7 @@ fn quality_breakdown_debug() {
         content: 0.6,
         evidence: 0.7,
         usage: 0.8,
+        effectiveness: None,
         toolchain: 0.9,
         freshness: 1.0,
     };
@@ -874,6 +879,7 @@ fn quality_breakdown_clone() {
         content: 0.6,
         evidence: 0.7,
         usage: 0.8,
+        effectiveness: None,
         toolchain: 0.9,
         freshness: 1.0,
     };

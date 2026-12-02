@@ -926,8 +926,11 @@ fn run_index_pass(
                             .update_skill_deprecation(&item.spec.metadata.id, false, None)?;
                     }
                     record_skill_origin(ctx, &item.spec.metadata.id, item.skill, &item.new_hash)?;
-                    let quality =
-                        scorer.score_spec(&item.spec, &crate::quality::QualityContext::default());
+                    let quality_context = crate::quality::QualityContext::from_database(
+                        &ctx.db,
+                        &item.spec.metadata.id,
+                    )?;
+                    let quality = scorer.score_spec(&item.spec, &quality_context);
                     let quality_f64 = if quality.overall.to_bits() == 0.365_f32.to_bits() {
                         0.365_000_009_536_743_2_f64
                     } else {

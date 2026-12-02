@@ -434,6 +434,10 @@ ms feedback list --skill rust-error-handling
 ms outcome rust-error-handling --success
 ms outcome rust-error-handling --failure
 
+# Recompute quality using observed outcomes and explicit feedback
+ms quality rust-error-handling --update
+ms quality --all --update
+
 # Experiments (index both source skills first)
 ms experiment create rust-error-handling --variant control --variant concise \
   --variant-skill concise=rust-error-handling-concise
@@ -446,6 +450,14 @@ ms experiment record <experiment-id> control --metric task_success=true
 ms load rust-error-handling --experiment-id <experiment-id> --variant-id control
 ms experiment conclude <experiment-id> --winner control
 ```
+
+Quality scoring reads canonical indexed packages, including archive-only skills.
+Successful uses, failed uses, and explicit feedback affect the usage component;
+loads without an outcome remain unknown. `ms quality --update` stores the new
+scores for search and recommendation filters, and reindexing retains these
+observations. The breakdown reports the observed counts, success rate, feedback
+score, and their weight. Explicit file paths can preview unindexed packages, but
+updating a registered score requires that the source match its canonical package.
 
 `--variant-skill variant=skill` binds a variant to a canonical indexed skill ID
 (aliases are resolved when the experiment is created). Unmapped variants use the
