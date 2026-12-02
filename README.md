@@ -651,6 +651,16 @@ ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
 
+Backups contain a self-contained database snapshot and checksums for their
+payloads. Restore validates and stages the complete snapshot before replacing
+live files, refuses to run while another database connection is open, and
+retains the previous generation with recovery paths recorded in its journal.
+Close other `ms` commands and MCP servers before restoring. Failed file
+installation attempts roll back the replacement; an interrupted restore leaves a journal
+that blocks normal store opening until the retained state is recovered.
+Automatic recovery of an interrupted restore is not implemented, and restoring
+currently requires the live `ms.db` file to exist (it may be corrupt).
+
 `ms version history` reports changes to the exact skill ID along the archive's
 first-parent history, including provenance, companion-only updates, and deleted
 packages. Use its revision IDs with `ms version diff <skill-id> <from> [to]`;

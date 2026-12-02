@@ -170,13 +170,24 @@ impl AppContext {
         Ok(())
     }
 
-    pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
+    /// Resolve store and configuration paths without opening either one.
+    ///
+    /// Recovery commands must remain usable when the live configuration or
+    /// database is corrupt, and must not hold database handles while replacing
+    /// its on-disk generation.
+    pub fn paths_from_cli(cli: &crate::cli::Cli) -> Result<(PathBuf, PathBuf)> {
         let ms_root = Self::find_ms_root()?;
         let config_path = cli
             .config
             .clone()
             .or_else(|| std::env::var("MS_CONFIG").ok().map(PathBuf::from))
             .unwrap_or_else(|| default_config_path(&ms_root));
+        Ok((ms_root, config_path))
+    }
+
+    pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
+        let (ms_root, config_path) = Self::paths_from_cli(cli)?;
+        crate::cli::commands::backup::ensure_no_pending_restore(&ms_root)?;
         let config = Config::load(cli.config.as_deref(), &ms_root)?;
 
         let mut output_format = cli.output_format();
@@ -322,6 +333,7 @@ impl AppContext {
     /// on the now-renamed directory — are released once their last in-flight
     /// reference is dropped.
     pub fn reopen_stores(&mut self) -> Result<()> {
+        crate::cli::commands::backup::ensure_no_pending_restore(&self.ms_root)?;
         let index_path = self.index_path();
         let db = Arc::new(Database::open(self.db_path())?);
         let git = Arc::new(GitArchive::open(self.ms_root.join("archive"))?);

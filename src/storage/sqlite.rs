@@ -245,6 +245,20 @@ impl Database {
         Self::open(path)
     }
 
+    /// Write a coherent, self-contained database snapshot to a new file.
+    ///
+    /// The engine includes committed WAL contents and validates the resulting
+    /// image. Copying the live main file and its sidecars separately cannot
+    /// provide that guarantee. Existing destinations are never overwritten.
+    pub fn snapshot_to(&self, path: impl AsRef<Path>) -> Result<()> {
+        let target = path.as_ref().to_str().ok_or_else(|| {
+            MsError::ValidationFailed("backup destination must be valid UTF-8".to_string())
+        })?;
+        self.conn
+            .execute_compat("VACUUM INTO ?1", params![target])?;
+        Ok(())
+    }
+
     /// Get a reference to the connection
     pub const fn conn(&self) -> &Connection {
         &self.conn

@@ -374,8 +374,8 @@ fn test_backup_restore_latest() -> Result<()> {
     let json = output.json();
     let restored = json["restored"].as_str().unwrap_or("");
     assert_eq!(
-        restored, "old-backup",
-        "Should restore the alphabetically last backup (newest by name)"
+        restored, "new-backup",
+        "Should restore the most recently created completed backup"
     );
 
     fixture.emit_event(

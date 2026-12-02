@@ -73,6 +73,17 @@ fn run(cli: &Cli) -> Result<()> {
     if let Commands::Compile(args) = &cli.command {
         return ms::cli::commands::compile::run(cli.output_format(), args);
     }
+    if let Commands::Backup(args) = &cli.command {
+        use ms::cli::commands::backup::{BackupCommand, run_without_context};
+
+        if matches!(
+            &args.command,
+            BackupCommand::Restore(_) | BackupCommand::List(_)
+        ) {
+            let (ms_root, config_path) = AppContext::paths_from_cli(cli)?;
+            return run_without_context(&ms_root, &config_path, cli.output_format(), args);
+        }
+    }
     let ctx = AppContext::from_cli(cli)?;
     ms::cli::commands::run(&ctx, &cli.command)
 }
