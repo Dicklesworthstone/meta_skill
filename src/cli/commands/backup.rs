@@ -300,33 +300,33 @@ fn run_restore(ctx: &AppContext, args: &BackupRestoreArgs) -> Result<()> {
         .map_err(|err| MsError::Config(format!("read {}: {err}", manifest_path.display())))?;
     let manifest: BackupManifest = serde_json::from_str(&manifest_content)?;
 
-    let mut restored = 0usize;
-    let mut skipped = Vec::new();
-    for entry in &manifest.entries {
-        let Some((source, dest, is_dir)) =
-            restore_paths_for_entry(&ctx.ms_root, &ctx.config_path, &backup_dir, &entry.name)
-        else {
-            skipped.push(entry.name.clone());
-            continue;
-        };
-        validate_restore_paths(
-            source.to_string_lossy().as_ref(),
-            dest.to_string_lossy().as_ref(),
-            &backup_dir,
-            &ctx.ms_root,
-            ctx.config_path.as_path(),
-        )?;
-        if !source.exists() {
-            skipped.push(entry.name.clone());
-            continue;
-        }
-        if is_dir {
-            let _ = copy_dir_recursive(&source, &dest)?;
+    // Validate the *entire* snapshot before touching any live file. Previously
+    // a missing or malformed entry late in the manifest silently produced a
+    // partially restored store (potentially mixing incompatible DB and Git
+    // archive generations).
+    let restore_plan = prepare_restore_plan(
+        &manifest,
+        &backup_id,
+        &backup_dir,
+        &ctx.ms_root,
+        &ctx.config_path,
+    )?;
+    for (source, dest, is_dir) in &restore_plan {
+        if *is_dir {
+            // Remove files added after the snapshot, instead of merging two
+            // archive/index generations. The destination must not be a symlink.
+            if dest.exists() {
+                std::fs::remove_dir_all(dest).map_err(|err| {
+                    MsError::Config(format!("remove {} before restore: {err}", dest.display()))
+                })?;
+            }
+            let _ = copy_dir_recursive(source, dest)?;
         } else {
-            let _ = copy_file(&source, &dest)?;
+            let _ = copy_file(source, dest)?;
         }
-        restored += 1;
     }
+    let restored = restore_plan.len();
+    let skipped: Vec<String> = Vec::new();
 
     if ctx.output_format != OutputFormat::Human {
         return crate::cli::output::emit_json(&serde_json::json!({
@@ -344,6 +344,136 @@ fn run_restore(ctx: &AppContext, args: &BackupRestoreArgs) -> Result<()> {
         println!("Entries skipped: {}", skipped.join(", "));
     }
     Ok(())
+}
+
+/// A manifest is untrusted input even when it lives under our backup root.
+/// Preflight every payload to avoid partial writes on ordinary missing/corrupt
+/// snapshots, and reject aliases, symlinks, duplicates and unexpected entries.
+fn prepare_restore_plan(
+    manifest: &BackupManifest,
+    requested_id: &str,
+    backup_dir: &Path,
+    ms_root: &Path,
+    config_path: &Path,
+) -> Result<Vec<(PathBuf, PathBuf, bool)>> {
+    use std::collections::HashSet;
+
+    if manifest.id != requested_id {
+        return Err(MsError::ValidationFailed(format!(
+            "backup manifest ID '{}' does not match requested ID '{requested_id}'",
+            manifest.id
+        )));
+    }
+    let mut seen = HashSet::new();
+    let mut plan = Vec::with_capacity(manifest.entries.len());
+    let mut total_bytes = 0u64;
+    for entry in &manifest.entries {
+        if !seen.insert(entry.name.as_str()) {
+            return Err(MsError::ValidationFailed(format!(
+                "duplicate backup entry '{}'", entry.name
+            )));
+        }
+        let (source, dest, is_dir) =
+            restore_paths_for_entry(ms_root, config_path, backup_dir, &entry.name)
+                .ok_or_else(|| MsError::ValidationFailed(format!(
+                    "unknown backup entry '{}'", entry.name
+                )))?;
+        if entry.is_dir != is_dir {
+            return Err(MsError::ValidationFailed(format!(
+                "backup entry '{}' has incorrect type", entry.name
+            )));
+        }
+        validate_restore_paths(
+            source.to_string_lossy().as_ref(),
+            dest.to_string_lossy().as_ref(),
+            backup_dir,
+            ms_root,
+            config_path,
+        )?;
+        // Never follow symlinks in either a backup or the live restore target.
+        // In particular, a symlink nested in an archive could overwrite paths
+        // outside the store when recursively copied.
+        let source_meta = std::fs::symlink_metadata(&source).map_err(|err| {
+            MsError::ValidationFailed(format!(
+                "backup entry '{}' is missing or inaccessible: {err}",
+                entry.name
+            ))
+        })?;
+        if source_meta.file_type().is_symlink()
+            || (is_dir && !source_meta.is_dir())
+            || (!is_dir && !source_meta.is_file())
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "backup entry '{}' has an unsafe file type", entry.name
+            )));
+        }
+        let actual_bytes = if is_dir {
+            checked_tree_bytes(&source)?
+        } else {
+            source_meta.len()
+        };
+        if actual_bytes != entry.bytes {
+            return Err(MsError::ValidationFailed(format!(
+                "backup entry '{}' size mismatch: expected {}, got {}",
+                entry.name, entry.bytes, actual_bytes
+            )));
+        }
+        if let Ok(dest_meta) = std::fs::symlink_metadata(&dest) {
+            if dest_meta.file_type().is_symlink()
+                || (is_dir && !dest_meta.is_dir())
+                || (!is_dir && !dest_meta.is_file())
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "restore destination '{}' has an unsafe file type",
+                    dest.display()
+                )));
+            }
+        }
+        total_bytes = total_bytes.checked_add(actual_bytes).ok_or_else(|| {
+            MsError::ValidationFailed("backup payload size overflow".to_string())
+        })?;
+        plan.push((source, dest, is_dir));
+    }
+    if total_bytes != manifest.total_bytes {
+        return Err(MsError::ValidationFailed(format!(
+            "backup total size mismatch: expected {}, got {}",
+            manifest.total_bytes, total_bytes
+        )));
+    }
+    // The database is mandatory: restoring just an archive or index is not
+    // a coherent state restore. Older backups contain optional WAL/SHM files.
+    if !seen.contains("ms.db") {
+        return Err(MsError::ValidationFailed(
+            "backup manifest does not contain ms.db".to_string(),
+        ));
+    }
+    Ok(plan)
+}
+
+fn checked_tree_bytes(path: &Path) -> Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let metadata = std::fs::symlink_metadata(entry.path())?;
+        if metadata.file_type().is_symlink() {
+            return Err(MsError::ValidationFailed(format!(
+                "backup contains symlink: {}", entry.path().display()
+            )));
+        }
+        let bytes = if metadata.is_dir() {
+            checked_tree_bytes(&entry.path())?
+        } else if metadata.is_file() {
+            metadata.len()
+        } else {
+            return Err(MsError::ValidationFailed(format!(
+                "backup contains unsupported file type: {}", entry.path().display()
+            )));
+        };
+        total = total.checked_add(bytes).ok_or_else(|| {
+            MsError::ValidationFailed("backup payload size overflow".to_string())
+        })?;
+    }
+    Ok(total)
 }
 
 fn backup_root(ctx: &AppContext) -> PathBuf {
@@ -564,11 +694,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        let metadata = entry.metadata()?;
+        let metadata = std::fs::symlink_metadata(&src_path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(MsError::ValidationFailed(format!(
+                "refusing to copy symlink: {}", src_path.display()
+            )));
+        }
         if metadata.is_dir() {
             total += copy_dir_recursive(&src_path, &dst_path)?;
-        } else {
+        } else if metadata.is_file() {
             total += copy_file(&src_path, &dst_path)?;
+        } else {
+            return Err(MsError::ValidationFailed(format!(
+                "refusing to copy unsupported file type: {}", src_path.display()
+            )));
         }
     }
     Ok(total)
@@ -577,6 +716,94 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_manifest(root: &Path, id: &str) -> BackupManifest {
+        let dir = root.join("backups").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ms.db"), b"snapshot").unwrap();
+        BackupManifest {
+            id: id.to_string(),
+            created_at: String::new(),
+            ms_root: root.display().to_string(),
+            config_path: None,
+            entries: vec![BackupEntry {
+                name: "ms.db".to_string(),
+                source_path: root.join("ms.db").display().to_string(),
+                backup_path: dir.join("ms.db").display().to_string(),
+                bytes: 8,
+                is_dir: false,
+            }],
+            total_bytes: 8,
+        }
+    }
+
+    #[test]
+    fn restore_preflight_rejects_missing_and_corrupt_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let id = "snapshot";
+        let dir = root.join("backups").join(id);
+        let config = root.join("config.toml");
+        let mut manifest = fixture_manifest(root, id);
+        assert_eq!(
+            prepare_restore_plan(&manifest, id, &dir, root, &config)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        manifest.entries.push(BackupEntry {
+            name: "archive".into(),
+            source_path: String::new(),
+            backup_path: String::new(),
+            bytes: 4,
+            is_dir: true,
+        });
+        assert!(prepare_restore_plan(&manifest, id, &dir, root, &config).is_err());
+        manifest.entries.pop();
+        std::fs::write(dir.join("ms.db"), b"truncated").unwrap();
+        assert!(prepare_restore_plan(&manifest, id, &dir, root, &config).is_err());
+        std::fs::write(dir.join("ms.db"), b"snapshot").unwrap();
+
+        manifest.entries[0].name = "unknown".into();
+        assert!(prepare_restore_plan(&manifest, id, &dir, root, &config).is_err());
+        manifest.entries[0].name = "ms.db".into();
+        manifest.entries.push(BackupEntry {
+            name: "ms.db".into(),
+            source_path: String::new(),
+            backup_path: String::new(),
+            bytes: 8,
+            is_dir: false,
+        });
+        assert!(prepare_restore_plan(&manifest, id, &dir, root, &config).is_err());
+        manifest.entries.pop();
+        assert!(prepare_restore_plan(&manifest, "different", &dir, root, &config).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_preflight_rejects_symlinks_in_payload_and_destination() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let id = "snapshot";
+        let dir = root.join("backups").join(id);
+        let config = root.join("config.toml");
+        let mut manifest = fixture_manifest(root, id);
+        std::fs::create_dir_all(dir.join("archive")).unwrap();
+        symlink(root.join("missing"), dir.join("archive").join("outside")).unwrap();
+        manifest.entries.push(BackupEntry {
+            name: "archive".into(),
+            source_path: String::new(),
+            backup_path: String::new(),
+            bytes: 0,
+            is_dir: true,
+        });
+        assert!(prepare_restore_plan(&manifest, id, &dir, root, &config).is_err());
+        manifest.entries.pop();
+        symlink(dir.join("ms.db"), root.join("ms.db")).unwrap();
+        assert!(prepare_restore_plan(&manifest, id, &dir, root, &config).is_err());
+    }
 
     #[test]
     fn validate_backup_id_rejects_paths() {
