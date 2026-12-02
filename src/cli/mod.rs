@@ -266,6 +266,9 @@ pub enum Commands {
     /// Migrate skills to latest spec format
     Migrate(commands::migrate::MigrateArgs),
 
+    /// Inspect archived skill versions and compare complete packages
+    Version(commands::version::VersionArgs),
+
     /// Check for and apply updates
     Update(commands::update::UpdateArgs),
 

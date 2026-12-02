@@ -623,6 +623,8 @@ ms backup restore --latest --approve # Restore latest snapshot
 ms compile skill.spec.json --out SKILL.md  # Render a canonical spec without a workspace
 ms fmt                               # Normalize skill formatting
 ms diff skill-a skill-b              # Semantic diff
+ms version history rust-error-handling --limit 10  # Inspect archived package revisions
+ms version diff rust-error-handling <revision>     # Compare an archived revision with HEAD
 ms migrate                           # Upgrade skill spec versions
 ms prune list                        # List prunable data
 ms prune analyze                     # Analyze pruning candidates
@@ -636,6 +638,18 @@ ms validate rust-error-handling --ubs  # With static analysis
 ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
+
+`ms version history` reports changes to the exact skill ID along the archive's
+first-parent history, including provenance, companion-only updates, and deleted
+packages. Use its revision IDs with `ms version diff <skill-id> <from> [to]`;
+`to` defaults to the archive's `HEAD`. Diffs show canonical metadata and block
+changes, provenance, and companion paths, hashes, and executable permissions.
+These commands inspect committed archive objects, so unsaved source edits do
+not affect the result. Aliases are not followed, which keeps retired IDs and
+their replacements independently inspectable. Missing legacy companion
+snapshots are reported as unknown (`null`), distinct from a captured empty
+package. Add `--robot` for structured history or field changes with JSON Pointer
+paths. The commands do not change versions, restore packages, or pin updates.
 
 ---
 

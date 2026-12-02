@@ -74,6 +74,7 @@ pub mod test;
 pub mod unhide;
 pub mod update;
 pub mod validate;
+pub mod version;
 
 /// Dispatch a command to its handler
 pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
@@ -116,6 +117,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Conflicts(args) => conflicts::run(ctx, args),
         Commands::Contract(args) => contract::run(ctx, args),
         Commands::Migrate(args) => migrate::run(ctx, args),
+        Commands::Version(args) => version::run(ctx, args),
         Commands::Cm(args) => cm::run(ctx, args),
         Commands::Update(args) => update::run(ctx, args),
         Commands::Bandit(args) => bandit::run(ctx, args),

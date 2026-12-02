@@ -231,6 +231,7 @@ impl AppContext {
                 crate::cli::Commands::List(_)
                     | crate::cli::Commands::Show(_)
                     | crate::cli::Commands::Search(_)
+                    | crate::cli::Commands::Version(_)
             );
         // MCP acquires a temporary writer only during an indexing request;
         // neither it nor `ms load` needs to hold a writer lock between requests.

@@ -56,6 +56,48 @@ fn parse_diff_flags() {
 }
 
 #[test]
+fn parse_version_history_and_limit() {
+    match parse(&["version", "history", "retired-skill", "--limit", "5"]) {
+        Commands::Version(args) => match args.command {
+            commands::version::VersionCommand::History(history) => {
+                assert_eq!(history.skill, "retired-skill");
+                assert_eq!(history.limit, 5);
+            }
+            other => panic!("unexpected version command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for limit in ["0", "1001"] {
+        assert!(
+            Cli::try_parse_from(["ms", "version", "history", "skill", "--limit", limit]).is_err()
+        );
+    }
+}
+
+#[test]
+fn parse_version_diff_archive_revisions() {
+    for (argv, expected_to) in [
+        (vec!["version", "diff", "skill", "HEAD~1"], "HEAD"),
+        (
+            vec!["version", "diff", "skill", "HEAD~1", "HEAD~2"],
+            "HEAD~2",
+        ),
+    ] {
+        match parse(&argv) {
+            Commands::Version(args) => match args.command {
+                commands::version::VersionCommand::Diff(diff) => {
+                    assert_eq!(diff.skill, "skill");
+                    assert_eq!(diff.from, "HEAD~1");
+                    assert_eq!(diff.to, expected_to);
+                }
+                other => panic!("unexpected version command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn parse_fmt_flags() {
     match parse(&["fmt", "skill-a", "skill-b", "--check", "--diff"]) {
         Commands::Fmt(args) => {
