@@ -267,7 +267,7 @@ pub(crate) fn recommend(
 
     // 5. Extract context features
     let feature_extractor = DefaultFeatureExtractor::new();
-    let user_history = load_user_history();
+    let user_history = UserHistory::from_database(&ctx.db)?;
     let context_features =
         feature_extractor.extract_from_collected(&collected_context, &user_history);
     let feedback_context = FeedbackContext {
@@ -992,11 +992,6 @@ fn parse_tags_from_metadata(metadata_json: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// Load user history from persistence.
-fn load_user_history() -> UserHistory {
-    UserHistory::load(&UserHistory::default_path())
 }
 
 #[cfg(test)]

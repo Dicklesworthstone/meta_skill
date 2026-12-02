@@ -109,6 +109,27 @@ pub struct UserHistory {
 }
 
 impl UserHistory {
+    /// Build personalization from the selected store's recorded loads.
+    ///
+    /// All successful CLI and MCP disclosures write `skill_usage`, including
+    /// prerequisites. Reading that ledger avoids a second history file that
+    /// misses manual loads, double-counts auto-loads, or leaks between stores.
+    pub fn from_database(db: &crate::storage::Database) -> crate::error::Result<Self> {
+        let (total_skill_loads, skill_load_counts, skill_last_load) = db.get_skill_usage_stats()?;
+        let now = chrono::Utc::now();
+        let days_since_last_use = skill_last_load.values().max().map(|last_load| {
+            u32::try_from(now.signed_duration_since(*last_load).num_days().max(0))
+                .unwrap_or(u32::MAX)
+        });
+        Ok(Self {
+            total_skill_loads,
+            days_since_last_use,
+            skill_load_counts,
+            skill_last_load,
+            ..Self::default()
+        })
+    }
+
     /// Get the frequency score for a skill (0.0-1.0).
     #[must_use]
     pub fn skill_frequency(&self, skill_id: &str) -> f32 {
@@ -122,14 +143,17 @@ impl UserHistory {
     /// Get the recency score for a skill (0.0-1.0, higher = more recent).
     #[must_use]
     pub fn skill_recency(&self, skill_id: &str) -> f32 {
+        self.skill_recency_at(skill_id, chrono::Utc::now())
+    }
+
+    fn skill_recency_at(&self, skill_id: &str, now: chrono::DateTime<chrono::Utc>) -> f32 {
         let Some(last_load) = self.skill_last_load.get(skill_id) else {
             return 0.0;
         };
-        let days_ago = chrono::Utc::now()
-            .signed_duration_since(*last_load)
-            .num_days() as f32;
-        // Exponential decay with half-life of 7 days
-        (-days_ago / 7.0).exp()
+        let seconds_ago = now.signed_duration_since(*last_load).num_seconds().max(0) as f64;
+        // Seven-day half-life, including fractional days. Clock skew must not
+        // grant a score above one or make the ranking non-finite.
+        (-seconds_ago / (7.0 * 24.0 * 60.0 * 60.0)).exp2() as f32
     }
 
     /// Record that a skill was loaded.
@@ -369,6 +393,32 @@ mod tests {
             .with_tools(["cargo", "rustc"].map(String::from))
     }
 
+    fn index_history_skill(db: &crate::storage::Database, id: &str) {
+        let now = chrono::Utc::now().to_rfc3339();
+        db.upsert_skill(&crate::storage::sqlite::SkillRecord {
+            id: id.into(),
+            name: id.into(),
+            description: "History fixture".into(),
+            version: Some("1.0.0".into()),
+            author: None,
+            source_path: format!("{id}/SKILL.md"),
+            source_layer: "project".into(),
+            git_remote: None,
+            git_commit: None,
+            content_hash: format!("{id}-hash"),
+            body: "Use this skill.".into(),
+            metadata_json: "{}".into(),
+            assets_json: "{}".into(),
+            token_count: 4,
+            quality_score: 0.8,
+            indexed_at: now.clone(),
+            modified_at: now,
+            is_deprecated: false,
+            deprecation_reason: None,
+        })
+        .unwrap();
+    }
+
     #[test]
     fn test_feature_extraction() {
         let extractor = DefaultFeatureExtractor::new();
@@ -417,6 +467,94 @@ mod tests {
 
         assert!((history.skill_frequency("rust-errors") - 0.1).abs() < 0.001);
         assert!((history.skill_frequency("unknown")).abs() < 0.001);
+    }
+
+    #[test]
+    fn database_history_tracks_real_loads_and_isolates_stores() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = crate::storage::Database::open(dir.path().join("first.db")).unwrap();
+        let second = crate::storage::Database::open(dir.path().join("second.db")).unwrap();
+        let empty = UserHistory::from_database(&first).unwrap();
+        assert_eq!(empty.total_skill_loads, 0);
+        assert_eq!(empty.days_since_last_use, None);
+
+        for id in ["frequent", "other"] {
+            index_history_skill(&first, id);
+        }
+        index_history_skill(&second, "isolated");
+        for skill_id in ["frequent", "frequent", "other"] {
+            first
+                .record_skill_usage(skill_id, None, 2, None, None, None)
+                .unwrap();
+        }
+        second
+            .record_skill_usage("isolated", None, 2, None, None, None)
+            .unwrap();
+
+        let history = UserHistory::from_database(&first).unwrap();
+        assert_eq!(history.total_skill_loads, 3);
+        assert_eq!(history.skill_load_counts["frequent"], 2);
+        assert_eq!(history.skill_load_counts["other"], 1);
+        assert_eq!(history.days_since_last_use, Some(0));
+        assert_eq!(history.skill_last_load.len(), 2);
+        assert!((history.skill_frequency("frequent") - 2.0 / 3.0).abs() < 0.001);
+        assert!(!history.skill_load_counts.contains_key("isolated"));
+
+        let other = UserHistory::from_database(&second).unwrap();
+        assert_eq!(other.total_skill_loads, 1);
+        assert_eq!(other.skill_load_counts.len(), 1);
+        assert_eq!(other.skill_load_counts["isolated"], 1);
+    }
+
+    #[test]
+    fn database_history_recomputes_elapsed_days_and_preserves_unparseable_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::Database::open(dir.path().join("history.db")).unwrap();
+        for skill_id in ["older", "recent", "invalid"] {
+            index_history_skill(&db, skill_id);
+            db.record_skill_usage(skill_id, None, 2, None, None, None)
+                .unwrap();
+        }
+        let now = chrono::Utc::now();
+        let older = (now - chrono::Duration::days(14)).to_rfc3339();
+        let recent = (now - chrono::Duration::days(3) - chrono::Duration::hours(1)).to_rfc3339();
+        db.conn()
+            .execute_batch(&format!(
+                "UPDATE skill_usage SET used_at = '{older}' WHERE skill_id = 'older';
+                 UPDATE skill_usage SET used_at = '{recent}' WHERE skill_id = 'recent';
+                 UPDATE skill_usage SET used_at = 'invalid timestamp' WHERE skill_id = 'invalid';"
+            ))
+            .unwrap();
+
+        let history = UserHistory::from_database(&db).unwrap();
+        assert_eq!(history.total_skill_loads, 3);
+        assert_eq!(history.days_since_last_use, Some(3));
+        assert_eq!(history.skill_load_counts["invalid"], 1);
+        assert!(!history.skill_last_load.contains_key("invalid"));
+        assert!(history.skill_recency("recent") > history.skill_recency("older"));
+    }
+
+    #[test]
+    fn recency_uses_a_seven_day_half_life_and_bounds_clock_skew() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-01-15T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut history = UserHistory::default();
+        history
+            .skill_last_load
+            .insert("week".into(), now - chrono::Duration::days(7));
+        history
+            .skill_last_load
+            .insert("half-day".into(), now - chrono::Duration::hours(12));
+        history
+            .skill_last_load
+            .insert("future".into(), now + chrono::Duration::days(30));
+
+        assert!((history.skill_recency_at("week", now) - 0.5).abs() < 0.0001);
+        let half_day = history.skill_recency_at("half-day", now);
+        assert!(half_day > 0.95 && half_day < 0.96);
+        assert_eq!(history.skill_recency_at("future", now), 1.0);
+        assert_eq!(history.skill_recency_at("unknown", now), 0.0);
     }
 
     #[test]

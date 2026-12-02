@@ -1917,3 +1917,151 @@ fn test_untracked_feedback_does_not_invent_current_project_attribution() -> Resu
     assert!(signals.arms.values().all(|arm| arm.observations() == 0.0));
     Ok(())
 }
+
+#[test]
+fn test_manual_loads_drive_personalization_and_filtered_history() -> Result<()> {
+    let mut fixture = setup_suggest_fixture("manual_load_personalization")?;
+    let config = fixture.run_ms(&["--robot", "config", "auto_load.bandit_blend", "0"]);
+    fixture.assert_success(&config, "use deterministic context and history scoring");
+    let suggest_args = [
+        "--robot",
+        "suggest",
+        "--personal",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--limit",
+        "10",
+    ];
+    let before = fixture.run_ms(&suggest_args);
+    fixture.assert_success(&before, "suggest before any loads");
+    let confidence = |json: &serde_json::Value, id: &str| -> f64 {
+        json["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["skill_id"] == id)
+            .unwrap()["confidence"]
+            .as_f64()
+            .unwrap()
+    };
+    let before_score = confidence(&before.json(), "git-workflow");
+
+    for id in ["git-workflow", "git-workflow", "debug-techniques"] {
+        let loaded = fixture.run_ms(&["--robot", "load", id]);
+        fixture.assert_success(&loaded, "manual disclosure contributes to personal history");
+    }
+    let after = fixture.run_ms(&suggest_args);
+    fixture.assert_success(&after, "suggest with real manual usage");
+    assert!(confidence(&after.json(), "git-workflow") > before_score + 0.3);
+
+    let history = fixture.run_ms(&[
+        "--robot",
+        "recommend",
+        "history",
+        "--skill",
+        "debug",
+        "--limit",
+        "1",
+    ]);
+    fixture.assert_success(&history, "filter history before applying the limit");
+    let history = history.json();
+    assert_eq!(history["total_loads"], 3);
+    assert_eq!(history["records"].as_array().unwrap().len(), 1);
+    assert_eq!(history["records"][0]["skill_id"], "debug-techniques");
+    assert_eq!(history["records"][0]["load_count"], 1);
+    assert!(history["records"][0]["last_load"].is_string());
+
+    for flag in ["--no-track", "--dry-run"] {
+        let loaded = fixture.run_ms(&["--robot", "load", "git-workflow", flag]);
+        fixture.assert_success(&loaded, "explicit untracked disclosure");
+    }
+    let missing = fixture.run_ms(&["--robot", "load", "not-an-indexed-skill"]);
+    assert!(!missing.success);
+    let stats = fixture.run_ms(&["--robot", "recommend", "stats"]);
+    fixture.assert_success(&stats, "inspect actual usage after skipped recording");
+    let stats = stats.json();
+    assert_eq!(stats["user_history"]["total_loads"], 3);
+    assert_eq!(stats["user_history"]["unique_skills"], 2);
+    assert_eq!(stats["user_history"]["days_since_last_use"], 0);
+    assert_eq!(
+        stats["user_history"]["path"],
+        fixture.ms_root.join("ms.db").to_str().unwrap()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_suggestion_loads_populate_the_same_usage_history() -> Result<()> {
+    let mut fixture = setup_suggest_fixture("suggest_load_personal_history")?;
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--load",
+        "--top",
+        "2",
+        "--budget",
+        "5000",
+        "--no-bandit",
+        "--ignore-cooldowns",
+    ]);
+    fixture.assert_success(&loaded, "load recommendations");
+    let loaded = loaded.json();
+    let loaded_skills = loaded["loaded_skills"].as_array().unwrap();
+    assert_eq!(loaded_skills.len(), 2);
+
+    let history = fixture.run_ms(&["--robot", "recommend", "history"]);
+    fixture.assert_success(&history, "query history after suggested disclosures");
+    let history = history.json();
+    assert_eq!(history["total_loads"], 2);
+    let records = history["records"].as_array().unwrap();
+    assert_eq!(records.len(), 2);
+    for skill in loaded_skills {
+        let record = records
+            .iter()
+            .find(|record| record["skill_id"] == skill["skill_id"])
+            .expect("every emitted skill must contribute one usage event");
+        assert_eq!(record["load_count"], 1);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_recommendation_history_and_tuning_do_not_leak_between_stores() -> Result<()> {
+    use ms::suggestions::bandit::{ContextualBandit, UserHistory};
+
+    let mut first = setup_suggest_fixture("history_store_first")?;
+    let mut second = setup_suggest_fixture("history_store_second")?;
+    let shared_data = first.root.join("shared-data");
+    let history_path = shared_data.join("ms/user_history.json");
+    let legacy_bandit_path = shared_data.join("ms/contextual_bandit.json");
+    let mut unrelated_history = UserHistory::default();
+    unrelated_history.record_skill_load("other-store-skill");
+    unrelated_history.save(&history_path)?;
+    ContextualBandit::with_feature_dim(ms::suggestions::bandit::features::FEATURE_DIM)
+        .save(&legacy_bandit_path)?;
+    let old_history = std::fs::read(&history_path)?;
+    let old_bandit = std::fs::read(&legacy_bandit_path)?;
+    let env = [("XDG_DATA_HOME", shared_data.to_str().unwrap())];
+
+    let loaded = first.run_ms_with_env(&["--robot", "load", "git-workflow"], &env);
+    first.assert_success(&loaded, "record usage in the first store");
+    let history = first.run_ms_with_env(&["--robot", "recommend", "history"], &env);
+    first.assert_success(&history, "first store history");
+    assert_eq!(history.json()["total_loads"], 1);
+    assert_eq!(history.json()["records"][0]["skill_id"], "git-workflow");
+
+    let history = second.run_ms_with_env(&["--robot", "recommend", "history"], &env);
+    second.assert_success(&history, "second store remains unused");
+    assert_eq!(history.json()["total_loads"], 0);
+    assert!(history.json()["records"].as_array().unwrap().is_empty());
+    let tuned = second.run_ms_with_env(
+        &["--robot", "recommend", "tune", "--exploration", "0.2"],
+        &env,
+    );
+    second.assert_success(&tuned, "tune the selected store's own model");
+    assert!(second.ms_root.join("contextual_bandit.json").is_file());
+    assert_eq!(std::fs::read(&history_path)?, old_history);
+    assert_eq!(std::fs::read(&legacy_bandit_path)?, old_bandit);
+    Ok(())
+}

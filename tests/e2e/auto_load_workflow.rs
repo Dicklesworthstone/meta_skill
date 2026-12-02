@@ -1155,12 +1155,18 @@ fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()
     #[cfg(target_os = "linux")]
     let history_path = std::path::Path::new(data_dir).join("ms/user_history.json");
     #[cfg(target_os = "linux")]
-    let history_before = fs::read(&history_path)?;
-    #[cfg(target_os = "linux")]
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&history_before)?["skill_load_counts"]["observed-rust"],
-        1
+    assert!(
+        !history_path.exists(),
+        "history belongs to the selected store's usage ledger"
     );
+    let history = fixture.run_ms_with_env(&["--robot", "recommend", "history"], &env);
+    fixture.assert_success(
+        &history,
+        "history includes automatic disclosure exactly once",
+    );
+    assert_eq!(history.json()["total_loads"], 1);
+    assert_eq!(history.json()["records"][0]["skill_id"], "observed-rust");
+    assert_eq!(history.json()["records"][0]["load_count"], 1);
     let db_path = fixture.ms_root.join("ms.db");
     let usage_count = || -> i64 {
         rusqlite::Connection::open(&db_path)
@@ -1178,8 +1184,14 @@ fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()
         assert_eq!(fs::read(&bandit_path)?, bandit_before);
         assert_eq!(fs::read(&tracking_path)?, tracking_before);
         #[cfg(target_os = "linux")]
-        assert_eq!(fs::read(&history_path)?, history_before);
+        assert!(!history_path.exists());
         assert_eq!(usage_count(), usage_before);
+        let history = fixture.run_ms_with_env(&["--robot", "recommend", "history"], &env);
+        fixture.assert_success(
+            &history,
+            "preview or untracked load leaves history unchanged",
+        );
+        assert_eq!(history.json()["total_loads"], 1);
     }
 
     let disabled = fixture.run_ms(&["--robot", "config", "auto_load.learning_enabled", "false"]);
@@ -1188,8 +1200,14 @@ fn test_auto_load_waits_for_feedback_and_honors_tracking_controls() -> Result<()
     fixture.assert_success(&loaded, "record usage without automatic learning");
     assert_eq!(fs::read(&bandit_path)?, bandit_before);
     #[cfg(target_os = "linux")]
-    assert_eq!(fs::read(&history_path)?, history_before);
+    assert!(!history_path.exists());
     assert_eq!(usage_count(), usage_before + 1);
+    let history = fixture.run_ms_with_env(&["--robot", "recommend", "history"], &env);
+    fixture.assert_success(
+        &history,
+        "usage history remains available with bandit learning disabled",
+    );
+    assert_eq!(history.json()["total_loads"], 2);
     Ok(())
 }
 
@@ -1236,6 +1254,16 @@ fn test_auto_load_preserves_corrupt_user_history() -> Result<()> {
         vec!["history-rust".to_string()]
     );
     assert_eq!(fs::read(&history_path)?, invalid);
-    assert!(!fixture.ms_root.join("contextual_bandit.json").exists());
+    assert!(fixture.ms_root.join("contextual_bandit.json").exists());
+    let history = fixture.run_ms_with_env(
+        &["--robot", "recommend", "history"],
+        &[("XDG_DATA_HOME", data_dir.to_str().unwrap())],
+    );
+    fixture.assert_success(
+        &history,
+        "an unrelated corrupt legacy file cannot suppress actual usage",
+    );
+    assert_eq!(history.json()["total_loads"], 1);
+    assert_eq!(history.json()["records"][0]["skill_id"], "history-rust");
     Ok(())
 }

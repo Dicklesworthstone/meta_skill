@@ -386,50 +386,28 @@ impl Database {
     )> {
         use std::collections::HashMap;
 
-        // Get total loads
-        let total_loads: i64 =
-            self.conn
-                .query_row_map("SELECT COUNT(*) FROM skill_usage", params![], |row| {
-                    row.get_typed::<i64>(0)
-                })?;
-
-        // Get per-skill load counts
-        let counts: Vec<(String, u64)> = self.conn.query_map_collect(
-            "SELECT skill_id, COUNT(*) as count FROM skill_usage GROUP BY skill_id",
+        // One query gives counts and recency from the same database snapshot.
+        // Separate aggregate queries can observe different concurrent loads and
+        // make per-skill frequencies disagree with the reported total.
+        let rows: Vec<(String, i64, String)> = self.conn.query_map_collect(
+            "SELECT skill_id, COUNT(*), MAX(used_at) FROM skill_usage GROUP BY skill_id",
             params![],
-            |row| {
-                let skill_id: String = row.get_typed(0)?;
-                let count: i64 = row.get_typed(1)?;
-                Ok((skill_id, count.max(0) as u64))
-            },
+            |row| Ok((row.get_typed(0)?, row.get_typed(1)?, row.get_typed(2)?)),
         )?;
-        let skill_load_counts: HashMap<String, u64> = counts.into_iter().collect();
+        let mut total_loads = 0u64;
+        let mut skill_load_counts = HashMap::with_capacity(rows.len());
+        let mut skill_last_load = HashMap::with_capacity(rows.len());
+        for (skill_id, count, used_at) in rows {
+            let count = count.max(0) as u64;
+            total_loads = total_loads.saturating_add(count);
+            skill_load_counts.insert(skill_id.clone(), count);
+            // Preserve usage counts even when legacy timestamps are malformed.
+            if let Ok(timestamp) = chrono::DateTime::parse_from_rfc3339(&used_at) {
+                skill_last_load.insert(skill_id, timestamp.with_timezone(&chrono::Utc));
+            }
+        }
 
-        // Get per-skill last load timestamps (as raw rows; date parsing is
-        // best-effort and discards rows we can't decode).
-        let raw_last: Vec<(String, String)> = self.conn.query_map_collect(
-            "SELECT skill_id, MAX(used_at) as last_used FROM skill_usage GROUP BY skill_id",
-            params![],
-            |row| {
-                let skill_id: String = row.get_typed(0)?;
-                let used_at: String = row.get_typed(1)?;
-                Ok((skill_id, used_at))
-            },
-        )?;
-        let skill_last_load: HashMap<String, chrono::DateTime<chrono::Utc>> = raw_last
-            .into_iter()
-            .filter_map(|(skill_id, used_at)| {
-                chrono::DateTime::parse_from_rfc3339(&used_at)
-                    .ok()
-                    .map(|dt| (skill_id, dt.with_timezone(&chrono::Utc)))
-            })
-            .collect();
-
-        Ok((
-            total_loads.max(0) as u64,
-            skill_load_counts,
-            skill_last_load,
-        ))
+        Ok((total_loads, skill_load_counts, skill_last_load))
     }
 
     /// Record a skill usage entry (lightweight summary table).

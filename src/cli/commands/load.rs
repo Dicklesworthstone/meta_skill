@@ -332,7 +332,8 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let collected = collector.collect(&working_dir)?;
 
     // Convert to scoring context
-    let scoring_context = convert_to_scoring_context(&collected);
+    let history = UserHistory::from_database(&ctx.db)?;
+    let scoring_context = convert_to_scoring_context(&collected, &history);
     let context_summary = summarize_context(&collected);
 
     // Automatic selection respects explicit preferences and retirement state.
@@ -383,7 +384,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     // Blend in bandit scores from historical learning
     let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
-    let bandit_scores = get_bandit_scores(ctx, &collected, &skill_ids);
+    let bandit_scores = get_bandit_scores(ctx, &collected, &skill_ids, &history);
 
     // Apply learned relevance and the same favorite boost used by suggestions.
     for candidate in &mut candidates {
@@ -582,7 +583,10 @@ fn sort_auto_candidates(candidates: &mut [RankedSkill]) {
 }
 
 /// Convert `CollectedContext` to `WorkingContext` for scoring
-fn convert_to_scoring_context(collected: &CollectedContext) -> WorkingContext {
+fn convert_to_scoring_context(
+    collected: &CollectedContext,
+    history: &UserHistory,
+) -> WorkingContext {
     let mut content_snippets = Vec::new();
     if let Some(git) = &collected.git_context {
         content_snippets.push(git.branch.clone());
@@ -592,7 +596,6 @@ fn convert_to_scoring_context(collected: &CollectedContext) -> WorkingContext {
         content_snippets.push(format!("{k}={v}"));
     }
 
-    let history = UserHistory::load(&UserHistory::default_path());
     let affinity: HashMap<String, f32> = history
         .skill_load_counts
         .keys()
@@ -632,8 +635,8 @@ fn default_bandit_path(ms_root: &std::path::Path) -> PathBuf {
     ms_root.join("contextual_bandit.json")
 }
 
-/// Register emitted auto-loads and update history without treating selection as
-/// a completed outcome. The load tracker retains context for later feedback.
+/// Register emitted auto-loads without treating selection as a completed
+/// outcome. Usage is already in SQLite; the tracker retains feedback context.
 fn record_auto_load_events(
     ctx: &AppContext,
     loaded_skills: &[LoadResult],
@@ -678,40 +681,10 @@ fn record_auto_load_events(
         )
     };
 
-    let history_path = UserHistory::default_path();
-    let mut history: UserHistory = match std::fs::read_to_string(&history_path) {
-        Ok(contents) => match serde_json::from_str(&contents) {
-            Ok(history) => history,
-            Err(err) => {
-                tracing::warn!(
-                    path = %history_path.display(),
-                    error = %err,
-                    "preserving corrupt user history; skipping auto-load registration"
-                );
-                return;
-            }
-        },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => UserHistory::default(),
-        Err(err) => {
-            tracing::warn!(
-                path = %history_path.display(),
-                error = %err,
-                "could not read user history; skipping auto-load registration"
-            );
-            return;
-        }
-    };
-
     for result in loaded_skills {
-        history.record_skill_load(&result.skill_id);
         bandit.register_skill(&result.skill_id);
     }
 
-    if let Err(err) = history.save(&history_path) {
-        if verbosity > 0 {
-            eprintln!("warning: failed to save user history: {err}");
-        }
-    }
     if let Err(err) = bandit.save(&bandit_path) {
         if verbosity > 0 {
             eprintln!("warning: failed to save bandit: {err}");
@@ -726,6 +699,7 @@ fn get_bandit_scores(
     ctx: &AppContext,
     collected: &CollectedContext,
     skill_ids: &[String],
+    history: &UserHistory,
 ) -> HashMap<String, f32> {
     let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
         Ok(guard) => guard,
@@ -735,8 +709,7 @@ fn get_bandit_scores(
         }
     };
     let extractor = DefaultFeatureExtractor::new();
-    let history = UserHistory::load(&UserHistory::default_path());
-    let features = extractor.extract_from_collected(collected, &history);
+    let features = extractor.extract_from_collected(collected, history);
 
     let bandit_path = default_bandit_path(&ctx.ms_root);
     let bandit = match ContextualBandit::load(&bandit_path) {
@@ -1847,23 +1820,22 @@ fn record_usage(
         .pending_suggestions()
         .iter()
         .any(|r| r.skill_id == skill_id);
-    let load_context =
-        match ContextCollector::new(ContextCollectorConfig::default()).collect(working_dir) {
-            Ok(collected) => Some(crate::suggestions::tracking::FeedbackContext {
-                features: DefaultFeatureExtractor::new().extract_from_collected(
-                    &collected,
-                    &UserHistory::load(&UserHistory::default_path()),
-                ),
-                signals: crate::suggestions::bandit::SuggestionContext::from_collected(
-                    &collected,
-                    chrono::Utc::now(),
-                ),
-            }),
-            Err(err) => {
-                tracing::warn!(error = %err, "could not capture load context for later feedback");
-                None
-            }
-        };
+    let load_context = match ContextCollector::new(ContextCollectorConfig::default())
+        .collect(working_dir)
+        .and_then(|collected| Ok((collected, UserHistory::from_database(&ctx.db)?)))
+    {
+        Ok((collected, history)) => Some(crate::suggestions::tracking::FeedbackContext {
+            features: DefaultFeatureExtractor::new().extract_from_collected(&collected, &history),
+            signals: crate::suggestions::bandit::SuggestionContext::from_collected(
+                &collected,
+                chrono::Utc::now(),
+            ),
+        }),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not capture load context for later feedback");
+            None
+        }
+    };
     collector.on_skill_load(skill_id, load_context);
     collector.session.record_interaction(
         skill_id,
