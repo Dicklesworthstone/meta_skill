@@ -13,6 +13,8 @@ use crate::search::embeddings::HashEmbedder;
 
 use super::client::{CassClient, Session, SessionMatch};
 use super::mining::{EvidenceRef, ExtractedPattern, PatternType};
+pub use super::model_refinement::RefinementCritique;
+use super::model_refinement::{CandidateReview, ModelRefinementError, ModelRefiner, ReviewExample};
 
 // =============================================================================
 // Core Types
@@ -397,28 +399,50 @@ pub trait GeneralizationRefiner: Send + Sync {
     ) -> Result<RefinementCritique>;
 }
 
-/// Result of LLM critique
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RefinementCritique {
-    /// Summary of the critique
-    pub summary: String,
-    /// Whether overgeneralization was detected
-    pub flags_overgeneralization: bool,
-    /// Suggested refinements
-    pub suggested_refinements: Vec<String>,
-    /// Confidence in the critique
-    pub critique_confidence: f32,
+impl GeneralizationRefiner for ModelRefiner {
+    fn critique(
+        &self,
+        common: &CommonElements,
+        cluster: &InstanceCluster,
+    ) -> Result<RefinementCritique> {
+        self.review(&CandidateReview {
+            description: common.abstracted_description.clone(),
+            invariants: common.invariants.clone(),
+            context_conditions: common.context_conditions.clone(),
+            examples: cluster
+                .instances
+                .iter()
+                .take(super::model_refinement::MAX_EXAMPLES)
+                .map(|entry| ReviewExample {
+                    content: entry.instance.content.clone(),
+                    file_type: entry.instance.context.file_type.clone(),
+                    is_counter_example: entry.instance.is_counter_example,
+                })
+                .collect(),
+            total_instances: cluster.instances.len(),
+            coherence: Some(cluster.coherence),
+        })
+        .map_err(model_refinement_error)
+    }
+}
+
+pub(crate) fn model_refinement_error(error: ModelRefinementError) -> MsError {
+    match error {
+        ModelRefinementError::Configuration(_) => MsError::Config(error.to_string()),
+        ModelRefinementError::Timeout => MsError::Timeout(error.to_string()),
+        _ => MsError::MiningFailed(error.to_string()),
+    }
 }
 
 /// Concrete refiner that critiques candidate generalizations for overbreadth/platitudes.
 pub struct StructuralCritiqueRefiner {
-    strict_llm_mode: bool,
+    strict_mode: bool,
 }
 
 impl StructuralCritiqueRefiner {
     #[must_use]
-    pub const fn new(strict_llm_mode: bool) -> Self {
-        Self { strict_llm_mode }
+    pub const fn new(strict_mode: bool) -> Self {
+        Self { strict_mode }
     }
 }
 
@@ -445,7 +469,7 @@ impl GeneralizationRefiner for StructuralCritiqueRefiner {
                     .to_string(),
             );
         }
-        let coherence_floor = if self.strict_llm_mode { 0.45 } else { 0.35 };
+        let coherence_floor = if self.strict_mode { 0.45 } else { 0.35 };
         if cluster.coherence < coherence_floor {
             suggested_refinements.push(format!(
                 "Split cluster (coherence {:.2} < {:.2}) into narrower context-specific patterns",

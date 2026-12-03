@@ -177,6 +177,7 @@ fn arb_cass() -> impl Strategy<Value = CassConfig> {
             auto_detect,
             cass_path,
             session_pattern,
+            refinement: Default::default(),
         })
 }
 

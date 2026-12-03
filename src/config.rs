@@ -16,6 +16,7 @@ const USER_ONLY_KEYS: &[&str] = &[
     "update",
     "agent_mail.endpoint",
     "cass.cass_path",
+    "cass.refinement",
     "cm.cm_path",
     "cm.default_flags",
     "ru.ru_path",
@@ -596,6 +597,8 @@ pub struct CassConfig {
     pub cass_path: Option<String>,
     #[serde(default)]
     pub session_pattern: String,
+    #[serde(default)]
+    pub refinement: crate::cass::model_refinement::ModelRefinementConfig,
 }
 
 impl Default for CassConfig {
@@ -604,6 +607,7 @@ impl Default for CassConfig {
             auto_detect: true,
             cass_path: None,
             session_pattern: "*.jsonl".to_string(),
+            refinement: crate::cass::model_refinement::ModelRefinementConfig::default(),
         }
     }
 }
@@ -618,6 +622,23 @@ impl CassConfig {
         }
         if let Some(value) = patch.session_pattern {
             self.session_pattern = value;
+        }
+        if let Some(patch) = patch.refinement {
+            if let Some(value) = patch.endpoint {
+                self.refinement.endpoint = Some(value);
+            }
+            if let Some(value) = patch.model {
+                self.refinement.model = Some(value);
+            }
+            if let Some(value) = patch.api_key_env {
+                self.refinement.api_key_env = Some(value);
+            }
+            if let Some(value) = patch.timeout_secs {
+                self.refinement.timeout_secs = value;
+            }
+            if let Some(value) = patch.max_output_tokens {
+                self.refinement.max_output_tokens = value;
+            }
         }
     }
 }
@@ -1159,6 +1180,17 @@ struct CassPatch {
     pub auto_detect: Option<bool>,
     pub cass_path: Option<String>,
     pub session_pattern: Option<String>,
+    pub refinement: Option<ModelRefinementPatch>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelRefinementPatch {
+    pub endpoint: Option<String>,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub max_output_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2149,6 +2181,36 @@ cold_start_threshold = 50
             config.search.api_key_env,
             Config::default().search.api_key_env
         );
+    }
+
+    #[test]
+    fn project_config_cannot_redirect_model_refinement_or_select_credentials() {
+        let config = load_from_project(
+            "[cass.refinement]\nendpoint = \"https://example.invalid/review\"\nmodel = \"untrusted\"\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\n",
+        );
+        assert!(config.cass.refinement.endpoint.is_none());
+        assert!(config.cass.refinement.model.is_none());
+        assert!(config.cass.refinement.api_key_env.is_none());
+    }
+
+    #[test]
+    fn explicit_refinement_config_merges_without_storing_a_credential() {
+        let temp = TempDir::new().unwrap();
+        let ms_root = temp.path().join(".ms");
+        std::fs::create_dir_all(&ms_root).unwrap();
+        let path = temp.path().join("user.toml");
+        std::fs::write(
+            &path,
+            "[cass.refinement]\nendpoint = \"http://127.0.0.1:11434/v1/chat/completions\"\nmodel = \"local-reviewer\"\ntimeout_secs = 30\n",
+        ).unwrap();
+        let config = Config::load(Some(&path), &ms_root).unwrap();
+        assert_eq!(
+            config.cass.refinement.model.as_deref(),
+            Some("local-reviewer")
+        );
+        assert_eq!(config.cass.refinement.timeout_secs, 30);
+        assert_eq!(config.cass.refinement.max_output_tokens, 2048);
+        assert!(config.cass.refinement.api_key_env.is_none());
     }
 
     #[test]

@@ -5,6 +5,7 @@
 pub mod brenner;
 pub mod client;
 pub mod mining;
+pub mod model_refinement;
 pub mod quality;
 pub mod refinement;
 pub mod synthesis;
