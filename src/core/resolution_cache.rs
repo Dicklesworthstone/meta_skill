@@ -47,6 +47,53 @@ impl CachedResolvedSkill {
             warnings: self.warnings.clone(),
         }
     }
+
+    /// Decode disposable cache data independently of database access. Invalid
+    /// serialized content can be rebuilt; a failed database read cannot.
+    fn from_persisted(
+        skill_id: &str,
+        resolved_json: &str,
+        cache_key_hash: String,
+        chain_json: &str,
+        included_json: &str,
+        dep_hashes_json: &str,
+        warnings_json: &str,
+    ) -> Result<Self> {
+        let spec: SkillSpec = serde_json::from_str(resolved_json)
+            .map_err(|e| MsError::Serialization(format!("failed to parse cached spec: {e}")))?;
+        let inheritance_chain: Vec<String> = serde_json::from_str(chain_json).map_err(|e| {
+            MsError::Serialization(format!("failed to parse inheritance chain: {e}"))
+        })?;
+        let included_from: Vec<String> = serde_json::from_str(included_json)
+            .map_err(|e| MsError::Serialization(format!("failed to parse included_from: {e}")))?;
+        let dependency_hashes: HashMap<String, String> = serde_json::from_str(dep_hashes_json)
+            .map_err(|e| {
+                MsError::Serialization(format!("failed to parse dependency hashes: {e}"))
+            })?;
+        let warnings: Vec<ResolutionWarning> = serde_json::from_str(warnings_json)
+            .map_err(|e| MsError::Serialization(format!("failed to parse warnings: {e}")))?;
+
+        if spec.metadata.id != skill_id
+            || spec.format_version != SkillSpec::FORMAT_VERSION
+            || spec.extends.is_some()
+            || !spec.includes.is_empty()
+            || inheritance_chain.last().map(String::as_str) != Some(skill_id)
+        {
+            return Err(MsError::ValidationFailed(format!(
+                "invalid resolved cache identity or format for '{skill_id}'"
+            )));
+        }
+        super::validation::validate_conditional_blocks(&spec)?;
+
+        Ok(Self {
+            spec,
+            inheritance_chain,
+            included_from,
+            warnings,
+            cache_key_hash,
+            dependency_hashes,
+        })
+    }
 }
 
 /// Key for cache entries
@@ -324,10 +371,9 @@ impl ResolutionCache {
         let graph = DependencyGraph::load_from_db(conn)?;
         *self.dependency_graph.write() = graph;
 
-        // Load cached entries into memory. We collect the raw row tuples and
-        // then run the JSON decode pass in Rust so MsError::Serialization
-        // variants can be returned without trying to squeeze them through
-        // the FrankenError-only closure.
+        // Database errors still propagate. A malformed serialized entry is
+        // only a cache miss and must not prevent loading unrelated entries or
+        // rebuilding this skill from its canonical source.
         let rows: Vec<(String, String, String, String, String, String, String)> = conn
             .query_map_collect(
                 "SELECT skill_id, resolved_json, cache_key_hash, inheritance_chain, \
@@ -347,6 +393,7 @@ impl ResolutionCache {
             )?;
 
         let mut memory = self.memory.write();
+        memory.clear();
         for (
             skill_id,
             resolved_json,
@@ -357,32 +404,24 @@ impl ResolutionCache {
             warnings_json,
         ) in rows
         {
-            let spec: SkillSpec = serde_json::from_str(&resolved_json)
-                .map_err(|e| MsError::Serialization(format!("failed to parse cached spec: {e}")))?;
-            let inheritance_chain: Vec<String> =
-                serde_json::from_str(&chain_json).map_err(|e| {
-                    MsError::Serialization(format!("failed to parse inheritance chain: {e}"))
-                })?;
-            let included_from: Vec<String> = serde_json::from_str(&included_json).map_err(|e| {
-                MsError::Serialization(format!("failed to parse included_from: {e}"))
-            })?;
-            let dependency_hashes: HashMap<String, String> = serde_json::from_str(&dep_hashes_json)
-                .map_err(|e| {
-                    MsError::Serialization(format!("failed to parse dependency hashes: {e}"))
-                })?;
-            let warnings: Vec<ResolutionWarning> = serde_json::from_str(&warnings_json)
-                .map_err(|e| MsError::Serialization(format!("failed to parse warnings: {e}")))?;
-
-            let entry = CachedResolvedSkill {
-                spec,
-                inheritance_chain,
-                included_from,
-                warnings,
+            let entry = match CachedResolvedSkill::from_persisted(
+                &skill_id,
+                &resolved_json,
                 cache_key_hash,
-                dependency_hashes,
+                &chain_json,
+                &included_json,
+                &dep_hashes_json,
+                &warnings_json,
+            ) {
+                Ok(entry) => entry,
+                Err(error) => {
+                    tracing::warn!(%skill_id, %error, "ignoring invalid resolved skill cache entry");
+                    continue;
+                }
             };
-
-            memory.insert(skill_id, entry);
+            if entry.cache_key_hash == CacheKey::new(&skill_id, &entry.dependency_hashes).hash() {
+                memory.insert(skill_id, entry);
+            }
         }
 
         Ok(())
@@ -453,35 +492,28 @@ impl ResolutionCache {
             return Ok(None);
         };
 
-        let spec: SkillSpec = serde_json::from_str(&resolved_json)
-            .map_err(|e| MsError::Serialization(format!("failed to parse cached spec: {e}")))?;
-        let inheritance_chain: Vec<String> = serde_json::from_str(&chain_json).map_err(|e| {
-            MsError::Serialization(format!("failed to parse inheritance chain: {e}"))
-        })?;
-        let included_from: Vec<String> = serde_json::from_str(&included_json)
-            .map_err(|e| MsError::Serialization(format!("failed to parse included_from: {e}")))?;
-        let dependency_hashes: HashMap<String, String> = serde_json::from_str(&dep_hashes_json)
-            .map_err(|e| {
-                MsError::Serialization(format!("failed to parse dependency hashes: {e}"))
-            })?;
-        let warnings: Vec<ResolutionWarning> = serde_json::from_str(&warnings_json)
-            .map_err(|e| MsError::Serialization(format!("failed to parse warnings: {e}")))?;
-
-        // Validate dependency hashes
-        if dependency_hashes != *current_dependency_hashes
-            || cache_key_hash != CacheKey::new(skill_id, current_dependency_hashes).hash()
-        {
+        // Do not decode payloads produced for older source or resolver versions.
+        if cache_key_hash != CacheKey::new(skill_id, current_dependency_hashes).hash() {
             return Ok(None);
         }
-
-        let entry = CachedResolvedSkill {
-            spec,
-            inheritance_chain,
-            included_from,
-            warnings,
+        let entry = match CachedResolvedSkill::from_persisted(
+            skill_id,
+            &resolved_json,
             cache_key_hash,
-            dependency_hashes,
+            &chain_json,
+            &included_json,
+            &dep_hashes_json,
+            &warnings_json,
+        ) {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%skill_id, %error, "rebuilding invalid resolved skill cache entry");
+                return Ok(None);
+            }
         };
+        if entry.dependency_hashes != *current_dependency_hashes {
+            return Ok(None);
+        }
 
         // Update memory cache
         self.memory
@@ -967,6 +999,160 @@ mod tests {
             }],
         });
         spec
+    }
+
+    #[test]
+    fn persisted_cache_rebuilds_corrupt_payloads_and_keeps_unrelated_entries() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = crate::storage::Database::open(temp.path().join("cache.db"))?;
+        let mut child = rule_spec("child", "Child guidance");
+        child.extends = Some("parent".to_string());
+        let other = rule_spec("other", "Unrelated guidance");
+        let repo = SpecRepository(HashMap::from([
+            (
+                "parent".to_string(),
+                rule_spec("parent", "Canonical parent guidance"),
+            ),
+            ("child".to_string(), child.clone()),
+            ("other".to_string(), other.clone()),
+        ]));
+        let child_hashes = HashMap::from([
+            ("child".to_string(), repo.hash("child").unwrap()),
+            ("parent".to_string(), repo.hash("parent").unwrap()),
+        ]);
+        let other_hashes = HashMap::from([("other".to_string(), repo.hash("other").unwrap())]);
+        let cache = ResolutionCache::new();
+        let expected =
+            cache.get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))?;
+        cache.get_or_resolve(db.conn(), "other", &other, &repo, |id| repo.hash(id))?;
+
+        for column in [
+            "resolved_json",
+            "inheritance_chain",
+            "included_from",
+            "dependency_hashes",
+            "warnings_json",
+        ] {
+            db.conn().execute(&format!(
+                "UPDATE resolved_skill_cache SET {column} = 'invalid json' WHERE skill_id = 'child'"
+            ))?;
+
+            // A failed row cannot abort preload or leave an older in-memory
+            // copy of that row available after a refresh.
+            cache.load_from_db(db.conn())?;
+            assert!(cache.get("child", &child_hashes).is_none(), "{column}");
+            assert!(cache.get("other", &other_hashes).is_some(), "{column}");
+            assert!(
+                cache
+                    .get_from_db(db.conn(), "child", &child_hashes)?
+                    .is_none(),
+                "{column}"
+            );
+
+            let rebuilt =
+                cache.get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))?;
+            assert_eq!(
+                serde_json::to_value(&rebuilt.spec)?,
+                serde_json::to_value(&expected.spec)?,
+                "{column}"
+            );
+            assert_eq!(rebuilt.inheritance_chain, vec!["parent", "child"]);
+
+            // The repaired entry must survive a new process, rather than only
+            // hiding the invalid persisted data behind a memory cache hit.
+            let reopened = ResolutionCache::new();
+            let persisted = reopened
+                .get_from_db(db.conn(), "child", &child_hashes)?
+                .expect("rebuilt cache entry is persisted");
+            assert!(
+                crate::core::spec_lens::compile_markdown(&persisted.spec)
+                    .contains("Canonical parent guidance")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_cache_rejects_invalid_resolved_specs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = crate::storage::Database::open(temp.path().join("cache.db"))?;
+        let source = rule_spec("source", "Canonical guidance");
+        let repo = SpecRepository(HashMap::from([("source".to_string(), source.clone())]));
+        let hashes = HashMap::from([("source".to_string(), repo.hash("source").unwrap())]);
+        let cache = ResolutionCache::new();
+        cache.get_or_resolve(db.conn(), "source", &source, &repo, |id| repo.hash(id))?;
+
+        let mut wrong_id = source.clone();
+        wrong_id.metadata.id = "different-skill".into();
+        let mut wrong_version = source.clone();
+        wrong_version.format_version = "future-cache-format".into();
+        let mut unresolved = source.clone();
+        unresolved.extends = Some("unresolved-parent".into());
+        let mut invalid_scope = source.clone();
+        invalid_scope.sections[0].blocks[0].content =
+            "::: if file:enabled.flag :::\nUnterminated guidance".into();
+
+        for corrupt in [wrong_id, wrong_version, unresolved, invalid_scope] {
+            db.conn().execute_compat(
+                "UPDATE resolved_skill_cache SET resolved_json = ? WHERE skill_id = 'source'",
+                params![serde_json::to_string(&corrupt)?],
+            )?;
+            let reopened = ResolutionCache::new();
+            assert!(
+                reopened
+                    .get_from_db(db.conn(), "source", &hashes)?
+                    .is_none()
+            );
+            let rebuilt =
+                reopened.get_or_resolve(db.conn(), "source", &source, &repo, |id| repo.hash(id))?;
+            assert_eq!(
+                serde_json::to_value(&rebuilt.spec)?,
+                serde_json::to_value(&source)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cache_repair_does_not_hide_canonical_or_database_errors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = crate::storage::Database::open(temp.path().join("cache.db"))?;
+        let mut child = rule_spec("child", "Child guidance");
+        child.extends = Some("parent".to_string());
+        let mut repo = SpecRepository(HashMap::from([
+            ("parent".to_string(), rule_spec("parent", "Parent guidance")),
+            ("child".to_string(), child.clone()),
+        ]));
+        let cache = ResolutionCache::new();
+        cache.get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))?;
+        db.conn().execute(
+            "UPDATE resolved_skill_cache SET resolved_json = 'invalid json' WHERE skill_id = 'child'",
+        )?;
+        repo.0.insert(
+            "parent".to_string(),
+            rule_spec(
+                "parent",
+                "::: if file:enabled.flag :::\nInvalid canonical guidance",
+            ),
+        );
+
+        let reopened = ResolutionCache::new();
+        let error = reopened
+            .get_or_resolve(db.conn(), "child", &child, &repo, |id| repo.hash(id))
+            .unwrap_err();
+        assert!(matches!(error, MsError::ValidationFailed(_)));
+        assert!(error.to_string().contains("parent"));
+
+        // Cache corruption does not turn arbitrary database failures into a
+        // successful source fallback. This database has no cache schema.
+        let unavailable_cache = Connection::open(":memory:")?;
+        assert!(
+            reopened
+                .get_from_db(&unavailable_cache, "child", &HashMap::new())
+                .is_err()
+        );
+        assert!(reopened.load_from_db(&unavailable_cache).is_err());
+        Ok(())
     }
 
     #[test]
