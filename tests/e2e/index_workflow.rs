@@ -8,7 +8,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use super::fixture::E2EFixture;
 use ms::error::Result;
@@ -625,6 +627,207 @@ fn test_index_readonly_index_reports_clear_error() -> Result<()> {
 
     drop(_writer_guard);
     fixture.generate_report();
+    Ok(())
+}
+
+/// Keep the watcher alive across independent CLI writes, with bounded waits
+/// and cleanup even when a regression makes an assertion fail.
+struct IndexWatcher {
+    child: Child,
+    reports: mpsc::Receiver<std::io::Result<String>>,
+}
+
+impl IndexWatcher {
+    fn start(fixture: &E2EFixture) -> Result<Self> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ms"))
+            .args(["--robot", "index", "--watch"])
+            .arg(&fixture.skills_dirs["project"])
+            .env("HOME", &fixture.root)
+            .env("MS_ROOT", &fixture.ms_root)
+            .env("MS_CONFIG", &fixture.config_path)
+            .env_remove("MS_WATCH_ONCE")
+            .env("MS_WATCH_MAX_POLLS", "120")
+            .current_dir(&fixture.root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()?;
+        let stdout = child.stdout.take().expect("piped watcher stdout");
+        let (sender, reports) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { child, reports })
+    }
+
+    fn next_report(&mut self) -> serde_json::Value {
+        let line = self
+            .reports
+            .recv_timeout(Duration::from_secs(30))
+            .expect("watcher must publish an indexing report")
+            .expect("read watcher report");
+        let report: serde_json::Value = serde_json::from_str(&line).expect("watcher JSON report");
+        assert_eq!(report["status"], "ok", "{report}");
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "watcher must remain running after an indexing pass"
+        );
+        report
+    }
+
+    fn assert_deferred(&self) {
+        assert!(
+            matches!(
+                self.reports.recv_timeout(Duration::from_millis(1500)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ),
+            "a busy writer must defer the watch pass without stopping the watcher"
+        );
+    }
+}
+
+impl Drop for IndexWatcher {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn test_index_watch_releases_writers_and_retries_pending_changes() -> Result<()> {
+    use ms::search::SearchIndex;
+    use ms::storage::GlobalLock;
+
+    let mut fixture = E2EFixture::new("index_watch_concurrent_writes");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    fixture.create_skill("rust-error-handling", SKILL_RUST_ERRORS)?;
+    let mut watcher = IndexWatcher::start(&fixture)?;
+    assert_eq!(watcher.next_report()["indexed"], 1);
+
+    // The first report may arrive just before the pass releases its handles.
+    // Acquiring the global lock waits for that bounded publication to finish.
+    let lock = GlobalLock::acquire_timeout(&fixture.ms_root, Duration::from_secs(5))?
+        .expect("idle watcher must release the global write lock");
+    let writer = SearchIndex::open(fixture.ms_root.join("index"))?;
+    drop(writer);
+    drop(lock);
+
+    // Publish a different source while the watcher stays alive. The next watch
+    // pass must preserve this commit instead of writing through stale stores.
+    let independent = fixture.root.join("independent-source");
+    std::fs::create_dir_all(&independent)?;
+    std::fs::write(independent.join("SKILL.md"), SKILL_GO_ERRORS)?;
+    let output = fixture.run_ms(&["--robot", "index", independent.to_str().unwrap()]);
+    fixture.assert_success(&output, "publish while watcher is idle");
+    assert_eq!(output.json()["indexed"], 1);
+
+    let lock = GlobalLock::acquire_timeout(&fixture.ms_root, Duration::from_secs(5))?
+        .expect("acquire writer lock before source change");
+    fixture.create_skill(
+        "rust-error-handling",
+        &format!("{SKILL_RUST_ERRORS}\nFirst watchpendingcanary change.\n"),
+    )?;
+    watcher.assert_deferred();
+    drop(lock);
+    // Do not touch the source again: a deferred snapshot must remain pending.
+    assert_eq!(watcher.next_report()["indexed"], 1);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "watchpendingcanary",
+        "--search-type",
+        "bm25",
+    ]);
+    fixture.assert_success(&output, "find the deferred source update");
+    assert_eq!(output.json()["results"][0]["id"], "rust-error-handling");
+
+    // Legacy short-lived commands can open Tantivy before taking GlobalLock.
+    // An independent search writer must also cause a retry, not watcher exit.
+    let lock = GlobalLock::acquire_timeout(&fixture.ms_root, Duration::from_secs(5))?
+        .expect("wait for the preceding watch pass to finish");
+    let writer = SearchIndex::open(fixture.ms_root.join("index"))?;
+    drop(lock);
+    fixture.create_skill(
+        "rust-error-handling",
+        &format!("{SKILL_RUST_ERRORS}\nSecond watchwritercanary change.\n"),
+    )?;
+    watcher.assert_deferred();
+    drop(writer);
+    assert_eq!(watcher.next_report()["indexed"], 1);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "watchwritercanary",
+        "--search-type",
+        "bm25",
+    ]);
+    fixture.assert_success(&output, "find the update deferred by the search writer");
+    assert_eq!(output.json()["results"][0]["id"], "rust-error-handling");
+
+    let output = fixture.run_ms(&["--robot", "list"]);
+    fixture.assert_success(&output, "list after concurrent publications");
+    let report = output.json();
+    let skills = report["skills"].as_array().unwrap();
+    assert_eq!(skills.len(), 2);
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill["id"] == "go-error-handling")
+    );
+    assert!(
+        skills
+            .iter()
+            .any(|skill| skill["id"] == "rust-error-handling")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_index_watch_reports_nontransient_writer_errors() -> Result<()> {
+    use ms::storage::GlobalLock;
+
+    let mut fixture = E2EFixture::new("index_watch_writer_io_error");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    fixture.create_skill("rust-error-handling", SKILL_RUST_ERRORS)?;
+    let mut watcher = IndexWatcher::start(&fixture)?;
+    assert_eq!(watcher.next_report()["indexed"], 1);
+
+    let lock = GlobalLock::acquire_timeout(&fixture.ms_root, Duration::from_secs(5))?
+        .expect("wait for the watcher's initial pass");
+    let lock_path = fixture.ms_root.join("index/.tantivy-writer.lock");
+    if lock_path.try_exists()? {
+        std::fs::rename(&lock_path, lock_path.with_extension("retained"))?;
+    }
+    // A directory where Tantivy expects a lock file produces an I/O error
+    // even when the test runs as root. It is not transient lock contention.
+    std::fs::create_dir(&lock_path)?;
+    fixture.create_skill(
+        "rust-error-handling",
+        &format!("{SKILL_RUST_ERRORS}\nA change after the writer path broke.\n"),
+    )?;
+    drop(lock);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = watcher.child.try_wait()? {
+            assert!(
+                !status.success(),
+                "permanent writer errors must be reported"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a permanent writer error must not leave the watcher silently retrying"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     Ok(())
 }
 

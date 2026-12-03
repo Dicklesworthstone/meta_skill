@@ -22,10 +22,10 @@ pub struct AppContext {
     pub verbosity: u8,
     /// Whether this context prefers a read-only search index.
     ///
-    /// Set for the long-running `ms mcp serve`, which uses a temporary writer
-    /// only while handling an indexing request. Keeping the Tantivy writer
-    /// lock for the server's whole lifetime would block `ms index` throughout
-    /// an agent session (issue #193). Remembered so
+    /// Set for long-running MCP servers and index watchers, which use a
+    /// temporary writer only while publishing an indexing pass. Keeping the
+    /// Tantivy writer lock for their whole lifetime would block other agents'
+    /// updates (issue #193). Remembered so
     /// [`reopen_stores`](Self::reopen_stores) applies the same policy after a rebuild.
     pub search_readonly_preferred: bool,
 }
@@ -244,8 +244,8 @@ impl AppContext {
                     | crate::cli::Commands::Search(_)
                     | crate::cli::Commands::Version(_)
             );
-        // MCP acquires a temporary writer only during an indexing request;
-        // neither it nor `ms load` needs to hold a writer lock between requests.
+        // MCP and watch mode acquire a temporary writer during each indexing
+        // pass. Idle services and `ms load` must leave it available to writers.
         let search_readonly_preferred = db_readonly_preferred
             || matches!(
                 cli.command,
@@ -255,6 +255,10 @@ impl AppContext {
                 &cli.command,
                 crate::cli::Commands::Meta(args)
                     if matches!(&args.command, crate::cli::commands::meta::MetaCommand::Load(_))
+            )
+            || matches!(
+                &cli.command,
+                crate::cli::Commands::Index(args) if args.watch
             );
         let db = if db_readonly_preferred && !needs_write_recovery {
             Database::open_readonly(ms_root.join("ms.db"))?

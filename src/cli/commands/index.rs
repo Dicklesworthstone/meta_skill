@@ -16,7 +16,7 @@ use crate::core::resolution::{DbSkillRepository, SkillRepository};
 use crate::core::validation::read_skill_package;
 use crate::core::{ResolutionCache, SkillLayer, spec_lens::parse_markdown};
 use crate::error::{MsError, Result};
-use crate::search::{Embedder, build_embedder, l2_normalize, skill_embedding_text};
+use crate::search::{Embedder, SearchIndex, build_embedder, l2_normalize, skill_embedding_text};
 use crate::storage::sqlite::EmbeddingRecord;
 use crate::storage::tx::GlobalLock;
 use crate::storage::{SkillRecord, TxManager};
@@ -114,15 +114,11 @@ pub fn run_into(
     // commit with the opaque "Index opened in read-only mode" error — the
     // failure reported in issue #133. Checking here (before acquiring the global
     // lock) also avoids creating an `ms.lock` on this doomed path.
-    ctx.require_writable_search()?;
-
-    // Acquire global lock for indexing (exclusive write operation)
-    let lock_result = GlobalLock::acquire_timeout(&ctx.ms_root, Duration::from_secs(30))?;
-    let _lock = lock_result.ok_or_else(|| {
-        MsError::TransactionFailed(
-            "Could not acquire lock for indexing. Another process may be indexing.".to_string(),
-        )
-    })?;
+    // Watch mode intentionally keeps only a reader between passes. Its writer
+    // is opened below, after taking the global lock for one publication.
+    if !args.watch {
+        ctx.require_writable_search()?;
+    }
 
     // Collect paths to index
     let mut roots = collect_index_paths(ctx, args)?;
@@ -151,10 +147,82 @@ pub fn run_into(
         return Ok(());
     }
 
-    let mutated_db = if ctx.output_format != OutputFormat::Human {
-        index_robot(ctx, &roots, args, report)?
+    // Capture before indexing: a source edited during the first pass must
+    // remain visible to the next poll rather than becoming the new baseline.
+    let initial_snapshot = args.watch.then(|| snapshot_skill_mtimes(&roots));
+    index_once(ctx, &roots, args, report, true)?;
+
+    if let Some(snapshot) = initial_snapshot {
+        watch_and_reindex(ctx, &roots, args, snapshot)?;
+    }
+
+    Ok(())
+}
+
+/// Publish one pass while holding its write resources. A busy polling pass is
+/// deferred without acknowledging the changed source snapshot.
+fn index_once(
+    ctx: &AppContext,
+    roots: &[SkillRoot],
+    args: &IndexArgs,
+    report: Option<&mut serde_json::Value>,
+    wait_for_lock: bool,
+) -> Result<bool> {
+    let lock = if wait_for_lock {
+        GlobalLock::acquire_timeout(&ctx.ms_root, Duration::from_secs(30))?
     } else {
-        index_human(ctx, &roots, args)?
+        GlobalLock::try_acquire(&ctx.ms_root)?
+    };
+    let Some(_lock) = lock else {
+        if !wait_for_lock {
+            return Ok(false);
+        }
+        return Err(MsError::TransactionFailed(
+            "Could not acquire lock for indexing. Another process may be indexing.".to_string(),
+        ));
+    };
+
+    let mut fresh;
+    let ctx = if args.watch {
+        // Another command may have changed or replaced the stores since the
+        // previous pass. Never publish through the watcher's old DB handles.
+        crate::cli::commands::backup::ensure_no_pending_restore(&ctx.ms_root)?;
+        if !ctx.store_identity().db_present() || !ctx.ms_root.join("index/meta.json").is_file() {
+            return Err(MsError::Config(
+                "Index watcher backing store is being replaced; restart after the rebuild"
+                    .to_string(),
+            ));
+        }
+        git2::Repository::open(ctx.ms_root.join("archive"))?;
+        fresh = ctx.clone();
+        fresh.search_readonly_preferred = true;
+        fresh.reopen_stores()?;
+        // Open the writer explicitly so a permanent I/O or corruption error
+        // cannot be mistaken for the context's ordinary read-only fallback.
+        fresh.search = match SearchIndex::open(fresh.ms_root.join("index")) {
+            Ok(writer) => Arc::new(writer),
+            Err(MsError::SearchIndex(tantivy::TantivyError::LockFailure(
+                tantivy::directory::error::LockError::LockBusy,
+                _,
+            ))) if !wait_for_lock => {
+                // Some short-lived commands open Tantivy before the global
+                // lock. Yield both resources, then retry the pending snapshot.
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if AppContext::has_pending_write_recovery(&fresh.ms_root)? {
+            fresh.recover_pending_writes()?;
+        }
+        &fresh
+    } else {
+        ctx
+    };
+
+    let mutated_db = if ctx.output_format != OutputFormat::Human {
+        index_robot(ctx, roots, args, report)?
+    } else {
+        index_human(ctx, roots, args)?
     };
 
     // An index run leaves its whole write-ahead log in place, and every later process
@@ -170,11 +238,9 @@ pub fn run_into(
         }
     }
 
-    if args.watch {
-        watch_and_reindex(ctx, &roots, args)?;
-    }
-
-    Ok(())
+    // `fresh` (and its Tantivy writer) drops before `_lock`. The caller can
+    // sleep or await the next change without excluding any other publisher.
+    Ok(true)
 }
 
 fn snapshot_skill_mtimes(
@@ -203,8 +269,12 @@ fn snapshot_skill_mtimes(
         .collect()
 }
 
-fn watch_and_reindex(ctx: &AppContext, roots: &[SkillRoot], args: &IndexArgs) -> Result<()> {
-    let mut last_snapshot = snapshot_skill_mtimes(roots);
+fn watch_and_reindex(
+    ctx: &AppContext,
+    roots: &[SkillRoot],
+    args: &IndexArgs,
+    mut last_snapshot: BTreeMap<PathBuf, std::time::SystemTime>,
+) -> Result<()> {
     let max_polls: Option<usize> = std::env::var("MS_WATCH_MAX_POLLS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -240,13 +310,10 @@ fn watch_and_reindex(ctx: &AppContext, roots: &[SkillRoot], args: &IndexArgs) ->
         polls += 1;
 
         let current_snapshot = snapshot_skill_mtimes(roots);
-        if current_snapshot != last_snapshot {
+        if current_snapshot != last_snapshot && index_once(ctx, roots, args, None, false)? {
+            // On contention keep the previous snapshot so this exact change
+            // is retried even when the source file is never touched again.
             last_snapshot = current_snapshot;
-            if ctx.output_format != OutputFormat::Human {
-                index_robot(ctx, roots, args, None)?;
-            } else {
-                index_human(ctx, roots, args)?;
-            }
         }
     }
     Ok(())
