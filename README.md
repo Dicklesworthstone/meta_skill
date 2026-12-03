@@ -694,6 +694,31 @@ JSON mode emits one complete report, including failures. Optional context hints
 do not fail a check, and executable version diagnostics retain the command safety
 gate.
 
+Skill tests use the same canonical loader as `ms load`, including nested `if`
+branches, disclosure levels, token budgets, prerequisites, and captured companion
+files. Test loads leave usage tracking and resolution-cache persistence disabled.
+Content assertions inspect the disclosed text; omitted sections or unrecorded
+measurements cannot produce a passing assertion. For example:
+
+```yaml
+steps:
+  - load_skill:
+      level: full
+      budget: 800
+      context:
+        cwd: ./example-project
+  - assert:
+      skill_loaded: true
+      content_contains: "Run the validation command"
+      content_not_contains: "Obsolete workaround"
+      sections_present: [rules]
+      tokens_used_lt: 801
+```
+
+Use `level: complete` to include captured scripts and references. Prerequisites
+use the loader's default overview disclosure. `context.cwd` selects the project
+directory used for conditional content without changing the test process directory.
+
 Backups contain a self-contained database snapshot and checksums for their
 payloads. Restore validates and stages the complete snapshot before replacing
 live files, refuses to run while another database connection is open, and

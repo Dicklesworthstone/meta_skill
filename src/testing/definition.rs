@@ -109,7 +109,8 @@ pub struct LoadSkillStep {
     /// Token budget
     pub budget: Option<usize>,
 
-    /// Suggestion context
+    /// Project context. Optional `cwd` selects the directory used to evaluate
+    /// conditional skill content; relative paths use the test process directory.
     #[serde(default)]
     pub context: HashMap<String, serde_json::Value>,
 }
@@ -164,7 +165,13 @@ pub struct AssertStep {
     /// Skill should be loaded
     pub skill_loaded: Option<bool>,
 
-    /// Sections that should be present
+    /// Disclosed text (including prerequisites and captured companions) must contain this text.
+    pub content_contains: Option<String>,
+
+    /// Disclosed text must not contain this text. Requires a successful load.
+    pub content_not_contains: Option<String>,
+
+    /// Section headings or their slugs that should be present in the disclosed bodies
     pub sections_present: Option<Vec<String>>,
 
     /// Tokens used should be less than
@@ -488,6 +495,8 @@ steps:
       exit_code: 0
       stdout_contains: "success"
       file_exists: "/tmp/output.txt"
+      content_contains: "required guidance"
+      content_not_contains: "excluded example"
 "#;
         let spec = TestSpec::from_yaml(yaml).unwrap();
         match &spec.steps[0] {
@@ -495,6 +504,14 @@ steps:
                 assert_eq!(assert.exit_code, Some(0));
                 assert_eq!(assert.stdout_contains, Some("success".to_string()));
                 assert_eq!(assert.file_exists, Some("/tmp/output.txt".to_string()));
+                assert_eq!(
+                    assert.content_contains.as_deref(),
+                    Some("required guidance")
+                );
+                assert_eq!(
+                    assert.content_not_contains.as_deref(),
+                    Some("excluded example")
+                );
             }
             _ => panic!("expected Assert step"),
         }

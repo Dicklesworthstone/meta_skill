@@ -30,6 +30,7 @@ mod security_workflow;
 mod show_workflow;
 mod skill_creation;
 mod skill_discovery;
+mod skill_test_workflow;
 mod suggestions_workflow;
 mod sync_workflow;
 mod template_workflow;

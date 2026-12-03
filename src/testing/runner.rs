@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use super::definition::TestDefinition;
 use super::steps::StepExecutor;
 use crate::app::AppContext;
+use crate::core::resolution::resolve_skill_reference;
 use crate::error::{MsError, Result};
 
 /// Options for controlling test execution.
@@ -245,8 +246,11 @@ impl<'a> SkillTestRunner<'a> {
     }
 
     /// Run tests for a specific skill.
-    pub fn run_for_skill(&self, skill_id: &str) -> Result<SkillTestReport> {
+    pub fn run_for_skill(&self, skill_ref: &str) -> Result<SkillTestReport> {
         let start = Instant::now();
+        let resolved = resolve_skill_reference(&self.ctx.db, skill_ref)?
+            .ok_or_else(|| MsError::SkillNotFound(skill_ref.to_string()))?;
+        let skill_id = resolved.skill.id.as_str();
         let tests = self.discover_tests(skill_id)?;
 
         let mut results = Vec::new();

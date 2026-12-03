@@ -4,11 +4,14 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::app::AppContext;
+use crate::cli::commands::load::{LoadArgs, LoadResult, load_skill_in_dir};
+use crate::core::assets::render_companion;
+use crate::core::disclosure::DisclosureLevel;
 use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
 
@@ -58,43 +61,42 @@ impl<'a> StepExecutor<'a> {
 
     /// Execute a single test step
     pub fn execute(&mut self, step: &TestStep) -> Result<()> {
-        if let TestStep::LoadSkill { load_skill } = step {
-            if let Some(ref skill_id) = self.skill_id {
-                let spec = self.ctx.git.read_skill(skill_id).map_err(|err| {
-                    MsError::SkillNotFound(format!(
-                        "load_skill test step could not read skill '{skill_id}': {err}"
-                    ))
-                })?;
+        match step {
+            TestStep::LoadSkill { load_skill } => self.load_skill(load_skill),
+            TestStep::If { if_step } => {
                 if self.verbose {
-                    println!(
-                        "[STEP] load_skill id={} level={}",
-                        skill_id, load_skill.level
-                    );
+                    println!("[STEP] if condition");
                 }
-                let md = crate::core::spec_lens::compile_markdown(&spec);
-                let sections = spec
-                    .sections
-                    .iter()
-                    .map(|s| s.id.clone())
-                    .collect::<Vec<_>>();
-                let estimated_tokens = (md.len() / 4).max(1);
-                if let Some(budget) = load_skill.budget {
-                    if estimated_tokens > budget {
-                        return Err(MsError::ValidationFailed(format!(
-                            "skill '{skill_id}' estimated {estimated_tokens} tokens exceeds load_skill budget {budget}"
-                        )));
-                    }
+                // Keep the application context, target skill, and safety gate at
+                // every nesting level. The standalone dispatcher cannot load.
+                for nested in selected_steps(if_step) {
+                    self.execute(nested)?;
                 }
-                self.test_ctx.loaded_skill = Some(LoadedSkillInfo {
-                    skill_id: skill_id.clone(),
-                    sections,
-                    content_length: md.len(),
-                });
-                self.test_ctx.tokens_used = estimated_tokens;
-                return Ok(());
+                Ok(())
             }
+            _ => execute_step(step, &mut self.test_ctx, self.verbose, self.safety.as_ref()),
         }
-        execute_step(step, &mut self.test_ctx, self.verbose, self.safety.as_ref())
+    }
+
+    fn load_skill(&mut self, step: &LoadSkillStep) -> Result<()> {
+        self.test_ctx.clear_load();
+        let skill_id = self.skill_id.as_deref().ok_or_else(|| {
+            MsError::ValidationFailed("load_skill requires a target skill".to_string())
+        })?;
+        let args = test_load_args(step, skill_id)?;
+        let working_dir = load_working_dir(step, &self.test_ctx)?;
+        if self.verbose {
+            println!("[STEP] load_skill id={skill_id} level={}", step.level);
+        }
+
+        // Use the same canonical resolution, conditional projection, packing,
+        // prerequisite loading, and companion snapshots as `ms load`. Test
+        // loads must not record usage or persist resolution-cache entries.
+        let result = load_skill_in_dir(self.ctx, &args, skill_id, &working_dir)?;
+        let info = loaded_skill_info(&result)?;
+        self.test_ctx.tokens_used = result.total_token_count();
+        self.test_ctx.loaded_skill = Some(info);
+        Ok(())
     }
 
     /// Get a reference to the test context
@@ -124,14 +126,23 @@ pub struct TestContext {
 }
 
 /// Info about a loaded skill
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LoadedSkillInfo {
     pub skill_id: String,
+    /// Section headings and their slugs in the disclosed bodies only.
     pub sections: Vec<String>,
     pub content_length: usize,
+    /// Disclosed text and captured companions, in prerequisite order.
+    pub content: String,
 }
 
 impl TestContext {
+    fn clear_load(&mut self) {
+        self.loaded_skill = None;
+        self.tokens_used = 0;
+        self.retrieval_rank = None;
+    }
+
     /// Expand variables in a string (${var} syntax)
     #[must_use]
     pub fn expand(&self, input: &str) -> String {
@@ -152,7 +163,13 @@ pub fn execute_step(
     safety: Option<&SafetyGate>,
 ) -> Result<()> {
     match step {
-        TestStep::LoadSkill { load_skill } => execute_load_skill(load_skill, ctx, verbose),
+        TestStep::LoadSkill { .. } => {
+            ctx.clear_load();
+            Err(MsError::ValidationFailed(
+                "load_skill requires an application context and target skill; use StepExecutor"
+                    .to_string(),
+            ))
+        }
         TestStep::Run { run } => execute_run(run, ctx, verbose, safety),
         TestStep::Assert { assert } => execute_assert(assert, ctx, verbose),
         TestStep::WriteFile { write_file } => execute_write_file(write_file, ctx, verbose),
@@ -165,24 +182,107 @@ pub fn execute_step(
     }
 }
 
-fn execute_load_skill(step: &LoadSkillStep, ctx: &mut TestContext, verbose: bool) -> Result<()> {
-    if verbose {
-        println!("[STEP] load_skill level={}", step.level);
+fn test_load_args(step: &LoadSkillStep, skill_id: &str) -> Result<LoadArgs> {
+    let level = DisclosureLevel::from_str_or_level(&step.level).ok_or_else(|| {
+        MsError::ValidationFailed(format!(
+            "invalid load_skill level '{}'; expected minimal, overview, standard, full, complete, auto, or 0-4",
+            step.level
+        ))
+    })?;
+    Ok(LoadArgs {
+        skill: Some(skill_id.to_string()),
+        auto: false,
+        no_track: true,
+        threshold: None,
+        max_skills: None,
+        confirm: false,
+        dry_run: true,
+        level: Some(level.name().to_string()),
+        pack: step.budget,
+        mode: Default::default(),
+        contract: None,
+        contract_id: None,
+        max_per_group: 2,
+        full: false,
+        complete: false,
+        deps: Default::default(),
+        experiment_id: None,
+        variant_id: None,
+        for_ntm: false,
+    })
+}
+
+fn load_working_dir(step: &LoadSkillStep, ctx: &TestContext) -> Result<PathBuf> {
+    if let Some(key) = step.context.keys().find(|key| key.as_str() != "cwd") {
+        return Err(MsError::ValidationFailed(format!(
+            "unsupported load_skill context key '{key}'; use cwd for the project directory"
+        )));
     }
+    let base = std::env::current_dir()?;
+    let path = match step.context.get("cwd") {
+        Some(value) => {
+            let cwd = value
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    MsError::ValidationFailed(
+                        "load_skill context.cwd must be a non-empty string".to_string(),
+                    )
+                })?;
+            base.join(ctx.expand(cwd))
+        }
+        None => base,
+    };
+    if !path.is_dir() {
+        return Err(MsError::ValidationFailed(format!(
+            "load_skill context.cwd is not a directory: {}",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
 
-    // For now, simulate a successful load
-    // In a real implementation, this would call the actual skill loader
-    ctx.loaded_skill = Some(LoadedSkillInfo {
-        skill_id: "test-skill".to_string(),
-        sections: vec![
-            "overview".to_string(),
-            "examples".to_string(),
-            "best-practices".to_string(),
-        ],
-        content_length: 1000,
-    });
-    ctx.tokens_used = step.budget.unwrap_or(1000);
+fn loaded_skill_info(result: &LoadResult) -> Result<LoadedSkillInfo> {
+    let mut info = LoadedSkillInfo {
+        skill_id: result.skill_id.clone(),
+        ..Default::default()
+    };
+    append_loaded_content(result, &mut info)?;
+    info.content_length = info.content.len();
+    Ok(info)
+}
 
+fn append_loaded_content(result: &LoadResult, info: &mut LoadedSkillInfo) -> Result<()> {
+    for dependency in &result.dependencies {
+        append_loaded_content(dependency, info)?;
+    }
+    let disclosed = &result.disclosed;
+    info.content.push_str(&format!(
+        "# {}\n\n{}\n\n",
+        disclosed.frontmatter.name, disclosed.frontmatter.description
+    ));
+    if let Some(body) = &disclosed.body {
+        // Parse emitted Markdown, not the full source: a packed or conditional
+        // section that was omitted must not satisfy sections_present. Reuse the
+        // canonical parser so headings in fenced examples remain ordinary text.
+        // A body has no frontmatter: prefix a heading for parsing so a leading
+        // horizontal rule cannot be mistaken for a YAML metadata delimiter.
+        let markdown = format!("# Disclosed skill\n\n{body}");
+        for section in crate::core::spec_lens::parse_markdown(&markdown)?.sections {
+            if !section.title.is_empty() {
+                for name in [section.id, section.title] {
+                    if !info.sections.contains(&name) {
+                        info.sections.push(name);
+                    }
+                }
+            }
+        }
+        info.content.push_str(body);
+        info.content.push_str("\n\n");
+    }
+    for file in &disclosed.assets {
+        info.content.push_str(&render_companion(file));
+    }
     Ok(())
 }
 
@@ -388,8 +488,32 @@ fn execute_assert(step: &Assertions, ctx: &mut TestContext, verbose: bool) -> Re
     }
 
     // Check skill loaded
-    if step.skill_loaded == Some(true) && ctx.loaded_skill.is_none() {
-        failures.push("skill_loaded: no skill was loaded".to_string());
+    if let Some(expected) = step.skill_loaded {
+        if expected != ctx.loaded_skill.is_some() {
+            failures.push(if expected {
+                "skill_loaded: no skill was loaded".to_string()
+            } else {
+                "skill_loaded: a skill was loaded".to_string()
+            });
+        }
+    }
+
+    for (name, expected, should_contain) in [
+        ("content_contains", &step.content_contains, true),
+        ("content_not_contains", &step.content_not_contains, false),
+    ] {
+        if let Some(text) = expected {
+            if let Some(skill) = &ctx.loaded_skill {
+                if skill.content.contains(text) != should_contain {
+                    failures.push(format!(
+                        "{name}: '{text}' {} in loaded content",
+                        if should_contain { "not found" } else { "found" }
+                    ));
+                }
+            } else {
+                failures.push(format!("{name}: no skill loaded"));
+            }
+        }
     }
 
     // Check sections present
@@ -411,7 +535,9 @@ fn execute_assert(step: &Assertions, ctx: &mut TestContext, verbose: bool) -> Re
 
     // Check tokens used
     if let Some(max) = step.tokens_used_lt {
-        if ctx.tokens_used >= max {
+        if ctx.loaded_skill.is_none() {
+            failures.push("tokens_used_lt: no skill loaded".to_string());
+        } else if ctx.tokens_used >= max {
             failures.push(format!("tokens_used_lt: {} >= {}", ctx.tokens_used, max));
         }
     }
@@ -422,6 +548,8 @@ fn execute_assert(step: &Assertions, ctx: &mut TestContext, verbose: bool) -> Re
             if rank > max_rank {
                 failures.push(format!("retrieval_rank_le: {rank} > {max_rank}"));
             }
+        } else {
+            failures.push("retrieval_rank_le: no retrieval rank recorded".to_string());
         }
     }
 
@@ -579,22 +707,19 @@ fn execute_if(
         println!("[STEP] if condition");
     }
 
-    let condition_met = evaluate_condition(&step.condition);
-
-    let steps_to_run = if condition_met {
-        &step.then_steps
-    } else {
-        match &step.else_steps {
-            Some(steps) => steps,
-            None => return Ok(()),
-        }
-    };
-
-    for s in steps_to_run {
+    for s in selected_steps(step) {
         execute_step(s, ctx, verbose, safety)?;
     }
 
     Ok(())
+}
+
+fn selected_steps(step: &IfStep) -> &[TestStep] {
+    if evaluate_condition(&step.condition) {
+        &step.then_steps
+    } else {
+        step.else_steps.as_deref().unwrap_or(&[])
+    }
 }
 
 fn evaluate_condition(condition: &Condition) -> bool {
@@ -752,8 +877,17 @@ mod tests {
             skill_id: "test".to_string(),
             sections: vec!["overview".to_string()],
             content_length: 100,
+            ..Default::default()
         });
         assert!(execute_assert(&step, &mut ctx, false).is_ok());
+
+        let not_loaded = Assertions {
+            skill_loaded: Some(false),
+            ..Default::default()
+        };
+        assert!(execute_assert(&not_loaded, &mut ctx, false).is_err());
+        ctx.clear_load();
+        assert!(execute_assert(&not_loaded, &mut ctx, false).is_ok());
     }
 
     #[test]
@@ -763,6 +897,7 @@ mod tests {
             skill_id: "test".to_string(),
             sections: vec!["overview".to_string(), "examples".to_string()],
             content_length: 100,
+            ..Default::default()
         });
 
         let step = Assertions {
@@ -781,6 +916,7 @@ mod tests {
     #[test]
     fn test_execute_assert_tokens_used_lt() {
         let mut ctx = TestContext::default();
+        ctx.loaded_skill = Some(LoadedSkillInfo::default());
         ctx.tokens_used = 500;
 
         let step = Assertions {
@@ -957,5 +1093,175 @@ mod tests {
             ..Default::default()
         };
         assert!(execute_assert(&step, &mut ctx, false).is_err());
+    }
+
+    fn load_step(level: &str, budget: Option<usize>) -> LoadSkillStep {
+        LoadSkillStep {
+            level: level.to_string(),
+            budget,
+            context: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn load_arguments_validate_levels_and_preserve_real_packing() {
+        let args = test_load_args(&load_step("4", Some(300)), "shortcut").unwrap();
+        assert_eq!(args.skill.as_deref(), Some("shortcut"));
+        assert_eq!(args.level.as_deref(), Some("complete"));
+        assert_eq!(args.pack, Some(300));
+        assert!(args.no_track);
+        assert!(args.dry_run);
+        assert!(!args.auto);
+        assert!(args.experiment_id.is_none());
+        assert!(args.variant_id.is_none());
+        assert!(test_load_args(&load_step("standrad", Some(300)), "skill").is_err());
+    }
+
+    #[test]
+    fn load_context_uses_expanded_directory_without_changing_process_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = std::env::current_dir().unwrap();
+        let mut ctx = TestContext::default();
+        ctx.variables.insert(
+            "project".to_string(),
+            directory.path().to_string_lossy().into_owned(),
+        );
+        let mut step = load_step("full", None);
+        step.context
+            .insert("cwd".into(), serde_json::json!("${project}"));
+        assert_eq!(load_working_dir(&step, &ctx).unwrap(), directory.path());
+        assert_eq!(std::env::current_dir().unwrap(), original);
+
+        step.context.insert("cwd".into(), serde_json::json!(42));
+        assert!(load_working_dir(&step, &ctx).is_err());
+        step.context.clear();
+        step.context
+            .insert("project_type".into(), serde_json::json!("rust"));
+        assert!(load_working_dir(&step, &ctx).is_err());
+    }
+
+    #[test]
+    fn standalone_nested_load_fails_and_clears_previous_result() {
+        let mut ctx = TestContext {
+            loaded_skill: Some(LoadedSkillInfo::default()),
+            tokens_used: 700,
+            retrieval_rank: Some(1),
+            ..Default::default()
+        };
+        let step = TestStep::If {
+            if_step: IfStep {
+                condition: Condition {
+                    platform: Some("never-a-platform".to_string()),
+                    ..Default::default()
+                },
+                then_steps: vec![],
+                else_steps: Some(vec![TestStep::If {
+                    if_step: IfStep {
+                        condition: Condition::default(),
+                        then_steps: vec![TestStep::LoadSkill {
+                            load_skill: load_step("full", None),
+                        }],
+                        else_steps: None,
+                    },
+                }]),
+            },
+        };
+        let err = execute_step(&step, &mut ctx, false, None).unwrap_err();
+        assert!(err.to_string().contains("requires an application context"));
+        assert!(ctx.loaded_skill.is_none());
+        assert_eq!(ctx.tokens_used, 0);
+        assert!(ctx.retrieval_rank.is_none());
+    }
+
+    #[test]
+    fn assertions_require_actual_load_and_retrieval_measurements() {
+        let mut ctx = TestContext::default();
+        let assertions = Assertions {
+            content_not_contains: Some("not present".into()),
+            tokens_used_lt: Some(1000),
+            retrieval_rank_le: Some(1),
+            ..Default::default()
+        };
+        let error = execute_assert(&assertions, &mut ctx, false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("content_not_contains: no skill loaded"));
+        assert!(error.contains("tokens_used_lt: no skill loaded"));
+        assert!(error.contains("retrieval_rank_le: no retrieval rank recorded"));
+
+        ctx.loaded_skill = Some(LoadedSkillInfo {
+            content: "actual canonical guidance".into(),
+            ..Default::default()
+        });
+        ctx.last_stdout = "unrelated command output".into();
+        let assertions = Assertions {
+            content_contains: Some("canonical guidance".into()),
+            content_not_contains: Some("unrelated command output".into()),
+            ..Default::default()
+        };
+        assert!(execute_assert(&assertions, &mut ctx, false).is_ok());
+        let assertions = Assertions {
+            content_contains: Some("unrelated command output".into()),
+            content_not_contains: Some("canonical guidance".into()),
+            ..Default::default()
+        };
+        assert!(execute_assert(&assertions, &mut ctx, false).is_err());
+    }
+
+    #[test]
+    fn loaded_sections_and_content_follow_disclosure_including_dependencies() {
+        use crate::core::disclosure::disclose_level;
+        use crate::core::skill::{BlockType, SkillAssets, SkillBlock, SkillSection, SkillSpec};
+
+        let mut spec = SkillSpec::new("sample", "Sample");
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![SkillBlock {
+                id: "example".into(),
+                block_type: BlockType::Code,
+                content: "```text\n## Not a real section\n```".into(),
+            }],
+        });
+        let mut result = LoadResult {
+            skill_id: "sample".into(),
+            name: "Sample".into(),
+            disclosed: disclose_level(&spec, &SkillAssets::default(), DisclosureLevel::Minimal),
+            dependencies_loaded: vec![],
+            dependencies: vec![],
+            slices_included: None,
+            inheritance_chain: vec![],
+            included_from: vec![],
+            warnings: vec![],
+        };
+        let minimal = loaded_skill_info(&result).unwrap();
+        assert!(minimal.sections.is_empty());
+        assert!(!minimal.content.contains("Not a real section"));
+
+        result.disclosed = disclose_level(&spec, &SkillAssets::default(), DisclosureLevel::Full);
+        let full = loaded_skill_info(&result).unwrap();
+        assert!(full.sections.contains(&"rules".to_string()));
+        assert!(full.sections.contains(&"Rules".to_string()));
+        assert!(!full.sections.contains(&"not-a-real-section".to_string()));
+        assert!(full.content.contains("## Not a real section"));
+        assert_eq!(full.content_length, full.content.len());
+
+        let mut horizontal_rule = result.clone();
+        horizontal_rule.disclosed.body = Some("---\n\n## Rules\n\nStill disclosed".into());
+        let with_rule = loaded_skill_info(&horizontal_rule).unwrap();
+        assert!(with_rule.sections.contains(&"rules".to_string()));
+        assert!(with_rule.content.contains("---\n\n## Rules"));
+
+        let mut dependency = result.clone();
+        dependency.skill_id = "prerequisite".into();
+        dependency.disclosed.body = Some("## Prerequisite\n\nDependency guidance".into());
+        result.dependencies.push(dependency);
+        let combined = loaded_skill_info(&result).unwrap();
+        assert_eq!(combined.skill_id, "sample");
+        assert!(combined.sections.contains(&"prerequisite".to_string()));
+        assert!(
+            combined.content.find("Dependency guidance").unwrap()
+                < combined.content.find("## Not a real section").unwrap()
+        );
     }
 }
