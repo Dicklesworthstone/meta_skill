@@ -78,7 +78,7 @@ fn run(cli: &Cli) -> Result<()> {
 
         if matches!(
             &args.command,
-            BackupCommand::Restore(_) | BackupCommand::List(_)
+            BackupCommand::Restore(_) | BackupCommand::List(_) | BackupCommand::Recover(_)
         ) {
             let (ms_root, config_path) = AppContext::paths_from_cli(cli)?;
             return run_without_context(&ms_root, &config_path, cli.output_format(), args);

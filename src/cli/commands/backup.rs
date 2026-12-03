@@ -27,6 +27,8 @@ pub enum BackupCommand {
     List(BackupListArgs),
     /// Restore from a backup snapshot
     Restore(BackupRestoreArgs),
+    /// Inspect or finish an interrupted restore (preview unless --approve)
+    Recover(BackupRecoverArgs),
 }
 
 #[derive(Args, Debug)]
@@ -53,6 +55,13 @@ pub struct BackupRestoreArgs {
     pub latest: bool,
 
     /// Apply restore (required)
+    #[arg(long)]
+    pub approve: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct BackupRecoverArgs {
+    /// Finish the recorded restore or rollback after inspecting its files
     #[arg(long)]
     pub approve: bool,
 }
@@ -113,7 +122,7 @@ pub fn run(ctx: &AppContext, args: &BackupArgs) -> Result<()> {
     match &args.command {
         BackupCommand::Create(create) => run_create(ctx, create),
         BackupCommand::List(list) => run_list(&paths, list),
-        BackupCommand::Restore(_) => Err(MsError::TransactionFailed(
+        BackupCommand::Restore(_) | BackupCommand::Recover(_) => Err(MsError::TransactionFailed(
             "cannot restore through an open application context; close its database handles \
              before restoring"
                 .to_string(),
@@ -137,6 +146,7 @@ pub fn run_without_context(
     match &args.command {
         BackupCommand::List(list) => run_list(&paths, list),
         BackupCommand::Restore(restore) => run_restore(&paths, restore),
+        BackupCommand::Recover(recover) => run_recover(&paths, recover),
         BackupCommand::Create(_) => Err(MsError::Config(
             "backup creation requires an open database".to_string(),
         )),
@@ -152,8 +162,8 @@ pub fn ensure_no_pending_restore(ms_root: &Path) -> Result<()> {
         Err(error) => Err(error.into()),
         Ok(_) => Err(MsError::TransactionFailed(format!(
             "an interrupted backup restore requires recovery; retained originals and staged \
-             replacements are listed in {}. No store files were opened; preserve this journal \
-             and its recovery files before repairing the interrupted restore",
+             replacements are listed in {}. Run `ms backup recover` to inspect the recovery \
+             plan, then `ms backup recover --approve` to apply it. No store files were opened",
             path.display()
         ))),
     }
@@ -431,24 +441,46 @@ fn run_restore(ctx: &BackupPaths<'_>, args: &BackupRestoreArgs) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RestoreMove {
     destination: PathBuf,
     replacement: Option<PathBuf>,
     retained: PathBuf,
     had_original: bool,
     is_dir: bool,
+    #[serde(default)]
+    original_sha256: Option<String>,
+    #[serde(default)]
+    replacement_sha256: Option<String>,
     #[serde(skip)]
     original_moved: bool,
     #[serde(skip)]
     replacement_installed: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RestoreTarget {
+    #[default]
+    Backup,
+    Previous,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StagedRestore {
+    #[serde(default)]
+    format_version: u32,
     backup_id: String,
     directory: PathBuf,
     database: PathBuf,
+    #[serde(default)]
+    target: RestoreTarget,
+    /// Originals are fingerprinted only after database admission is excluded.
+    /// No live rename is permitted before this state is durably recorded.
+    #[serde(default)]
+    sealed: bool,
     moves: Vec<RestoreMove>,
 }
 
@@ -481,12 +513,13 @@ fn stage_restore(
     let mut moves = Vec::new();
 
     for (entry, (source, destination, is_dir)) in manifest.entries.iter().zip(plan) {
+        let destination = absolute_destination(destination)?;
         let expected_digest = entry
             .sha256
             .clone()
             .map_or_else(|| digest_path(source), Ok)?;
         let (replacement, retained) = if entry.name == "config" {
-            config_staging_paths(destination, &restore_id)?
+            config_staging_paths(&destination, &restore_id)?
         } else if entry.name == "ms.db-shm" {
             // Validate legacy SHM bytes but never let a new engine trust a
             // copied process-shared index from the original database.
@@ -512,7 +545,7 @@ fn stage_restore(
         // must never be installed into a different database generation.
         if entry.name != "ms.db-wal" && entry.name != "ms.db-shm" {
             moves.push(restore_move(
-                destination,
+                &destination,
                 Some(replacement),
                 retained,
                 *is_dir,
@@ -539,7 +572,7 @@ fn stage_restore(
     }
     let database_move = moves
         .iter_mut()
-        .find(|entry| entry.destination == ctx.ms_root.join("ms.db"))
+        .find(|entry| entry.destination == root.join("ms.db"))
         .ok_or_else(|| MsError::ValidationFailed("backup has no database replacement".into()))?;
     database_move.replacement = Some(database.clone());
 
@@ -550,7 +583,7 @@ fn stage_restore(
         .into_iter()
         .chain(STATE_ENTRIES.iter().copied())
     {
-        let destination = ctx.ms_root.join(name);
+        let destination = root.join(name);
         if !moves.iter().any(|entry| entry.destination == destination) {
             moves.push(restore_move(
                 &destination,
@@ -560,25 +593,29 @@ fn stage_restore(
             )?);
         }
     }
-    if !moves
-        .iter()
-        .any(|entry| entry.destination == ctx.config_path)
-    {
-        let (_, retained) = config_staging_paths(ctx.config_path, &restore_id)?;
-        moves.push(restore_move(ctx.config_path, None, retained, false)?);
+    let config = absolute_destination(ctx.config_path)?;
+    if !moves.iter().any(|entry| entry.destination == config) {
+        let (_, retained) = config_staging_paths(&config, &restore_id)?;
+        moves.push(restore_move(&config, None, retained, false)?);
     }
 
     // Database sidecars belong to the displaced generation. Keep namespace
     // lock files in place: renaming those would split the lock domain.
-    append_database_sidecars(ctx.ms_root, &previous, &mut moves)?;
+    append_database_sidecars(&root, &previous, &mut moves)?;
+    for entry in &mut moves {
+        entry.replacement_sha256 = entry.replacement.as_deref().map(digest_path).transpose()?;
+    }
     sync_directory(&incoming)?;
     sync_directory(&previous)?;
     sync_directory(&directory)?;
     sync_directory(&restore_root)?;
     Ok(StagedRestore {
+        format_version: 1,
         backup_id: manifest.id.clone(),
         directory,
         database,
+        target: RestoreTarget::Backup,
+        sealed: false,
         moves,
     })
 }
@@ -715,6 +752,8 @@ fn restore_move(
         retained,
         had_original,
         is_dir,
+        original_sha256: None,
+        replacement_sha256: None,
         original_moved: false,
         replacement_installed: false,
     })
@@ -730,17 +769,7 @@ fn append_database_sidecars(
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let destination = entry.path();
-        if (matches!(
-            name.as_ref(),
-            "ms.db-wal"
-                | "ms.db-shm"
-                | "ms.db-journal"
-                | "ms.db-wal-fec"
-                | "ms.db.fsqlite-shm"
-                | "ms.wal-fec.tmp"
-        ) || name.starts_with("ms.db-wal-seg-"))
-            && !moves.iter().any(|item| item.destination == destination)
-        {
+        if is_database_sidecar(&name) && !moves.iter().any(|item| item.destination == destination) {
             moves.push(restore_move(
                 &destination,
                 None,
@@ -752,8 +781,520 @@ fn append_database_sidecars(
     Ok(())
 }
 
+fn is_database_sidecar(name: &str) -> bool {
+    matches!(
+        name,
+        "ms.db-wal"
+            | "ms.db-shm"
+            | "ms.db-journal"
+            | "ms.db-wal-fec"
+            | "ms.db.fsqlite-shm"
+            | "ms.wal-fec.tmp"
+    ) || name.starts_with("ms.db-wal-seg-")
+}
+
+fn recovery_error(message: impl std::fmt::Display) -> MsError {
+    MsError::TransactionFailed(format!(
+        "restore recovery refused: {message}; preserve restore.pending.json and its retained files"
+    ))
+}
+
+fn path_present(path: &Path, is_dir: bool) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata)
+            if !metadata.file_type().is_symlink()
+                && if is_dir {
+                    metadata.is_dir()
+                } else {
+                    metadata.is_file()
+                } =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(recovery_error(format!(
+            "unsafe file type at {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn require_vacant(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(recovery_error(format!(
+            "refusing to overwrite occupied path {}",
+            path.display()
+        ))),
+    }
+}
+
+fn verify_digest(path: &Path, expected: &str) -> Result<()> {
+    if digest_path(path)? != expected {
+        return Err(recovery_error(format!(
+            "checksum mismatch at {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn read_pending_restore(ms_root: &Path) -> Result<Option<StagedRestore>> {
+    let journal = ms_root.join("restore.pending.json");
+    if !path_present(&journal, false)? {
+        return Ok(None);
+    }
+    const MAX_JOURNAL_BYTES: u64 = 4 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&journal)?
+        .take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(recovery_error("journal exceeds 4 MiB"));
+    }
+    let staged: StagedRestore = serde_json::from_slice(&bytes)
+        .map_err(|error| recovery_error(format!("invalid journal: {error}")))?;
+    if staged.format_version != 1 {
+        return Err(recovery_error(
+            "journal has no supported integrity fingerprints (legacy or unknown format); \
+             it requires manual recovery",
+        ));
+    }
+    Ok(Some(staged))
+}
+
+/// Journal paths are instructions to move files, not trusted configuration.
+/// Reconstruct every permitted path from the caller's root/config and one UUID.
+fn validate_recovery_layout(ctx: &BackupPaths<'_>, staged: &StagedRestore) -> Result<()> {
+    validate_backup_id(&staged.backup_id)?;
+    let root = ctx.ms_root.canonicalize()?;
+    let config = absolute_destination(ctx.config_path)?;
+    validate_restore_destinations(ctx, &[])?;
+    let restore_root = root.join("restores");
+    let id = staged
+        .directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == *name))
+        .ok_or_else(|| recovery_error("invalid retained generation ID"))?;
+    if staged.directory != restore_root.join(id)
+        || staged.database != staged.directory.join("ready.db")
+    {
+        return Err(recovery_error("journal escapes its retained generation"));
+    }
+    let incoming = staged.directory.join("incoming");
+    let previous = staged.directory.join("previous");
+    for directory in [&restore_root, &staged.directory, &incoming, &previous] {
+        if !path_present(directory, true)? {
+            return Err(recovery_error(format!(
+                "missing retained directory {}",
+                directory.display()
+            )));
+        }
+    }
+    let config_parent = config
+        .parent()
+        .ok_or_else(|| recovery_error("config has no parent directory"))?;
+    if !path_present(config_parent, true)? || config_parent.canonicalize()? != config_parent {
+        return Err(recovery_error("config parent is missing or redirected"));
+    }
+    let required: Vec<_> = [("ms.db", false), ("archive", true), ("index", true)]
+        .into_iter()
+        .chain(STATE_ENTRIES.iter().copied())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for entry in &staged.moves {
+        if !seen.insert(entry.destination.clone()) {
+            return Err(recovery_error("duplicate restore destination"));
+        }
+        let (retained, replacement, is_dir) = if entry.destination == config {
+            (
+                config_parent.join(format!(".ms-restore-{id}-config.previous")),
+                config_parent.join(format!(".ms-restore-{id}-config.new")),
+                false,
+            )
+        } else {
+            let name = entry
+                .destination
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| recovery_error("invalid store destination"))?;
+            if entry.destination != root.join(name) {
+                return Err(recovery_error("destination is outside the active store"));
+            }
+            let is_dir = match required.iter().find(|(known, _)| *known == name) {
+                Some((_, is_dir)) => *is_dir,
+                None if is_database_sidecar(name) && entry.replacement.is_none() => false,
+                None => return Err(recovery_error("unexpected store component")),
+            };
+            (
+                previous.join(name),
+                if name == "ms.db" {
+                    staged.database.clone()
+                } else {
+                    incoming.join(name)
+                },
+                is_dir,
+            )
+        };
+        if entry.retained != retained
+            || entry
+                .replacement
+                .as_ref()
+                .is_some_and(|path| *path != replacement)
+            || entry.is_dir != is_dir
+        {
+            return Err(recovery_error(
+                "journal has an unexpected staging path or type",
+            ));
+        }
+        if entry.replacement.is_some() != entry.replacement_sha256.is_some()
+            || (staged.sealed && entry.had_original != entry.original_sha256.is_some())
+            || (!staged.sealed && entry.original_sha256.is_some())
+        {
+            return Err(recovery_error(
+                "journal has inconsistent integrity fingerprints",
+            ));
+        }
+        for digest in entry
+            .original_sha256
+            .iter()
+            .chain(&entry.replacement_sha256)
+        {
+            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(recovery_error("journal has an invalid checksum"));
+            }
+        }
+    }
+    if !seen.contains(&config)
+        || required
+            .iter()
+            .any(|(name, _)| !seen.contains(&root.join(name)))
+    {
+        return Err(recovery_error("journal omits a required store component"));
+    }
+    let database = staged
+        .moves
+        .iter()
+        .find(|entry| entry.destination == root.join("ms.db"))
+        .ok_or_else(|| recovery_error("journal omits the database"))?;
+    if !database.had_original || database.replacement.is_none() {
+        return Err(recovery_error(
+            "journal does not retain both database generations",
+        ));
+    }
+    Ok(())
+}
+
+/// Infer progress from mutually exclusive file slots. Both forward installation
+/// and rollback use these states; skipped in-memory flags are never trusted.
+fn inspect_restore_moves(staged: &mut StagedRestore) -> Result<()> {
+    for entry in &mut staged.moves {
+        let live = path_present(&entry.destination, entry.is_dir)?;
+        let retained = path_present(&entry.retained, entry.is_dir)?;
+        let incoming = entry
+            .replacement
+            .as_deref()
+            .map(|path| path_present(path, entry.is_dir))
+            .transpose()?
+            .unwrap_or(false);
+        entry.original_moved = false;
+        entry.replacement_installed = false;
+        if !staged.sealed {
+            if retained || entry.replacement.is_some() != incoming {
+                return Err(recovery_error("unsealed journal has already-moved files"));
+            }
+            if let (Some(path), Some(digest)) = (&entry.replacement, &entry.replacement_sha256) {
+                verify_digest(path, digest)?;
+            }
+            continue;
+        }
+
+        if retained && !entry.had_original {
+            return Err(recovery_error("unexpected retained original"));
+        }
+        entry.original_moved = retained;
+        let original_is_live = entry.had_original && !retained;
+        entry.replacement_installed = entry.replacement.is_some() && !incoming;
+        if (original_is_live && entry.replacement_installed)
+            || live != (original_is_live || entry.replacement_installed)
+        {
+            return Err(recovery_error(format!(
+                "missing or ambiguous generation at {}",
+                entry.destination.display()
+            )));
+        }
+        if let Some(digest) = &entry.original_sha256 {
+            verify_digest(
+                if retained {
+                    &entry.retained
+                } else {
+                    &entry.destination
+                },
+                digest,
+            )?;
+        }
+        if let (Some(path), Some(digest)) = (&entry.replacement, &entry.replacement_sha256) {
+            verify_digest(if incoming { path } else { &entry.destination }, digest)?;
+        }
+    }
+    Ok(())
+}
+
+fn save_restore_journal(ms_root: &Path, staged: &StagedRestore) -> Result<()> {
+    let path = ms_root.join("restore.pending.json");
+    if !path_present(&path, false)? {
+        return Err(recovery_error("pending journal disappeared"));
+    }
+    crate::core::recovery::atomic_write(&path, &serde_json::to_vec_pretty(staged)?)
+}
+
+/// Called only with the global writer lock and exclusive database lease held.
+fn seal_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
+    append_database_sidecars(
+        ms_root,
+        &staged.directory.join("previous"),
+        &mut staged.moves,
+    )?;
+    inspect_restore_moves(staged)?;
+    let originals = staged
+        .moves
+        .iter()
+        .map(|entry| {
+            if path_present(&entry.destination, entry.is_dir)? {
+                digest_path(&entry.destination).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (entry, original) in staged.moves.iter_mut().zip(originals) {
+        entry.had_original = original.is_some();
+        entry.original_sha256 = original;
+    }
+    staged.sealed = true;
+    save_restore_journal(ms_root, staged)
+}
+
+fn run_recover(ctx: &BackupPaths<'_>, args: &BackupRecoverArgs) -> Result<()> {
+    let mut pending = read_pending_restore(ctx.ms_root)?;
+    // Preview never creates a lock, changes a namespace ledger, or opens a DB.
+    let _lock = if args.approve && pending.is_some() {
+        Some(GlobalLock::acquire(ctx.ms_root)?)
+    } else {
+        None
+    };
+    if _lock.is_some() {
+        pending = read_pending_restore(ctx.ms_root)?;
+    }
+    let Some(mut staged) = pending else {
+        if ctx.output_format != OutputFormat::Human {
+            return crate::cli::output::emit_json_for_format(
+                &serde_json::json!({
+                    "status": "ok", "pending": false, "recovered": false,
+                }),
+                ctx.output_format,
+            );
+        }
+        println!("No interrupted backup restore is pending.");
+        return Ok(());
+    };
+    validate_recovery_layout(ctx, &staged)?;
+    inspect_restore_moves(&mut staged)?;
+    if args.approve {
+        recover_restore(ctx, &mut staged)?;
+    }
+    let action = match staged.target {
+        RestoreTarget::Backup => "complete_restore",
+        RestoreTarget::Previous => "complete_rollback",
+    };
+    if ctx.output_format != OutputFormat::Human {
+        return crate::cli::output::emit_json_for_format(
+            &serde_json::json!({
+                "status": "ok",
+                "pending": !args.approve,
+                "recovered": args.approve,
+                "requires_approval": !args.approve,
+                "action": action,
+                "backup_id": staged.backup_id,
+                "retained_generation": staged.directory,
+                "entries": staged.moves.iter().map(|entry| serde_json::json!({
+                    "destination": entry.destination,
+                    "retained": entry.retained,
+                    "replacement": entry.replacement,
+                    "original_retained": entry.original_moved,
+                    "replacement_installed": entry.replacement_installed,
+                })).collect::<Vec<_>>(),
+            }),
+            ctx.output_format,
+        );
+    }
+    println!(
+        "{}: {} ({action})",
+        if args.approve {
+            "Recovery completed"
+        } else {
+            "Recovery plan"
+        },
+        staged.backup_id
+    );
+    for entry in &staged.moves {
+        println!("  {}", entry.destination.display());
+    }
+    println!("Retained generations: {}", staged.directory.display());
+    if !args.approve {
+        println!(
+            "No files changed. Close other ms commands and MCP servers, then run `ms backup recover --approve`."
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn open_file_identity(path: &Path) -> Result<(std::fs::File, fsqlite::FileIdentity)> {
+    if !path_present(path, false)? {
+        return Err(recovery_error(format!(
+            "missing database generation at {}",
+            path.display()
+        )));
+    }
+    let file = std::fs::File::open(path)?;
+    let identity = fsqlite::FileIdentity::from_file(&file)?
+        .ok_or_else(|| recovery_error("database file identity is unavailable"))?;
+    Ok((file, identity))
+}
+
+#[cfg(any(unix, windows))]
+fn recover_restore(ctx: &BackupPaths<'_>, staged: &mut StagedRestore) -> Result<()> {
+    let root = ctx.ms_root.canonicalize()?;
+    let database = root.join("ms.db");
+    require_vacant(&staged.directory.join("recovered.json"))?;
+    let entry = staged
+        .moves
+        .iter()
+        .find(|entry| entry.destination == database)
+        .ok_or_else(|| recovery_error("database move is missing"))?;
+    // Keep both descriptors alive across all renames. Inode identities are
+    // read from the retained files, never deserialized from an untrusted log.
+    let (original_file, original_identity) = open_file_identity(if entry.original_moved {
+        &entry.retained
+    } else {
+        &entry.destination
+    })?;
+    let (replacement_file, replacement_identity) =
+        open_file_identity(if entry.replacement_installed {
+            &entry.destination
+        } else {
+            &staged.database
+        })?;
+    if original_identity == replacement_identity {
+        return Err(recovery_error("database generations alias the same file"));
+    }
+    let lease =
+        match fsqlite::begin_database_namespace_generation_transition(&database, original_identity)
+        {
+            Err(fsqlite_error::FrankenError::CannotOpen { .. })
+                if staged.sealed && staged.target == RestoreTarget::Backup =>
+            {
+                // Publication may already have advanced the ledger to B. Only
+                // the verified B descriptor is an admissible second candidate.
+                fsqlite::begin_database_namespace_generation_transition(
+                    &database,
+                    replacement_identity,
+                )
+            }
+            result => result,
+        };
+    let mut transition = lease.map_err(|error| match error {
+        fsqlite_error::FrankenError::Busy => recovery_error(
+            "another database connection is open; close other ms commands and MCP servers, then retry",
+        ),
+        error => recovery_error(format!("database namespace cannot resume either exact generation: {error}")),
+    })?;
+    if !staged.sealed {
+        seal_restore(&root, staged)?;
+    }
+    // Recheck after exclusion: a pre-existing connection may have completed a
+    // write between the preview and lease acquisition.
+    inspect_restore_moves(staged)?;
+    let entry = staged
+        .moves
+        .iter()
+        .find(|entry| entry.destination == database)
+        .ok_or_else(|| recovery_error("database move is missing"))?;
+    let (_, observed_original) = open_file_identity(if entry.original_moved {
+        &entry.retained
+    } else {
+        &entry.destination
+    })?;
+    let (_, observed_replacement) = open_file_identity(if entry.replacement_installed {
+        &entry.destination
+    } else {
+        &staged.database
+    })?;
+    if observed_original != original_identity || observed_replacement != replacement_identity {
+        return Err(recovery_error(
+            "database generation changed while acquiring exclusion",
+        ));
+    }
+    if transition.current_identity() == replacement_identity
+        && staged.moves.iter().any(|entry| {
+            (entry.had_original && !entry.original_moved)
+                || (entry.replacement.is_some() && !entry.replacement_installed)
+        })
+    {
+        return Err(recovery_error(
+            "published database has an incomplete file generation",
+        ));
+    }
+    // A sealed journal includes every sidecar before activation. An unexpected
+    // later sidecar cannot safely be paired with either database generation.
+    for item in std::fs::read_dir(&root)? {
+        let item = item?;
+        if is_database_sidecar(&item.file_name().to_string_lossy())
+            && !staged
+                .moves
+                .iter()
+                .any(|entry| entry.destination == item.path())
+        {
+            return Err(recovery_error("an unrecorded database sidecar appeared"));
+        }
+    }
+    let target_identity = match staged.target {
+        RestoreTarget::Backup => {
+            activate_moves(&mut staged.moves)?;
+            replacement_identity
+        }
+        RestoreTarget::Previous => {
+            rollback_moves(&mut staged.moves)?;
+            original_identity
+        }
+    };
+    sync_restore_parents(&staged.moves)?;
+    if transition.current_identity() != target_identity {
+        transition.publish_replacement(target_identity)?;
+    }
+    // A partially written finish must continue through finish(), not through
+    // an unnecessary publish of the already-recorded identity.
+    transition.finish()?;
+    archive_restore_journal(&root, &staged.directory, "recovered.json")?;
+    drop((original_file, replacement_file));
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn recover_restore(_ctx: &BackupPaths<'_>, _staged: &mut StagedRestore) -> Result<()> {
+    Err(MsError::NotImplemented(
+        "safe backup recovery requires native database namespace locking".into(),
+    ))
+}
+
 #[cfg(any(unix, windows))]
 fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
+    let root = ms_root.canonicalize()?;
+    let ms_root = root.as_path();
     let live_database = ms_root.join("ms.db");
     if !live_database.try_exists()? {
         return Err(MsError::TransactionFailed(format!(
@@ -764,15 +1305,8 @@ fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
         )));
     }
     let database = live_database.canonicalize()?;
-    let original_file = std::fs::File::open(&database)?;
-    let replacement_file = std::fs::File::open(&staged.database)?;
-    let original_identity = fsqlite::FileIdentity::from_file(&original_file)?.ok_or_else(|| {
-        MsError::TransactionFailed("database file identity is unavailable".into())
-    })?;
-    let replacement_identity =
-        fsqlite::FileIdentity::from_file(&replacement_file)?.ok_or_else(|| {
-            MsError::TransactionFailed("replacement database identity is unavailable".into())
-        })?;
+    let (original_file, original_identity) = open_file_identity(&database)?;
+    let (replacement_file, replacement_identity) = open_file_identity(&staged.database)?;
 
     let journal = ms_root.join("restore.pending.json");
     let mut journal_file = std::fs::OpenOptions::new()
@@ -804,29 +1338,15 @@ fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
     let activation: Result<()> = (|| {
         // A peer could have completed a SQLite-only write while staging was
         // in progress. Reinspect the complete family after acquiring exclusion.
-        append_database_sidecars(
-            ms_root,
-            &staged.directory.join("previous"),
-            &mut staged.moves,
-        )?;
-        for entry in &mut staged.moves {
-            let checked = restore_move(
-                &entry.destination,
-                entry.replacement.clone(),
-                entry.retained.clone(),
-                entry.is_dir,
-            )?;
-            entry.had_original = checked.had_original;
-        }
-        crate::core::recovery::atomic_write(&journal, &serde_json::to_vec_pretty(&staged)?)?;
+        seal_restore(ms_root, staged)?;
         activate_moves(&mut staged.moves)?;
-        sync_restore_parents(&staged.moves)?;
-        transition.publish_replacement(replacement_identity)?;
-        Ok(())
+        sync_restore_parents(&staged.moves)
     })();
     if let Err(error) = activation {
-        // Keep the fail-closed marker if rollback or namespace publication
-        // cannot complete. Never report success for a mixed generation.
+        // Record the direction before undoing the first rename. A restarted
+        // process must never guess whether to finish activation or rollback.
+        staged.target = RestoreTarget::Previous;
+        save_restore_journal(ms_root, staged)?;
         rollback_moves(&mut staged.moves).map_err(|rollback| {
             MsError::TransactionFailed(format!(
                 "restore failed ({error}); rollback needs recovery ({rollback}); see {}",
@@ -834,13 +1354,17 @@ fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
             ))
         })?;
         sync_restore_parents(&staged.moves)?;
-        transition.publish_replacement(original_identity)?;
         transition.finish()?;
         archive_restore_journal(ms_root, &staged.directory, "rolled-back.json")?;
         return Err(error);
     }
+    // Once publication starts, retain the installed generation on error. A
+    // partial A -> B ledger tail can only be continued with exactly B; rolling
+    // files back to A here would make the durable transition unrecoverable.
+    transition.publish_replacement(replacement_identity)?;
     transition.finish()?;
     archive_restore_journal(ms_root, &staged.directory, "completed.json")?;
+    drop((original_file, replacement_file));
     Ok(())
 }
 
@@ -853,13 +1377,20 @@ fn activate_restore(_ms_root: &Path, _staged: &mut StagedRestore) -> Result<()> 
 
 fn activate_moves(moves: &mut [RestoreMove]) -> Result<()> {
     for entry in moves {
-        if entry.had_original {
+        if entry.had_original && !entry.original_moved {
+            require_vacant(&entry.retained)?;
             std::fs::rename(&entry.destination, &entry.retained)?;
             entry.original_moved = true;
+            sync_rename_parents(&entry.destination, &entry.retained)?;
         }
         if let Some(replacement) = &entry.replacement {
+            if entry.replacement_installed {
+                continue;
+            }
+            require_vacant(&entry.destination)?;
             std::fs::rename(replacement, &entry.destination)?;
             entry.replacement_installed = true;
+            sync_rename_parents(replacement, &entry.destination)?;
         }
     }
     Ok(())
@@ -871,12 +1402,28 @@ fn rollback_moves(moves: &mut [RestoreMove]) -> Result<()> {
             let replacement = entry.replacement.as_ref().ok_or_else(|| {
                 MsError::TransactionFailed("missing staged replacement path".into())
             })?;
+            require_vacant(replacement)?;
             std::fs::rename(&entry.destination, replacement)?;
             entry.replacement_installed = false;
+            sync_rename_parents(&entry.destination, replacement)?;
         }
         if entry.original_moved {
+            require_vacant(&entry.destination)?;
             std::fs::rename(&entry.retained, &entry.destination)?;
             entry.original_moved = false;
+            sync_rename_parents(&entry.retained, &entry.destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn sync_rename_parents(source: &Path, destination: &Path) -> Result<()> {
+    if let Some(parent) = source.parent() {
+        sync_directory(parent)?;
+    }
+    if destination.parent() != source.parent() {
+        if let Some(parent) = destination.parent() {
+            sync_directory(parent)?;
         }
     }
     Ok(())
@@ -901,6 +1448,7 @@ fn sync_restore_parents(moves: &[RestoreMove]) -> Result<()> {
 }
 
 fn archive_restore_journal(ms_root: &Path, directory: &Path, name: &str) -> Result<()> {
+    require_vacant(&directory.join(name))?;
     std::fs::rename(ms_root.join("restore.pending.json"), directory.join(name))?;
     sync_directory(ms_root)?;
     sync_directory(directory)
@@ -1424,6 +1972,344 @@ fn hash_tree(path: &Path, hasher: &mut Sha256) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    struct RecoveryFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        config: PathBuf,
+        staged: StagedRestore,
+    }
+
+    #[cfg(any(unix, windows))]
+    impl RecoveryFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let config = root.join("config.toml");
+            let backup = root.join("backups/snapshot");
+            std::fs::create_dir_all(backup.join("archive")).unwrap();
+            std::fs::create_dir(root.join("archive")).unwrap();
+            std::fs::write(root.join("archive/marker"), b"current").unwrap();
+            std::fs::write(backup.join("archive/marker"), b"backup").unwrap();
+            std::fs::write(&config, b"current config").unwrap();
+            std::fs::write(backup.join("config.toml"), b"backup config").unwrap();
+            {
+                let database = crate::storage::Database::open(root.join("ms.db")).unwrap();
+                database.conn().execute_batch(
+                    "CREATE TABLE restore_probe(value TEXT); INSERT INTO restore_probe VALUES ('backup');",
+                ).unwrap();
+                database.snapshot_to(&backup.join("ms.db")).unwrap();
+                database
+                    .conn()
+                    .execute("UPDATE restore_probe SET value = 'current'")
+                    .unwrap();
+            }
+            let entries: Vec<_> = [
+                ("ms.db", "ms.db", false),
+                ("archive", "archive", true),
+                ("config", "config.toml", false),
+            ]
+            .into_iter()
+            .map(|(name, filename, is_dir)| {
+                let path = backup.join(filename);
+                BackupEntry {
+                    name: name.into(),
+                    source_path: root.join(filename).display().to_string(),
+                    backup_path: path.display().to_string(),
+                    bytes: if is_dir {
+                        checked_tree_bytes(&path).unwrap()
+                    } else {
+                        std::fs::metadata(&path).unwrap().len()
+                    },
+                    is_dir,
+                    sha256: Some(digest_path(&path).unwrap()),
+                }
+            })
+            .collect();
+            let manifest = BackupManifest {
+                format_version: 2,
+                id: "snapshot".into(),
+                created_at: Utc::now().to_rfc3339(),
+                ms_root: root.display().to_string(),
+                config_path: Some(config.display().to_string()),
+                total_bytes: entries.iter().map(|entry| entry.bytes).sum(),
+                entries,
+            };
+            let paths = BackupPaths {
+                ms_root: &root,
+                config_path: &config,
+                output_format: OutputFormat::Json,
+            };
+            let plan =
+                prepare_restore_plan(&manifest, "snapshot", &backup, &root, &config).unwrap();
+            let staged = stage_restore(&paths, &manifest, &plan).unwrap();
+            std::fs::write(
+                root.join("restore.pending.json"),
+                serde_json::to_vec_pretty(&staged).unwrap(),
+            )
+            .unwrap();
+            Self {
+                _temp: temp,
+                root,
+                config,
+                staged,
+            }
+        }
+
+        fn paths(&self) -> BackupPaths<'_> {
+            BackupPaths {
+                ms_root: &self.root,
+                config_path: &self.config,
+                output_format: OutputFormat::Json,
+            }
+        }
+
+        fn begin(&mut self) -> fsqlite::DatabaseNamespaceGenerationTransition {
+            let database = self.root.join("ms.db");
+            let (_, identity) = open_file_identity(&database).unwrap();
+            let transition =
+                fsqlite::begin_database_namespace_generation_transition(&database, identity)
+                    .unwrap();
+            seal_restore(&self.root, &mut self.staged).unwrap();
+            transition
+        }
+
+        fn assert_generation(&self, expected: &str) {
+            use fsqlite::compat::RowExt;
+            let db = crate::storage::Database::open(self.root.join("ms.db")).unwrap();
+            let value: String = db
+                .conn()
+                .query_row("SELECT value FROM restore_probe")
+                .unwrap()
+                .get_typed(0)
+                .unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(
+                std::fs::read_to_string(self.root.join("archive/marker")).unwrap(),
+                expected
+            );
+            assert_eq!(
+                std::fs::read_to_string(&self.config).unwrap(),
+                format!("{expected} config")
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_finishes_unsealed_missing_database_and_published_generations() {
+        for boundary in [
+            "unsealed",
+            "missing-database",
+            "database-only",
+            "all-files",
+            "published",
+            "finished",
+        ] {
+            let mut fixture = RecoveryFixture::new();
+            if boundary != "unsealed" {
+                let mut transition = fixture.begin();
+                match boundary {
+                    "missing-database" => {
+                        let database = &fixture.staged.moves[0];
+                        std::fs::rename(&database.destination, &database.retained).unwrap();
+                        assert!(!fixture.root.join("ms.db").exists());
+                    }
+                    "database-only" => activate_moves(&mut fixture.staged.moves[..1]).unwrap(),
+                    _ => {
+                        activate_moves(&mut fixture.staged.moves).unwrap();
+                        if matches!(boundary, "published" | "finished") {
+                            let (_, identity) =
+                                open_file_identity(&fixture.root.join("ms.db")).unwrap();
+                            transition.publish_replacement(identity).unwrap();
+                            if boundary == "finished" {
+                                transition.finish().unwrap();
+                            }
+                        }
+                    }
+                }
+                // Dropping an unfinished lease leaves its durable prepare
+                // marker, just as process death does, without private ledger edits.
+                drop(transition);
+            }
+            let before = digest_path(&fixture.root).unwrap();
+            run_recover(&fixture.paths(), &BackupRecoverArgs { approve: false }).unwrap();
+            assert_eq!(
+                digest_path(&fixture.root).unwrap(),
+                before,
+                "preview mutated {boundary}"
+            );
+            run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true })
+                .unwrap_or_else(|error| panic!("recovery at {boundary}: {error}"));
+            assert!(!fixture.root.join("restore.pending.json").exists());
+            assert!(fixture.staged.directory.join("recovered.json").exists());
+            assert_eq!(
+                std::fs::read(fixture.staged.directory.join("previous/archive/marker")).unwrap(),
+                b"current"
+            );
+            fixture.assert_generation("backup");
+            run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap();
+            fixture.assert_generation("backup");
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_resumes_a_durable_rollback_without_discarding_replacements() {
+        let mut fixture = RecoveryFixture::new();
+        let transition = fixture.begin();
+        activate_moves(&mut fixture.staged.moves).unwrap();
+        fixture.staged.target = RestoreTarget::Previous;
+        save_restore_journal(&fixture.root, &fixture.staged).unwrap();
+        // Reverse only the tail, then lose the in-memory progress flags.
+        rollback_moves(&mut fixture.staged.moves[2..]).unwrap();
+        drop(transition);
+        run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap();
+        fixture.assert_generation("current");
+        assert_eq!(
+            std::fs::read(fixture.staged.directory.join("incoming/archive/marker")).unwrap(),
+            b"backup"
+        );
+        assert!(fixture.staged.database.exists());
+        assert!(!fixture.root.join("restore.pending.json").exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_refuses_open_database_handles_without_changing_files() {
+        let fixture = RecoveryFixture::new();
+        for readonly in [false, true] {
+            let db = if readonly {
+                crate::storage::Database::open_readonly(fixture.root.join("ms.db"))
+            } else {
+                crate::storage::Database::open(fixture.root.join("ms.db"))
+            }
+            .unwrap();
+            let journal = std::fs::read(fixture.root.join("restore.pending.json")).unwrap();
+            let before = digest_path(&fixture.staged.directory).unwrap();
+            let error =
+                run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("another database connection is open"),
+                "{error}"
+            );
+            assert_eq!(
+                std::fs::read(fixture.root.join("restore.pending.json")).unwrap(),
+                journal
+            );
+            assert_eq!(digest_path(&fixture.staged.directory).unwrap(), before);
+            assert_eq!(std::fs::read(&fixture.config).unwrap(), b"current config");
+            drop(db);
+        }
+        run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap();
+        fixture.assert_generation("backup");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovery_rejects_foreign_paths_corruption_and_ambiguous_generations() {
+        let mut fixture = RecoveryFixture::new();
+        drop(fixture.begin());
+        let original_journal = std::fs::read(fixture.root.join("restore.pending.json")).unwrap();
+        for mutation in [
+            "destination",
+            "retained",
+            "replacement",
+            "directory",
+            "duplicate",
+            "missing",
+            "legacy",
+        ] {
+            let mut data: serde_json::Value = serde_json::from_slice(&original_journal).unwrap();
+            match mutation {
+                "directory" => {
+                    data["directory"] = fixture.root.parent().unwrap().display().to_string().into()
+                }
+                "duplicate" => {
+                    let duplicate = data["moves"][0].clone();
+                    data["moves"].as_array_mut().unwrap().push(duplicate);
+                }
+                "missing" => {
+                    data["moves"].as_array_mut().unwrap().remove(2);
+                }
+                "legacy" => {
+                    data.as_object_mut().unwrap().remove("format_version");
+                }
+                name => {
+                    data["moves"][0][name] = fixture
+                        .root
+                        .join("foreign-file")
+                        .display()
+                        .to_string()
+                        .into()
+                }
+            }
+            let bytes = serde_json::to_vec_pretty(&data).unwrap();
+            std::fs::write(fixture.root.join("restore.pending.json"), &bytes).unwrap();
+            let before = digest_path(&fixture.staged.directory).unwrap();
+            let error =
+                run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap_err();
+            if mutation == "legacy" {
+                assert!(error.to_string().contains("manual recovery"));
+            }
+            assert_eq!(
+                std::fs::read(fixture.root.join("restore.pending.json")).unwrap(),
+                bytes
+            );
+            assert_eq!(
+                digest_path(&fixture.staged.directory).unwrap(),
+                before,
+                "{mutation}"
+            );
+            assert_eq!(std::fs::read(&fixture.config).unwrap(), b"current config");
+        }
+        std::fs::write(fixture.root.join("restore.pending.json"), &original_journal).unwrap();
+        let original = &fixture.staged.moves[0];
+        std::fs::copy(&original.destination, &original.retained).unwrap();
+        let error =
+            run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap_err();
+        assert!(error.to_string().contains("ambiguous generation"));
+        // Preserve the planted duplicate while testing a separate corrupt
+        // candidate in a fresh fixture; recovery must not "fix" either case.
+        assert!(original.destination.exists() && original.retained.exists());
+
+        let fixture = RecoveryFixture::new();
+        std::fs::write(&fixture.staged.database, b"corrupt candidate").unwrap();
+        let error =
+            run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap_err();
+        assert!(error.to_string().contains("checksum mismatch"));
+        assert_eq!(
+            std::fs::read(&fixture.staged.database).unwrap(),
+            b"corrupt candidate"
+        );
+        assert_eq!(std::fs::read(&fixture.config).unwrap(), b"current config");
+        assert!(fixture.root.join("restore.pending.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_rejects_redirected_retention_and_symlinked_journals() {
+        let fixture = RecoveryFixture::new();
+        let retained = fixture.root.join("retention-preserved");
+        std::fs::rename(fixture.root.join("restores"), &retained).unwrap();
+        std::os::unix::fs::symlink(&retained, fixture.root.join("restores")).unwrap();
+        let error =
+            run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).unwrap_err();
+        assert!(error.to_string().contains("unsafe file type"));
+        assert!(fixture.root.join("restore.pending.json").exists());
+
+        let fixture = RecoveryFixture::new();
+        let journal = fixture.root.join("restore.pending.json");
+        let preserved = fixture.root.join("journal-preserved.json");
+        std::fs::rename(&journal, &preserved).unwrap();
+        std::os::unix::fs::symlink(&preserved, &journal).unwrap();
+        assert!(run_recover(&fixture.paths(), &BackupRecoverArgs { approve: true }).is_err());
+        assert!(preserved.is_file());
+        assert_eq!(std::fs::read(&fixture.config).unwrap(), b"current config");
+    }
 
     fn fixture_manifest(root: &Path, id: &str) -> BackupManifest {
         let dir = root.join("backups").join(id);

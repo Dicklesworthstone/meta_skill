@@ -632,6 +632,8 @@ ms doctor --fix                      # Auto-repair issues
 ms backup create                     # Snapshot ms state
 ms backup list                       # List backups
 ms backup restore --latest --approve # Restore latest snapshot
+ms backup recover                    # Preview an interrupted restore's recovery
+ms backup recover --approve          # Complete the recorded restore or rollback
 ms compile skill.spec.json --out SKILL.md  # Render a canonical spec without a workspace
 ms fmt                               # Normalize skill formatting
 ms diff skill-a skill-b              # Semantic diff
@@ -658,8 +660,16 @@ retains the previous generation with recovery paths recorded in its journal.
 Close other `ms` commands and MCP servers before restoring. Failed file
 installation attempts roll back the replacement; an interrupted restore leaves a journal
 that blocks normal store opening until the retained state is recovered.
-Automatic recovery of an interrupted restore is not implemented, and restoring
-currently requires the live `ms.db` file to exist (it may be corrupt).
+Run `ms backup recover` to inspect that journal without opening the database or
+changing files. After closing other `ms` commands and MCP servers, use
+`ms backup recover --approve` to finish the recorded restore or rollback.
+Recovery verifies paths, file types, checksums, and both database generations
+before continuing; ambiguous or altered files remain untouched for manual
+inspection. It can resume a restore interrupted while the live `ms.db` is absent,
+and retains the journal and staged files if another interruption occurs.
+Journals created before this recovery format lack the required integrity
+fingerprints and still require manual recovery. Starting a new restore currently
+requires the live `ms.db` file to exist (it may be corrupt).
 
 `ms version history` reports changes to the exact skill ID along the archive's
 first-parent history, including provenance, companion-only updates, and deleted

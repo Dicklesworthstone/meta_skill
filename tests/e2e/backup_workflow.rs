@@ -632,3 +632,91 @@ fn test_backup_manifest_structure() -> Result<()> {
     fixture.generate_report();
     Ok(())
 }
+
+/// Recreate the crash window after namespace publication but before the
+/// pending journal is archived, using the journal produced by a real restore.
+#[test]
+fn test_backup_recovery_preview_completion_and_retry() -> Result<()> {
+    let mut fixture = setup_workspace("backup_recovery")?;
+    let backup = fixture.run_ms(&["--robot", "backup", "create", "--id", "recoverable"]);
+    fixture.assert_success(&backup, "backup create");
+    fixture.create_skill("alpha-skill", SKILL_MODIFIED)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index modified skill");
+    let restored = fixture.run_ms(&["--robot", "backup", "restore", "recoverable", "--approve"]);
+    fixture.assert_success(&restored, "restore snapshot");
+    let result = restored.json();
+    let retained = std::path::PathBuf::from(result["retained_generation"].as_str().unwrap());
+    let journal_bytes = fs::read(retained.join("completed.json"))?;
+    let journal = fixture.ms_root.join("restore.pending.json");
+    fs::write(&journal, &journal_bytes)?;
+
+    let blocked = fixture.run_ms(&["--robot", "list"]);
+    assert!(
+        !blocked.success,
+        "ordinary commands must not open a pending generation"
+    );
+    assert!(blocked.stdout.contains("ms backup recover"));
+    let before_db = fs::read(fixture.ms_root.join("ms.db"))?;
+    let before_config = fs::read(&fixture.config_path)?;
+    let preview = fixture.run_ms(&["--robot", "backup", "recover"]);
+    fixture.assert_success(&preview, "recovery preview");
+    let preview = preview.json();
+    assert_eq!(preview["action"], "complete_restore");
+    assert_eq!(preview["pending"], true);
+    assert_eq!(preview["requires_approval"], true);
+    assert_eq!(preview["recovered"], false);
+    assert!(!preview["entries"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(&journal)?, journal_bytes);
+    assert_eq!(fs::read(fixture.ms_root.join("ms.db"))?, before_db);
+    assert_eq!(fs::read(&fixture.config_path)?, before_config);
+
+    let recovered = fixture.run_ms(&["--robot", "backup", "recover", "--approve"]);
+    fixture.assert_success(&recovered, "apply recovery");
+    assert_eq!(recovered.json()["recovered"], true);
+    assert_eq!(recovered.json()["pending"], false);
+    assert!(!journal.exists());
+    assert!(retained.join("recovered.json").exists());
+    assert!(retained.join("previous/ms.db").exists());
+
+    let loaded = fixture.run_ms(&["--robot", "load", "alpha-skill", "--full", "--no-track"]);
+    fixture.assert_success(&loaded, "load recovered skill");
+    assert!(
+        loaded.stdout.contains("This is the first skill"),
+        "{}",
+        loaded.stdout
+    );
+    assert!(!loaded.stdout.contains("MODIFIED"));
+    let retry = fixture.run_ms(&["--robot", "backup", "recover", "--approve"]);
+    fixture.assert_success(&retry, "retry completed recovery");
+    assert_eq!(retry.json()["pending"], false);
+    assert_eq!(retry.json()["recovered"], false);
+    Ok(())
+}
+
+#[test]
+fn test_backup_recovery_refuses_malformed_journal_without_opening_corrupt_config() -> Result<()> {
+    let mut fixture = E2EFixture::new("backup_recovery_invalid_journal");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let before_db = fs::read(fixture.ms_root.join("ms.db"))?;
+    let journal = fixture.ms_root.join("restore.pending.json");
+    fs::write(&journal, b"{incomplete restore journal")?;
+    fs::write(&fixture.config_path, b"[invalid config")?;
+    for args in [
+        vec!["--robot", "backup", "recover"],
+        vec!["--robot", "backup", "recover", "--approve"],
+    ] {
+        let refused = fixture.run_ms(&args);
+        assert!(!refused.success);
+        assert!(
+            refused.stdout.contains("invalid journal"),
+            "{}",
+            refused.stdout
+        );
+        assert_eq!(fs::read(&journal)?, b"{incomplete restore journal");
+        assert_eq!(fs::read(&fixture.config_path)?, b"[invalid config");
+        assert_eq!(fs::read(fixture.ms_root.join("ms.db"))?, before_db);
+    }
+    Ok(())
+}
