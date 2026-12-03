@@ -609,6 +609,39 @@ fn matching_command_recipe(
     ))
 }
 
+/// Search observed text, not inferred labels such as `unknown` or `testing`.
+/// CASS matches individual messages, so recipe commands are alternatives here;
+/// the exported transcript must still contain the complete ordered recipe.
+fn observed_similarity_query(
+    seed: &SpecificInstance,
+    commands: Option<&[String]>,
+) -> Result<String> {
+    let mut phrases = Vec::new();
+    for command in commands.into_iter().flatten() {
+        let text = crate::security::secret_scanner::redact_secrets(command);
+        if let Some(phrase) = super::query::literal_phrase(&text) {
+            if !phrases.contains(&phrase) {
+                phrases.push(phrase);
+                if phrases.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if phrases.is_empty() {
+        let text = crate::security::secret_scanner::redact_secrets(&seed.content);
+        if let Some(phrase) = super::query::literal_phrase(&text) {
+            phrases.push(phrase);
+        }
+    }
+    if phrases.is_empty() {
+        return Err(MsError::MiningFailed(
+            "Cannot search for similar instances without observed command or seed terms".into(),
+        ));
+    }
+    Ok(phrases.join(" OR "))
+}
+
 /// The main transformer that converts specific instances to general patterns
 pub struct SpecificToGeneralTransformer {
     cass: CassClient,
@@ -956,17 +989,10 @@ impl SpecificToGeneralTransformer {
     fn find_similar_instances(
         &self,
         seed: &SpecificInstance,
-        pattern: &StructuralPattern,
+        _pattern: &StructuralPattern,
         commands: Option<&[String]>,
     ) -> Result<VerifiedInstances> {
-        let query = format!(
-            "{} {} {} {}",
-            pattern.file_type,
-            pattern.code_pattern.signature(),
-            pattern.problem_class,
-            pattern.solution_approach.keywords().join(" ")
-        );
-
+        let query = observed_similarity_query(seed, commands)?;
         let matches = self.cass.search(&query, self.config.max_search_results)?;
 
         self.verified_instances(seed, commands, matches, |path| self.cass.get_session(path))
@@ -1451,6 +1477,52 @@ mod tests {
     }
 
     #[test]
+    fn similarity_queries_use_bounded_observed_command_alternatives() {
+        let mut seed = make_test_instance("seed", "Generated command recipe description");
+        seed.context.file_type = None;
+        seed.context.tags = vec!["testing".into(), "modification".into()];
+        let commands = [
+            "cargo test --workspace".to_string(),
+            "cargo test --workspace".to_string(),
+            "cargo doc --no-deps".to_string(),
+            "git diff --check".to_string(),
+            "cargo fmt --check".to_string(),
+        ];
+        let query = observed_similarity_query(&seed, Some(&commands)).unwrap();
+        assert_eq!(
+            query,
+            "\"cargo test workspace\" OR \"cargo doc no deps\" OR \"git diff check\""
+        );
+        for classification in [
+            "unknown",
+            "testing",
+            "modification",
+            "test_code",
+            "Generated",
+        ] {
+            assert!(
+                !query.contains(classification),
+                "{classification} leaked into {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn similarity_queries_quote_seed_syntax_as_text_and_reject_empty_searches() {
+        let seed = make_test_instance("seed", r#"Use Result<T> OR panic! at C:\src\main.rs"#);
+        assert_eq!(
+            observed_similarity_query(&seed, None).unwrap(),
+            "\"Use Result T OR panic at C src main rs\""
+        );
+        let punctuation = make_test_instance("empty", "*** () \\");
+        assert!(observed_similarity_query(&punctuation, Some(&["&&".into()])).is_err());
+        assert_eq!(
+            observed_similarity_query(&seed, Some(&["&&".into()])).unwrap(),
+            observed_similarity_query(&seed, None).unwrap()
+        );
+    }
+
+    #[test]
     fn generalization_requires_distinct_matching_transcripts() -> Result<()> {
         let transformer = SpecificToGeneralTransformer::new(CassClient::with_binary("cass"))
             .with_excluded_sessions(["marked".to_string(), "marked-path".to_string()]);
@@ -1526,7 +1598,13 @@ mod tests {
             r#"#!/bin/sh
 case "$1" in
     --version) echo cass ;;
-    search) echo '{"hits":[{"path":"a"},{"path":"b"},{"path":"c"},{"path":"reversed"},{"path":"discussion"}]}' ;;
+    search)
+        if [ "$2" != '"cargo test" OR "cargo doc"' ]; then
+            echo 'unexpected query: inferred classifications must not restrict source discovery' >&2
+            exit 2
+        fi
+        echo '{"hits":[{"path":"a"},{"path":"b"},{"path":"c"},{"path":"reversed"},{"path":"discussion"}]}'
+        ;;
     export)
         first='cargo test'
         second='cargo doc'
