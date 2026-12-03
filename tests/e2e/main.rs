@@ -32,3 +32,4 @@ mod skill_discovery;
 mod suggestions_workflow;
 mod sync_workflow;
 mod template_workflow;
+mod version_workflow;

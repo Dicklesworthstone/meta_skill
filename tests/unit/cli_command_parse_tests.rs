@@ -98,6 +98,28 @@ fn parse_version_diff_archive_revisions() {
 }
 
 #[test]
+fn parse_version_restore_requires_a_revision_and_explicit_application() {
+    for approve in [false, true] {
+        let mut argv = vec!["version", "restore", "retired-skill", "HEAD~2"];
+        if approve {
+            argv.push("--approve");
+        }
+        match parse(&argv) {
+            Commands::Version(args) => match args.command {
+                commands::version::VersionCommand::Restore(restore) => {
+                    assert_eq!(restore.skill, "retired-skill");
+                    assert_eq!(restore.revision, "HEAD~2");
+                    assert_eq!(restore.approve, approve);
+                }
+                other => panic!("unexpected version command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+    assert!(Cli::try_parse_from(["ms", "version", "restore", "skill"]).is_err());
+}
+
+#[test]
 fn parse_fmt_flags() {
     match parse(&["fmt", "skill-a", "skill-b", "--check", "--diff"]) {
         Commands::Fmt(args) => {

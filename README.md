@@ -639,6 +639,8 @@ ms fmt                               # Normalize skill formatting
 ms diff skill-a skill-b              # Semantic diff
 ms version history rust-error-handling --limit 10  # Inspect archived package revisions
 ms version diff rust-error-handling <revision>     # Compare an archived revision with HEAD
+ms version restore rust-error-handling <revision> # Preview one package's historical restoration
+ms version restore rust-error-handling <revision> --approve # Restore that complete package
 ms migrate                           # Upgrade skill spec versions
 ms prune list                        # List prunable data
 ms prune analyze                     # Analyze pruning candidates
@@ -681,7 +683,22 @@ not affect the result. Aliases are not followed, which keeps retired IDs and
 their replacements independently inspectable. Missing legacy companion
 snapshots are reported as unknown (`null`), distinct from a captured empty
 package. Add `--robot` for structured history or field changes with JSON Pointer
-paths. The commands do not change versions, restore packages, or pin updates.
+paths.
+
+`ms version restore <skill-id> <revision>` previews restoring one complete
+archived package. Add `--approve` to publish its canonical specification,
+provenance, and captured companion files as a new revision, and refresh search
+for the skill and its dependents. Other skills and the existing archive history
+are preserved. The command validates the historical package and dependency
+resolution before publication, and refuses unpublished changes in the selected
+archive package. Historical revisions without explicit provenance or companion
+snapshots cannot be restored as complete packages.
+
+Restoration updates the managed store. A later `ms index` imports the authoring
+source again, including when a watcher detects a new source change. To keep the
+restored content through future imports, update that source to the intended
+version. Restoring a package does not pin its version or alter its existing
+deprecation and alias policy.
 
 ---
 

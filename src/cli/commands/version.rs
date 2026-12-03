@@ -1,9 +1,9 @@
-//! Inspect immutable skill package revisions in the managed Git archive.
+//! Inspect and restore immutable skill package revisions in the managed Git archive.
 //!
 //! A package revision includes its canonical spec, provenance, and captured
 //! companions. Generated Markdown and usage logs are not version identities.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -14,8 +14,12 @@ use serde_json::{Value, json};
 use crate::app::AppContext;
 use crate::cli::output::{OutputFormat, emit_json_for_format};
 use crate::core::assets::{AssetSnapshot, MAX_ASSET_SNAPSHOT_BYTES};
+use crate::core::resolution::{
+    DbSkillRepository, RepositorySkillReference, ResolutionWarning, SkillRepository, resolve_full,
+};
+use crate::core::{SkillEvidenceIndex, SkillLayer, SkillSpec};
 use crate::error::{MsError, Result};
-use crate::storage::GitArchive;
+use crate::storage::{GitArchive, GlobalLock, TxManager};
 
 const ARTIFACTS: [&str; 3] = ["skill.spec.json", "evidence.json", "assets.json"];
 
@@ -31,6 +35,8 @@ pub enum VersionCommand {
     History(VersionHistoryArgs),
     /// Compare canonical content, provenance, and companions at two revisions
     Diff(VersionDiffArgs),
+    /// Preview or restore one complete package from an immutable archive revision
+    Restore(VersionRestoreArgs),
 }
 
 #[derive(Args, Debug)]
@@ -54,6 +60,19 @@ pub struct VersionDiffArgs {
     /// Archive Git revision to compare against (defaults to HEAD)
     #[arg(default_value = "HEAD")]
     pub to: String,
+}
+
+#[derive(Args, Debug)]
+pub struct VersionRestoreArgs {
+    /// Exact archived skill ID; aliases are not followed
+    pub skill: String,
+
+    /// Archive revision containing the complete package to restore
+    pub revision: String,
+
+    /// Publish the previewed package; without this flag, only show the plan
+    #[arg(long)]
+    pub approve: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +126,36 @@ struct PackageChange {
     after: Option<Value>,
 }
 
+#[derive(Debug, Serialize)]
+struct RestoreReport {
+    status: &'static str,
+    skill_id: String,
+    source_revision: String,
+    previous_revision: String,
+    resulting_revision: Option<String>,
+    previous_version: Option<String>,
+    restored_version: String,
+    layer: SkillLayer,
+    recreated: bool,
+    deprecated: bool,
+    changed: bool,
+    restored: bool,
+    requires_approval: bool,
+    companion_files: usize,
+    affected_skills: Vec<String>,
+    authoring_source: Option<String>,
+    authoring_source_note: &'static str,
+    warnings: Vec<ResolutionWarning>,
+    changes: Vec<PackageChange>,
+}
+
+#[derive(Debug)]
+struct RestorePackage {
+    spec: SkillSpec,
+    evidence: SkillEvidenceIndex,
+    assets: AssetSnapshot,
+}
+
 pub fn run(ctx: &AppContext, args: &VersionArgs) -> Result<()> {
     match &args.command {
         VersionCommand::History(args) => {
@@ -156,7 +205,378 @@ pub fn run(ctx: &AppContext, args: &VersionArgs) -> Result<()> {
             }
             Ok(())
         }
+        VersionCommand::Restore(args) => run_restore(ctx, args),
     }
+}
+
+fn run_restore(ctx: &AppContext, args: &VersionRestoreArgs) -> Result<()> {
+    let path = package_path(&ctx.git, &args.skill)?;
+    // Hold the writer lock through preflight and publication. Preview only
+    // reads immutable Git objects and the current indexed metadata.
+    let _lock = if args.approve {
+        ctx.require_writable_search()?;
+        Some(GlobalLock::acquire(&ctx.ms_root)?)
+    } else {
+        None
+    };
+    let tx = if args.approve {
+        let tx = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+        // Another writer could have stopped between context initialization and
+        // our lock acquisition. Preflight must inspect its recovered state.
+        tx.recover()?;
+        Some(tx)
+    } else {
+        None
+    };
+    ctx.git.require_clean_skill_package(&args.skill)?;
+    let existing = ctx.db.get_skill(&args.skill)?;
+    if existing.is_none()
+        && let Some(alias) = ctx.db.resolve_alias(&args.skill)?
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "'{}' is now an alias for '{}'; restoring that absent ID would shadow the alias. Choose an unambiguous exact archived ID",
+            args.skill, alias.canonical_id
+        )));
+    }
+    let layer = existing
+        .as_ref()
+        .map(|record| restore_layer(&record.source_layer))
+        .transpose()?
+        .unwrap_or(SkillLayer::Project);
+    let repo = ctx.git.repo();
+    let source = resolve_revision(repo, &args.revision)?;
+    let source_revision = source.id().to_string();
+    let package = read_restore_package(repo, &source, &path, &args.skill)?;
+    let proposed = RestoreRepository {
+        restored: &package.spec,
+        existing: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
+        // Restoring a retired package does not reactivate its exact ID. Its
+        // callers must keep resolving the replacement during preflight too.
+        override_exact_reference: !existing.as_ref().is_some_and(|record| record.is_deprecated)
+            || ctx.db.resolve_alias(&args.skill)?.is_none(),
+    };
+    let resolved = resolve_full(&package.spec, &proposed)?;
+    validate_restored_slices(&resolved.spec)?;
+    validate_restored_include_sections(&package.spec, &proposed, true)?;
+    let affected_skills: Vec<_> =
+        super::index::affected_search_ids(ctx, std::slice::from_ref(&args.skill))?
+            .into_iter()
+            .collect();
+    for id in &affected_skills {
+        if id == &args.skill {
+            continue;
+        }
+        let spec = proposed
+            .get(id)?
+            .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
+        let dependent = resolve_full(&spec, &proposed).map_err(|error| {
+            MsError::ValidationFailed(format!(
+                "restoring '{}' would break dependent '{id}': {error}",
+                args.skill
+            ))
+        })?;
+        validate_restored_slices(&dependent.spec)?;
+        validate_restored_include_sections(&spec, &proposed, false)?;
+    }
+    let previous_revision = repo.head()?.peel_to_commit()?.id().to_string();
+    let comparison = diff(&ctx.git, &args.skill, &previous_revision, &source_revision)?;
+    let already_current = comparison.same
+        && existing
+            .as_ref()
+            .map(|record| installed_package_matches(ctx, record, &package))
+            .transpose()?
+            .unwrap_or(false);
+    let authoring_source = ctx.db.get_skill_origin(&args.skill)?.map(|(path, _)| path);
+    let mut report = RestoreReport {
+        status: "ok",
+        skill_id: args.skill.clone(),
+        source_revision,
+        previous_revision,
+        resulting_revision: None,
+        previous_version: comparison.from_version,
+        restored_version: package.spec.metadata.version.clone(),
+        layer,
+        recreated: existing.is_none(),
+        deprecated: existing.as_ref().is_some_and(|record| record.is_deprecated),
+        changed: !already_current,
+        restored: false,
+        requires_approval: !args.approve,
+        companion_files: package.assets.files.len(),
+        affected_skills,
+        authoring_source,
+        authoring_source_note: "This restores the managed package. A later index of its authoring source can replace it again; restoration does not pin a version.",
+        warnings: resolved.warnings,
+        changes: comparison.changes,
+    };
+    if let Some(tx) = tx {
+        if !already_current {
+            tx.write_skill_packages(&[(
+                &package.spec,
+                layer,
+                Some(&package.evidence),
+                Some(&package.assets),
+            )])?;
+        }
+        super::index::refresh_published_skill(ctx, &report.affected_skills).map_err(
+            |error| {
+                MsError::TransactionFailed(format!(
+                    "skill '{}' was restored from {}, but search refresh did not fully complete: {error}",
+                    args.skill, report.source_revision
+                ))
+            },
+        )?;
+        report.resulting_revision = Some(repo.head()?.peel_to_commit()?.id().to_string());
+        report.restored = true;
+    }
+    if !matches!(ctx.output_format, OutputFormat::Human | OutputFormat::Plain) {
+        return emit_json_for_format(&report, ctx.output_format);
+    }
+    println!(
+        "{} {} from {} (version {}, layer {})",
+        if report.restored {
+            "Restored"
+        } else {
+            "Restore plan for"
+        },
+        report.skill_id,
+        report.source_revision,
+        report.restored_version,
+        report.layer
+    );
+    println!("Captured companion files: {}", report.companion_files);
+    println!("Affected skills: {}", report.affected_skills.join(", "));
+    if report.recreated {
+        println!("The deleted or unindexed exact ID will be recreated in the project layer.");
+    }
+    if report.deprecated {
+        println!("The existing deprecation status and redirects are preserved.");
+    }
+    for change in &report.changes {
+        println!("  {:?} {}", change.kind, change.path);
+        if let Some(before) = &change.before {
+            println!("    - {before}");
+        }
+        if let Some(after) = &change.after {
+            println!("    + {after}");
+        }
+    }
+    for warning in &report.warnings {
+        println!("Warning: {warning:?}");
+    }
+    println!("{}", report.authoring_source_note);
+    if !args.approve {
+        println!(
+            "No package was changed. Apply with `ms version restore {} {} --approve`.",
+            report.skill_id, report.source_revision
+        );
+    }
+    Ok(())
+}
+
+fn validate_restored_slices(spec: &SkillSpec) -> Result<()> {
+    let slices = crate::core::slicing::SkillSlicer::slice(spec);
+    let ids: HashSet<_> = slices
+        .slices
+        .iter()
+        .map(|slice| slice.id.as_str())
+        .collect();
+    for slice in &slices.slices {
+        for required in &slice.requires {
+            if !ids.contains(required.as_str()) {
+                return Err(MsError::ValidationFailed(format!(
+                    "restore would leave skill '{}' block '{}' without required slice '{required}'",
+                    spec.metadata.id, slice.id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Historical roots must still find every explicitly selected section. Existing
+/// dependents must retain sections they currently select; an already-invalid
+/// dependent filter does not establish a compatibility promise.
+fn validate_restored_include_sections(
+    spec: &SkillSpec,
+    proposed: &RestoreRepository<'_>,
+    require_all_selected: bool,
+) -> Result<()> {
+    for include in &spec.includes {
+        let Some(sections) = &include.sections else {
+            continue;
+        };
+        if sections.is_empty() {
+            continue;
+        }
+        let Some(next) = proposed.get(&include.skill)? else {
+            if require_all_selected {
+                return Err(MsError::ValidationFailed(format!(
+                    "historical skill '{}' selects sections from missing skill '{}'",
+                    spec.metadata.id, include.skill
+                )));
+            }
+            continue;
+        };
+        let next = resolve_full(&next, proposed)?;
+        let missing: Vec<_> = sections
+            .iter()
+            .filter(|name| {
+                !next
+                    .spec
+                    .sections
+                    .iter()
+                    .any(|section| &section.id == *name || &section.title == *name)
+            })
+            .collect();
+        if missing.is_empty() {
+            continue;
+        }
+        if require_all_selected {
+            return Err(MsError::ValidationFailed(format!(
+                "historical skill '{}' selects missing section '{}' from '{}'",
+                spec.metadata.id, missing[0], include.skill
+            )));
+        }
+        let previous = proposed
+            .existing
+            .get(&include.skill)
+            .ok()
+            .flatten()
+            .and_then(|previous| resolve_full(&previous, &proposed.existing).ok());
+        if let Some(previous) = previous {
+            for name in missing {
+                if previous
+                    .spec
+                    .sections
+                    .iter()
+                    .any(|section| &section.id == name || &section.title == name)
+                {
+                    return Err(MsError::ValidationFailed(format!(
+                        "restore would remove section '{name}' selected by skill '{}' from '{}'",
+                        spec.metadata.id, include.skill
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn installed_package_matches(
+    ctx: &AppContext,
+    record: &crate::storage::sqlite::SkillRecord,
+    package: &RestorePackage,
+) -> Result<bool> {
+    let metadata = &package.spec.metadata;
+    if record.source_path == "pending"
+        || record.name != metadata.name
+        || record.description != metadata.description
+        || record.version.as_deref() != Some(metadata.version.as_str())
+        || record.author != metadata.author
+        || !crate::storage::tx::committed_hash_matches(&package.spec, &record.content_hash)?
+        || record.body != crate::core::spec_lens::compile_markdown(&package.spec)
+        || serde_json::from_str::<Value>(&record.metadata_json).ok()
+            != Some(serde_json::to_value(metadata)?)
+        || serde_json::from_str::<Value>(&record.assets_json).ok()
+            != Some(serde_json::to_value(package.assets.metadata())?)
+    {
+        return Ok(false);
+    }
+    // get_evidence reconstructs coverage from the references and does not
+    // round-trip the canonical total_rules value. Compare the actual stored
+    // references; the immutable evidence snapshot was compared above.
+    Ok(
+        serde_json::to_value(ctx.db.get_evidence(&record.id)?.rules)?
+            == serde_json::to_value(&package.evidence.rules)?,
+    )
+}
+
+fn restore_layer(layer: &str) -> Result<SkillLayer> {
+    match layer.to_ascii_lowercase().as_str() {
+        "base" | "system" => Ok(SkillLayer::Base),
+        "org" | "global" => Ok(SkillLayer::Org),
+        "user" | "local" | "session" => Ok(SkillLayer::User),
+        "project" => Ok(SkillLayer::Project),
+        _ => Err(MsError::ValidationFailed(format!(
+            "cannot preserve unknown skill layer '{layer}'"
+        ))),
+    }
+}
+
+/// Evaluate the proposed package against current dependencies, including an
+/// alias that resolves back to this skill. Otherwise a historical cycle could
+/// be hidden by the currently installed version of the same canonical ID.
+struct RestoreRepository<'a> {
+    restored: &'a SkillSpec,
+    existing: DbSkillRepository<'a>,
+    override_exact_reference: bool,
+}
+
+impl SkillRepository for RestoreRepository<'_> {
+    fn get(&self, id: &str) -> Result<Option<SkillSpec>> {
+        Ok(self.resolve_reference(id)?.map(|reference| reference.spec))
+    }
+
+    fn resolve_reference(&self, id: &str) -> Result<Option<RepositorySkillReference>> {
+        if self.override_exact_reference && id == self.restored.metadata.id {
+            return Ok(Some(RepositorySkillReference {
+                canonical_id: id.into(),
+                spec: self.restored.clone(),
+                chain: vec![id.into()],
+                warnings: Vec::new(),
+            }));
+        }
+        let mut reference = self.existing.resolve_reference(id)?;
+        if let Some(reference) = &mut reference
+            && reference.canonical_id == self.restored.metadata.id
+        {
+            reference.spec = self.restored.clone();
+        }
+        Ok(reference)
+    }
+}
+
+fn read_restore_package(
+    repo: &Repository,
+    commit: &Commit<'_>,
+    path: &Path,
+    skill_id: &str,
+) -> Result<RestorePackage> {
+    let tree = commit.tree()?;
+    let spec_json = read_spec(repo, &tree, path, skill_id)?.ok_or_else(|| {
+        MsError::SkillNotFound(format!(
+            "exact skill ID '{skill_id}' is absent at archive revision {}",
+            commit.id()
+        ))
+    })?;
+    let evidence_json = read_json(repo, &tree, &path.join("evidence.json"))?.ok_or_else(|| {
+        MsError::ValidationFailed(
+            "historical package has no provenance snapshot; complete restoration requires evidence.json".into(),
+        )
+    })?;
+    let assets_json = read_json(repo, &tree, &path.join("assets.json"))?.ok_or_else(|| {
+        MsError::ValidationFailed(
+            "historical package has unknown companion contents; complete restoration requires a captured assets.json snapshot".into(),
+        )
+    })?;
+    let spec: SkillSpec = serde_json::from_value(spec_json.clone())?;
+    let markdown = crate::core::spec_lens::compile_markdown(&spec);
+    let (spec, evidence) = crate::core::validation::parse_skill_package(
+        &path.join("SKILL.md"),
+        &markdown,
+        Some(&serde_json::to_string(&spec_json)?),
+        Some(&serde_json::to_string(&evidence_json)?),
+    )?;
+    let evidence = evidence.ok_or_else(|| {
+        MsError::ValidationFailed("historical package has no decoded provenance".into())
+    })?;
+    let assets: AssetSnapshot = serde_json::from_value(assets_json)?;
+    assets.validate()?;
+    Ok(RestorePackage {
+        spec,
+        evidence,
+        assets,
+    })
 }
 
 fn package_path(archive: &GitArchive, skill_id: &str) -> Result<PathBuf> {
@@ -495,6 +915,66 @@ mod tests {
         )
         .unwrap()
         .to_string()
+    }
+
+    #[test]
+    fn restore_package_requires_complete_validated_historical_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = GitArchive::open(dir.path()).unwrap();
+        let skill = spec();
+        let legacy = archive.write_skill(&skill).unwrap();
+        let path = package_path(&archive, "versioned").unwrap();
+        let commit = resolve_revision(archive.repo(), &legacy.oid).unwrap();
+        let error = read_restore_package(archive.repo(), &commit, &path, "versioned")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("unknown companion contents"));
+
+        let assets = snapshot("echo exact-original-bytes\n", true);
+        let complete = archive
+            .write_skill_packages(&[(&skill, None, Some(&assets))])
+            .unwrap();
+        let commit = resolve_revision(archive.repo(), &complete.oid).unwrap();
+        let restored = read_restore_package(archive.repo(), &commit, &path, "versioned").unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored.spec).unwrap(),
+            serde_json::to_value(&skill).unwrap()
+        );
+        assert_eq!(restored.assets, assets);
+
+        for malformed in ["spec", "evidence", "assets"] {
+            let dir = tempfile::tempdir().unwrap();
+            let archive = GitArchive::open(dir.path()).unwrap();
+            archive
+                .write_skill_packages(&[(&skill, None, Some(&assets))])
+                .unwrap();
+            let (name, bytes) = match malformed {
+                "spec" => {
+                    let mut unsupported = skill.clone();
+                    unsupported.format_version = "future-schema".into();
+                    ("skill.spec.json", serde_json::to_vec(&unsupported).unwrap())
+                }
+                "evidence" => {
+                    let mut invalid = SkillEvidenceIndex::default();
+                    invalid.rules.insert("missing-block".into(), Vec::new());
+                    ("evidence.json", serde_json::to_vec(&invalid).unwrap())
+                }
+                _ => {
+                    let mut invalid = assets.clone();
+                    invalid.files[0].sha256 = "0".repeat(64);
+                    ("assets.json", serde_json::to_vec(&invalid).unwrap())
+                }
+            };
+            std::fs::write(archive.skill_path("versioned").unwrap().join(name), bytes).unwrap();
+            let malformed_revision = commit_fixture_artifact(&archive, name);
+            let commit = resolve_revision(archive.repo(), &malformed_revision).unwrap();
+            assert!(
+                read_restore_package(archive.repo(), &commit, &path, "versioned").is_err(),
+                "{malformed}"
+            );
+            // The new parser is a read-only preflight, even for corrupt history.
+            assert_eq!(archive.repo().head().unwrap().target(), Some(commit.id()));
+        }
     }
 
     #[test]

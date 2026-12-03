@@ -1528,11 +1528,13 @@ struct SearchRefreshSummary {
 /// Derive the affected closure from current stored specs as well as the cache
 /// graph. The graph is only a cache: it may not have been populated yet, and a
 /// source deletion deliberately removes its edges from SQLite.
-fn affected_search_ids(
+pub(super) fn affected_search_ids(
     ctx: &AppContext,
     changed_ids: &[String],
 ) -> Result<std::collections::BTreeSet<String>> {
     let mut graph = crate::core::resolution_cache::DependencyGraph::load_from_db(ctx.db.conn())?;
+    let mut indexed_ids = HashSet::new();
+    let mut active_ids = HashSet::new();
     let mut offset = 0;
     loop {
         let records = ctx.db.list_skills(200, offset)?;
@@ -1541,9 +1543,42 @@ fn affected_search_ids(
         }
         offset += records.len();
         for record in records {
-            // The stored body is compiled from the canonical raw spec, so its
-            // frontmatter retains references even when resolution fails.
-            let spec = parse_markdown(&record.body)?;
+            indexed_ids.insert(record.id.clone());
+            if !record.is_deprecated {
+                active_ids.insert(record.id.clone());
+            }
+            // Prefer the exact canonical package over its derived body. An
+            // unrelated malformed package must not abort publication's search
+            // refresh. For corrupt canonical payloads, retain cached edges and
+            // add any references still discoverable in the derived body. The
+            // strict repository reports corruption if that skill is affected.
+            let (candidate, replace_edges) = match ctx.git.read_committed_skill(&record.id) {
+                Ok(Some(spec)) if spec.metadata.id == record.id => (Ok(spec), true),
+                Ok(Some(_)) => {
+                    tracing::warn!(skill_id = %record.id, "Dependency scan found a mismatched canonical identity; retaining cached edges and scanning the stored body");
+                    (parse_markdown(&record.body), false)
+                }
+                Ok(None) => (parse_markdown(&record.body), true),
+                Err(MsError::Json(error)) => {
+                    tracing::warn!(skill_id = %record.id, %error, "Dependency scan could not decode a canonical spec; retaining cached edges and scanning the stored body");
+                    (parse_markdown(&record.body), false)
+                }
+                Err(error) => return Err(error),
+            };
+            let spec = match candidate {
+                // Database-only integrations use the row's identity, even
+                // when their Markdown has a different or generated ID.
+                Ok(spec) => spec,
+                Err(error) => {
+                    tracing::warn!(skill_id = %record.id, %error, "Dependency scan could not read a skill; retaining cached edges");
+                    continue;
+                }
+            };
+            // Replacing outgoing edges avoids treating stale cached links as
+            // current dependencies after a package stops extending a parent.
+            if replace_edges {
+                graph.remove_skill(&record.id);
+            }
             for dependency in spec
                 .extends
                 .iter()
@@ -1553,9 +1588,22 @@ fn affected_search_ids(
             }
         }
     }
+    // Active exact IDs shadow aliases. Retired IDs and alias-only names follow
+    // their replacement instead of the retired package's old dependencies.
+    for alias in ctx.db.list_aliases(None)? {
+        if !active_ids.contains(&alias.alias) {
+            graph.remove_skill(&alias.alias);
+            graph.add_dependency(&alias.alias, &alias.skill_id, "alias");
+        }
+    }
     let mut ids: std::collections::BTreeSet<_> = changed_ids.iter().cloned().collect();
     for id in changed_ids {
-        ids.extend(graph.get_transitive_dependents(id));
+        ids.extend(
+            graph
+                .get_transitive_dependents(id)
+                .into_iter()
+                .filter(|dependent| indexed_ids.contains(dependent)),
+        );
     }
     Ok(ids)
 }
