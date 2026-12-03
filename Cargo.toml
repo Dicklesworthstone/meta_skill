@@ -47,6 +47,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 serde_yaml = "0.9.34"
 toml = "1.0.7"
+# Preserve comments and unrelated settings when configuring Codex's native TOML.
+# This version is already used by the locked dependency graph.
+toml_edit = { version = "0.25.20", default-features = false, features = ["parse", "display"] }
 toon_rust = { package = "tru", git = "https://github.com/Dicklesworthstone/toon_rust" }
 
 # Database — migrated from rusqlite per project-wide policy

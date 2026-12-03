@@ -20,7 +20,7 @@ fn setup_mock_home(agents: &[AgentType]) -> TempDir {
                 let dir = temp.path().join(".claude");
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(
-                    dir.join("config.json"),
+                    temp.path().join(".claude.json"),
                     r#"{"version": "1.0.0", "apiKey": "test"}"#,
                 )
                 .unwrap();
@@ -28,17 +28,17 @@ fn setup_mock_home(agents: &[AgentType]) -> TempDir {
             AgentType::Codex => {
                 let dir = temp.path().join(".codex");
                 std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("config.json"), r#"{"model": "gpt-4"}"#).unwrap();
+                std::fs::write(dir.join("config.toml"), "model = 'example'\n").unwrap();
             }
             AgentType::GeminiCli => {
                 let dir = temp.path().join(".gemini");
                 std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("config.json"), r#"{"project": "test"}"#).unwrap();
+                std::fs::write(dir.join("settings.json"), r#"{"project": "test"}"#).unwrap();
             }
             AgentType::Cursor => {
                 let dir = temp.path().join(".cursor");
                 std::fs::create_dir_all(&dir).unwrap();
-                std::fs::write(dir.join("settings.json"), r#"{"theme": "dark"}"#).unwrap();
+                std::fs::write(dir.join("mcp.json"), r#"{"mcpServers": {}}"#).unwrap();
             }
             AgentType::Cline => {
                 let dir = temp
@@ -114,7 +114,7 @@ fn test_version_parsing() {
     let temp = TempDir::new().unwrap();
     let claude_dir = temp.path().join(".claude");
     std::fs::create_dir_all(&claude_dir).unwrap();
-    std::fs::write(claude_dir.join("config.json"), r#"{"version": "1.2.3"}"#).unwrap();
+    std::fs::write(temp.path().join(".claude.json"), r#"{"version": "1.2.3"}"#).unwrap();
 
     let service = AgentDetectionService::with_home(temp.path());
     let claude = service.detect_by_type(AgentType::ClaudeCode);
@@ -158,7 +158,7 @@ fn test_integration_status() {
     std::fs::create_dir_all(&claude_dir).unwrap();
 
     // Config without ms integration
-    std::fs::write(claude_dir.join("config.json"), r#"{"version": "1.0.0"}"#).unwrap();
+    std::fs::write(temp.path().join(".claude.json"), r#"{"version": "1.0.0"}"#).unwrap();
 
     let service = AgentDetectionService::with_home(temp.path());
     let claude = service.detect_by_type(AgentType::ClaudeCode).unwrap();
@@ -166,8 +166,8 @@ fn test_integration_status() {
 
     // Config with ms integration
     std::fs::write(
-        claude_dir.join("config.json"),
-        r#"{"version": "1.0.0", "mcp_servers": {"ms": {}}}"#,
+        temp.path().join(".claude.json"),
+        r#"{"version": "1.0.0", "mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve"]}}}"#,
     )
     .unwrap();
 

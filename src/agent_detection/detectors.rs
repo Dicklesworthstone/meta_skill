@@ -10,6 +10,85 @@ use tracing::{debug, trace};
 
 use super::{AgentDetector, AgentType, DetectedAgent, DetectionMethod, IntegrationStatus};
 
+/// Inspect the native MCP configuration, rather than matching mentions of `ms`
+/// in comments, project paths, or unrelated settings.
+fn check_mcp_integration(config_path: &std::path::Path) -> IntegrationStatus {
+    let Ok(content) = std::fs::read_to_string(config_path) else {
+        return IntegrationStatus::NotConfigured;
+    };
+    let server = if config_path.extension().is_some_and(|ext| ext == "toml") {
+        let Ok(config) = content.parse::<toml::Table>() else {
+            return IntegrationStatus::PartiallyConfigured;
+        };
+        let Some(servers) = config.get("mcp_servers") else {
+            return IntegrationStatus::NotConfigured;
+        };
+        let Some(servers) = servers.as_table() else {
+            return IntegrationStatus::PartiallyConfigured;
+        };
+        let Some(server) = servers.get("ms") else {
+            return IntegrationStatus::NotConfigured;
+        };
+        match serde_json::to_value(server) {
+            Ok(value) => value,
+            Err(_) => return IntegrationStatus::PartiallyConfigured,
+        }
+    } else {
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&content) else {
+            return IntegrationStatus::PartiallyConfigured;
+        };
+        if !config.is_object() {
+            return IntegrationStatus::PartiallyConfigured;
+        }
+        let Some(servers) = config.get("mcpServers") else {
+            return IntegrationStatus::NotConfigured;
+        };
+        let Some(servers) = servers.as_object() else {
+            return IntegrationStatus::PartiallyConfigured;
+        };
+        let Some(server) = servers.get("ms") else {
+            return IntegrationStatus::NotConfigured;
+        };
+        server.clone()
+    };
+    let is_ms_command = server
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|command| std::path::Path::new(command).file_name())
+        .is_some_and(|name| name == "ms" || name == "ms.exe");
+    let serves_mcp = server
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|args| {
+            args.first().and_then(serde_json::Value::as_str) == Some("mcp")
+                && args.get(1).and_then(serde_json::Value::as_str) == Some("serve")
+                && args.iter().all(|arg| {
+                    arg.as_str().is_some_and(|arg| {
+                        !matches!(
+                            arg.split('=').next(),
+                            Some("--port" | "--tcp-port" | "--help" | "-h" | "--version" | "-V")
+                        )
+                    })
+                })
+        });
+    let enabled = server
+        .get("enabled")
+        .is_none_or(|value| value.as_bool() == Some(true))
+        && server
+            .get("disabled")
+            .is_none_or(|value| value.as_bool() == Some(false));
+    let stdio = server.get("url").is_none()
+        && server.get("httpUrl").is_none()
+        && server
+            .get("type")
+            .is_none_or(|transport| transport.as_str() == Some("stdio"));
+    if is_ms_command && serves_mcp && enabled && stdio {
+        IntegrationStatus::FullyConfigured
+    } else {
+        IntegrationStatus::PartiallyConfigured
+    }
+}
+
 /// Helper to check if ms integration is configured.
 fn check_ms_integration(config_path: &PathBuf) -> IntegrationStatus {
     if let Ok(content) = std::fs::read_to_string(config_path) {
@@ -129,7 +208,7 @@ impl AgentDetector for ClaudeCodeDetector {
         if config_path.exists() {
             let version = self.parse_version_from_config(&config_path);
             let binary_path = which::which("claude").ok();
-            let integration_status = check_ms_integration(&config_path);
+            let integration_status = check_mcp_integration(&config_path);
 
             return Some(
                 DetectedAgent::new(AgentType::ClaudeCode, DetectionMethod::ConfigFile)
@@ -155,7 +234,7 @@ impl AgentDetector for ClaudeCodeDetector {
     }
 
     fn get_config_path(&self) -> Option<PathBuf> {
-        self.home_dir().map(|h| h.join(".claude/config.json"))
+        self.home_dir().map(|h| h.join(".claude.json"))
     }
 
     fn get_integration_paths(&self) -> Vec<PathBuf> {
@@ -206,7 +285,7 @@ impl AgentDetector for CodexDetector {
                 let version = binary_path
                     .as_ref()
                     .and_then(|_| get_version_from_command("codex", &["--version"]));
-                let integration_status = check_ms_integration(&config_path);
+                let integration_status = check_mcp_integration(&config_path);
 
                 return Some(
                     DetectedAgent::new(AgentType::Codex, DetectionMethod::ConfigFile)
@@ -233,7 +312,12 @@ impl AgentDetector for CodexDetector {
     }
 
     fn get_config_path(&self) -> Option<PathBuf> {
-        self.home_dir().map(|h| h.join(".codex/config.json"))
+        if self.home_override.is_none()
+            && let Some(root) = std::env::var_os("CODEX_HOME").filter(|root| !root.is_empty())
+        {
+            return Some(PathBuf::from(root).join("config.toml"));
+        }
+        self.home_dir().map(|h| h.join(".codex/config.toml"))
     }
 
     fn get_integration_paths(&self) -> Vec<PathBuf> {
@@ -287,7 +371,7 @@ impl AgentDetector for GeminiCliDetector {
                 let version = binary_path
                     .as_ref()
                     .and_then(|_| get_version_from_command("gemini", &["--version"]));
-                let integration_status = check_ms_integration(&config_path);
+                let integration_status = check_mcp_integration(&config_path);
 
                 return Some(
                     DetectedAgent::new(AgentType::GeminiCli, DetectionMethod::ConfigFile)
@@ -314,7 +398,7 @@ impl AgentDetector for GeminiCliDetector {
     }
 
     fn get_config_path(&self) -> Option<PathBuf> {
-        self.home_dir().map(|h| h.join(".gemini/config.json"))
+        self.home_dir().map(|h| h.join(".gemini/settings.json"))
     }
 
     fn get_integration_paths(&self) -> Vec<PathBuf> {
@@ -368,7 +452,7 @@ impl AgentDetector for CursorDetector {
                 let version = binary_path
                     .as_ref()
                     .and_then(|_| get_version_from_command("cursor", &["--version"]));
-                let integration_status = check_ms_integration(&config_path);
+                let integration_status = check_mcp_integration(&config_path);
 
                 return Some(
                     DetectedAgent::new(AgentType::Cursor, DetectionMethod::ConfigFile)
@@ -395,7 +479,7 @@ impl AgentDetector for CursorDetector {
     }
 
     fn get_config_path(&self) -> Option<PathBuf> {
-        self.home_dir().map(|h| h.join(".cursor/settings.json"))
+        self.home_dir().map(|h| h.join(".cursor/mcp.json"))
     }
 
     fn get_integration_paths(&self) -> Vec<PathBuf> {
@@ -831,9 +915,7 @@ mod tests {
     #[test]
     fn test_claude_code_detection_from_config() {
         let temp = TempDir::new().unwrap();
-        let config_dir = temp.path().join(".claude");
-        std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(config_dir.join("config.json"), r#"{"version": "1.2.3"}"#).unwrap();
+        std::fs::write(temp.path().join(".claude.json"), r#"{"version": "1.2.3"}"#).unwrap();
 
         let detector = ClaudeCodeDetector::with_home(temp.path());
         let result = detector.detect();
@@ -863,7 +945,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let config_dir = temp.path().join(".cursor");
         std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::write(config_dir.join("settings.json"), r#"{"theme": "dark"}"#).unwrap();
+        std::fs::write(config_dir.join("mcp.json"), r#"{"mcpServers": {}}"#).unwrap();
 
         let detector = CursorDetector::with_home(temp.path());
         let result = detector.detect();
@@ -928,24 +1010,96 @@ mod tests {
     #[test]
     fn test_integration_status_detection() {
         let temp = TempDir::new().unwrap();
-        let config_dir = temp.path().join(".claude");
-        std::fs::create_dir_all(&config_dir).unwrap();
+        let config = temp.path().join(".claude.json");
 
-        // Config without ms integration
-        std::fs::write(config_dir.join("config.json"), r#"{"version": "1.0.0"}"#).unwrap();
+        // Mentions in arbitrary values do not register a working MCP server.
+        std::fs::write(&config, r#"{"project": "meta_skill", "tools": ["ms"]}"#).unwrap();
+        assert_eq!(
+            check_mcp_integration(&config),
+            IntegrationStatus::NotConfigured
+        );
 
-        let status = check_ms_integration(&config_dir.join("config.json"));
-        assert_eq!(status, IntegrationStatus::NotConfigured);
-
-        // Config with ms integration
         std::fs::write(
-            config_dir.join("config.json"),
-            r#"{"version": "1.0.0", "tools": ["ms"]}"#,
+            &config,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve"]}}}"#,
         )
         .unwrap();
+        assert_eq!(
+            check_mcp_integration(&config),
+            IntegrationStatus::FullyConfigured
+        );
 
-        let status = check_ms_integration(&config_dir.join("config.json"));
-        assert_eq!(status, IntegrationStatus::FullyConfigured);
+        for raw in [
+            r#"{"mcpServers": {"ms": {}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "other", "args": ["mcp", "serve"]}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve"], "disabled": true}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve", "--port=0"]}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve", "--tcp-port", "9"]}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve", 1]}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve"], "enabled": "yes"}}}"#,
+            r#"{"mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve"], "type": null}}}"#,
+            r#"{"mcpServers": []}"#,
+            r#"{"mcpServers":"#,
+        ] {
+            std::fs::write(&config, raw).unwrap();
+            assert_eq!(
+                check_mcp_integration(&config),
+                IntegrationStatus::PartiallyConfigured
+            );
+        }
+    }
+
+    #[test]
+    fn codex_detection_uses_native_toml_and_validates_server() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().join(".codex");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let detector = CodexDetector::with_home(temp.path());
+        assert_eq!(
+            detector.get_config_path().as_deref(),
+            Some(config.as_path())
+        );
+        std::fs::write(&config, "# meta_skill ms\nmodel = 'example'\n").unwrap();
+        let agent = detector.detect().unwrap();
+        assert_eq!(agent.detected_via, DetectionMethod::ConfigFile);
+        assert_eq!(agent.integration_status, IntegrationStatus::NotConfigured);
+
+        std::fs::write(
+            &config,
+            "[mcp_servers.ms]\ncommand = '/opt/tools/ms'\nargs = ['mcp', 'serve']\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detector.detect().unwrap().integration_status,
+            IntegrationStatus::FullyConfigured
+        );
+        std::fs::write(
+            &config,
+            "[mcp_servers.ms]\ncommand = 'ms'\nargs = ['mcp', 'serve']\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detector.detect().unwrap().integration_status,
+            IntegrationStatus::PartiallyConfigured
+        );
+    }
+
+    #[test]
+    fn gemini_and_cursor_use_native_mcp_destinations() {
+        let temp = TempDir::new().unwrap();
+        assert_eq!(
+            GeminiCliDetector::with_home(temp.path())
+                .get_config_path()
+                .unwrap(),
+            temp.path().join(".gemini/settings.json")
+        );
+        assert_eq!(
+            CursorDetector::with_home(temp.path())
+                .get_config_path()
+                .unwrap(),
+            temp.path().join(".cursor/mcp.json")
+        );
     }
 
     #[test]

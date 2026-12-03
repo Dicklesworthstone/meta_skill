@@ -4,6 +4,7 @@
 //! ms integration for each of them.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, CommandFactory};
@@ -745,7 +746,13 @@ fn setup_agent(
 
     debug!(agent = ?agent.agent_type, "Setting up agent");
 
-    // Get agent-specific config path
+    // Keep the path that was actually detected (including custom config homes).
+    if let Some(config_path) = &agent.config_path {
+        actions.push(setup_agent_config(agent.agent_type, config_path, args)?);
+        return Ok(actions);
+    }
+
+    // Binary-only detection still has a native configuration destination.
     let service = AgentDetectionService::new();
     let detector = service.get_detector(agent.agent_type);
 
@@ -772,18 +779,32 @@ fn setup_agent_config(
     )
     .with_agent(agent_type);
 
-    let existed = config_path.exists();
+    let existed = config_path.try_exists()?;
     let is_json = config_path
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
-    let existing = if existed && is_json {
-        match read_agent_config(config_path) {
-            Ok(root) => Some(root),
-            Err(reason) => return Ok(action.with_status(ActionStatus::Failed(reason))),
-        }
+    if !is_json && agent_type != AgentType::Codex {
+        return Ok(action.with_status(ActionStatus::Skipped));
+    }
+    let rendered = if agent_type == AgentType::Codex {
+        prepare_codex_config(config_path, existed, args.force)
     } else {
-        None
+        prepare_json_config(config_path, existed, args.force)
+    };
+    let content = match rendered {
+        Ok(Some(content)) => content,
+        Ok(None) => {
+            return Ok(SetupAction {
+                description: format!(
+                    "Keep existing ms MCP entry for {} (use --force to replace)",
+                    agent_type.display_name()
+                ),
+                ..action
+            }
+            .with_status(ActionStatus::Skipped));
+        }
+        Err(reason) => return Ok(action.with_status(ActionStatus::Failed(reason))),
     };
 
     let status = if args.dry_run {
@@ -792,38 +813,127 @@ fn setup_agent_config(
         } else {
             ActionStatus::WouldCreate
         }
-    } else if is_json {
-        let mut root = existing.unwrap_or_else(|| serde_json::json!({}));
-        let obj = root.as_object_mut().expect("object");
-        let servers = obj
-            .entry("mcpServers")
-            .or_insert_with(|| serde_json::json!({}));
-        let servers_obj = servers.as_object_mut().expect("object");
-        if servers_obj.contains_key("ms") && !args.force {
-            ActionStatus::Skipped
-        } else {
-            servers_obj.insert(
-                "ms".to_string(),
-                serde_json::json!({
-                    "command": "ms",
-                    "args": ["mcp", "serve"]
-                }),
-            );
-            if let Some(parent) = config_path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(config_path, serde_json::to_string_pretty(&root)?)?;
-            if existed {
-                ActionStatus::Updated
-            } else {
-                ActionStatus::Created
-            }
-        }
     } else {
-        ActionStatus::Skipped
+        write_agent_config(config_path, &content, existed)?;
+        if existed {
+            ActionStatus::Updated
+        } else {
+            ActionStatus::Created
+        }
     };
 
     Ok(action.with_status(status))
+}
+
+fn prepare_json_config(
+    config_path: &Path,
+    existed: bool,
+    force: bool,
+) -> std::result::Result<Option<String>, String> {
+    let mut root = if existed {
+        read_agent_config(config_path)?
+    } else {
+        serde_json::json!({})
+    };
+    let servers = root
+        .as_object_mut()
+        .expect("validated configuration object")
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .expect("validated MCP server object");
+    if servers.contains_key("ms") && !force {
+        return Ok(None);
+    }
+    servers.insert(
+        "ms".to_string(),
+        serde_json::json!({ "command": "ms", "args": ["mcp", "serve"] }),
+    );
+    serde_json::to_string_pretty(&root)
+        .map(|content| Some(format!("{content}\n")))
+        .map_err(|err| format!("serialize {}: {err}", config_path.display()))
+}
+
+/// Codex uses TOML, with a snake_case `mcp_servers` table. Edit its syntax tree
+/// so adding a server retains comments, model settings, profiles and other servers.
+fn prepare_codex_config(
+    config_path: &Path,
+    existed: bool,
+    force: bool,
+) -> std::result::Result<Option<String>, String> {
+    let raw = if existed {
+        fs::read_to_string(config_path)
+            .map_err(|err| format!("cannot read {}: {err}", config_path.display()))?
+    } else {
+        String::new()
+    };
+    let mut document = raw.parse::<toml_edit::DocumentMut>().map_err(|err| {
+        // Do not include the source snippet: agent configuration can hold secrets.
+        format!(
+            "{} is not valid TOML: {}",
+            config_path.display(),
+            err.message()
+        )
+    })?;
+    if !document.contains_key("mcp_servers") {
+        let mut servers = toml_edit::Table::new();
+        servers.set_implicit(true);
+        document.insert("mcp_servers", toml_edit::Item::Table(servers));
+    }
+    let servers = document.get_mut("mcp_servers").expect("inserted table");
+    let table = servers.as_table_like().ok_or_else(|| {
+        format!(
+            "mcp_servers in {} is not a TOML table",
+            config_path.display()
+        )
+    })?;
+    if table.contains_key("ms") && !force {
+        return Ok(None);
+    }
+    let mut server = toml_edit::Table::new();
+    server.insert("command", toml_edit::value("ms"));
+    let mut command_args = toml_edit::Array::new();
+    command_args.push("mcp");
+    command_args.push("serve");
+    server.insert("args", toml_edit::value(command_args));
+    if let Some(inline) = servers.as_inline_table_mut() {
+        inline.insert(
+            "ms",
+            toml_edit::Value::InlineTable(server.into_inline_table()),
+        );
+    } else {
+        servers
+            .as_table_mut()
+            .expect("validated non-inline table")
+            .insert("ms", toml_edit::Item::Table(server));
+    }
+    Ok(Some(document.to_string()))
+}
+
+/// Replace a complete, validated document atomically. Preserve an existing
+/// config's permissions and symlink destination; new files remain private.
+fn write_agent_config(config_path: &Path, content: &str, existed: bool) -> Result<()> {
+    let target = if existed {
+        config_path.canonicalize()?
+    } else {
+        std::path::absolute(config_path)?
+    };
+    let parent = target
+        .parent()
+        .ok_or_else(|| MsError::Config("agent config needs a parent directory".into()))?;
+    fs::create_dir_all(parent)?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    if existed {
+        staged
+            .as_file()
+            .set_permissions(fs::metadata(&target)?.permissions())?;
+    }
+    staged.write_all(content.as_bytes())?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist(&target)
+        .map_err(|err| MsError::Io(err.error))?;
+    Ok(())
 }
 
 /// Read an agent's JSON config, refusing any file `ms` could not write back intact. The
@@ -983,6 +1093,229 @@ mod tests {
     fn test_detect_user_shell() {
         // This test depends on environment
         let _ = detect_user_shell();
+    }
+
+    fn setup_args() -> SetupArgs {
+        SetupArgs {
+            detect_only: false,
+            status: false,
+            uninstall: false,
+            force: false,
+            dry_run: false,
+            completions: false,
+            shell: None,
+            claude_code: false,
+            codex: false,
+            gemini_cli: false,
+            cursor: false,
+            aider: false,
+        }
+    }
+
+    #[test]
+    fn setup_codex_preserves_native_configuration_and_is_idempotent() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config.toml");
+        let original = "# keep my model settings\nmodel = 'example'\n\n\
+            [profiles.review]\nmodel_reasoning_effort = 'high'\n\n\
+            [mcp_servers.docs]\nurl = 'https://example.com/mcp' # keep this comment\n";
+        fs::write(&config, original).unwrap();
+        let action = setup_agent_config(AgentType::Codex, &config, &setup_args()).unwrap();
+        assert!(matches!(action.status, ActionStatus::Updated));
+        let updated = fs::read_to_string(&config).unwrap();
+        assert!(
+            updated.starts_with(original),
+            "unrelated TOML must be preserved"
+        );
+        let value: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(value["mcp_servers"]["ms"]["command"].as_str(), Some("ms"));
+        assert_eq!(
+            value["mcp_servers"]["ms"]["args"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            value["profiles"]["review"]["model_reasoning_effort"].as_str(),
+            Some("high")
+        );
+
+        let again = setup_agent_config(AgentType::Codex, &config, &setup_args()).unwrap();
+        assert!(matches!(again.status, ActionStatus::Skipped));
+        assert_eq!(fs::read_to_string(&config).unwrap(), updated);
+        let dry_run = setup_agent_config(
+            AgentType::Codex,
+            &config,
+            &SetupArgs {
+                dry_run: true,
+                ..setup_args()
+            },
+        )
+        .unwrap();
+        assert!(matches!(dry_run.status, ActionStatus::Skipped));
+        assert_eq!(fs::read_to_string(&config).unwrap(), updated);
+    }
+
+    #[test]
+    fn setup_codex_supports_inline_tables_and_force_replaces_only_ms() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config.toml");
+        let original = "# inline configuration\nmodel = 'example'\n\
+            mcp_servers = { docs = { url = 'https://example.com/mcp' }, ms = { command = 'old', args = [] } }\n";
+        fs::write(&config, original).unwrap();
+        let skipped = setup_agent_config(AgentType::Codex, &config, &setup_args()).unwrap();
+        assert!(matches!(skipped.status, ActionStatus::Skipped));
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+
+        let action = setup_agent_config(
+            AgentType::Codex,
+            &config,
+            &SetupArgs {
+                force: true,
+                ..setup_args()
+            },
+        )
+        .unwrap();
+        assert!(matches!(action.status, ActionStatus::Updated));
+        let updated = fs::read_to_string(&config).unwrap();
+        assert!(updated.contains("# inline configuration"));
+        let value: toml::Value = toml::from_str(&updated).unwrap();
+        assert_eq!(value["model"].as_str(), Some("example"));
+        assert_eq!(
+            value["mcp_servers"]["docs"]["url"].as_str(),
+            Some("https://example.com/mcp")
+        );
+        assert_eq!(value["mcp_servers"]["ms"]["command"].as_str(), Some("ms"));
+        assert_eq!(value["mcp_servers"]["ms"]["args"][1].as_str(), Some("serve"));
+    }
+
+    #[test]
+    fn setup_native_configs_fail_without_mutation_even_with_force() {
+        let temp = TempDir::new().unwrap();
+        for (agent, filename, invalid) in [
+            (
+                AgentType::Codex,
+                "config.toml",
+                "[mcp_servers.ms\ncommand = 'secret'\n",
+            ),
+            (
+                AgentType::Codex,
+                "config.toml",
+                "mcp_servers = ['not a table']\n",
+            ),
+            (AgentType::ClaudeCode, "config.json", "{not json"),
+            (AgentType::ClaudeCode, "config.json", "[]"),
+            (
+                AgentType::GeminiCli,
+                "settings.json",
+                r#"{"mcpServers": []}"#,
+            ),
+        ] {
+            let config = temp.path().join(filename);
+            fs::write(&config, invalid).unwrap();
+            for dry_run in [false, true] {
+                let action = setup_agent_config(
+                    agent,
+                    &config,
+                    &SetupArgs {
+                        force: true,
+                        dry_run,
+                        ..setup_args()
+                    },
+                )
+                .unwrap();
+                assert!(matches!(action.status, ActionStatus::Failed(_)));
+                assert_eq!(fs::read_to_string(&config).unwrap(), invalid);
+            }
+        }
+    }
+
+    #[test]
+    fn setup_native_agents_creates_consumable_configs_at_detected_paths() {
+        let temp = TempDir::new().unwrap();
+        let service = AgentDetectionService::with_home(temp.path());
+        for agent_type in [
+            AgentType::ClaudeCode,
+            AgentType::Codex,
+            AgentType::GeminiCli,
+            AgentType::Cursor,
+        ] {
+            let config = service
+                .get_detector(agent_type)
+                .unwrap()
+                .get_config_path()
+                .unwrap();
+            let agent = DetectedAgent::new(
+                agent_type,
+                crate::agent_detection::DetectionMethod::Binary,
+            )
+            .with_config_path(config.clone());
+            let dry_actions = setup_agent(
+                &agent,
+                temp.path(),
+                &SetupArgs {
+                    dry_run: true,
+                    ..setup_args()
+                },
+            )
+            .unwrap();
+            assert!(matches!(dry_actions[0].status, ActionStatus::WouldCreate));
+            assert!(!config.exists());
+            let actions = setup_agent(&agent, temp.path(), &setup_args()).unwrap();
+            assert!(matches!(actions[0].status, ActionStatus::Created));
+            let detected = service.detect_by_type(agent_type).unwrap();
+            assert_eq!(detected.config_path.as_deref(), Some(config.as_path()));
+            assert_eq!(
+                detected.integration_status,
+                IntegrationStatus::FullyConfigured
+            );
+        }
+        assert!(!temp.path().join(".codex/config.json").exists());
+        assert!(!temp.path().join(".claude/config.json").exists());
+        assert!(!temp.path().join(".gemini/config.json").exists());
+        assert!(!temp.path().join(".cursor/settings.json").exists());
+    }
+
+    #[test]
+    fn setup_json_preserves_unrelated_settings_and_existing_servers() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("settings.json");
+        let original = serde_json::json!({
+            "security": { "auth": { "selectedType": "oauth-personal" } },
+            "mcpServers": { "docs": { "url": "https://example.com/mcp" } }
+        });
+        fs::write(&config, original.to_string()).unwrap();
+        let action = setup_agent_config(AgentType::GeminiCli, &config, &setup_args()).unwrap();
+        assert!(matches!(action.status, ActionStatus::Updated));
+        let updated = fs::read_to_string(&config).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        assert_eq!(value["security"], original["security"]);
+        assert_eq!(value["mcpServers"]["docs"], original["mcpServers"]["docs"]);
+        assert_eq!(
+            value["mcpServers"]["ms"]["args"],
+            serde_json::json!(["mcp", "serve"])
+        );
+        let again = setup_agent_config(AgentType::GeminiCli, &config, &setup_args()).unwrap();
+        assert!(matches!(again.status, ActionStatus::Skipped));
+        assert_eq!(fs::read_to_string(&config).unwrap(), updated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_native_config_preserves_permissions_and_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = TempDir::new().unwrap();
+        let target = temp.path().join("real-config.toml");
+        let link = temp.path().join("config.toml");
+        fs::write(&target, "model = 'example'\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&target, &link).unwrap();
+        setup_agent_config(AgentType::Codex, &link, &setup_args()).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let value: toml::Value = toml::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(value["mcp_servers"]["ms"]["command"].as_str(), Some("ms"));
     }
 
     #[test]

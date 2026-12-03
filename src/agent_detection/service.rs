@@ -274,12 +274,12 @@ mod tests {
         // Set up mock Claude Code
         let claude_dir = temp.path().join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(claude_dir.join("config.json"), r#"{"version": "1.0.0"}"#).unwrap();
+        std::fs::write(temp.path().join(".claude.json"), r#"{"version": "1.0.0"}"#).unwrap();
 
         // Set up mock Cursor
         let cursor_dir = temp.path().join(".cursor");
         std::fs::create_dir_all(&cursor_dir).unwrap();
-        std::fs::write(cursor_dir.join("settings.json"), r#"{}"#).unwrap();
+        std::fs::write(cursor_dir.join("mcp.json"), r#"{}"#).unwrap();
 
         let service = AgentDetectionService::with_home(temp.path());
         let agents = service.detect_all();
@@ -297,7 +297,7 @@ mod tests {
         // Set up mock Claude Code
         let claude_dir = temp.path().join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(claude_dir.join("config.json"), r#"{"version": "2.0.0"}"#).unwrap();
+        std::fs::write(temp.path().join(".claude.json"), r#"{"version": "2.0.0"}"#).unwrap();
 
         let service = AgentDetectionService::with_home(temp.path());
 
@@ -357,14 +357,14 @@ mod tests {
         let claude_dir = temp.path().join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
         std::fs::write(
-            claude_dir.join("config.json"),
-            r#"{"version": "1.0.0", "tools": ["ms"]}"#, // Has ms integration
+            temp.path().join(".claude.json"),
+            r#"{"version": "1.0.0", "mcpServers": {"ms": {"command": "ms", "args": ["mcp", "serve"]}}}"#,
         )
         .unwrap();
 
         let cursor_dir = temp.path().join(".cursor");
         std::fs::create_dir_all(&cursor_dir).unwrap();
-        std::fs::write(cursor_dir.join("settings.json"), r#"{}"#).unwrap(); // No ms
+        std::fs::write(cursor_dir.join("mcp.json"), r#"{}"#).unwrap(); // No ms
 
         let service = AgentDetectionService::with_home(temp.path());
         let summary = service.summary();

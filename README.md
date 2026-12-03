@@ -669,6 +669,29 @@ ms cm similar "error handling"       # Find similar rules
 
 ### MCP Server
 
+Configure an installed agent to start the stdio server automatically:
+
+```bash
+ms setup --detect-only               # Inspect installed agents and integration status
+ms setup --codex --dry-run           # Preview changes for one agent
+ms setup --codex                     # Configure Codex (or use --claude-code, --gemini-cli, --cursor)
+```
+
+Setup uses each agent's native user configuration:
+
+| Agent | Configuration file | Server entry |
+|-------|--------------------|--------------|
+| [Codex](https://developers.openai.com/codex/mcp/) | `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`) | `mcp_servers.ms` |
+| [Claude Code](https://code.claude.com/docs/en/mcp) | `~/.claude.json` | `mcpServers.ms` |
+| [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) | `~/.gemini/settings.json` | `mcpServers.ms` |
+| [Cursor](https://cursor.com/guides/coding-agent-mcp) | `~/.cursor/mcp.json` | `mcpServers.ms` |
+
+Existing server entries are retained unless you pass `--force`. Other settings
+and servers are preserved; Codex's TOML comments are preserved too. Malformed
+configuration files are reported without changing them, including in dry-run mode.
+`ms setup --status` checks the actual server command and arguments, so a reference
+to `ms` in unrelated settings does not count as a configured integration.
+
 Expose skills as native tools for AI agents:
 
 ```bash
