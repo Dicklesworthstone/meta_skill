@@ -14,6 +14,14 @@ use super::fixture::E2EFixture;
 use ms::error::MsError;
 
 const HTTP_PROTOCOL: &str = "2025-11-25";
+const MODERN_PROTOCOL: &str = "2026-07-28";
+const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
+
+fn modern_envelope(id: u64, method: &str, mut params: Value) -> Value {
+    params["_meta"] = json!({VERSION_KEY: MODERN_PROTOCOL, CAPABILITIES_KEY: {}});
+    json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+}
 
 struct HttpMcpServer {
     child: Child,
@@ -99,6 +107,50 @@ impl HttpMcpServer {
         let response: Value = serde_json::from_str(&body)?;
         assert_eq!(response["id"], id);
         Ok(response)
+    }
+
+    fn modern_post(&self, request: &Value) -> RequestBuilder {
+        let method = request["method"].as_str().unwrap();
+        let mut post = self
+            .post()
+            .header(
+                "MCP-Protocol-Version",
+                request["params"]["_meta"][VERSION_KEY].as_str().unwrap(),
+            )
+            .header("Mcp-Method", method);
+        if matches!(method, "tools/call" | "prompts/get") {
+            post = post.header("Mcp-Name", request["params"]["name"].as_str().unwrap());
+        }
+        post.json(request)
+    }
+
+    fn modern_request(&self, id: u64, method: &str, params: Value) -> Result<Value> {
+        let response = self
+            .modern_post(&modern_envelope(id, method, params))
+            .send()?;
+        assert_eq!(response.status(), 200);
+        assert!(response.headers().get("mcp-session-id").is_none());
+        let response: Value = response.json()?;
+        assert_eq!(response["id"], id);
+        assert!(response.get("error").is_none(), "{response}");
+        assert_eq!(response["result"]["resultType"], "complete");
+        assert_eq!(
+            response["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "ms"
+        );
+        Ok(response)
+    }
+
+    fn modern_tool(&self, id: u64, name: &str, arguments: Value) -> Result<Value> {
+        let response = self.modern_request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )?;
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        Ok(serde_json::from_str(
+            response["result"]["content"][0]["text"].as_str().unwrap(),
+        )?)
     }
 
     fn initialize(&self, proposed_version: &str) -> Result<Value> {
@@ -223,9 +275,9 @@ fn test_mcp_http_refuses_invalid_protocol_and_origin_before_tools_run() -> Resul
     fixture.assert_success(&initialized, "init");
     fixture.create_skill("http-not-indexed", "---\nid: http-not-indexed\nname: HTTP Not Indexed\ndescription: Request admission guard\n---\n\n## Rules\n\n- This skill must not be indexed by a rejected request.\n")?;
     let server = HttpMcpServer::spawn(&fixture)?;
-    // A different proposal receives the implemented legacy HTTP version, not
-    // an unsupported claim of modern protocol support.
-    let initialized = server.initialize("2026-07-28")?;
+    // The initialize handshake remains a legacy operation; modern requests
+    // select their profile through per-request metadata instead.
+    let initialized = server.initialize(MODERN_PROTOCOL)?;
     assert_eq!(initialized["result"]["protocolVersion"], HTTP_PROTOCOL);
     let index = json!({
         "jsonrpc":"2.0", "id":2, "method":"tools/call",
@@ -245,10 +297,10 @@ fn test_mcp_http_refuses_invalid_protocol_and_origin_before_tools_run() -> Resul
     }
     let response = server
         .post()
-        .header("MCP-Protocol-Version", "2026-07-28")
+        .header("MCP-Protocol-Version", MODERN_PROTOCOL)
         .json(&index)
         .send()?;
-    assert_protocol_error(response, 400, -32600)?;
+    assert_protocol_error(response, 400, -32602)?;
     let response = server.post().json(&index).send()?;
     assert_protocol_error(response, 400, -32600)?;
     for id in [Value::Null, json!(1.5), json!(false)] {
@@ -291,5 +343,111 @@ fn test_mcp_http_refuses_invalid_protocol_and_origin_before_tools_run() -> Resul
     assert_eq!(unknown["error"]["code"], -32601);
     let ping = server.request(12, "ping", json!({}))?;
     assert!(ping.get("result").is_some());
+    Ok(())
+}
+
+#[test]
+fn test_mcp_http_modern_profile_discovers_and_runs_tools_without_initialization() -> Result<()> {
+    let mut fixture = E2EFixture::new("mcp_http_modern_profile");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    fixture.create_skill("modern-http", "---\nid: modern-http\nname: Modern HTTP\ndescription: Stateless interoperability\n---\n\n## Rules\n\n- Preserve the modernhttpcanary during updates.\n")?;
+    let server = HttpMcpServer::spawn(&fixture)?;
+
+    // Any RPC may be the first request; neither initialize nor discovery is
+    // necessary for a modern client to use the server.
+    let tools = server.modern_request(1, "tools/list", json!({}))?;
+    assert!(
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "index")
+    );
+    let discovered = server.modern_request(2, "server/discover", json!({}))?;
+    assert_eq!(
+        discovered["result"]["supportedVersions"],
+        json!([MODERN_PROTOCOL, HTTP_PROTOCOL])
+    );
+    assert!(discovered["result"]["capabilities"]["tools"].is_object());
+    assert!(
+        discovered["result"]["capabilities"]
+            .get("resources")
+            .is_none()
+    );
+
+    let index = modern_envelope(3, "tools/call", json!({"name": "index", "arguments": {}}));
+    let mismatched = server
+        .modern_post(&index)
+        .header("Mcp-Name", "search")
+        .send()?;
+    assert_protocol_error(mismatched, 400, -32020)?;
+    let mut invalid_arguments = index.clone();
+    invalid_arguments["params"]["arguments"] = json!([]);
+    assert_protocol_error(server.modern_post(&invalid_arguments).send()?, 400, -32602)?;
+    let mut notification = index.clone();
+    notification.as_object_mut().unwrap().remove("id");
+    let rejected = server.modern_post(&notification).send()?;
+    assert_eq!(rejected.status(), 400);
+    let rejected: Value = rejected.json()?;
+    assert_eq!(rejected["error"]["code"], -32600);
+    assert!(rejected.get("id").is_none());
+    let mut unsupported = index;
+    unsupported["params"]["_meta"][VERSION_KEY] = json!("2099-01-01");
+    let rejected = server.modern_post(&unsupported).send()?;
+    assert_eq!(rejected.status(), 400);
+    let rejected: Value = rejected.json()?;
+    assert_eq!(rejected["error"]["code"], -32022);
+    assert_eq!(
+        rejected["error"]["data"]["supported"],
+        json!([MODERN_PROTOCOL, HTTP_PROTOCOL])
+    );
+    assert_eq!(rejected["error"]["data"]["requested"], "2099-01-01");
+    let listed = server.modern_tool(4, "list", json!({}))?;
+    assert!(
+        listed["skills"].as_array().unwrap().is_empty(),
+        "rejected calls must not index: {listed}"
+    );
+
+    let indexed = server.modern_tool(5, "index", json!({}))?;
+    assert_eq!(indexed["indexed"], 1);
+    let search = server.modern_tool(
+        6,
+        "search",
+        json!({"query": "modernhttpcanary", "search_type": "bm25"}),
+    )?;
+    assert_eq!(search["results"][0]["id"], "modern-http");
+    let loaded = server.modern_tool(7, "load", json!({"skill": "modern-http", "level": "full"}))?;
+    assert!(
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("modernhttpcanary")
+    );
+
+    let unknown_tool = modern_envelope(
+        8,
+        "tools/call",
+        json!({"name": "unknown-tool", "arguments": {}}),
+    );
+    assert_protocol_error(server.modern_post(&unknown_tool).send()?, 400, -32602)?;
+    let failed_load = server.modern_request(
+        9,
+        "tools/call",
+        json!({"name": "load", "arguments": {"skill": "absent-skill"}}),
+    )?;
+    assert_eq!(failed_load["result"]["isError"], true);
+    for method in ["unknown/method", "ping", "resources/list"] {
+        let request = modern_envelope(10, method, json!({}));
+        assert_protocol_error(server.modern_post(&request).send()?, 404, -32601)?;
+    }
+
+    // A legacy client may share the endpoint without inheriting another
+    // client's per-request protocol selection or result envelope.
+    let legacy = server.initialize(HTTP_PROTOCOL)?;
+    assert_eq!(legacy["result"]["protocolVersion"], HTTP_PROTOCOL);
+    let ping = server.request(11, "ping", json!({}))?;
+    assert!(ping.get("result").is_some());
+    assert!(ping["result"].get("resultType").is_none());
     Ok(())
 }

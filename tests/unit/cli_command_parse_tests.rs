@@ -120,6 +120,33 @@ fn parse_version_restore_requires_a_revision_and_explicit_application() {
 }
 
 #[test]
+fn parse_mcp_transport_selection() {
+    for (flags, http, tcp) in [
+        (vec![], None, None),
+        (vec!["--port", "0"], Some(0), None),
+        (vec!["--tcp-port", "9847"], None, Some(9847)),
+    ] {
+        let mut args = vec!["mcp", "serve"];
+        args.extend(flags);
+        match parse(&args) {
+            Commands::Mcp(args) => match args.command {
+                commands::mcp::McpCommand::Serve(serve) => {
+                    assert_eq!(serve.port, http);
+                    assert_eq!(serve.tcp_port, tcp);
+                }
+                other => panic!("unexpected MCP command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+    assert!(
+        Cli::try_parse_from(["ms", "mcp", "serve", "--port", "8080", "--tcp-port", "9847"])
+            .is_err()
+    );
+    assert!(Cli::try_parse_from(["ms", "mcp", "serve", "--port", "65536"]).is_err());
+}
+
+#[test]
 fn parse_fmt_flags() {
     match parse(&["fmt", "skill-a", "skill-b", "--check", "--diff"]) {
         Commands::Fmt(args) => {

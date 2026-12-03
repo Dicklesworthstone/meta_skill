@@ -18,10 +18,14 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
+use super::mcp_protocol::{self, ProtocolError, RequestHeaders};
+
 pub(super) const PROTOCOL_VERSION: &str = "2025-11-25";
+pub(super) const SUPPORTED_VERSIONS: &[&str] = &[mcp_protocol::MODERN_VERSION, PROTOCOL_VERSION];
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -50,6 +54,7 @@ impl Default for Limits {
 pub(super) struct HttpRequest {
     pub body: String,
     pub protocol_version: Option<String>,
+    pub modern: bool,
     pub reply: oneshot::Sender<HttpReply>,
 }
 
@@ -195,21 +200,37 @@ async fn receive(
     events: mpsc::Sender<HttpEvent>,
     limits: Limits,
 ) -> HttpResponse {
+    // Keep each header independently: joining duplicate routing fields could
+    // cause an intermediary and the tool dispatcher to select different work.
+    let protocol_version = single_header(request.headers(), "mcp-protocol-version")
+        .map(|value| value.map(str::to_owned));
+    let method =
+        single_header(request.headers(), "mcp-method").map(|value| value.map(str::to_owned));
+    let name = single_header(request.headers(), "mcp-name").map(|value| value.map(str::to_owned));
+    let modern_hint = match &protocol_version {
+        Ok(Some(version)) => version != PROTOCOL_VERSION,
+        Ok(None) => {
+            request.headers().contains_key("mcp-method")
+                || request.headers().contains_key("mcp-name")
+        }
+        Err(()) => true,
+    };
+    let failure = |status, message| error_reply(status, message, modern_hint);
     if !trusted_endpoint(&request, port) {
-        return error_reply(StatusCode::FORBIDDEN, "Untrusted Host or Origin");
+        return failure(StatusCode::FORBIDDEN, "Untrusted Host or Origin");
     }
     if request.uri().path() != "/mcp" {
-        return error_reply(StatusCode::NOT_FOUND, "MCP endpoint is /mcp");
+        return failure(StatusCode::NOT_FOUND, "MCP endpoint is /mcp");
     }
     if request.method() != Method::POST {
-        let mut response = error_reply(StatusCode::METHOD_NOT_ALLOWED, "Use POST /mcp");
+        let mut response = failure(StatusCode::METHOD_NOT_ALLOWED, "Use POST /mcp");
         response
             .headers_mut()
             .insert(ALLOW, "POST".parse().unwrap());
         return response;
     }
     if !json_content_type(request.headers()) {
-        return error_reply(
+        return failure(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Content-Type must be application/json with UTF-8 encoding",
         );
@@ -217,28 +238,18 @@ async fn receive(
     if !accepts(request.headers(), "application/json")
         || !accepts(request.headers(), "text/event-stream")
     {
-        return error_reply(
+        return failure(
             StatusCode::NOT_ACCEPTABLE,
             "Accept must allow application/json and text/event-stream",
         );
     }
-    let protocol_version = match single_header(request.headers(), "mcp-protocol-version") {
-        Ok(Some(version)) if version == PROTOCOL_VERSION => Some(version.to_string()),
-        Ok(None) => None, // The initialize request has no negotiated version yet.
-        _ => {
-            return error_reply(
-                StatusCode::BAD_REQUEST,
-                "Unsupported MCP-Protocol-Version; this HTTP endpoint supports 2025-11-25",
-            );
-        }
-    };
     if request
         .body()
         .size_hint()
         .upper()
         .is_some_and(|size| size > MAX_REQUEST_BYTES as u64)
     {
-        return error_reply(StatusCode::PAYLOAD_TOO_LARGE, "MCP request exceeds 1 MiB");
+        return failure(StatusCode::PAYLOAD_TOO_LARGE, "MCP request exceeds 1 MiB");
     }
     let body = match tokio::time::timeout(
         limits.body_timeout,
@@ -248,38 +259,94 @@ async fn receive(
     {
         Ok(Ok(body)) => body.to_bytes(),
         Ok(Err(error)) if error.is::<LengthLimitError>() => {
-            return error_reply(StatusCode::PAYLOAD_TOO_LARGE, "MCP request exceeds 1 MiB");
+            return failure(StatusCode::PAYLOAD_TOO_LARGE, "MCP request exceeds 1 MiB");
         }
-        Ok(Err(_)) => return error_reply(StatusCode::BAD_REQUEST, "Incomplete HTTP request body"),
-        Err(_) => return error_reply(StatusCode::REQUEST_TIMEOUT, "HTTP request body timed out"),
+        Ok(Err(_)) => return failure(StatusCode::BAD_REQUEST, "Incomplete HTTP request body"),
+        Err(_) => return failure(StatusCode::REQUEST_TIMEOUT, "HTTP request body timed out"),
     };
     let body = match String::from_utf8(body.to_vec()) {
         Ok(body) => body,
-        Err(_) => return error_reply(StatusCode::BAD_REQUEST, "MCP requests must use UTF-8"),
+        Err(_) => return failure(StatusCode::BAD_REQUEST, "MCP requests must use UTF-8"),
+    };
+    let parsed = serde_json::from_str::<Value>(&body);
+    let modern = modern_hint || parsed.as_ref().is_ok_and(mcp_protocol::is_modern_request);
+    let response_identity = if modern {
+        let request = match parsed {
+            Ok(request) => request,
+            Err(error) => {
+                return protocol_error_reply(
+                    ProtocolError {
+                        code: -32700,
+                        message: format!("Parse error: {error}"),
+                        data: None,
+                    },
+                    &Value::Null,
+                );
+            }
+        };
+        for (header, value) in [
+            ("MCP-Protocol-Version", &protocol_version),
+            ("Mcp-Method", &method),
+            ("Mcp-Name", &name),
+        ] {
+            if value.is_err() {
+                return protocol_error_reply(
+                    ProtocolError::header(&format!("duplicate or malformed {header}")),
+                    &request,
+                );
+            }
+        }
+        let headers = RequestHeaders {
+            version: protocol_version
+                .as_ref()
+                .ok()
+                .and_then(|value| value.as_deref()),
+            method: method.as_ref().ok().and_then(|value| value.as_deref()),
+            name: name.as_ref().ok().and_then(|value| value.as_deref()),
+        };
+        if let Err(error) =
+            mcp_protocol::validate_modern_http_request(&request, &headers, SUPPORTED_VERSIONS)
+        {
+            return protocol_error_reply(error, &request);
+        }
+        Some(serde_json::json!({"id": request["id"]}))
+    } else {
+        None
+    };
+    let protocol_version = protocol_version.unwrap_or_default();
+    let unavailable = |message: &str| match &response_identity {
+        Some(request) => make_response(HttpReply {
+            status: 503,
+            body: Some(
+                ProtocolError {
+                    code: -32603,
+                    message: message.into(),
+                    data: Some(serde_json::json!({"retryable": true})),
+                }
+                .response(request)
+                .to_string(),
+            ),
+        }),
+        None => error_reply(StatusCode::SERVICE_UNAVAILABLE, message, false),
     };
     // Reserve admission before handing off the request. A full queue must not
     // execute a request later after reporting that it was refused.
     let permit = match tokio::time::timeout(limits.queue_timeout, events.reserve()).await {
         Ok(Ok(permit)) => permit,
         _ => {
-            return error_reply(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "MCP dispatcher is busy; retry the request",
-            );
+            return unavailable("MCP dispatcher is busy; retry the request");
         }
     };
     let (reply, response) = oneshot::channel();
     permit.send(HttpEvent::Request(HttpRequest {
         body,
         protocol_version,
+        modern,
         reply,
     }));
     match response.await {
         Ok(reply) => make_response(reply),
-        Err(_) => error_reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "MCP dispatcher is unavailable",
-        ),
+        Err(_) => unavailable("MCP dispatcher is unavailable"),
     }
 }
 
@@ -390,16 +457,24 @@ fn accepts(headers: &HeaderMap, media_type: &str) -> bool {
     best_match.is_some_and(|(_, allowed)| allowed)
 }
 
-fn error_reply(status: StatusCode, message: &str) -> HttpResponse {
+fn error_reply(status: StatusCode, message: &str, modern: bool) -> HttpResponse {
+    let mut response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": {"code": -32600, "message": message},
+    });
+    if !modern {
+        response["id"] = Value::Null;
+    }
     make_response(HttpReply {
         status: status.as_u16(),
-        body: Some(
-            serde_json::json!({
-                "jsonrpc": "2.0", "id": null,
-                "error": {"code": -32600, "message": message},
-            })
-            .to_string(),
-        ),
+        body: Some(response.to_string()),
+    })
+}
+
+fn protocol_error_reply(error: ProtocolError, request: &Value) -> HttpResponse {
+    make_response(HttpReply {
+        status: 400,
+        body: Some(error.response(request).to_string()),
     })
 }
 
@@ -470,6 +545,27 @@ mod tests {
         ).into_bytes()
     }
 
+    fn modern_request(method: &str) -> Value {
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": "modern-1", "method": method,
+            "params": {
+                "name": "index", "arguments": {},
+                "_meta": {
+                    (mcp_protocol::VERSION_KEY): mcp_protocol::MODERN_VERSION,
+                    (mcp_protocol::CAPABILITIES_KEY): {},
+                },
+            },
+        })
+    }
+
+    fn modern_post(address: SocketAddr, body: &str, method: &str) -> String {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {}\r\nMcp-Method: {method}\r\nMcp-Name: index\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            mcp_protocol::MODERN_VERSION,
+            body.len(),
+        )
+    }
+
     fn next_request(server: &mut HttpServer) -> HttpRequest {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -507,6 +603,7 @@ mod tests {
         let request = next_request(&mut server);
         assert_eq!(request.body, body);
         assert_eq!(request.protocol_version.as_deref(), Some(PROTOCOL_VERSION));
+        assert!(!request.modern);
         finish(
             request,
             200,
@@ -530,6 +627,195 @@ mod tests {
         let response = client.join().unwrap();
         assert_eq!(response.status, 202);
         assert!(response.body.is_empty());
+    }
+
+    #[test]
+    fn http_modern_requests_discover_dispatch_and_complete_without_initialization() {
+        let mut server = HttpServer::bind(0).unwrap();
+        let address = server.address();
+        let mut calls = 0;
+        for method in ["server/discover", "tools/call", "ping", "unknown/method"] {
+            let body = modern_request(method).to_string();
+            // Encoded routing names must be decoded before comparison and the
+            // application must still see the original JSON name exactly once.
+            let wire = modern_post(address, &body, method)
+                .replace("Mcp-Name: index", "Mcp-Name: =?base64?aW5kZXg=?=");
+            let client = std::thread::spawn(move || exchange(address, wire.into_bytes()));
+            let request = next_request(&mut server);
+            assert!(request.modern);
+            assert_eq!(
+                request.protocol_version.as_deref(),
+                Some(mcp_protocol::MODERN_VERSION),
+            );
+            let parsed: Value = serde_json::from_str(&request.body).unwrap();
+            let response = mcp_protocol::dispatch_modern_request(
+                &parsed,
+                SUPPORTED_VERSIONS,
+                "ms",
+                "test",
+                |request| {
+                    calls += 1;
+                    assert_eq!(request["params"]["name"], "index");
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "result": {"content": [{"type": "text", "text": "indexed once"}]},
+                    })
+                },
+            );
+            finish(
+                request,
+                mcp_protocol::http_status(&response),
+                Some(&response.to_string()),
+            );
+            let response = client.join().unwrap();
+            let parsed: Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(parsed["id"], "modern-1");
+            assert!(!response.headers.contains("mcp-session-id"));
+            if matches!(method, "ping" | "unknown/method") {
+                assert_eq!(response.status, 404);
+                assert_eq!(parsed["error"]["code"], -32601);
+            } else {
+                assert_eq!(response.status, 200);
+                assert_eq!(parsed["result"]["resultType"], "complete");
+                assert_eq!(
+                    parsed["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                    "ms",
+                );
+                if method == "server/discover" {
+                    assert_eq!(
+                        parsed["result"]["supportedVersions"],
+                        serde_json::json!(SUPPORTED_VERSIONS)
+                    );
+                } else {
+                    assert_eq!(parsed["result"]["content"][0]["text"], "indexed once");
+                }
+            }
+        }
+        assert_eq!(
+            calls, 1,
+            "only the valid tools/call may reach the application"
+        );
+    }
+
+    #[test]
+    fn http_modern_rejects_missing_mismatched_and_duplicate_headers_before_dispatch() {
+        let mut server = HttpServer::bind(0).unwrap();
+        let address = server.address();
+        let valid = modern_post(
+            address,
+            &modern_request("tools/call").to_string(),
+            "tools/call",
+        );
+        let version = format!("MCP-Protocol-Version: {}\r\n", mcp_protocol::MODERN_VERSION);
+        for wire in [
+            valid.replace(&version, ""),
+            valid.replace("Mcp-Method: tools/call\r\n", ""),
+            valid.replace("Mcp-Name: index\r\n", ""),
+            valid.replace("Mcp-Method: tools/call", "Mcp-Method: tools/list"),
+            valid.replace("Mcp-Name: index", "Mcp-Name: search"),
+            valid.replace(
+                &version,
+                &format!("MCP-Protocol-Version: {PROTOCOL_VERSION}\r\n"),
+            ),
+            valid.replace(&version, &format!("{version}{version}")),
+            valid.replace(
+                "Mcp-Method: tools/call",
+                "Mcp-Method: tools/call\r\nMcp-Method: tools/call",
+            ),
+            valid.replace("Mcp-Name: index", "Mcp-Name: index\r\nMcp-Name: index"),
+            valid.replace("Mcp-Name: index", "Mcp-Name: =?base64?!!!!?="),
+        ] {
+            let response = exchange(address, wire.into_bytes());
+            assert_eq!(response.status, 400, "{}", response.body);
+            let response: Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(response["id"], "modern-1");
+            assert_eq!(response["error"]["code"], -32020);
+            assert!(matches!(
+                server.requests.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    fn http_modern_rejects_unsupported_malformed_and_notification_requests_before_dispatch() {
+        let mut server = HttpServer::bind(0).unwrap();
+        let address = server.address();
+        let unsupported = modern_request("tools/call")
+            .to_string()
+            .replace(mcp_protocol::MODERN_VERSION, "2099-01-01");
+        let wire = modern_post(address, &unsupported, "tools/call")
+            .replace(mcp_protocol::MODERN_VERSION, "2099-01-01");
+        let response = exchange(address, wire.into_bytes());
+        assert_eq!(response.status, 400);
+        let response: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(response["error"]["code"], -32022);
+        assert_eq!(
+            response["error"]["data"]["supported"],
+            serde_json::json!(SUPPORTED_VERSIONS)
+        );
+        assert_eq!(response["error"]["data"]["requested"], "2099-01-01");
+
+        let mut missing_id = modern_request("tools/call");
+        missing_id.as_object_mut().unwrap().remove("id");
+        let mut null_id = modern_request("tools/call");
+        null_id["id"] = Value::Null;
+        let mut fractional_id = modern_request("tools/call");
+        fractional_id["id"] = serde_json::json!(1.5);
+        let mut missing_meta = modern_request("tools/call");
+        missing_meta["params"]
+            .as_object_mut()
+            .unwrap()
+            .remove("_meta");
+        let mut missing_capabilities = modern_request("tools/call");
+        missing_capabilities["params"]["_meta"]
+            .as_object_mut()
+            .unwrap()
+            .remove(mcp_protocol::CAPABILITIES_KEY);
+        let mut invalid_arguments = modern_request("tools/call");
+        invalid_arguments["params"]["arguments"] = serde_json::json!([]);
+        for (body, code, echo_id) in [
+            ("{broken".to_string(), -32700, false),
+            ("[]".to_string(), -32600, false),
+            (missing_id.to_string(), -32600, false),
+            (null_id.to_string(), -32600, false),
+            (fractional_id.to_string(), -32600, false),
+            (missing_meta.to_string(), -32602, true),
+            (missing_capabilities.to_string(), -32602, true),
+            (invalid_arguments.to_string(), -32602, true),
+        ] {
+            let response = exchange(
+                address,
+                modern_post(address, &body, "tools/call").into_bytes(),
+            );
+            assert_eq!(response.status, 400, "{}", response.body);
+            let response: Value = serde_json::from_str(&response.body).unwrap();
+            assert_eq!(response["error"]["code"], code, "{response}");
+            assert_eq!(response.get("id").is_some(), echo_id, "{response}");
+            assert!(matches!(
+                server.requests.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[test]
+    fn http_modern_dispatcher_failure_preserves_request_identity() {
+        let mut server = HttpServer::bind(0).unwrap();
+        let address = server.address();
+        let wire = modern_post(
+            address,
+            &modern_request("tools/call").to_string(),
+            "tools/call",
+        );
+        let client = std::thread::spawn(move || exchange(address, wire.into_bytes()));
+        drop(next_request(&mut server));
+        let response = client.join().unwrap();
+        assert_eq!(response.status, 503);
+        let response: Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(response["id"], "modern-1");
+        assert_eq!(response["error"]["code"], -32603);
+        assert_eq!(response["error"]["data"]["retryable"], true);
     }
 
     #[test]
@@ -676,6 +962,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(exchange(address, post(address, r#"{"id":2}"#)).status, 503);
+        let modern = modern_post(
+            address,
+            &modern_request("tools/call").to_string(),
+            "tools/call",
+        );
+        let rejected = exchange(address, modern.into_bytes());
+        assert_eq!(rejected.status, 503);
+        let rejected: Value = serde_json::from_str(&rejected.body).unwrap();
+        assert_eq!(rejected["id"], "modern-1");
+        assert_eq!(rejected["error"]["code"], -32603);
+        assert_eq!(rejected["error"]["data"]["retryable"], true);
         let request = next_request(&mut server);
         assert!(request.body.contains("1"));
         finish(request, 200, Some("{}"));

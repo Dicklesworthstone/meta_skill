@@ -36,9 +36,12 @@ use crate::lint::{ValidationConfig, ValidationEngine};
 
 #[path = "mcp_http.rs"]
 mod http_transport;
+#[path = "mcp_protocol.rs"]
+mod mcp_protocol;
 
 /// MCP server protocol version
 const PROTOCOL_VERSION: &str = "2024-11-05";
+const STREAM_SUPPORTED_VERSIONS: &[&str] = &[mcp_protocol::MODERN_VERSION, PROTOCOL_VERSION];
 /// Server name for identification
 const SERVER_NAME: &str = "ms";
 /// Server version (from cargo)
@@ -180,7 +183,7 @@ pub fn validate_mcp_json(json: &str) -> std::result::Result<(), String> {
 /// 2. Strips any ANSI codes that might have leaked through
 /// 3. Validates the result
 /// 4. Logs warnings if issues were found
-fn serialize_response_safe(response: &JsonRpcResponse) -> String {
+fn serialize_response_safe(response: &impl Serialize) -> String {
     match serde_json::to_string(response) {
         Ok(json) => {
             if contains_ansi(&json) {
@@ -848,7 +851,8 @@ fn run_serve(ctx: &AppContext, args: &ServeArgs) -> Result<()> {
         eprintln!("[ms-mcp] Starting MCP server ({mode} mode)");
         eprintln!("[ms-mcp] Server: {SERVER_NAME} v{SERVER_VERSION}");
         eprintln!(
-            "[ms-mcp] Protocol: {}",
+            "[ms-mcp] Protocols: {} (stateless), {} (legacy)",
+            mcp_protocol::MODERN_VERSION,
             if args.port.is_some() {
                 http_transport::PROTOCOL_VERSION
             } else {
@@ -921,6 +925,7 @@ fn run_http_server(mut ctx: AppContext, port: u16, debug: bool) -> Result<()> {
                     &mut opened,
                     &request.body,
                     request.protocol_version.as_deref(),
+                    request.modern,
                     debug,
                 );
                 let _ = request.reply.send(response);
@@ -931,15 +936,37 @@ fn run_http_server(mut ctx: AppContext, port: u16, debug: bool) -> Result<()> {
     Ok(())
 }
 
-/// HTTP has its own negotiated protocol profile. Keep legacy stdio and raw TCP
-/// behavior intact while refusing unsupported HTTP versions before tool work.
+/// The I/O boundary has already checked modern routing headers. Revalidate the
+/// modern envelope at dispatch, before any operation can access application state.
 fn handle_http_request(
     ctx: &mut AppContext,
     opened: &mut StoreIdentity,
     body: &str,
     protocol_version: Option<&str>,
+    modern: bool,
     debug: bool,
 ) -> http_transport::HttpReply {
+    if modern {
+        let response = match serde_json::from_str::<Value>(body) {
+            Ok(request) => handle_modern_request(
+                ctx,
+                opened,
+                &request,
+                http_transport::SUPPORTED_VERSIONS,
+                debug,
+            ),
+            Err(error) => mcp_protocol::ProtocolError {
+                code: PARSE_ERROR,
+                message: format!("Parse error: {error}"),
+                data: None,
+            }
+            .response(&Value::Null),
+        };
+        return http_transport::HttpReply {
+            status: mcp_protocol::http_status(&response),
+            body: Some(serialize_response_safe(&response)),
+        };
+    }
     let failure = |response: JsonRpcResponse| http_transport::HttpReply {
         status: 400,
         body: Some(serialize_response_safe(&response)),
@@ -985,9 +1012,8 @@ fn handle_http_request(
                 None,
             ));
         }
-        // If a client proposes another version, counteroffer the one HTTP
-        // profile we implement. No session is minted; subsequent requests name
-        // the negotiated version in their MCP-Protocol-Version header.
+        // Initialization belongs to the legacy profile. Modern clients use
+        // per-request metadata and server/discover instead of this handshake.
         let response = initialize_response(request.id, http_transport::PROTOCOL_VERSION);
         return http_transport::HttpReply {
             status: 200,
@@ -1047,9 +1073,7 @@ fn run_tcp_server(mut ctx: AppContext, listener: std::net::TcpListener, debug: b
     for event in requests {
         match event {
             TcpEvent::Request { line, reply } => {
-                let response = handle_request(&mut ctx, &mut opened, &line, debug)
-                    .as_ref()
-                    .map(serialize_response_safe);
+                let response = handle_wire_request(&mut ctx, &mut opened, &line, debug);
                 // Notifications still acknowledge the worker internally so it
                 // can read the next request, but emit no bytes on the socket.
                 let _ = reply.send(response);
@@ -1168,10 +1192,7 @@ fn run_stdio_server(mut ctx: AppContext, debug: bool) -> Result<()> {
         }
 
         // Handle request - returns None for notifications (no response needed)
-        if let Some(response) = handle_request(&mut ctx, &mut opened, &line, debug) {
-            // CRITICAL: Use safe serialization to ensure no ANSI codes leak through
-            let response_json = serialize_response_safe(&response);
-
+        if let Some(response_json) = handle_wire_request(&mut ctx, &mut opened, &line, debug) {
             // Double-check: validate the response is safe (should always pass after sanitization)
             if let Err(e) = validate_mcp_json(&response_json) {
                 // This should never happen, but log it if it does
@@ -1331,6 +1352,66 @@ fn parse_request(line: &str) -> std::result::Result<JsonRpcRequest, JsonRpcRespo
     Ok(request)
 }
 
+/// Select the stateless profile from each request, never from shared connection
+/// state. Legacy clients retain their existing envelopes and notifications.
+fn handle_wire_request(
+    ctx: &mut AppContext,
+    opened: &mut StoreIdentity,
+    line: &str,
+    debug: bool,
+) -> Option<String> {
+    if let Ok(request) = serde_json::from_str::<Value>(line)
+        && mcp_protocol::is_modern_request(&request)
+    {
+        return mcp_protocol::dispatch_modern_stream_request(
+            &request,
+            STREAM_SUPPORTED_VERSIONS,
+            SERVER_NAME,
+            SERVER_VERSION,
+            |request| dispatch_legacy_response(ctx, opened, request, debug),
+        )
+        .as_ref()
+        .map(serialize_response_safe);
+    }
+    handle_request(ctx, opened, line, debug)
+        .as_ref()
+        .map(serialize_response_safe)
+}
+
+fn handle_modern_request(
+    ctx: &mut AppContext,
+    opened: &mut StoreIdentity,
+    request: &Value,
+    supported_versions: &[&str],
+    debug: bool,
+) -> Value {
+    mcp_protocol::dispatch_modern_request(
+        request,
+        supported_versions,
+        SERVER_NAME,
+        SERVER_VERSION,
+        |request| dispatch_legacy_response(ctx, opened, request, debug),
+    )
+}
+
+fn dispatch_legacy_response(
+    ctx: &mut AppContext,
+    opened: &mut StoreIdentity,
+    request: &Value,
+    debug: bool,
+) -> Value {
+    handle_request(ctx, opened, &request.to_string(), debug)
+        .and_then(|response| serde_json::to_value(response).ok())
+        .unwrap_or_else(|| {
+            mcp_protocol::ProtocolError {
+                code: INTERNAL_ERROR,
+                message: "MCP dispatcher did not produce a response".into(),
+                data: None,
+            }
+            .response(request)
+        })
+}
+
 fn handle_request(
     ctx: &mut AppContext,
     opened: &mut StoreIdentity,
@@ -1464,7 +1545,14 @@ fn handle_tools_call(
         "safety" => handle_tool_safety(ctx, &arguments),
         "security" => handle_tool_security(ctx, &arguments),
         "dedup" => handle_tool_dedup(ctx, &arguments),
-        _ => Err(MsError::ValidationFailed(format!("Unknown tool: {name}"))),
+        _ => {
+            return JsonRpcResponse::error(
+                id,
+                INVALID_PARAMS,
+                format!("Unknown tool: {name}"),
+                None,
+            );
+        }
     };
 
     match result {
@@ -2891,6 +2979,87 @@ mod tests {
             search_readonly_preferred: true,
         };
         (directory, ctx)
+    }
+
+    #[test]
+    fn mcp_stream_selects_modern_requests_without_changing_legacy_envelopes() {
+        let (_directory, mut ctx) = bundle_recovery_context();
+        let mut opened = ctx.store_identity();
+        let mut modern = serde_json::json!({
+            "jsonrpc": "2.0", "id": "modern-1", "method": "server/discover",
+            "params": {"_meta": {
+                (mcp_protocol::VERSION_KEY): mcp_protocol::MODERN_VERSION,
+                (mcp_protocol::CAPABILITIES_KEY): {},
+            }},
+        });
+        let discovered =
+            handle_wire_request(&mut ctx, &mut opened, &modern.to_string(), false).unwrap();
+        let discovered: Value = serde_json::from_str(&discovered).unwrap();
+        assert_eq!(
+            discovered["result"]["supportedVersions"],
+            serde_json::json!(STREAM_SUPPORTED_VERSIONS)
+        );
+        assert_eq!(discovered["result"]["resultType"], "complete");
+
+        modern["method"] = serde_json::json!("tools/list");
+        let listed =
+            handle_wire_request(&mut ctx, &mut opened, &modern.to_string(), false).unwrap();
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        assert!(
+            listed["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "load")
+        );
+        assert_eq!(
+            listed["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
+        );
+
+        modern["method"] = serde_json::json!("notifications/cancelled");
+        modern.as_object_mut().unwrap().remove("id");
+        modern["params"]["requestId"] = serde_json::json!("modern-1");
+        assert!(handle_wire_request(&mut ctx, &mut opened, &modern.to_string(), false).is_none());
+        modern["method"] = serde_json::json!("tools/call");
+        modern["params"]["name"] = serde_json::json!("index");
+        modern["params"]["arguments"] = serde_json::json!({});
+        let rejected =
+            handle_wire_request(&mut ctx, &mut opened, &modern.to_string(), false).unwrap();
+        let rejected: Value = serde_json::from_str(&rejected).unwrap();
+        assert_eq!(rejected["error"]["code"], INVALID_REQUEST);
+        assert!(rejected.get("id").is_none());
+
+        modern["id"] = serde_json::json!("modern-2");
+        modern["params"]["name"] = serde_json::json!("unknown-tool");
+        let rejected = handle_http_request(
+            &mut ctx,
+            &mut opened,
+            &modern.to_string(),
+            Some(mcp_protocol::MODERN_VERSION),
+            true,
+            false,
+        );
+        assert_eq!(rejected.status, 400);
+        let rejected: Value = serde_json::from_str(rejected.body.as_deref().unwrap()).unwrap();
+        assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+        assert!(rejected.get("result").is_none());
+
+        for (line, legacy_version) in [
+            (
+                r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{}}"#,
+                Some(PROTOCOL_VERSION),
+            ),
+            (r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#, None),
+        ] {
+            let response = handle_wire_request(&mut ctx, &mut opened, line, false).unwrap();
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert!(response.get("result").is_some());
+            assert!(response["result"].get("resultType").is_none());
+            if let Some(version) = legacy_version {
+                assert_eq!(response["result"]["protocolVersion"], version);
+            }
+        }
     }
 
     #[test]

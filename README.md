@@ -161,13 +161,13 @@ ms mcp serve              # stdio transport for Claude Code
 ms mcp serve --port 8080  # HTTP transport for other integrations
 ```
 
-The server exposes six tools that agents can call directly:
-- `search`: Query skills with hybrid search
-- `load`: Retrieve skill content with progressive disclosure
-- `evidence`: Get provenance for a skill
-- `list`: Enumerate available skills
-- `show`: Full skill details
-- `doctor`: Health check
+The server exposes tools for retrieval, learning, and maintenance. Run
+`ms mcp tools` to inspect their current schemas:
+
+- Retrieval: `search`, `load`, `evidence`, `list`, and `show`
+- Learning: `suggest` and `feedback`
+- Maintenance: `index`, `lint`, `validate`, `doctor`, and `dedup`
+- Configuration and policy: `config`, `safety`, and `security`
 
 This means Claude, Codex, and other MCP-aware agents can use ms as a native tool, not a string-parsing exercise.
 
@@ -621,8 +621,36 @@ Expose skills as native tools for AI agents:
 
 ```bash
 ms mcp serve                         # Start MCP server (stdio transport)
-ms mcp serve --port 8080             # HTTP transport
+ms mcp serve --port 8080              # Streamable HTTP on localhost
+ms mcp serve --tcp-port 9847          # Newline-delimited JSON-RPC over raw TCP
+ms mcp tools                         # Inspect available tool schemas
 ```
+
+HTTP listens at `http://127.0.0.1:8080/mcp`. It binds to the loopback interface,
+validates Host and Origin, and bounds request sizes and connection admission.
+Each accepted request receives a JSON response; legacy notifications receive an
+empty HTTP 202 response. `--port` and `--tcp-port` select mutually exclusive
+transports. Use `--port 0 --debug` to choose a free port and print its endpoint
+to stderr.
+
+The stateless MCP `2026-07-28` profile works over all three transports. Clients
+can call `server/discover` directly, and every request supplies its protocol
+version and client capabilities in `params._meta`. HTTP also requires matching
+`MCP-Protocol-Version` and `Mcp-Method` headers, plus `Mcp-Name` for named
+operations such as `tools/call`. For example:
+
+```bash
+curl http://127.0.0.1:8080/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2026-07-28' \
+  -H 'Mcp-Method: server/discover' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'
+```
+
+Clients using the initialization handshake can negotiate `2025-11-25` over
+HTTP or `2024-11-05` over stdio and raw TCP. Tool behavior is shared across the
+transports, including refreshing long-running servers after external writes.
 
 ### Maintenance
 
