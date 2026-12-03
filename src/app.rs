@@ -251,6 +251,15 @@ impl AppContext {
                         crate::cli::commands::version::VersionCommand::Restore(restore)
                             if restore.approve
                     )
+            )
+            || matches!(
+                &cli.command,
+                crate::cli::Commands::Uncertainties(args)
+                    if !matches!(
+                        &args.command,
+                        crate::cli::commands::uncertainties::UncertaintiesCommand::Publish(publish)
+                            if publish.approve
+                    )
             );
         // MCP and watch mode acquire a temporary writer during each indexing
         // pass. Idle services and `ms load` must leave it available to writers.

@@ -225,6 +225,58 @@ The extraction pipeline:
 4. Synthesizes into structured skill format
 5. Links evidence back to source sessions
 
+#### Model review of generalizations
+
+`--generalize llm` and `--llm-critique` use an explicitly configured model to review the proposed guidance and its observations. Configure a Chat Completions endpoint that supports JSON-object responses in your user configuration, or in a file selected with `--config`:
+
+```toml
+[cass.refinement]
+endpoint = "https://api.openai.com/v1/chat/completions"
+model = "YOUR_MODEL_ID"
+api_key_env = "OPENAI_API_KEY"
+timeout_secs = 60
+max_output_tokens = 2048
+```
+
+Set the named environment variable to your provider credential, then run:
+
+```bash
+ms --config ./ms-user.toml build --auto --from-cass "error handling" --generalize llm
+ms --config ./ms-user.toml build --guided --from-cass "authentication" --llm-critique
+```
+
+Project configuration cannot choose the model endpoint or credential variable. HTTPS is required except for loopback HTTP providers; omit `api_key_env` for a local provider that needs no credential. The client bounds and redacts the observations before sending them, validates the returned critique, and retains model advice separately from CASS evidence. A failed request leaves the build resumable. Guided builds checkpoint each completed review so unchanged rules do not need another request after resume; editing a rule requires a new review. Guidance flagged for overgeneralization is deferred for review. The default `heuristic` mode requires no model provider.
+
+#### Review and publish deferred candidates
+
+Candidates with insufficient evidence or unresolved review concerns remain in a durable queue. Inspect the candidate, its source references, suggested searches, and decision history:
+
+```bash
+ms uncertainties list
+ms uncertainties list --status needs-human
+ms uncertainties show <id>
+ms uncertainties resolve <id> --mine
+ms uncertainties resolve <id> --mine --query "targeted corroborating workflow"
+```
+
+Mining counts matching patterns extracted from actual source sessions. Search hits alone do not increase confidence, repeated sources are counted once, and negative or boundary evidence remains distinct from positive support. Conflicts and scope concerns require human review even when a pattern occurs frequently. To record a decision after reviewing the evidence:
+
+```bash
+ms uncertainties resolve <id> --accept --reason "Verified this workflow within the stated project scope"
+# Alternatively, reject an unsuitable candidate:
+ms uncertainties resolve <id> --reject --reason "The source does not support the proposed scope"
+```
+
+Explicit acceptance preserves the recorded confidence and review reason. Preview an accepted candidate as a new skill, then publish the displayed package:
+
+```bash
+ms uncertainties publish <id> --name reviewed-workflow --output ./reviewed-workflow
+ms uncertainties publish <id> --name reviewed-workflow --output ./reviewed-workflow --approve
+ms load reviewed-workflow
+```
+
+Publication registers the canonical spec, source evidence, archive package, and search entry together. Existing skill IDs, aliases, and unrelated output files are protected. An interrupted approved publication retains its exact package and destination; repeat the same command to finish it. Guided builds preserve deferred items before removing their completed checkpoints. The older `ms build --resolve-uncertainties` command uses the same evidence-mining workflow. All uncertainty commands support the global `--robot` flag for structured output.
+
 A canonical spec also compiles to agent-specific documents without initializing `ms`. The default `generic-md` target reproduces the package’s `SKILL.md`. The Claude and OpenAI targets use the normalized skill ID as the frontmatter name. Place the file in a skill directory with that name. The Cursor target emits an on-demand project rule.
 
 ```bash

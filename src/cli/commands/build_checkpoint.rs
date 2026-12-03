@@ -92,6 +92,11 @@ pub(super) struct AutoBuildCheckpoint {
     pub patterns: Vec<ExtractedPattern>,
     pub refinement_done: bool,
     pub refinement_note: Option<String>,
+    /// Zero identifies older checkpoints whose LLM flag used only structural checks.
+    #[serde(default)]
+    pub model_refinement_version: u32,
+    #[serde(default)]
+    pub refinement_critique: Option<crate::cass::RefinementCritique>,
     #[serde(default)]
     pub refinement_evidence: Vec<crate::cass::mining::EvidenceRef>,
     pub filtered_patterns: Vec<ExtractedPattern>,
@@ -141,6 +146,8 @@ impl AutoBuildCheckpoint {
             patterns: Vec::new(),
             refinement_done: false,
             refinement_note: None,
+            model_refinement_version: 1,
+            refinement_critique: None,
             refinement_evidence: Vec::new(),
             filtered_patterns: Vec::new(),
             prepared: None,
@@ -229,6 +236,11 @@ impl AutoBuildCheckpoint {
             return Err(invalid("checkpoint contains an unsaved CM query"));
         }
         let method = self.options.generalize.trim().to_lowercase();
+        if (method == "llm" || self.options.llm_critique) && self.model_refinement_version != 1 {
+            return Err(invalid(
+                "this checkpoint predates real model refinement; start a new build with cass.refinement configured",
+            ));
+        }
         if method != "heuristic" && method != "llm" {
             return Err(invalid(
                 "checkpoint contains an unsupported generalization method",
@@ -325,6 +337,14 @@ impl AutoBuildCheckpoint {
         ) && (self.extraction_cursor != self.sources.len() || !self.refinement_done)
         {
             return Err(invalid("checkpoint skipped unfinished pattern extraction"));
+        }
+        if (method == "llm" || self.options.llm_critique)
+            && self.refinement_done
+            && self.refinement_critique.is_none()
+        {
+            return Err(invalid(
+                "checkpoint claims model refinement without a recorded critique",
+            ));
         }
         if self.phase == BuildPhase::Complete && self.prepared.is_none() {
             return Err(invalid("completed checkpoint has no publication artifacts"));
@@ -497,6 +517,16 @@ mod tests {
         saved.patterns = vec![pattern];
         saved.refinement_done = true;
         saved.refinement_note = Some("Validate the workspace before deploying.".into());
+        saved.cass_config.refinement.endpoint =
+            Some("https://review.example.invalid/v1/chat/completions".into());
+        saved.cass_config.refinement.model = Some("reviewer".into());
+        saved.cass_config.refinement.api_key_env = Some("MS_REVIEW_API_KEY".into());
+        saved.refinement_critique = Some(crate::cass::RefinementCritique {
+            summary: "The supplied examples support this scoped workflow.".into(),
+            flags_overgeneralization: false,
+            suggested_refinements: vec!["Keep the workspace precondition explicit.".into()],
+            critique_confidence: 0.83,
+        });
         saved.refinement_evidence = saved.patterns[0].evidence.clone();
         saved.phase = BuildPhase::FilterPatterns;
         saved.elapsed_ms = 12_345;
@@ -537,6 +567,19 @@ mod tests {
         assert_eq!(restored.patterns[0].taint_label, Some(TaintLabel::Redacted));
         assert_eq!(restored.refinement_note, saved.refinement_note);
         assert_eq!(restored.refinement_evidence[0].message_indices, vec![2, 4]);
+        assert_eq!(restored.model_refinement_version, 1);
+        assert_eq!(
+            serde_json::to_value(&restored.refinement_critique).unwrap(),
+            serde_json::to_value(&saved.refinement_critique).unwrap()
+        );
+        assert_eq!(
+            restored.cass_config.refinement.api_key_env.as_deref(),
+            Some("MS_REVIEW_API_KEY")
+        );
+        assert_eq!(
+            restored.cass_config.refinement.endpoint,
+            saved.cass_config.refinement.endpoint
+        );
         assert_eq!(
             restored.candidates[0].mark_reason,
             saved.candidates[0].mark_reason
@@ -553,6 +596,58 @@ mod tests {
             "Keep service writes idempotent."
         );
         assert_eq!(cm.seed_rules[0].rule.helpful_count, 7);
+    }
+
+    #[test]
+    fn legacy_structural_llm_snapshots_cannot_be_replayed_as_model_review() {
+        let saved = extracted_snapshot();
+        let mut payload = serde_json::to_value(&saved).unwrap();
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("model_refinement_version");
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("refinement_critique");
+        let mut checkpoint = Checkpoint::new(&saved.session_id, "build");
+        checkpoint.update_progress(saved.phase.to_string(), 0.6);
+        let json = serde_json::to_string(&payload).unwrap();
+        checkpoint.set_state(SNAPSHOT_KEY, &json);
+        checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
+        let error = AutoBuildCheckpoint::restore(&checkpoint).unwrap_err();
+        assert!(error.to_string().contains("predates real model refinement"));
+
+        // Ordinary heuristic checkpoints remain compatible; they never promised
+        // a model review and must not acquire a new configuration requirement.
+        payload["options"]["generalize"] = serde_json::json!("heuristic");
+        payload["options"]["llm_critique"] = serde_json::json!(false);
+        let json = serde_json::to_string(&payload).unwrap();
+        checkpoint.set_state(SNAPSHOT_KEY, &json);
+        checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
+        let restored = AutoBuildCheckpoint::restore(&checkpoint).unwrap();
+        assert_eq!(restored.model_refinement_version, 0);
+        assert!(restored.refinement_critique.is_none());
+        assert_eq!(restored.refinement_evidence[0].message_indices, vec![2, 4]);
+    }
+
+    #[test]
+    fn completed_model_refinement_requires_a_recorded_verdict() {
+        let mut saved = extracted_snapshot();
+        saved.refinement_critique = None;
+        assert!(
+            saved
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("without a recorded critique")
+        );
+
+        // A provider failure may still leave a valid, unfinished extraction
+        // checkpoint, allowing the same captured inputs to be retried.
+        saved.phase = BuildPhase::ExtractPatterns;
+        saved.refinement_done = false;
+        AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
     }
 
     #[test]

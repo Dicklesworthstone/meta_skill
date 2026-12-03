@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -76,6 +77,50 @@ pub struct UncertaintyItem {
     /// Cluster info if available
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cluster_info: Option<ClusterSummary>,
+
+    /// Verified observations gathered after this candidate was queued. The
+    /// original candidate stays intact, including its original confidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assessment: Option<EvidenceAssessment>,
+
+    /// Exact package authorized for publication, retained for audit and retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<UncertaintyPublication>,
+}
+
+/// A matching pattern found in a particular exported source snapshot. Search
+/// hits alone are not observations: the session must be exported and mined.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceObservation {
+    pub query_type: QueryType,
+    pub session_id: String,
+    pub source_path: String,
+    pub source_hash: String,
+    pub evidence: Vec<super::mining::EvidenceRef>,
+}
+
+/// Keep the prior fixed so repeated searches cannot manufacture confidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceAssessment {
+    pub prior_confidence: f32,
+    pub prior_alpha: f32,
+    pub prior_beta: f32,
+    pub observations: Vec<EvidenceObservation>,
+}
+
+/// Publication is a recoverable transition on the same queue record. These
+/// bytes, including companion files, are frozen before any package is written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UncertaintyPublication {
+    pub format_version: u32,
+    pub output_dir: PathBuf,
+    pub spec_json: String,
+    pub markdown: String,
+    pub evidence_json: String,
+    pub assets: crate::core::assets::AssetSnapshot,
+    pub approved_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
 }
 
 /// Minimal info about source instance (to avoid storing full instance)
@@ -252,6 +297,11 @@ pub struct SuggestedQuery {
     /// Results if executed
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<QueryResults>,
+
+    /// Preserve obsolete generated queries and their results when a supported
+    /// replacement is appended. Arbitrary user queries are never rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 /// Type of query for evidence gathering
@@ -351,6 +401,81 @@ impl Default for DefaultQueryGenerator {
     }
 }
 
+fn literal_query_phrase(text: &str) -> Option<String> {
+    let redacted = crate::security::secret_scanner::redact_secrets(text);
+    super::query::literal_phrase(&redacted)
+}
+
+fn pattern_query_anchor(pattern: &ExtractedPattern) -> Option<String> {
+    use super::mining::PatternType;
+    let source_text: Vec<&str> = match &pattern.pattern_type {
+        PatternType::CommandPattern { commands, .. } => {
+            commands.iter().map(String::as_str).collect()
+        }
+        PatternType::CodePattern { code, .. } => vec![code],
+        PatternType::WorkflowPattern { steps, .. } => {
+            steps.iter().map(|step| step.action.as_str()).collect()
+        }
+        PatternType::DecisionPattern { condition, .. } => vec![condition],
+        PatternType::ErrorPattern {
+            error_type,
+            symptoms,
+            ..
+        } => std::iter::once(error_type.as_str())
+            .chain(symptoms.iter().map(String::as_str))
+            .collect(),
+        PatternType::RefactorPattern {
+            before_pattern,
+            after_pattern,
+            ..
+        } => vec![before_pattern, after_pattern],
+        PatternType::ConfigPattern {
+            config_type,
+            settings,
+            ..
+        } => {
+            if settings.is_empty() {
+                vec![config_type]
+            } else {
+                settings
+                    .iter()
+                    .map(|setting| setting.key.as_str())
+                    .collect()
+            }
+        }
+        PatternType::ToolPattern { tool_name, .. } => vec![tool_name],
+    };
+    let mut phrases: Vec<_> = source_text
+        .into_iter()
+        .filter_map(literal_query_phrase)
+        .take(3)
+        .collect();
+    if phrases.is_empty() {
+        phrases.extend(
+            pattern
+                .description
+                .as_deref()
+                .and_then(literal_query_phrase),
+        );
+    }
+    if phrases.is_empty() {
+        phrases.extend(
+            pattern
+                .tags
+                .iter()
+                .filter_map(|tag| literal_query_phrase(tag))
+                .take(3),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    phrases.retain(|phrase| seen.insert(phrase.clone()));
+    match phrases.as_slice() {
+        [] => None,
+        [phrase] => Some(phrase.clone()),
+        _ => Some(format!("({})", phrases.join(" OR "))),
+    }
+}
+
 impl QueryGenerator for DefaultQueryGenerator {
     fn generate_queries(
         &self,
@@ -408,19 +533,22 @@ impl QueryGenerator for DefaultQueryGenerator {
     ) -> Vec<SuggestedQuery> {
         let description = pattern.description.as_deref().unwrap_or("pattern");
 
-        let tags_str = pattern.tags.join(" ");
+        let Some(anchor) = pattern_query_anchor(pattern) else {
+            return Vec::new();
+        };
         let mut queries = Vec::new();
 
         // Query 1: Direct pattern search
         queries.push(SuggestedQuery {
             id: Uuid::new_v4().to_string(),
             query_type: QueryType::Positive,
-            query: format!("Show sessions where I successfully applied {description} techniques"),
-            cass_query: Some(format!("topic:{tags_str} AND outcome:success")),
-            expected_evidence: "More positive examples supporting the pattern".into(),
+            query: format!("Find further occurrences of {description}"),
+            cass_query: Some(anchor.clone()),
+            expected_evidence: "Independent mined occurrences of the pattern".into(),
             priority: 3,
             executed: false,
             results: None,
+            superseded_by: None,
         });
 
         // Query 2: Context-based search
@@ -431,11 +559,14 @@ impl QueryGenerator for DefaultQueryGenerator {
                 query: format!(
                     "Find sessions with similar context where {description} was helpful"
                 ),
-                cass_query: Some(format!("context:{tags_str} AND helpful:true")),
+                cass_query: Some(format!(
+                    "{anchor} AND (\"success\" OR \"passed\" OR \"verified\")"
+                )),
                 expected_evidence: "Context-similar positive examples".into(),
                 priority: 2,
                 executed: false,
                 results: None,
+                superseded_by: None,
             });
         }
 
@@ -450,7 +581,9 @@ impl QueryGenerator for DefaultQueryGenerator {
     ) -> Vec<SuggestedQuery> {
         let description = pattern.description.as_deref().unwrap_or("pattern");
 
-        let tags_str = pattern.tags.join(" ");
+        let Some(anchor) = pattern_query_anchor(pattern) else {
+            return Vec::new();
+        };
         let mut queries = Vec::new();
 
         // Query 1: Failure cases
@@ -459,12 +592,13 @@ impl QueryGenerator for DefaultQueryGenerator {
             query_type: QueryType::Negative,
             query: format!("Show sessions where {description} failed or I had to retry"),
             cass_query: Some(format!(
-                "topic:{tags_str} AND (outcome:failure OR action:retry)"
+                "{anchor} AND (\"error\" OR \"failed\" OR \"failure\" OR \"retry\")"
             )),
             expected_evidence: "Counter-examples or boundary failures".into(),
             priority: 3,
             executed: false,
             results: None,
+            superseded_by: None,
         });
 
         // Query 2: Abandoned attempts
@@ -473,11 +607,14 @@ impl QueryGenerator for DefaultQueryGenerator {
                 id: Uuid::new_v4().to_string(),
                 query_type: QueryType::Negative,
                 query: format!("Find sessions where {description} approach was abandoned"),
-                cass_query: Some(format!("topic:{tags_str} AND abandoned:true")),
+                cass_query: Some(format!(
+                    "{anchor} AND (\"abandoned\" OR \"reverted\" OR \"rollback\")"
+                )),
                 expected_evidence: "Cases where pattern didn't work".into(),
                 priority: 2,
                 executed: false,
                 results: None,
+                superseded_by: None,
             });
         }
 
@@ -492,7 +629,9 @@ impl QueryGenerator for DefaultQueryGenerator {
     ) -> Vec<SuggestedQuery> {
         let description = pattern.description.as_deref().unwrap_or("pattern");
 
-        let tags_str = pattern.tags.join(" ");
+        let Some(anchor) = pattern_query_anchor(pattern) else {
+            return Vec::new();
+        };
         let mut queries = Vec::new();
 
         // Query 1: Edge cases
@@ -501,12 +640,13 @@ impl QueryGenerator for DefaultQueryGenerator {
             query_type: QueryType::Boundary,
             query: format!("Show sessions with unusual or edge case {description} scenarios"),
             cass_query: Some(format!(
-                "topic:{tags_str} AND (edge_case:true OR unusual:true)"
+                "{anchor} AND (\"edge case\" OR \"boundary\" OR \"unusual\" OR \"limit\")"
             )),
             expected_evidence: "Evidence for where pattern boundaries lie".into(),
             priority: 2,
             executed: false,
             results: None,
+            superseded_by: None,
         });
 
         // Query 2: Mixed outcomes
@@ -515,17 +655,108 @@ impl QueryGenerator for DefaultQueryGenerator {
                 id: Uuid::new_v4().to_string(),
                 query_type: QueryType::Boundary,
                 query: format!("Find sessions where {description} had partial success"),
-                cass_query: Some(format!("topic:{tags_str} AND outcome:partial")),
+                cass_query: Some(format!(
+                    "{anchor} AND (\"partial\" OR \"sometimes\" OR \"except\" OR \"unless\")"
+                )),
                 expected_evidence: "Cases at the boundary of applicability".into(),
                 priority: 1,
                 executed: false,
                 results: None,
+                superseded_by: None,
             });
         }
 
         queries.truncate(count);
         queries
     }
+}
+
+/// Upgrade only the exact six templates emitted by the earlier generator.
+/// Their IDs, text, execution flags and results stay available for audit; new
+/// supported queries are appended with a stable link from each old template.
+pub(crate) fn upgrade_legacy_queries(item: &mut UncertaintyItem) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let pattern = &item.pattern_candidate;
+    let description = pattern.description.as_deref().unwrap_or("pattern");
+    let tags = pattern.tags.join(" ");
+    let old = [
+        (
+            QueryType::Positive,
+            format!("Show sessions where I successfully applied {description} techniques"),
+            format!("topic:{tags} AND outcome:success"),
+            0,
+        ),
+        (
+            QueryType::Positive,
+            format!("Find sessions with similar context where {description} was helpful"),
+            format!("context:{tags} AND helpful:true"),
+            1,
+        ),
+        (
+            QueryType::Negative,
+            format!("Show sessions where {description} failed or I had to retry"),
+            format!("topic:{tags} AND (outcome:failure OR action:retry)"),
+            0,
+        ),
+        (
+            QueryType::Negative,
+            format!("Find sessions where {description} approach was abandoned"),
+            format!("topic:{tags} AND abandoned:true"),
+            1,
+        ),
+        (
+            QueryType::Boundary,
+            format!("Show sessions with unusual or edge case {description} scenarios"),
+            format!("topic:{tags} AND (edge_case:true OR unusual:true)"),
+            0,
+        ),
+        (
+            QueryType::Boundary,
+            format!("Find sessions where {description} had partial success"),
+            format!("topic:{tags} AND outcome:partial"),
+            1,
+        ),
+    ];
+    let generator = DefaultQueryGenerator::default();
+    let existing_count = item.suggested_queries.len();
+    for index in 0..existing_count {
+        let query = &item.suggested_queries[index];
+        if query.superseded_by.is_some() {
+            continue;
+        }
+        let Some((kind, _, _, ordinal)) = old.iter().find(|(kind, human, cass, _)| {
+            query.query_type == *kind
+                && query.query == *human
+                && query.cass_query.as_ref() == Some(cass)
+        }) else {
+            continue;
+        };
+        let replacements = match kind {
+            QueryType::Positive => generator.generate_positive_queries(pattern, 2),
+            QueryType::Negative => generator.generate_negative_queries(pattern, 2),
+            QueryType::Boundary => generator.generate_boundary_queries(pattern, 2),
+            _ => unreachable!("only known generated templates are migrated"),
+        };
+        let Some(mut replacement) = replacements.into_iter().nth(*ordinal) else {
+            return Err(crate::error::MsError::ValidationFailed(format!(
+                "Legacy query '{}' has no searchable pattern text; use resolve --mine --query with an explicit query",
+                query.id
+            )));
+        };
+        let identity = format!(
+            "{}\0{}",
+            query.id,
+            replacement.cass_query.as_deref().unwrap_or_default()
+        );
+        replacement.id = format!(
+            "query-v2-{}",
+            hex::encode(Sha256::digest(identity.as_bytes()))
+        );
+        replacement.priority = query.priority;
+        item.suggested_queries[index].superseded_by = Some(replacement.id.clone());
+        item.suggested_queries.push(replacement);
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -603,7 +834,7 @@ impl UncertaintyResolver for DefaultResolver {
             queries_executed: uncertainty
                 .suggested_queries
                 .iter()
-                .filter(|q| q.executed)
+                .filter(|q| q.executed && q.superseded_by.is_none())
                 .map(|q| q.id.clone())
                 .collect(),
             new_sessions_found: new_sessions.len(),
@@ -646,7 +877,7 @@ impl UncertaintyResolver for DefaultResolver {
         let remaining: Vec<_> = uncertainty
             .suggested_queries
             .iter()
-            .filter(|q| !q.executed)
+            .filter(|q| !q.executed && q.superseded_by.is_none())
             .cloned()
             .collect();
 
@@ -663,7 +894,10 @@ impl UncertaintyResolver for DefaultResolver {
 
     fn can_auto_resolve(&self, uncertainty: &UncertaintyItem) -> bool {
         // Can auto-resolve if we have unexecuted queries and haven't hit max attempts
-        let has_queries = uncertainty.suggested_queries.iter().any(|q| !q.executed);
+        let has_queries = uncertainty
+            .suggested_queries
+            .iter()
+            .any(|q| !q.executed && q.superseded_by.is_none());
         let under_max = uncertainty.attempts.len() < self.max_attempts;
 
         has_queries && under_max
@@ -689,6 +923,170 @@ fn binary_entropy(p: f32) -> f32 {
 }
 
 impl UncertaintyItem {
+    /// Apply verified observations once per independent source. Non-positive
+    /// searches supply review material, never successes or inferred failures.
+    pub fn incorporate_evidence(
+        &mut self,
+        observations: Vec<EvidenceObservation>,
+        queries_executed: Vec<String>,
+        minimum_confidence: f32,
+    ) {
+        if self.assessment.is_none() {
+            // A legacy resolved item has a posterior but no captured support.
+            // Rebuild its assessment from the original candidate, not that
+            // unverified posterior, when the user asks to mine it again.
+            let prior_confidence = if matches!(self.status, UncertaintyStatus::Resolved { .. }) {
+                self.pattern_candidate.confidence
+            } else {
+                self.confidence
+            };
+            let source_count = self
+                .pattern_candidate
+                .evidence
+                .iter()
+                .map(|reference| reference.session_id.as_str())
+                .collect::<std::collections::HashSet<_>>()
+                .len();
+            let strength = source_count as f32 + 2.0;
+            self.assessment = Some(EvidenceAssessment {
+                prior_confidence,
+                prior_alpha: (prior_confidence.clamp(0.05, 0.95) * strength).max(0.5),
+                prior_beta: ((1.0 - prior_confidence.clamp(0.05, 0.95)) * strength).max(0.5),
+                observations: Vec::new(),
+            });
+        }
+        let before = self.supporting_sessions();
+        let assessment = self.assessment.as_mut().expect("initialized assessment");
+        for observation in observations {
+            if !assessment.observations.iter().any(|existing| {
+                existing.query_type == observation.query_type
+                    && existing.source_path == observation.source_path
+                    && existing.source_hash == observation.source_hash
+            }) {
+                assessment.observations.push(observation);
+            }
+        }
+        let supporting = self.supporting_sessions();
+        let assessment = self.assessment.as_ref().expect("initialized assessment");
+        let count = supporting.len() as f32;
+        let posterior = (assessment.prior_alpha + count)
+            / (assessment.prior_alpha + assessment.prior_beta + count);
+        self.confidence = if supporting.is_empty() {
+            assessment.prior_confidence
+        } else {
+            posterior.max(assessment.prior_confidence).min(1.0)
+        };
+        let review_reason = if self.pattern_candidate.taint_label.is_some() {
+            Some("The candidate was flagged by the source safety filter")
+        } else if assessment
+            .observations
+            .iter()
+            .any(|observation| observation.query_type != QueryType::Positive)
+        {
+            Some(
+                "Matching counterexample or boundary evidence requires review; a search match does not establish an outcome",
+            )
+        } else if !matches!(self.reason, UncertaintyReason::InsufficientInstances { .. }) {
+            Some(
+                "Additional occurrences do not resolve this candidate's scope, contradiction or generalization question",
+            )
+        } else {
+            None
+        };
+        let threshold = self.threshold.max(minimum_confidence);
+        let now = Utc::now();
+        let outcome = if let Some(reason) = review_reason {
+            self.status = UncertaintyStatus::NeedsHuman {
+                reason: reason.to_string(),
+                escalated_at: now,
+            };
+            AttemptOutcome::Escalated
+        } else if !supporting.is_empty() && self.confidence >= threshold {
+            self.status = UncertaintyStatus::Resolved {
+                new_confidence: self.confidence,
+                resolution: Resolution::EvidenceGathered {
+                    new_sessions: supporting.iter().cloned().collect(),
+                },
+                resolved_at: now,
+            };
+            AttemptOutcome::Resolved
+        } else if self.attempts.len() >= 4 {
+            self.status = UncertaintyStatus::NeedsHuman {
+                reason: "Five mining attempts did not reach the required confidence; add a more targeted query or adjudicate with a reason".into(),
+                escalated_at: now,
+            };
+            AttemptOutcome::Escalated
+        } else {
+            self.status = UncertaintyStatus::Pending;
+            if supporting.len() > before.len() {
+                AttemptOutcome::Improved
+            } else {
+                AttemptOutcome::NoChange
+            }
+        };
+        self.updated_at = now;
+        self.attempts.push(ResolutionAttempt {
+            attempted_at: now,
+            queries_executed,
+            new_sessions_found: supporting.difference(&before).count(),
+            new_confidence: self.confidence,
+            outcome,
+        });
+    }
+
+    /// Source IDs, not query hits or message counts, are independent trials.
+    /// A source found in a non-positive query needs review and cannot also
+    /// increase automatic acceptance confidence.
+    #[must_use]
+    pub fn supporting_sessions(&self) -> std::collections::BTreeSet<String> {
+        let Some(assessment) = &self.assessment else {
+            return std::collections::BTreeSet::new();
+        };
+        let original: std::collections::HashSet<_> = self
+            .pattern_candidate
+            .evidence
+            .iter()
+            .map(|reference| reference.session_id.as_str())
+            .chain(
+                self.source_instance
+                    .iter()
+                    .map(|source| source.session_id.as_str()),
+            )
+            .collect();
+        let challenged: std::collections::HashSet<_> = assessment
+            .observations
+            .iter()
+            .filter(|observation| observation.query_type != QueryType::Positive)
+            .map(|observation| observation.session_id.as_str())
+            .collect();
+        let unavailable_hashes: std::collections::HashSet<_> = assessment
+            .observations
+            .iter()
+            .filter(|observation| {
+                observation.query_type != QueryType::Positive
+                    || original.contains(observation.session_id.as_str())
+                    || original.contains(observation.source_path.as_str())
+            })
+            .map(|observation| observation.source_hash.as_str())
+            .collect();
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut seen_hashes = std::collections::HashSet::new();
+        assessment
+            .observations
+            .iter()
+            .filter(|observation| {
+                observation.query_type == QueryType::Positive
+                    && !original.contains(observation.session_id.as_str())
+                    && !original.contains(observation.source_path.as_str())
+                    && !challenged.contains(observation.session_id.as_str())
+                    && !unavailable_hashes.contains(observation.source_hash.as_str())
+                    && seen_paths.insert(observation.source_path.as_str())
+                    && seen_hashes.insert(observation.source_hash.as_str())
+            })
+            .map(|observation| observation.session_id.clone())
+            .collect()
+    }
+
     /// Compute the effective $\text{Beta}(\alpha, \beta)$ prior parameters from the current
     /// confidence and accumulated evidence count.
     #[must_use]
@@ -1152,15 +1550,19 @@ impl UncertaintyQueueSink for UncertaintyQueue {
         // Determine reason for uncertainty
         let reason = self.determine_uncertainty_reason(validation, critique);
 
-        // Create extracted pattern from cluster
-        let pattern = self.create_pattern_from_cluster(cluster);
+        // Preserve the proposed guidance, rather than turning context labels
+        // into instructions or inventing an executable command.
+        let mut pattern = self.create_pattern_from_cluster(instance, cluster);
+        pattern.confidence = validation.confidence;
 
         // Create source instance info
         let source_info = SourceInstanceInfo {
             session_id: instance.source.session_id.clone(),
-            description: instance.context.description.clone().unwrap_or_default(),
-            // Use tags from context as a proxy for tool signatures
-            tool_signatures: instance.context.tags.clone(),
+            description: crate::security::secret_scanner::redact_secrets(
+                instance.context.description.as_deref().unwrap_or_default(),
+            ),
+            // Context tags do not establish which tools were actually used.
+            tool_signatures: Vec::new(),
         };
 
         // Derive common file types from cluster instances
@@ -1175,8 +1577,7 @@ impl UncertaintyQueueSink for UncertaintyQueue {
         let cluster_summary = ClusterSummary {
             cluster_id: cluster.id.clone(),
             instance_count: cluster.instances.len(),
-            // Use context_conditions as a proxy for common tools
-            common_tools: cluster.context_conditions.iter().take(5).cloned().collect(),
+            common_tools: Vec::new(),
             common_file_types,
         };
 
@@ -1196,6 +1597,8 @@ impl UncertaintyQueueSink for UncertaintyQueue {
             critique: critique.cloned(),
             source_instance: Some(source_info),
             cluster_info: Some(cluster_summary),
+            assessment: None,
+            publication: None,
         };
 
         let _ = self.enqueue(item);
@@ -1259,36 +1662,53 @@ impl UncertaintyQueue {
         }
     }
 
-    fn create_pattern_from_cluster(&self, cluster: &InstanceCluster) -> ExtractedPattern {
+    fn create_pattern_from_cluster(
+        &self,
+        instance: &SpecificInstance,
+        cluster: &InstanceCluster,
+    ) -> ExtractedPattern {
         use super::mining::{EvidenceRef, PatternType, WorkflowStep};
+        use crate::security::secret_scanner::redact_secrets;
+        use sha2::{Digest, Sha256};
 
-        // Extract workflow steps from context_conditions
-        let steps: Vec<WorkflowStep> = cluster
-            .context_conditions
-            .iter()
-            .enumerate()
-            .map(|(i, condition)| WorkflowStep {
-                order: i,
-                action: condition.clone(),
-                description: format!("Condition {} from cluster", i + 1),
-                optional: false,
-                conditions: vec![],
+        let content = redact_secrets(&instance.content);
+        let steps = vec![WorkflowStep {
+            order: 1,
+            action: content.clone(),
+            description: "Proposed guidance awaiting review".into(),
+            optional: false,
+            conditions: Vec::new(),
+        }];
+
+        // Retain real source positions, including the original instance when it
+        // is not a member of the corroborating cluster. Counterexamples are not
+        // supporting evidence and remain in the validation/critique diagnostics.
+        let mut seen = std::collections::HashSet::new();
+        let evidence: Vec<EvidenceRef> = std::iter::once((instance, 1.0))
+            .chain(cluster.instances.iter().map(|inst| {
+                let similarity =
+                    if inst.distance_to_centroid.is_finite() && inst.distance_to_centroid >= 0.0 {
+                        1.0 / (1.0 + inst.distance_to_centroid)
+                    } else {
+                        0.0
+                    };
+                (&inst.instance, similarity)
+            }))
+            .filter(|(instance, _)| !instance.is_counter_example)
+            .filter(|(instance, _)| {
+                seen.insert((
+                    instance.source.session_id.clone(),
+                    instance.source.message_indices.clone(),
+                ))
             })
-            .take(10)
-            .collect();
-
-        // Create evidence refs from cluster instances
-        let evidence: Vec<EvidenceRef> = cluster
-            .instances
-            .iter()
-            .map(|inst| {
-                // Convert distance_to_centroid to similarity (closer = more similar)
-                let similarity = 1.0 / (1.0 + inst.distance_to_centroid);
-                // Use content truncated as snippet
-                let snippet = inst.instance.content.chars().take(100).collect::<String>();
+            .map(|(instance, similarity)| {
+                let snippet = redact_secrets(&instance.content)
+                    .chars()
+                    .take(500)
+                    .collect::<String>();
                 EvidenceRef {
-                    session_id: inst.instance.source.session_id.clone(),
-                    message_indices: vec![],
+                    session_id: instance.source.session_id.clone(),
+                    message_indices: instance.source.message_indices.clone(),
                     relevance: similarity,
                     snippet: Some(snippet),
                 }
@@ -1302,29 +1722,43 @@ impl UncertaintyQueue {
             .filter_map(|i| i.instance.context.file_type.clone())
             .collect();
 
-        // Create description from first instance content
-        let description = cluster.instances.first().map(|i| {
-            let truncated: String = i.instance.content.chars().take(200).collect();
-            format!(
-                "Pattern from cluster {} instances: {}",
-                cluster.instances.len(),
-                truncated
-            )
-        });
+        let description = Some(content.chars().take(200).collect());
+        let identity = format!(
+            "{}\0{}\0{:?}",
+            content, instance.source.session_id, instance.source.message_indices
+        );
+        let frequency = evidence
+            .iter()
+            .map(|reference| &reference.session_id)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
 
         ExtractedPattern {
-            id: format!("uncertain-{}", Uuid::new_v4()),
+            id: format!(
+                "uncertain-{}",
+                hex::encode(Sha256::digest(identity.as_bytes()))
+            ),
             pattern_type: PatternType::WorkflowPattern {
                 steps,
-                triggers: cluster.context_conditions.clone(),
+                triggers: cluster
+                    .context_conditions
+                    .iter()
+                    .map(|condition| redact_secrets(condition))
+                    .collect(),
                 outcomes: vec![], // Derived outcomes not available
             },
             evidence,
             confidence: 0.0, // Will be set from validation
-            frequency: cluster.instances.len(),
+            frequency,
             tags: file_types,
             description,
-            taint_label: None,
+            taint_label: if crate::security::contains_injection_patterns(&instance.content) {
+                Some(super::mining::TaintLabel::RequiresReview)
+            } else if content != instance.content {
+                Some(super::mining::TaintLabel::Redacted)
+            } else {
+                None
+            },
         }
     }
 }
@@ -1375,7 +1809,144 @@ mod tests {
             critique: None,
             source_instance: None,
             cluster_info: None,
+            assessment: None,
+            publication: None,
         }
+    }
+
+    fn observation(id: &str, kind: QueryType) -> EvidenceObservation {
+        use sha2::{Digest, Sha256};
+        EvidenceObservation {
+            query_type: kind,
+            session_id: id.to_string(),
+            source_path: format!("/sessions/{id}.jsonl"),
+            source_hash: hex::encode(Sha256::digest(id.as_bytes())),
+            evidence: vec![super::super::mining::EvidenceRef {
+                session_id: id.to_string(),
+                message_indices: vec![3, 4],
+                relevance: 0.8,
+                snippet: Some("git commit".into()),
+            }],
+        }
+    }
+
+    #[test]
+    fn verified_evidence_replay_does_not_inflate_confidence() {
+        let mut item = make_test_item();
+        let observations: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .map(|id| observation(id, QueryType::Positive))
+            .collect();
+        item.incorporate_evidence(observations.clone(), vec!["first".into()], 0.7);
+        assert!(matches!(item.status, UncertaintyStatus::Resolved { .. }));
+        let confidence = item.confidence;
+        item.incorporate_evidence(observations, vec!["repeat".into()], 0.7);
+        assert_eq!(item.confidence, confidence);
+        assert_eq!(item.supporting_sessions().len(), 3);
+        assert_eq!(item.attempts.last().unwrap().new_sessions_found, 0);
+        assert_eq!(item.assessment.as_ref().unwrap().observations.len(), 3);
+        assert_eq!(
+            item.pattern_candidate.confidence, 0.5,
+            "original candidate is retained"
+        );
+    }
+
+    #[test]
+    fn boundary_and_negative_sources_never_count_as_positive_support() {
+        let mut item = make_test_item();
+        let prior = item.confidence;
+        item.incorporate_evidence(
+            vec![
+                observation("a", QueryType::Positive),
+                observation("a", QueryType::Negative),
+                observation("b", QueryType::Positive),
+                observation("b", QueryType::Boundary),
+            ],
+            vec!["mixed".into()],
+            0.0,
+        );
+        assert!(matches!(item.status, UncertaintyStatus::NeedsHuman { .. }));
+        assert!(item.supporting_sessions().is_empty());
+        assert_eq!(item.confidence, prior);
+        assert_eq!(item.assessment.as_ref().unwrap().observations.len(), 4);
+        assert!(
+            !matches!(item.status, UncertaintyStatus::Rejected { .. }),
+            "a negative-query match is not proof of failure"
+        );
+    }
+
+    #[test]
+    fn copied_source_exports_are_one_observation() {
+        let mut item = make_test_item();
+        let first = observation("a", QueryType::Positive);
+        let mut copy = observation("copied-a", QueryType::Positive);
+        copy.source_hash.clone_from(&first.source_hash);
+        item.incorporate_evidence(vec![first, copy], Vec::new(), 0.7);
+        assert_eq!(item.supporting_sessions().len(), 1);
+        assert!(matches!(item.status, UncertaintyStatus::Pending));
+    }
+
+    #[test]
+    fn transformed_deferred_guidance_preserves_source_positions() {
+        use super::super::transformation::{ClusteredInstance, InstanceContext, InstanceSource};
+        let source = SpecificInstance {
+            id: "source-instance".into(),
+            content: "Validate package provenance before publishing.".into(),
+            context: InstanceContext {
+                file_type: Some("rust".into()),
+                project_type: None,
+                tags: Vec::new(),
+                description: None,
+            },
+            source: InstanceSource {
+                session_id: "origin".into(),
+                message_indices: vec![7, 9],
+                observed_at: None,
+            },
+            is_counter_example: false,
+        };
+        let mut corroborating = source.clone();
+        corroborating.id = "corroborating".into();
+        corroborating.source.session_id = "second".into();
+        corroborating.source.message_indices = vec![12];
+        let mut negative = source.clone();
+        negative.source.session_id = "counterexample".into();
+        negative.is_counter_example = true;
+        let cluster = InstanceCluster {
+            id: "cluster".into(),
+            context_conditions: vec!["Rust workspace".into()],
+            centroid: None,
+            coherence: 0.4,
+            instances: vec![
+                ClusteredInstance {
+                    instance: corroborating,
+                    distance_to_centroid: 0.2,
+                    embedding: Vec::new(),
+                },
+                ClusteredInstance {
+                    instance: negative,
+                    distance_to_centroid: 0.1,
+                    embedding: Vec::new(),
+                },
+            ],
+        };
+        let queue = UncertaintyQueue::with_defaults();
+        let pattern = queue.create_pattern_from_cluster(&source, &cluster);
+        let super::super::mining::PatternType::WorkflowPattern {
+            steps, triggers, ..
+        } = &pattern.pattern_type
+        else {
+            panic!("deferred prose must remain workflow guidance");
+        };
+        assert_eq!(steps[0].action, source.content);
+        assert_eq!(triggers, &["Rust workspace"]);
+        assert_eq!(pattern.evidence[0].message_indices, vec![7, 9]);
+        assert_eq!(pattern.evidence[1].message_indices, vec![12]);
+        assert_eq!(pattern.evidence.len(), 2);
+        assert_eq!(
+            pattern.id,
+            queue.create_pattern_from_cluster(&source, &cluster).id
+        );
     }
 
     #[test]
@@ -1506,6 +2077,96 @@ mod tests {
     }
 
     #[test]
+    fn generated_queries_search_real_pattern_text_with_distinct_intent() {
+        let generator = DefaultQueryGenerator::default();
+        let mut pattern = make_test_pattern();
+        pattern.pattern_type = super::super::mining::PatternType::CommandPattern {
+            commands: vec!["cargo test --all-features".into()],
+            frequency: 1,
+            contexts: vec!["unobserved-context-label".into()],
+        };
+        let positive = generator.generate_positive_queries(&pattern, 2);
+        let negative = generator.generate_negative_queries(&pattern, 2);
+        let boundary = generator.generate_boundary_queries(&pattern, 2);
+        assert_eq!(
+            positive[0].cass_query.as_deref(),
+            Some("\"cargo test all features\"")
+        );
+        assert!(
+            negative[0]
+                .cass_query
+                .as_deref()
+                .unwrap()
+                .contains("\"failed\"")
+        );
+        assert!(
+            boundary[0]
+                .cass_query
+                .as_deref()
+                .unwrap()
+                .contains("\"edge case\"")
+        );
+        for query in positive.iter().chain(&negative).chain(&boundary) {
+            let query = query.cass_query.as_deref().unwrap();
+            assert!(query.contains("\"cargo test all features\""));
+            assert!(!query.contains(':'));
+            assert!(!query.contains("unobserved-context-label"));
+        }
+    }
+
+    #[test]
+    fn legacy_generated_query_upgrade_preserves_history_and_custom_queries() {
+        let mut item = make_test_item();
+        let mut old = DefaultQueryGenerator::default()
+            .generate_positive_queries(&item.pattern_candidate, 1)
+            .remove(0);
+        old.id = "old-positive".into();
+        old.query =
+            "Show sessions where I successfully applied Git commit pattern techniques".into();
+        old.cass_query = Some("topic:git workflow AND outcome:success".into());
+        old.expected_evidence = "More positive examples supporting the pattern".into();
+        old.executed = true;
+        old.results = Some(QueryResults {
+            executed_at: Utc::now(),
+            sessions_found: 1,
+            session_ids: vec!["historical-hit".into()],
+            relevance_scores: vec![0.8],
+            execution_time_ms: 3,
+        });
+        let results = serde_json::to_value(&old.results).unwrap();
+        let mut custom = old.clone();
+        custom.id = "authored-query".into();
+        custom.query = "An explicitly authored query with similar field text".into();
+        item.suggested_queries = vec![old, custom.clone()];
+        upgrade_legacy_queries(&mut item).unwrap();
+        assert_eq!(item.suggested_queries.len(), 3);
+        assert_eq!(
+            item.suggested_queries[0].cass_query.as_deref(),
+            Some("topic:git workflow AND outcome:success")
+        );
+        assert_eq!(
+            serde_json::to_value(&item.suggested_queries[0].results).unwrap(),
+            results
+        );
+        assert!(item.suggested_queries[0].executed);
+        assert_eq!(
+            item.suggested_queries[0].superseded_by.as_ref(),
+            Some(&item.suggested_queries[2].id)
+        );
+        assert_eq!(
+            item.suggested_queries[2].cass_query.as_deref(),
+            Some("\"git commit\"")
+        );
+        assert!(!item.suggested_queries[2].executed);
+        assert_eq!(
+            serde_json::to_value(&item.suggested_queries[1]).unwrap(),
+            serde_json::to_value(custom).unwrap()
+        );
+        upgrade_legacy_queries(&mut item).unwrap();
+        assert_eq!(item.suggested_queries.len(), 3, "migration is idempotent");
+    }
+
+    #[test]
     fn test_query_generator_negative_queries() {
         let generator = DefaultQueryGenerator::default();
         let pattern = make_test_pattern();
@@ -1546,6 +2207,7 @@ mod tests {
             priority: 1,
             executed: false,
             results: None,
+            superseded_by: None,
         }];
         assert!(resolver.can_auto_resolve(&item));
 

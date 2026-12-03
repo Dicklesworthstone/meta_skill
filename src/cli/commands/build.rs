@@ -34,7 +34,7 @@ use crate::core::recovery::{Checkpoint, atomic_write};
 #[path = "build_checkpoint.rs"]
 mod checkpoint;
 #[path = "build_publication.rs"]
-mod publication;
+pub(super) mod publication;
 use crate::error::{MsError, Result};
 use crate::tui::build_tui::run_build_tui_with_wizard;
 use checkpoint::{
@@ -500,11 +500,11 @@ pub struct BuildArgs {
     #[arg(long)]
     pub no_injection_filter: bool,
 
-    /// Generalization method: "heuristic" or "llm"
+    /// Generalization method: "heuristic" or "llm" (requires cass.refinement configuration)
     #[arg(long, default_value = "heuristic")]
     pub generalize: String,
 
-    /// Use LLM critique for overgeneralization detection
+    /// Review generalizations using the configured model in cass.refinement
     #[arg(long)]
     pub llm_critique: bool,
 
@@ -1350,6 +1350,7 @@ fn build_cass_client(ctx: &AppContext, args: &BuildArgs) -> Result<CassClient> {
 fn build_transformer(
     cass_client: CassClient,
     args: &BuildArgs,
+    cass_config: &crate::config::CassConfig,
 ) -> Result<crate::cass::SpecificToGeneralTransformer> {
     let method = args.generalize.trim().to_lowercase();
     if method != "heuristic" && method != "llm" {
@@ -1359,12 +1360,26 @@ fn build_transformer(
         )));
     }
     let mut transformer = crate::cass::SpecificToGeneralTransformer::new(cass_client);
-    if args.llm_critique || method == "llm" {
-        transformer = transformer.with_refiner(Box::new(
-            crate::cass::transformation::StructuralCritiqueRefiner::new(method == "llm"),
-        ));
+    if let Some(refiner) = configured_model_refiner(args, cass_config)? {
+        transformer = transformer.with_refiner(Box::new(refiner));
     }
     Ok(transformer)
+}
+
+fn model_refinement_requested(args: &BuildArgs) -> bool {
+    args.llm_critique || args.generalize.trim().eq_ignore_ascii_case("llm")
+}
+
+fn configured_model_refiner(
+    args: &BuildArgs,
+    cass_config: &crate::config::CassConfig,
+) -> Result<Option<crate::cass::model_refinement::ModelRefiner>> {
+    if !model_refinement_requested(args) {
+        return Ok(None);
+    }
+    crate::cass::model_refinement::ModelRefiner::from_config(&cass_config.refinement)
+        .map(Some)
+        .map_err(crate::cass::transformation::model_refinement_error)
 }
 
 pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
@@ -1400,6 +1415,10 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
     if args.redaction_report {
         return run_redaction_report(ctx, args);
     }
+
+    // Explicit model mode must fail before mining when configuration or its
+    // selected credential is unavailable. Heuristic builds never read that key.
+    let _ = configured_model_refiner(args, &ctx.config.cass)?;
 
     // Warn about risky flags
     if (args.no_redact || args.no_injection_filter)
@@ -1813,6 +1832,17 @@ fn run_guided_wizard(
 ) -> Result<()> {
     use crate::cass::WizardState;
 
+    if model_refinement_requested(&settings.options) {
+        if wizard.is_complete() {
+            // A frozen publication retry uses its recorded critiques without
+            // another request or a currently available provider credential.
+            wizard.validate_completed_model_reviews()?;
+        } else if let Some(refiner) =
+            configured_model_refiner(&settings.options, &settings.cass_config)?
+        {
+            wizard = wizard.with_model_refiner(refiner);
+        }
+    }
     let id = wizard.checkpoint().id.clone();
     wizard.save_checkpoint()?;
     if ctx.output_format != OutputFormat::Human && !wizard.is_complete() {
@@ -1868,14 +1898,29 @@ fn run_guided_wizard(
                     .with_checkpoint_store(ctx.ms_root.clone(), serde_json::to_value(&settings)?)?;
             }
         }
-        let transformer = build_transformer(settings.client(ctx)?, &settings.options)?;
+        let transformer = build_transformer(
+            settings.client(ctx)?,
+            &settings.options,
+            &settings.cass_config,
+        )?;
         wizard = wizard.with_transformer(transformer);
         let scorer = QualityScorer::with_defaults();
-        if settings.options.tui {
-            run_build_tui_with_wizard(wizard, &client, &scorer)?
+        let outcome = if settings.options.tui {
+            run_build_tui_with_wizard(wizard, &client, &scorer)
         } else {
-            run_interactive(&mut wizard, &client, &scorer)?
+            run_interactive(&mut wizard, &client, &scorer)
+        };
+        if !matches!(&outcome, Ok(WizardOutput::Success { .. })) {
+            // Reviews save each decision before returning an error or pausing.
+            // Make deferred candidates available to uncertainty commands even
+            // when this draft never reaches package publication.
+            let envelope = Checkpoint::load(&ctx.ms_root, &id)?.ok_or_else(|| {
+                MsError::ValidationFailed(format!("Guided checkpoint '{id}' is missing"))
+            })?;
+            let deferred = crate::cass::brenner::PersistedWizard::load(&envelope)?.uncertainties;
+            super::uncertainties::merge_deferred(ctx, deferred)?;
         }
+        outcome?
     };
     match result {
         WizardOutput::Success {
@@ -1914,6 +1959,13 @@ fn run_guided_wizard(
                 &prepared.publication,
             )?;
             let _lock = publication::lock(ctx)?;
+            // A guided build may accept some rules and defer others. Preserve
+            // the deferred candidates before its only checkpoint can disappear.
+            let envelope = Checkpoint::load(&ctx.ms_root, &id)?.ok_or_else(|| {
+                MsError::ValidationFailed(format!("Guided checkpoint '{id}' is missing"))
+            })?;
+            let deferred = crate::cass::brenner::PersistedWizard::load(&envelope)?.uncertainties;
+            super::uncertainties::merge_deferred_locked(ctx, deferred)?;
             package.check_target(
                 ctx,
                 &skill_path,
@@ -2083,7 +2135,7 @@ fn guided_evidence_index(
 }
 
 /// Preserve pattern identities and typed blocks in the canonical build output.
-fn synthesize_build_spec(
+pub(super) fn synthesize_build_spec(
     skill_id: &str,
     name: &str,
     description: &str,
@@ -2740,6 +2792,12 @@ fn run_auto_session_inner(
         }
         // Generalization is the final CASS-dependent operation. Its result (including
         // an unavailable/insufficient result) is frozen before marking extraction done.
+        // A retried extraction is a fresh attempt. A verdict retained from an
+        // interrupted attempt must not conceal a new provider or CASS failure.
+        saved.refinement_done = false;
+        saved.refinement_note = None;
+        saved.refinement_evidence.clear();
+        saved.refinement_critique = None;
         let eligible: Vec<_> = saved
             .patterns
             .iter()
@@ -2756,9 +2814,14 @@ fn run_auto_session_inner(
                 .map(|pattern| crate::cass::Pattern::from_extracted(pattern))
                 .collect();
             let draft = crate::cass::synthesis::synthesize_skill(&simple)?;
-            let transformer =
-                build_transformer(cass_client.take().expect("extraction client"), &args)?
-                    .with_excluded_sessions(saved.excluded_positive_sources.iter().cloned());
+            let uncertainties = crate::cass::UncertaintyQueue::with_defaults();
+            let transformer = build_transformer(
+                cass_client.take().expect("extraction client"),
+                &args,
+                &saved.cass_config,
+            )?
+            .with_excluded_sessions(saved.excluded_positive_sources.iter().cloned())
+            .with_uncertainty_queue(Box::new(uncertainties.clone()));
             let instance = crate::cass::SpecificInstance {
                 id: pattern.id.clone(),
                 content: crate::cass::Pattern::from_extracted(pattern).content,
@@ -2781,16 +2844,53 @@ fn run_auto_session_inner(
                 }
                 _ => None,
             };
-            match transformer.transform_with_evidence(&instance, commands) {
+            let outcome = transformer.transform_with_evidence(&instance, commands);
+            let mut deferred = uncertainties.list(None);
+            let flagged_by_model = deferred.iter().any(|item| {
+                item.critique
+                    .as_ref()
+                    .is_some_and(|critique| critique.flags_overgeneralization)
+            });
+            for item in &mut deferred {
+                use sha2::{Digest, Sha256};
+
+                // An identical retry retains the same review target. Changed
+                // observations get their own snapshot without replacing any
+                // human decision already recorded for the previous candidate.
+                let fingerprint =
+                    hex::encode(Sha256::digest(serde_json::to_vec(&item.pattern_candidate)?));
+                item.id = format!(
+                    "{}:refinement:{}:{fingerprint}",
+                    session.session_id, instance.id
+                );
+                if item.critique.is_some() {
+                    saved.refinement_critique = item.critique.clone();
+                }
+            }
+            super::uncertainties::merge_deferred(ctx, deferred)?;
+            match outcome {
                 Ok((rule, evidence)) => {
                     saved.refinement_note = Some(rule.principle);
                     saved.refinement_evidence = evidence;
+                    saved.refinement_critique = rule.evidence.critique;
                 }
                 // Preserve unfinished refinement for resume; timing out is not
                 // evidence that generalization had no useful result.
                 Err(error @ MsError::Timeout(_)) => return Err(error),
+                Err(error) if model_refinement_requested(&args) && !flagged_by_model => {
+                    // Transport/schema failures are unfinished review, never a
+                    // successful heuristic fallback. Preserve work for retry.
+                    session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                    return Err(error);
+                }
                 Err(_) => {}
             }
+        } else if model_refinement_requested(&args) {
+            persist_auto_uncertainties(ctx, session, saved)?;
+            session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+            return Err(MsError::MiningFailed(
+                "LLM refinement was requested, but no untainted source-backed candidate meets --min-confidence; inspect deferred candidates or start a build with different inputs".into(),
+            ));
         }
         saved.refinement_done = true;
         session.advance_phase();
@@ -2886,13 +2986,9 @@ fn persist_auto_uncertainties(
     if uncertain.is_empty() {
         return Ok(());
     }
-    let path = ctx.ms_root.join(".ms").join("uncertainties.json");
-    let (queue, mut items) = load_uncertainties(&path)?;
+    let mut items = Vec::new();
     for pattern in uncertain {
         let id = format!("{}:{}", session.session_id, pattern.id);
-        if items.iter().any(|item| item.id == id) {
-            continue;
-        }
         let item = crate::cass::UncertaintyItem {
             id,
             confidence: pattern.confidence,
@@ -2911,13 +3007,12 @@ fn persist_auto_uncertainties(
             critique: None,
             source_instance: None,
             cluster_info: None,
+            assessment: None,
+            publication: None,
         };
-        let id = queue.enqueue(item);
-        if let Some(item) = queue.get(&id) {
-            items.push(item);
-        }
+        items.push(item);
     }
-    save_uncertainties(&path, &items)
+    super::uncertainties::merge_deferred(ctx, items)
 }
 
 /// Keep negative rules typed and source-linked instead of reparsing them as anonymous text.
@@ -3244,6 +3339,11 @@ fn prepare_auto_build(
         "build_type": "auto",
         "generalize": args.generalize,
         "llm_critique": args.llm_critique,
+        "model_refinement": {
+            "requested": model_refinement_requested(args),
+            "model": model_refinement_requested(args).then_some(&saved.cass_config.refinement.model),
+            "critique": saved.refinement_critique,
+        },
         "sessions_used": saved.sources.iter().map(|source| json!({
             "id": source.session.id,
             "content_hash": source.session.content_hash,
@@ -3726,416 +3826,30 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
     run_auto_session(ctx, &mut session, &mut saved, tracker)
 }
 
-/// Search hits are leads. Only a clean occurrence of the same mined pattern in a
-/// distinct, previously unused source can corroborate a candidate. Negative and
-/// boundary searches stay visible in the query history for review.
+/// Exercise the shared evidence policy from the original build regression.
+#[cfg(test)]
 fn gather_uncertainty_evidence(
     client: &CassClient,
     item: &mut crate::cass::UncertaintyItem,
     excluded: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>> {
-    use crate::cass::mining::{extract_from_session, semantic_pattern_key};
-    use std::collections::{BTreeSet, HashMap};
-
-    let key = semantic_pattern_key(&item.pattern_candidate.pattern_type)?;
-    let mut ignored = excluded.clone();
-    ignored.extend(
-        item.pattern_candidate
-            .evidence
-            .iter()
-            .map(|r| r.session_id.clone()),
-    );
-    if let Some(source) = &item.source_instance {
-        ignored.insert(source.session_id.clone());
-    }
-    let mut support = BTreeSet::new();
-    let mut examined = HashMap::new();
-    for query in &mut item.suggested_queries {
-        let positive = query.query_type == crate::cass::QueryType::Positive;
-        // Older queue records stored raw hits only. Re-query positive leads so
-        // legacy results are verified under the same policy as fresh ones.
-        if query.executed && !positive {
-            continue;
-        }
-        let started = Instant::now();
-        let hits = client.search(query.cass_query.as_deref().unwrap_or(&query.query), 5)?;
-        if positive && item.pattern_candidate.taint_label.is_none() {
-            for hit in &hits {
-                if ignored.contains(&hit.path) || ignored.contains(&hit.session_id) {
-                    continue;
-                }
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    examined.entry(hit.path.clone())
-                {
-                    let source = client.get_session(&hit.path)?;
-                    let mut matched = None;
-                    if !ignored.contains(&source.id) {
-                        for pattern in extract_from_session(&source)? {
-                            if pattern.taint_label.is_none()
-                                && semantic_pattern_key(&pattern.pattern_type)? == key
-                            {
-                                matched = Some(source.id);
-                                break;
-                            }
-                        }
-                    }
-                    entry.insert(matched);
-                }
-                if let Some(Some(id)) = examined.get(hit.path.as_str()) {
-                    support.insert(id.clone());
-                }
-            }
-        }
-        query.executed = true;
-        query.results = Some(crate::cass::QueryResults {
-            executed_at: chrono::Utc::now(),
-            sessions_found: hits.len(),
-            session_ids: hits.iter().map(|hit| hit.session_id.clone()).collect(),
-            relevance_scores: hits.iter().map(|hit| hit.score).collect(),
-            execution_time_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        });
-    }
-    Ok(support.into_iter().collect())
+    let observations = super::uncertainties::gather_evidence(client, item, excluded, None)?;
+    item.incorporate_evidence(observations, Vec::new(), 0.0);
+    Ok(item.supporting_sessions().into_iter().collect())
 }
 
 /// Resolve pending uncertainties
 fn run_resolve_uncertainties(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
-    use crate::cass::{DefaultResolver, UncertaintyResolver, UncertaintyStatus};
-
-    // Load uncertainty queue from file or create new
-    let uncertainties_path = ctx.ms_root.join(".ms").join("uncertainties.json");
-    let (queue, items) = load_uncertainties(&uncertainties_path)?;
-
-    // Get counts
-    let counts = count_uncertainties(&items);
-
-    // If no pending items, we're done
-    if counts.pending == 0 && counts.in_progress == 0 {
-        if ctx.output_format != OutputFormat::Human {
-            let output = json!({
-                "status": "no_pending",
-                "message": "No pending uncertainties to resolve",
-                "counts": {
-                    "pending": counts.pending,
-                    "in_progress": counts.in_progress,
-                    "resolved": counts.resolved,
-                    "rejected": counts.rejected,
-                    "needs_human": counts.needs_human,
-                    "expired": counts.expired,
-                    "total": counts.total(),
-                    "active": counts.active(),
-                },
-                "path": uncertainties_path.display().to_string(),
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            println!("{}", "Uncertainty Queue Status");
-            println!();
-            println!("  Pending:     0");
-            println!("  In Progress: 0");
-            println!("  Resolved:    {}", counts.resolved);
-            println!("  Rejected:    {}", counts.rejected);
-            println!("  Total:       {}", counts.total());
-            println!();
-            println!("{} No pending uncertainties to resolve", "Info:");
-        }
-        return Ok(());
-    }
-
-    // Display status (only when there are pending items)
-    // In robot mode with --auto, we skip the initial status output since
-    // we'll output a comprehensive result after resolution completes.
-    if ctx.output_format != OutputFormat::Human && !args.auto {
-        let output = json!({
-            "status": "uncertainty_queue",
-            "counts": {
-                "pending": counts.pending,
-                "in_progress": counts.in_progress,
-                "resolved": counts.resolved,
-                "rejected": counts.rejected,
-                "needs_human": counts.needs_human,
-                "expired": counts.expired,
-                "total": counts.total(),
-                "active": counts.active(),
-            },
-            "path": uncertainties_path.display().to_string(),
-        });
-        println!("{}", serde_json::to_string_pretty(&output)?);
-    } else if ctx.output_format == OutputFormat::Human {
-        println!("{}", "Uncertainty Queue Status");
-        println!();
-        println!(
-            "  Pending:     {}{}",
-            counts.pending,
-            if counts.pending > 0 { " ⏳" } else { "" }
-        );
-        println!("  In Progress: {}", counts.in_progress);
-        println!(
-            "  Needs Human: {}{}",
-            counts.needs_human,
-            if counts.needs_human > 0 { " 👤" } else { "" }
-        );
-        println!("  Resolved:    {} {}", counts.resolved, "[ok]");
-        println!("  Rejected:    {}", counts.rejected);
-        println!("  Expired:     {}", counts.expired);
-        println!("  ──────────────────");
-        println!("  Total:       {}", counts.total());
-        println!();
-    }
-
-    // Get pending items prioritized by Expected Information Gain (EIG) descending
-    let pending_items = queue.prioritized_by_eig();
-
-    if ctx.output_format == OutputFormat::Human && !pending_items.is_empty() {
-        println!("{}", "Pending Uncertainties (prioritized by EIG):");
-        for (i, item) in pending_items.iter().take(10).enumerate() {
-            let reason_str = format_uncertainty_reason(&item.reason);
-            let description = item
-                .pattern_candidate
-                .description
-                .as_deref()
-                .unwrap_or("(no description)");
-            println!(
-                "  {}. {} ({:.0}% confidence, EIG: {:.3})",
-                i + 1,
-                description.chars().take(50).collect::<String>(),
-                item.confidence * 100.0,
-                item.expected_information_gain()
-            );
-            println!("     Reason: {reason_str}");
-            println!("     Queries: {}", item.suggested_queries.len());
-            println!("     ID: {}", item.id);
-            println!();
-        }
-        if pending_items.len() > 10 {
-            println!("  ... and {} more", pending_items.len() - 10);
-        }
-    }
-
-    // Auto-resolution flow
-    if args.auto && !pending_items.is_empty() {
-        if ctx.output_format == OutputFormat::Human {
-            println!("\n{} Running auto-resolution...", "Step:");
-        }
-
-        let resolver = DefaultResolver::new(args.min_confidence, 5);
-        let cass_client = build_cass_client(ctx, args)?;
-
-        let mut resolved_count = 0;
-        let mut escalated_count = 0;
-        let mut rejected_count = 0;
-
-        let excluded = super::cross_project::load_session_marks(&ctx.ms_root)?
-            .into_iter()
-            .filter(|mark| mark.mark_type == "anti_pattern")
-            .map(|mark| mark.session_id)
-            .collect();
-        for mut item in pending_items {
-            let new_sessions = gather_uncertainty_evidence(&cass_client, &mut item, &excluded)?;
-            // Attempt resolution with gathered evidence
-            let result = resolver.attempt_resolution(&mut item, &new_sessions);
-            let _ = queue.update(item.clone());
-
-            match result {
-                crate::cass::ResolutionResult::Resolved(resolution) => {
-                    queue.mark_resolved(&item.id, resolution, item.confidence);
-                    resolved_count += 1;
-                    if ctx.output_format == OutputFormat::Human {
-                        println!(
-                            "  {} Resolved: {}",
-                            "[ok]",
-                            item.pattern_candidate
-                                .description
-                                .as_deref()
-                                .unwrap_or(&item.id)
-                        );
-                    }
-                }
-                crate::cass::ResolutionResult::NeedsMoreEvidence { .. } => {
-                    // Keep in pending state for next round
-                    if ctx.output_format == OutputFormat::Human {
-                        println!(
-                            "  {} Needs more evidence: {}",
-                            "[pending]",
-                            item.pattern_candidate
-                                .description
-                                .as_deref()
-                                .unwrap_or(&item.id)
-                        );
-                    }
-                }
-                crate::cass::ResolutionResult::Escalate { reason } => {
-                    item.status = UncertaintyStatus::NeedsHuman {
-                        reason: reason.clone(),
-                        escalated_at: chrono::Utc::now(),
-                    };
-                    let _ = queue.update(item.clone());
-                    escalated_count += 1;
-                    if ctx.output_format == OutputFormat::Human {
-                        println!(
-                            "  {} Escalated: {} - {}",
-                            "[human]",
-                            item.pattern_candidate
-                                .description
-                                .as_deref()
-                                .unwrap_or(&item.id),
-                            reason
-                        );
-                    }
-                }
-                crate::cass::ResolutionResult::Reject { reason } => {
-                    queue.mark_rejected(&item.id, &reason);
-                    rejected_count += 1;
-                    if ctx.output_format == OutputFormat::Human {
-                        println!(
-                            "  {} Rejected: {} - {}",
-                            "[fail]",
-                            item.pattern_candidate
-                                .description
-                                .as_deref()
-                                .unwrap_or(&item.id),
-                            reason
-                        );
-                    }
-                }
-            }
-        }
-
-        let updated_items = queue.list(None);
-        // Save updated uncertainties
-        save_uncertainties(&uncertainties_path, &updated_items)?;
-
-        // Summary
-        if ctx.output_format != OutputFormat::Human {
-            // Recount after updates
-            let final_counts = count_uncertainties(&updated_items);
-            let output = json!({
-                "status": "resolution_complete",
-                "resolved": resolved_count,
-                "escalated": escalated_count,
-                "rejected": rejected_count,
-                "counts_before": {
-                    "pending": counts.pending,
-                    "in_progress": counts.in_progress,
-                    "resolved": counts.resolved,
-                    "rejected": counts.rejected,
-                    "needs_human": counts.needs_human,
-                    "expired": counts.expired,
-                    "total": counts.total(),
-                },
-                "counts_after": {
-                    "pending": final_counts.pending,
-                    "in_progress": final_counts.in_progress,
-                    "resolved": final_counts.resolved,
-                    "rejected": final_counts.rejected,
-                    "needs_human": final_counts.needs_human,
-                    "expired": final_counts.expired,
-                    "total": final_counts.total(),
-                },
-                "path": uncertainties_path.display().to_string(),
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            println!();
-            println!("{} Resolution complete", "Done:");
-            println!("  Resolved:  {resolved_count}");
-            println!("  Escalated: {escalated_count}");
-            println!("  Rejected:  {rejected_count}");
-        }
-    } else if args.auto && pending_items.is_empty() {
-        // Auto-resolution requested but no pending items (e.g., only in_progress)
-        if ctx.output_format != OutputFormat::Human {
-            let output = json!({
-                "status": "no_pending_for_auto",
-                "message": "Auto-resolution requested but no pending items to process",
-                "counts": {
-                    "pending": counts.pending,
-                    "in_progress": counts.in_progress,
-                    "resolved": counts.resolved,
-                    "rejected": counts.rejected,
-                    "needs_human": counts.needs_human,
-                    "expired": counts.expired,
-                    "total": counts.total(),
-                },
-                "path": uncertainties_path.display().to_string(),
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            println!("{} No pending items to auto-resolve", "Info:");
-            println!("  {} items are in-progress", counts.in_progress);
-        }
-    } else if ctx.output_format == OutputFormat::Human {
-        // Interactive mode hint (non-auto, non-robot)
-        println!("{}", "Options:");
-        println!("  Run with --auto to attempt automatic resolution");
-        println!("  Use: ms uncertainties resolve <id> for manual resolution");
-    }
-
-    Ok(())
-}
-
-/// Load uncertainties from JSON file
-fn load_uncertainties(
-    path: &std::path::Path,
-) -> Result<(
-    crate::cass::UncertaintyQueue,
-    Vec<crate::cass::UncertaintyItem>,
-)> {
-    use crate::cass::{UncertaintyConfig, UncertaintyItem, UncertaintyQueue};
-
-    let queue = UncertaintyQueue::new(UncertaintyConfig::default())
-        .with_query_generator(Box::new(crate::cass::DefaultQueryGenerator::default()));
-
-    if path.exists() {
-        let content = fs::read_to_string(path)?;
-        let items: Vec<UncertaintyItem> = serde_json::from_str(&content)
-            .map_err(|e| MsError::Config(format!("Failed to parse uncertainties file: {e}")))?;
-        for item in items {
-            let _ = queue.enqueue(item);
-        }
-        let _ = queue.prune_expired();
-        let active_items = queue.list(None);
-        Ok((queue, active_items))
-    } else {
-        Ok((queue, Vec::new()))
-    }
-}
-
-/// Save uncertainties to JSON file
-fn save_uncertainties(
-    path: &std::path::Path,
-    items: &[crate::cass::UncertaintyItem],
-) -> Result<()> {
-    // Ensure parent directory exists
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    atomic_write(path, &serde_json::to_vec_pretty(items)?)
-}
-
-/// Count uncertainties by status
-fn count_uncertainties(items: &[crate::cass::UncertaintyItem]) -> crate::cass::UncertaintyCounts {
-    use crate::cass::{UncertaintyCounts, UncertaintyStatus};
-
-    let mut counts = UncertaintyCounts::default();
-
-    for item in items {
-        match &item.status {
-            UncertaintyStatus::Pending => counts.pending += 1,
-            UncertaintyStatus::InProgress { .. } => counts.in_progress += 1,
-            UncertaintyStatus::Resolved { .. } => counts.resolved += 1,
-            UncertaintyStatus::Rejected { .. } => counts.rejected += 1,
-            UncertaintyStatus::NeedsHuman { .. } => counts.needs_human += 1,
-            UncertaintyStatus::Expired { .. } => counts.expired += 1,
-        }
-    }
-
-    counts
+    super::uncertainties::run_legacy(
+        ctx,
+        args.auto,
+        args.min_confidence,
+        &build_cass_client(ctx, args)?,
+    )
 }
 
 /// Format uncertainty reason for display
-fn format_uncertainty_reason(reason: &crate::cass::UncertaintyReason) -> String {
+pub(super) fn format_uncertainty_reason(reason: &crate::cass::UncertaintyReason) -> String {
     use crate::cass::UncertaintyReason;
 
     match reason {
@@ -4226,6 +3940,12 @@ export:match)
   echo '[{"role":"assistant","content":"","tool_calls":[{"id":"1","name":"Bash","arguments":{"command":"cargo test"}}]}]' ;;
 export:unrelated)
   echo '[{"role":"assistant","content":"Discuss cargo test without running it."}]' ;;
+export:original)
+  echo '[{"role":"assistant","content":"Original invocation","tool_calls":[{"id":"0","name":"Bash","arguments":{"command":"cargo test"}}]}]' ;;
+export:excluded)
+  echo '[{"role":"assistant","content":"Excluded source","tool_calls":[{"id":"2","name":"Bash","arguments":{"command":"cargo test"}}]}]' ;;
+export:counterexample)
+  echo '[{"role":"assistant","content":"Unrelated failure in another workflow."}]' ;;
 *) exit 1 ;;
 esac
 "#,
@@ -5388,9 +5108,19 @@ esac
             auto: true,
             resolve_uncertainties: false,
         };
-        assert!(build_transformer(CassClient::new(), &args).is_ok());
+        let config = crate::config::CassConfig::default();
+        assert!(build_transformer(CassClient::new(), &args, &config).is_err());
+
+        let mut configured = config.clone();
+        configured.refinement.endpoint = Some("http://127.0.0.1:11434/v1/chat/completions".into());
+        configured.refinement.model = Some("local-reviewer".into());
+        assert!(build_transformer(CassClient::new(), &args, &configured).is_ok());
+
+        args.generalize = "heuristic".into();
+        args.llm_critique = false;
+        assert!(build_transformer(CassClient::new(), &args, &config).is_ok());
 
         args.generalize = "unsupported".to_string();
-        assert!(build_transformer(CassClient::new(), &args).is_err());
+        assert!(build_transformer(CassClient::new(), &args, &config).is_err());
     }
 }

@@ -71,6 +71,7 @@ pub mod suggest;
 pub mod sync;
 pub mod template;
 pub mod test;
+pub mod uncertainties;
 pub mod unhide;
 pub mod update;
 pub mod validate;
@@ -107,6 +108,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Preferences(args) => preferences::run(ctx, args),
         Commands::Experiment(args) => experiment::run(ctx, args),
         Commands::Build(args) => build::run(ctx, args),
+        Commands::Uncertainties(args) => uncertainties::run(ctx, args),
         Commands::Bundle(args) => bundle::run(ctx, args),
         Commands::Sync(args) => sync::run(ctx, args),
         Commands::Remote(args) => remote::run(ctx, args),

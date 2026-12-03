@@ -236,6 +236,9 @@ pub enum Commands {
     /// Build skills from CASS sessions
     Build(commands::build::BuildArgs),
 
+    /// Review deferred evidence and publish resolved candidates as new skills
+    Uncertainties(commands::uncertainties::UncertaintiesArgs),
+
     /// Manage skill bundles
     Bundle(commands::bundle::BundleArgs),
 

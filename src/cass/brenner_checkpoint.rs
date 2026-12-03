@@ -1,5 +1,6 @@
 //! Versioned persistence for the guided Brenner state machine.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,10 @@ pub struct PersistedWizard {
     pub filter_injections: bool,
     pub initial_name: Option<String>,
     pub uncertainties: Vec<crate::cass::UncertaintyItem>,
+    /// Model critiques are tied to an exact input snapshot and remain separate
+    /// from the observed evidence used to produce the draft.
+    #[serde(default)]
+    pub model_reviews: BTreeMap<String, super::GuidedRuleReview>,
     /// Typed by the calling application; the wizard never interprets CLI settings.
     pub context: serde_json::Value,
 }
@@ -84,6 +89,21 @@ impl PersistedWizard {
             || !(0.0..=1.0).contains(&self.config.min_confidence)
         {
             return Err(invalid("wizard configuration is incomplete or invalid"));
+        }
+        for (rule_id, review) in &self.model_reviews {
+            if rule_id.trim().is_empty()
+                || review.input_sha256.len() != 64
+                || !review
+                    .input_sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())
+                || review.source_instances > 1
+                || review.critique.summary.trim().is_empty()
+                || !review.critique.critique_confidence.is_finite()
+                || !(0.0..=1.0).contains(&review.critique.critique_confidence)
+            {
+                return Err(invalid("saved model review is incomplete or invalid"));
+            }
         }
         match &self.checkpoint.state {
             WizardState::SessionSelection {

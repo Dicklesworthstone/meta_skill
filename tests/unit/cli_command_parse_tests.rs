@@ -120,6 +120,64 @@ fn parse_version_restore_requires_a_revision_and_explicit_application() {
 }
 
 #[test]
+fn parse_uncertainty_actions_are_exclusive_and_publication_defaults_to_preview() {
+    match parse(&[
+        "uncertainties",
+        "resolve",
+        "candidate",
+        "--mine",
+        "--query",
+        "scoped workflow",
+    ]) {
+        Commands::Uncertainties(args) => match args.command {
+            commands::uncertainties::UncertaintiesCommand::Resolve(resolve) => {
+                assert!(resolve.mine);
+                assert!(!resolve.accept);
+                assert!(!resolve.reject);
+                assert_eq!(resolve.query.as_deref(), Some("scoped workflow"));
+            }
+            other => panic!("unexpected uncertainty command: {other:?}"),
+        },
+        other => panic!("unexpected command: {other:?}"),
+    }
+    for flags in [
+        vec![],
+        vec!["--mine", "--accept"],
+        vec!["--accept", "--reject"],
+        vec!["--mine", "--reason", "reviewed"],
+        vec!["--accept", "--query", "scoped workflow"],
+    ] {
+        let mut args = vec!["ms", "uncertainties", "resolve", "candidate"];
+        args.extend(flags);
+        assert!(Cli::try_parse_from(args).is_err());
+    }
+    for approve in [false, true] {
+        let mut args = vec![
+            "uncertainties",
+            "publish",
+            "candidate",
+            "--name",
+            "reviewed-workflow",
+        ];
+        if approve {
+            args.push("--approve");
+        }
+        match parse(&args) {
+            Commands::Uncertainties(args) => match args.command {
+                commands::uncertainties::UncertaintiesCommand::Publish(publish) => {
+                    assert_eq!(publish.id, "candidate");
+                    assert_eq!(publish.name, "reviewed-workflow");
+                    assert_eq!(publish.approve, approve);
+                }
+                other => panic!("unexpected uncertainty command: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+    assert!(Cli::try_parse_from(["ms", "uncertainties", "publish", "candidate"]).is_err());
+}
+
+#[test]
 fn parse_mcp_transport_selection() {
     for (flags, http, tcp) in [
         (vec![], None, None),

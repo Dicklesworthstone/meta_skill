@@ -8,17 +8,19 @@
 //! 1. Effective coding has a generative grammar - cognitive moves can be identified
 //! 2. Understanding = ability to reproduce - a skill is valid only if executable
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::error::{MsError, Result};
 
 use super::client::{CassClient, Session, SessionMatch};
+use super::model_refinement::{CandidateReview, ModelRefiner, RefinementCritique, ReviewExample};
 use super::quality::{QualityScorer, SessionQuality};
 use super::transformation::{GeneralizationValidation, SpecificToGeneralTransformer};
 use super::uncertainty::UncertaintyQueue;
@@ -321,6 +323,66 @@ pub struct SkillRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<RuleSource>,
     pub confidence: f32,
+}
+
+/// Model advice about one exact proposed rule and its supplied evidence.
+/// This is review metadata, never an additional observation from a session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuidedRuleReview {
+    pub input_sha256: String,
+    pub critique: RefinementCritique,
+    pub source_instances: usize,
+    pub reviewed_at: DateTime<Utc>,
+}
+
+trait GuidedRuleReviewer: Send + Sync {
+    fn review_rule(&self, candidate: &CandidateReview) -> Result<RefinementCritique>;
+}
+
+impl GuidedRuleReviewer for ModelRefiner {
+    fn review_rule(&self, candidate: &CandidateReview) -> Result<RefinementCritique> {
+        self.review(candidate)
+            .map_err(super::transformation::model_refinement_error)
+    }
+}
+
+fn guided_source_excerpt(rule: &SkillRule) -> Option<(&RuleSource, &str)> {
+    let source = rule.source.as_ref().filter(|source| {
+        !source.session_id.trim().is_empty() && source.message_range.0 <= source.message_range.1
+    })?;
+    let excerpt = rule.evidence.first()?.trim();
+    (!excerpt.is_empty()).then_some((source, excerpt))
+}
+
+fn guided_review_input(
+    rule: &SkillRule,
+    draft: &BrennerSkillDraft,
+) -> Result<(CandidateReview, String)> {
+    let examples = guided_source_excerpt(rule)
+        .map(|(_, excerpt)| ReviewExample {
+            content: excerpt.to_string(),
+            file_type: None,
+            is_counter_example: false,
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let candidate = CandidateReview {
+        description: rule.description.clone(),
+        invariants: Vec::new(),
+        context_conditions: draft
+            .avoid_when
+            .iter()
+            .map(|condition| format!("Avoid when: {condition}"))
+            .collect(),
+        total_instances: examples.len(),
+        examples,
+        // A guided decision has no measured clustering coherence. An authored
+        // example without a captured CASS location is not a source instance.
+        coherence: None,
+    };
+    let snapshot = serde_json::to_vec(&("brenner-model-review-v1", rule, &candidate))?;
+    Ok((candidate, hex::encode(Sha256::digest(snapshot))))
 }
 
 /// An example in a skill
@@ -648,6 +710,8 @@ pub struct BrennerWizard {
     transformer: Option<SpecificToGeneralTransformer>,
     /// Uncertainty queue for low-confidence items
     uncertainty_queue: Option<UncertaintyQueue>,
+    model_refiner: Option<Box<dyn GuidedRuleReviewer>>,
+    model_reviews: BTreeMap<String, GuidedRuleReview>,
     checkpoint_store: Option<checkpoint_store::CheckpointStore>,
     redact: bool,
     filter_injections: bool,
@@ -697,6 +761,8 @@ impl BrennerWizard {
             config,
             transformer: None,
             uncertainty_queue: Some(UncertaintyQueue::with_defaults()),
+            model_refiner: None,
+            model_reviews: BTreeMap::new(),
             checkpoint_store: None,
             redact: true,
             filter_injections: true,
@@ -715,6 +781,8 @@ impl BrennerWizard {
             config,
             transformer: None,
             uncertainty_queue: Some(UncertaintyQueue::with_defaults()),
+            model_refiner: None,
+            model_reviews: BTreeMap::new(),
             checkpoint_store: None,
             redact: true,
             filter_injections: true,
@@ -731,6 +799,7 @@ impl BrennerWizard {
         wizard.redact = saved.redact;
         wizard.filter_injections = saved.filter_injections;
         wizard.initial_name = saved.initial_name;
+        wizard.model_reviews = saved.model_reviews;
         if let Some(queue) = &wizard.uncertainty_queue {
             for item in saved.uncertainties {
                 let _ = queue.enqueue(item);
@@ -804,6 +873,7 @@ impl BrennerWizard {
                 .as_ref()
                 .map(|queue| queue.list(None))
                 .unwrap_or_default(),
+            model_reviews: self.model_reviews.clone(),
             context: store.context.clone(),
         }
         .save(&store.ms_root)?;
@@ -844,6 +914,40 @@ impl BrennerWizard {
     pub fn with_transformer(mut self, transformer: SpecificToGeneralTransformer) -> Self {
         self.transformer = Some(transformer);
         self
+    }
+
+    /// Review accepted rules with the configured external model before completion.
+    #[must_use]
+    pub fn with_model_refiner(mut self, refiner: ModelRefiner) -> Self {
+        self.model_refiner = Some(Box::new(refiner));
+        self
+    }
+
+    /// A frozen publication can resume without credentials or another request,
+    /// but an older completed draft must not be described as model-reviewed.
+    pub fn validate_completed_model_reviews(&self) -> Result<()> {
+        let WizardState::Complete { draft, .. } = &self.state else {
+            return Err(MsError::Config("Guided draft is not complete".into()));
+        };
+        if draft.rules.is_empty() {
+            return Err(MsError::ValidationFailed(
+                "Completed guided draft has no accepted model-reviewed rules".into(),
+            ));
+        }
+        for rule in &draft.rules {
+            let (candidate, fingerprint) = guided_review_input(rule, draft)?;
+            if self.model_reviews.get(&rule.id).is_none_or(|review| {
+                review.input_sha256 != fingerprint
+                    || review.source_instances != candidate.total_instances
+                    || review.critique.flags_overgeneralization
+            }) {
+                return Err(MsError::ValidationFailed(format!(
+                    "Completed guided rule '{}' has no matching real-model review; start a new guided build before publishing this draft",
+                    rule.id
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Attach a custom `UncertaintyQueue` to this wizard
@@ -1055,10 +1159,17 @@ impl BrennerWizard {
                         if let Some(ref queue) = self.uncertainty_queue {
                             let pat = super::mining::ExtractedPattern {
                                 id: mov.id.clone(),
-                                pattern_type: super::mining::PatternType::CommandPattern {
-                                    commands: vec![mov.description.clone()],
-                                    frequency: 1,
-                                    contexts: Vec::new(),
+                                pattern_type: super::mining::PatternType::WorkflowPattern {
+                                    steps: vec![super::mining::WorkflowStep {
+                                        order: 1,
+                                        action: mov.description.clone(),
+                                        description: "Proposed guided move needing more evidence"
+                                            .into(),
+                                        optional: false,
+                                        conditions: Vec::new(),
+                                    }],
+                                    triggers: Vec::new(),
+                                    outcomes: Vec::new(),
                                 },
                                 evidence: vec![super::mining::EvidenceRef {
                                     session_id: mov.evidence.session_id.clone(),
@@ -1073,7 +1184,7 @@ impl BrennerWizard {
                                 taint_label: None,
                             };
                             let item = super::uncertainty::UncertaintyItem {
-                                id: format!("unc-{}", mov.id),
+                                id: format!("unc-guided-{}-{}", self.checkpoint.id, mov.id),
                                 pattern_candidate: pat,
                                 reason:
                                     super::uncertainty::UncertaintyReason::InsufficientInstances {
@@ -1091,6 +1202,8 @@ impl BrennerWizard {
                                 critique: None,
                                 source_instance: None,
                                 cluster_info: None,
+                                assessment: None,
+                                publication: None,
                             };
                             let _ = queue.enqueue(item);
                         }
@@ -1244,6 +1357,9 @@ impl BrennerWizard {
         if self.redact {
             redact_draft(&mut draft);
         }
+        if self.model_refiner.is_some() {
+            self.review_accepted_rules(&mut draft)?;
+        }
         let skill_path = output_dir.join("SKILL.md");
         let manifest_path = output_dir.join("mining-manifest.json");
         let calibration_path = output_dir.join("calibration.md");
@@ -1267,6 +1383,164 @@ impl BrennerWizard {
             draft,
             manifest_json,
         })
+    }
+
+    fn save_review_draft(&mut self, draft: &BrennerSkillDraft) -> Result<()> {
+        if let WizardState::SkillFormalization { draft: current, .. } = &mut self.state {
+            *current = draft.clone();
+        } else {
+            self.state = WizardState::SkillFormalization {
+                moves: Vec::new(),
+                draft: draft.clone(),
+            };
+        }
+        self.checkpoint.update(self.state.clone());
+        self.save_checkpoint()?;
+        Ok(())
+    }
+
+    fn review_accepted_rules(&mut self, draft: &mut BrennerSkillDraft) -> Result<()> {
+        let mut ids = HashSet::new();
+        for rule in &draft.rules {
+            if rule.id.trim().is_empty()
+                || !ids.insert(rule.id.clone())
+                || rule.description.trim().is_empty()
+                || !rule.confidence.is_finite()
+                || !(0.0..=1.0).contains(&rule.confidence)
+            {
+                return Err(MsError::ValidationFailed(
+                    "Guided review requires distinct rule IDs, descriptions, and valid confidence values"
+                        .into(),
+                ));
+            }
+        }
+        // Persist an editable draft before contacting the provider. Each result
+        // is then checkpointed separately so retry never repeats prior reviews
+        // whose exact rule, source, and supplied context are unchanged.
+        self.save_review_draft(draft)?;
+        for rule in draft.rules.clone() {
+            let (candidate, fingerprint) = guided_review_input(&rule, draft)?;
+            let review = match self.model_reviews.get(&rule.id) {
+                Some(review)
+                    if review.input_sha256 == fingerprint
+                        && review.source_instances == candidate.total_instances =>
+                {
+                    review.clone()
+                }
+                _ => {
+                    let mut critique = self
+                        .model_refiner
+                        .as_ref()
+                        .ok_or_else(|| MsError::Config("Model reviewer is not configured".into()))?
+                        .review_rule(&candidate)?;
+                    if self.redact {
+                        critique.summary =
+                            crate::security::secret_scanner::redact_secrets(&critique.summary);
+                        for refinement in &mut critique.suggested_refinements {
+                            *refinement =
+                                crate::security::secret_scanner::redact_secrets(refinement);
+                        }
+                    }
+                    let review = GuidedRuleReview {
+                        input_sha256: fingerprint,
+                        critique,
+                        source_instances: candidate.total_instances,
+                        reviewed_at: Utc::now(),
+                    };
+                    self.model_reviews.insert(rule.id.clone(), review.clone());
+                    review
+                }
+            };
+            if review.critique.flags_overgeneralization {
+                let uncertainty_id = self.defer_model_rule(&rule, &review)?;
+                draft.rules.retain(|candidate| candidate.id != rule.id);
+                let note = format!(
+                    "Rule '{}' was deferred after model review; gather evidence or review uncertainty {} before publishing it.",
+                    rule.id, uncertainty_id
+                );
+                if !draft.calibration.contains(&note) {
+                    draft.calibration.push(note);
+                }
+            }
+            self.save_review_draft(draft)?;
+        }
+        if draft.rules.is_empty() {
+            return Err(MsError::ValidationFailed(format!(
+                "No accepted rules remain after model review; deferred candidates are saved in checkpoint {} and the uncertainty queue",
+                self.checkpoint.id
+            )));
+        }
+        Ok(())
+    }
+
+    fn defer_model_rule(&self, rule: &SkillRule, review: &GuidedRuleReview) -> Result<String> {
+        use super::mining::{EvidenceRef, ExtractedPattern, PatternType, WorkflowStep};
+        use super::uncertainty::{UncertaintyItem, UncertaintyReason, UncertaintyStatus};
+
+        let queue = self.uncertainty_queue.as_ref().ok_or_else(|| {
+            MsError::Config("Model review requires a durable uncertainty queue".into())
+        })?;
+        let id = format!("unc-guided-{}-{}", self.checkpoint.id, review.input_sha256);
+        if queue.get(&id).is_some() {
+            return Ok(id);
+        }
+        let evidence = guided_source_excerpt(rule)
+            .map(|(source, excerpt)| {
+                let mut message_indices = vec![source.message_range.0 as usize];
+                if source.message_range.1 != source.message_range.0 {
+                    message_indices.push(source.message_range.1 as usize);
+                }
+                EvidenceRef {
+                    session_id: source.session_id.clone(),
+                    message_indices,
+                    relevance: rule.confidence,
+                    snippet: Some(excerpt.to_string()),
+                }
+            })
+            .into_iter()
+            .collect::<Vec<_>>();
+        let pattern = ExtractedPattern {
+            id: format!("guided-{}", review.input_sha256),
+            pattern_type: PatternType::WorkflowPattern {
+                steps: vec![WorkflowStep {
+                    order: 1,
+                    action: rule.description.clone(),
+                    description: "Proposed guided rule; applicability requires further review"
+                        .into(),
+                    optional: false,
+                    conditions: Vec::new(),
+                }],
+                triggers: Vec::new(),
+                outcomes: Vec::new(),
+            },
+            frequency: evidence.len(),
+            evidence,
+            confidence: rule.confidence,
+            tags: vec!["guided-model-review".into()],
+            description: Some(rule.description.clone()),
+            taint_label: None,
+        };
+        let now = Utc::now();
+        let _ = queue.enqueue(UncertaintyItem {
+            id: id.clone(),
+            pattern_candidate: pattern,
+            reason: UncertaintyReason::OvergeneralizationFlagged {
+                critique_summary: review.critique.summary.clone(),
+            },
+            confidence: rule.confidence,
+            threshold: self.config.min_confidence,
+            suggested_queries: Vec::new(),
+            status: UncertaintyStatus::Pending,
+            created_at: now,
+            updated_at: now,
+            attempts: Vec::new(),
+            critique: Some(review.critique.clone()),
+            source_instance: None,
+            cluster_info: None,
+            assessment: None,
+            publication: None,
+        });
+        Ok(id)
     }
 
     /// Cancel the wizard
@@ -1307,6 +1581,7 @@ impl BrennerWizard {
             "created_at": self.checkpoint.created_at,
             "updated_at": self.checkpoint.updated_at,
             "state": format!("{:?}", std::mem::discriminant(&self.state)),
+            "model_reviews": self.model_reviews,
         });
         Ok(serde_json::to_string_pretty(&manifest)?)
     }
@@ -1825,6 +2100,72 @@ pub fn run_interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    struct FakeRuleReviewer {
+        calls: Arc<Mutex<Vec<CandidateReview>>>,
+        outcomes: Mutex<VecDeque<Option<bool>>>,
+    }
+
+    impl GuidedRuleReviewer for FakeRuleReviewer {
+        fn review_rule(&self, candidate: &CandidateReview) -> Result<RefinementCritique> {
+            self.calls.lock().unwrap().push(candidate.clone());
+            match self
+                .outcomes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected model call")
+            {
+                Some(flagged) => Ok(RefinementCritique {
+                    summary: "MODEL_REVIEW_ADVICE_ONLY".into(),
+                    flags_overgeneralization: flagged,
+                    suggested_refinements: vec!["Clarify the applicable environment".into()],
+                    critique_confidence: 0.8,
+                }),
+                None => Err(MsError::MiningFailed("provider unavailable".into())),
+            }
+        }
+    }
+
+    fn fake_reviewer(
+        wizard: &mut BrennerWizard,
+        outcomes: Vec<Option<bool>>,
+    ) -> Arc<Mutex<Vec<CandidateReview>>> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        wizard.model_refiner = Some(Box::new(FakeRuleReviewer {
+            calls: Arc::clone(&calls),
+            outcomes: Mutex::new(outcomes.into()),
+        }));
+        calls
+    }
+
+    fn review_wizard(root: &std::path::Path, draft: BrennerSkillDraft) -> BrennerWizard {
+        let checkpoint = WizardCheckpoint::new(
+            "staging deployment",
+            WizardState::SkillFormalization {
+                moves: Vec::new(),
+                draft,
+            },
+        );
+        BrennerWizard::resume(
+            checkpoint,
+            BrennerConfig {
+                output_dir: root.join("published"),
+                ..BrennerConfig::default()
+            },
+        )
+        .with_checkpoint_store(root.to_path_buf(), serde_json::json!({}))
+        .unwrap()
+    }
+
+    fn saved_review_wizard(root: &std::path::Path, id: &str) -> PersistedWizard {
+        let envelope = crate::core::recovery::Checkpoint::load(root, id)
+            .unwrap()
+            .unwrap();
+        PersistedWizard::load(&envelope).unwrap()
+    }
 
     fn materialization_draft() -> BrennerSkillDraft {
         BrennerSkillDraft {
@@ -1845,6 +2186,173 @@ mod tests {
             calibration: Vec::new(),
             validation: None,
         }
+    }
+
+    #[test]
+    fn guided_model_reviews_survive_completion_without_becoming_session_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut wizard = review_wizard(root.path(), materialization_draft());
+        let calls = fake_reviewer(&mut wizard, vec![Some(false)]);
+        let output = wizard.complete_configured().unwrap();
+        let WizardOutput::Success {
+            draft,
+            manifest_json,
+            ..
+        } = output
+        else {
+            panic!("expected reviewed completion");
+        };
+        assert_eq!(
+            draft.rules[0].source.as_ref().unwrap().session_id,
+            "source-session"
+        );
+        assert_eq!(draft.rules[0].evidence.len(), 1);
+        assert!(!generate_skill_md(&draft).contains("MODEL_REVIEW_ADVICE_ONLY"));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_json).unwrap();
+        assert_eq!(
+            manifest["model_reviews"]["reviewed-staging-rule"]["critique"]["summary"],
+            "MODEL_REVIEW_ADVICE_ONLY"
+        );
+        let observed = calls.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].total_instances, 1);
+        assert!(observed[0].coherence.is_none());
+        assert_eq!(observed[0].examples.len(), 1);
+        drop(observed);
+
+        let saved = saved_review_wizard(root.path(), &wizard.checkpoint.id);
+        let mut resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
+        let resumed_calls = fake_reviewer(&mut resumed, vec![]);
+        resumed.validate_completed_model_reviews().unwrap();
+        assert!(resumed_calls.lock().unwrap().is_empty());
+        if let WizardState::Complete { draft, .. } = &mut resumed.state {
+            draft.rules[0].evidence[0].push_str(" Changed evidence");
+        }
+        assert!(resumed.validate_completed_model_reviews().is_err());
+    }
+
+    #[test]
+    fn guided_provider_failure_keeps_editable_checkpoint_and_resumes_only_pending_reviews() {
+        let root = tempfile::tempdir().unwrap();
+        let mut draft = materialization_draft();
+        let mut second = draft.rules[0].clone();
+        second.id = "second-rule".into();
+        second.description = "Verify the rollback command before deployment.".into();
+        draft.rules.push(second);
+        let mut wizard = review_wizard(root.path(), draft);
+        let first_calls = fake_reviewer(&mut wizard, vec![Some(false), None]);
+        assert!(wizard.complete_configured().is_err());
+        assert_eq!(first_calls.lock().unwrap().len(), 2);
+        assert!(matches!(
+            wizard.state(),
+            WizardState::SkillFormalization { .. }
+        ));
+        let saved = saved_review_wizard(root.path(), &wizard.checkpoint.id);
+        assert_eq!(saved.model_reviews.len(), 1);
+        let mut resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
+        let retry_calls = fake_reviewer(&mut resumed, vec![Some(false)]);
+        resumed.complete_configured().unwrap();
+        assert_eq!(retry_calls.lock().unwrap().len(), 1);
+        assert!(
+            retry_calls.lock().unwrap()[0]
+                .description
+                .contains("rollback")
+        );
+        resumed.validate_completed_model_reviews().unwrap();
+    }
+
+    #[test]
+    fn flagged_guided_rules_are_deferred_with_only_their_actual_source_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let mut draft = materialization_draft();
+        let mut authored = draft.rules[0].clone();
+        authored.id = "authored-rule".into();
+        authored.description = "A user-provided hypothesis without a captured CASS source".into();
+        authored.source = None;
+        authored.evidence = vec!["Human-authored context is not a CASS observation".into()];
+        draft.rules.push(authored);
+        let mut wizard = review_wizard(root.path(), draft);
+        let calls = fake_reviewer(&mut wizard, vec![Some(true), Some(true)]);
+        let error = wizard.complete_configured().unwrap_err().to_string();
+        assert!(error.contains("No accepted rules remain"));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].total_instances, 1);
+        assert_eq!(calls[1].total_instances, 0);
+        assert!(calls[1].examples.is_empty());
+        assert!(calls.iter().all(|candidate| candidate.coherence.is_none()));
+        let saved = saved_review_wizard(root.path(), &wizard.checkpoint.id);
+        assert_eq!(saved.model_reviews.len(), 2);
+        assert_eq!(saved.uncertainties.len(), 2);
+        let grounded = &saved.uncertainties[0];
+        assert_eq!(grounded.pattern_candidate.frequency, 1);
+        assert_eq!(
+            grounded.pattern_candidate.evidence[0].session_id,
+            "source-session"
+        );
+        assert_eq!(grounded.pattern_candidate.evidence[0].message_indices, [4]);
+        assert!(
+            !grounded.pattern_candidate.evidence[0]
+                .snippet
+                .as_ref()
+                .unwrap()
+                .contains("MODEL_REVIEW_ADVICE_ONLY")
+        );
+        assert!(matches!(
+            grounded.pattern_candidate.pattern_type,
+            super::super::mining::PatternType::WorkflowPattern { .. }
+        ));
+        let authored = &saved.uncertainties[1];
+        assert_eq!(authored.pattern_candidate.frequency, 0);
+        assert!(authored.pattern_candidate.evidence.is_empty());
+        assert!(authored.source_instance.is_none());
+        assert!(authored.cluster_info.is_none());
+        let resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
+        assert_eq!(resumed.uncertainty_queue().unwrap().len(), 2);
+        assert!(
+            matches!(resumed.state(), WizardState::SkillFormalization { draft, .. }
+            if draft.rules.is_empty())
+        );
+    }
+
+    #[test]
+    fn guided_model_review_can_complete_other_rules_while_preserving_deferred_items() {
+        let root = tempfile::tempdir().unwrap();
+        let mut draft = materialization_draft();
+        let mut second = draft.rules[0].clone();
+        second.id = "accepted-rule".into();
+        draft.rules.push(second);
+        let mut wizard = review_wizard(root.path(), draft);
+        fake_reviewer(&mut wizard, vec![Some(true), Some(false)]);
+        let output = wizard.complete_configured().unwrap();
+        let WizardOutput::Success { draft, .. } = output else {
+            panic!("expected accepted subset");
+        };
+        assert_eq!(draft.rules.len(), 1);
+        assert_eq!(draft.rules[0].id, "accepted-rule");
+        wizard.validate_completed_model_reviews().unwrap();
+        let saved = saved_review_wizard(root.path(), &wizard.checkpoint.id);
+        assert_eq!(saved.uncertainties.len(), 1);
+        assert!(
+            saved.uncertainties[0]
+                .critique
+                .as_ref()
+                .unwrap()
+                .flags_overgeneralization
+        );
+    }
+
+    #[test]
+    fn legacy_completed_drafts_do_not_claim_real_model_review() {
+        let root = tempfile::tempdir().unwrap();
+        let mut wizard = review_wizard(root.path(), materialization_draft());
+        wizard.complete_configured().unwrap();
+        let saved = saved_review_wizard(root.path(), &wizard.checkpoint.id);
+        let resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
+        let error = resumed
+            .validate_completed_model_reviews()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no matching real-model review"));
     }
 
     #[test]
@@ -2114,6 +2622,11 @@ mod tests {
 
         let queue = wizard.uncertainty_queue().expect("queue initialized");
         assert_eq!(queue.len(), 1);
-        assert!(queue.get("unc-move-low").is_some());
+        let id = format!("unc-guided-{}-move-low", wizard.checkpoint.id);
+        let item = queue.get(&id).expect("wizard-scoped deferred move");
+        assert!(matches!(
+            item.pattern_candidate.pattern_type,
+            super::super::mining::PatternType::WorkflowPattern { .. }
+        ));
     }
 }

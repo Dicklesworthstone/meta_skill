@@ -34,4 +34,5 @@ mod skill_test_workflow;
 mod suggestions_workflow;
 mod sync_workflow;
 mod template_workflow;
+mod uncertainty_workflow;
 mod version_workflow;

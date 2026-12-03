@@ -17,7 +17,7 @@ use crate::storage::{GlobalLock, TxManager};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct PublicationState {
+pub(in crate::cli::commands) struct PublicationState {
     pub assets: AssetSnapshot,
     pub started: bool,
 }
@@ -39,7 +39,7 @@ impl PublicationState {
     }
 }
 
-pub(super) struct BuildPackage {
+pub(in crate::cli::commands) struct BuildPackage {
     pub spec: SkillSpec,
     evidence: SkillEvidenceIndex,
     assets: AssetSnapshot,
@@ -242,7 +242,7 @@ impl BuildPackage {
 }
 
 /// Take the publication lock only at completion, never throughout mining or review.
-pub(super) fn lock(ctx: &AppContext) -> Result<GlobalLock> {
+pub(in crate::cli::commands) fn lock(ctx: &AppContext) -> Result<GlobalLock> {
     ctx.require_writable_search()?;
     let lock = GlobalLock::acquire(&ctx.ms_root)?;
     TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?.recover()?;
@@ -269,7 +269,7 @@ fn ensure_external_output(ctx: &AppContext, path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn resolve_output(path: &Path) -> Result<PathBuf> {
+pub(in crate::cli::commands) fn resolve_output(path: &Path) -> Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut ancestor = absolute.as_path();
     let mut suffix = Vec::new();
