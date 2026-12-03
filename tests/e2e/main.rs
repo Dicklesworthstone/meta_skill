@@ -22,6 +22,7 @@ mod mcp_http_workflow;
 mod mcp_workflow;
 mod meta_skill_workflow;
 mod prune_workflow;
+mod requirements_workflow;
 mod rich_output_workflow;
 mod safety_workflow;
 mod search_workflow;

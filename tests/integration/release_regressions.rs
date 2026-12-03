@@ -1155,12 +1155,13 @@ fn p31d_m5_requirements_all_rejects_empty_and_surfaces_unparseable_skills() {
     assert_eq!(ok_json["status"].as_str(), Some("ok"), "{ok_json}");
     assert_eq!(ok_json["total_skills"].as_u64(), Some(1), "{ok_json}");
 
-    // Planted negative 2: corrupt a stored skill body in SQLite with broken YAML frontmatter
-    // so build_spec_from_record fails loudly instead of silently dropping the skill.
+    // Planted negative 2: corrupt indexed metadata so canonical consistency
+    // checks fail loudly instead of silently dropping the skill. Compiled body
+    // text is derived and must not override a valid committed canonical package.
     let db_path = home.join(".local/share/ms/ms.db");
     let conn = rusqlite::Connection::open(&db_path).expect("open ms.db");
     conn.execute(
-        "UPDATE skills SET body = '---\nid: [unclosed\n---\n\n# Broken\n' WHERE id = 'req-good'",
+        "UPDATE skills SET metadata_json = '{broken' WHERE id = 'req-good'",
         [],
     )
     .expect("corrupt skill body");
@@ -1739,15 +1740,15 @@ fn fe1_local_json_flags_suppress_duplicate_stderr_on_reported_validation_failure
         serde_json::from_slice(&req_ok.stdout).expect("valid JSON on stdout");
     assert_eq!(req_ok_json["status"].as_str(), Some("ok"), "{req_ok_json}");
 
-    // Planted negative 2: corrupt stored skill frontmatter -> `ms requirements --all --format json`
+    // Planted negative 2: corrupt indexed metadata -> `ms requirements --all --format json`
     // exits non-zero, emits single valid JSON on stdout, and has NO `Error:` line on stderr.
     let db_path = home.join(".local/share/ms/ms.db");
     let conn = rusqlite::Connection::open(&db_path).expect("open ms.db");
     conn.execute(
-        "UPDATE skills SET body = '---\nid: [unclosed\n---\n\n# Broken\n' WHERE id = 'req-local-json'",
+        "UPDATE skills SET metadata_json = '{broken' WHERE id = 'req-local-json'",
         [],
     )
-    .expect("corrupt skill body");
+    .expect("corrupt indexed metadata");
     drop(conn);
 
     let req_fail = ms_cmd(&home)

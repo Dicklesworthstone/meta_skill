@@ -679,9 +679,20 @@ ms prune apply merge:a,b --approve   # Apply a proposal (merge/deprecate/split)
 ms prune purge all --older-than 30 --approve
 ms validate rust-error-handling      # Schema validation
 ms validate rust-error-handling --ubs  # With static analysis
+ms requirements rust-error-handling  # Check effective prerequisites and composition
+ms requirements --all --format json  # Diagnose the catalog; nonzero on unmet requirements
 ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
+
+Skill requirement checks resolve committed canonical packages, inheritance,
+includes, overlays, and aliases before evaluating prerequisites. An unusable or
+retired provider cannot make a downstream skill or capability appear available.
+Missing composition sources and corrupt packages remain visible in the catalog
+report. Skill checks return a nonzero exit status when a required condition fails;
+JSON mode emits one complete report, including failures. Optional context hints
+do not fail a check, and executable version diagnostics retain the command safety
+gate.
 
 Backups contain a self-contained database snapshot and checksums for their
 payloads. Restore validates and stages the complete snapshot before replacing

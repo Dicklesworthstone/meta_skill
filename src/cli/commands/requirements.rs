@@ -1,8 +1,6 @@
-//! ms requirements - Check environment requirements
-//!
-//! Checks for the presence of external tools and dependencies
-//! that ms interacts with (git, cass, bd, etc.).
+//! ms requirements - Check environment and canonical skill requirements.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -12,7 +10,14 @@ use which::which;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
-use crate::error::Result;
+use crate::core::requirements::{RequirementCheck as SkillCheck, SkillRequirementReport};
+use crate::core::resolution::{
+    DbSkillRepository, ResolutionWarning, ResolvedSkillSpec, SkillRepository, resolve_full,
+    resolve_skill_reference,
+};
+use crate::core::skill::SkillMetadata;
+use crate::error::{MsError, Result};
+use crate::storage::sqlite::SkillRecord;
 
 #[derive(Args, Debug)]
 pub struct RequirementsArgs {
@@ -62,7 +67,6 @@ impl RequirementCheck {
                 if let Ok(output) = Command::new(&self.bin).arg("--version").output() {
                     if output.status.success() {
                         let v = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        // Clean up version string (e.g. "git version 2.34.1" -> "2.34.1")
                         let clean_v = if v.to_lowercase().starts_with(&self.bin)
                             || v.to_lowercase().starts_with("git version")
                         {
@@ -112,7 +116,6 @@ pub fn run(ctx: &AppContext, args: &RequirementsArgs) -> Result<()> {
     println!();
 
     let mut all_passed = true;
-
     for check in &checks {
         let status = if check.present {
             "✓".green()
@@ -122,12 +125,10 @@ pub fn run(ctx: &AppContext, args: &RequirementsArgs) -> Result<()> {
         } else {
             "-".yellow()
         };
-
         let path_str = check.path.as_ref().map_or_else(
             || "Not found".dimmed().to_string(),
             |p| p.to_string_lossy().to_string(),
         );
-
         let version_str = check
             .version
             .as_ref()
@@ -148,89 +149,257 @@ pub fn run(ctx: &AppContext, args: &RequirementsArgs) -> Result<()> {
     } else {
         println!("\n{} Missing required dependencies.", "Error:".red());
     }
-
     Ok(())
 }
 
-fn collect_available_skills_and_capabilities(
-    ctx: &AppContext,
-) -> Result<(
-    Vec<crate::storage::sqlite::SkillRecord>,
-    std::collections::HashSet<String>,
-)> {
-    let mut records = Vec::new();
-    let mut available = std::collections::HashSet::new();
-    let mut offset = 0usize;
-    let limit = 200usize;
-
-    loop {
-        let batch = ctx.db.list_skills(limit, offset)?;
-        if batch.is_empty() {
-            break;
-        }
-        offset += batch.len();
-        for record in batch {
-            available.insert(record.id.clone());
-            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&record.metadata_json) {
-                if let Some(provides) = meta.get("provides").and_then(|v| v.as_array()) {
-                    for cap in provides.iter().filter_map(|v| v.as_str()) {
-                        available.insert(cap.to_string());
-                    }
-                }
-            }
-            records.push(record);
-        }
-    }
-
-    Ok((records, available))
+struct RequirementCatalog {
+    reports: BTreeMap<String, SkillRequirementReport>,
+    resolution_errors: Vec<serde_json::Value>,
 }
 
-fn build_spec_from_record(
-    record: &crate::storage::sqlite::SkillRecord,
-) -> Result<crate::core::skill::SkillSpec> {
-    if let Some(err) = crate::core::spec_lens::frontmatter_error(&record.body) {
-        return Err(crate::error::MsError::ValidationFailed(format!(
-            "failed to parse skill '{}' frontmatter: {err}",
-            record.id
-        )));
+fn indexed_records(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
+    let mut records = Vec::new();
+    loop {
+        let batch = ctx.db.list_skills(200, records.len())?;
+        if batch.is_empty() {
+            return Ok(records);
+        }
+        records.extend(batch);
     }
-    let mut spec = crate::core::spec_lens::parse_markdown(&record.body).map_err(|e| {
-        crate::error::MsError::ValidationFailed(format!(
-            "failed to parse skill '{}': {e}",
-            record.id
-        ))
-    })?;
-    if spec.metadata.id.is_empty() {
-        spec.metadata.id.clone_from(&record.id);
-    }
-    if spec.metadata.name.is_empty() {
-        spec.metadata.name.clone_from(&record.name);
-    }
-    if !record.metadata_json.trim().is_empty() {
-        let meta: serde_json::Value = serde_json::from_str(&record.metadata_json).map_err(|e| {
-            crate::error::MsError::ValidationFailed(format!(
-                "failed to parse skill '{}' metadata_json: {e}",
+}
+
+/// Resolve the committed package, preserving diagnostics that disappear after
+/// composition has cleared the raw extends/includes declarations.
+fn resolve_record(
+    ctx: &AppContext,
+    repository: &DbSkillRepository<'_>,
+    record: &SkillRecord,
+) -> Result<ResolvedSkillSpec> {
+    // The legacy repository fallback intentionally accepts permissive Markdown.
+    // A diagnostic command must retain its stricter parse checks, but stale
+    // compiled text must never override a valid committed canonical package.
+    if ctx.git.read_committed_skill(&record.id)?.is_none() {
+        if let Some(error) = crate::core::spec_lens::frontmatter_error(&record.body) {
+            return Err(MsError::ValidationFailed(format!(
+                "failed to parse skill '{}' frontmatter: {error}",
                 record.id
-            ))
-        })?;
-        if spec.metadata.requires.is_empty() {
-            if let Some(reqs) = meta.get("requires").and_then(|v| v.as_array()) {
-                spec.metadata.requires = reqs
-                    .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect();
-            }
+            )));
         }
-        if spec.metadata.provides.is_empty() {
-            if let Some(provs) = meta.get("provides").and_then(|v| v.as_array()) {
-                spec.metadata.provides = provs
+        if !record.metadata_json.trim().is_empty() {
+            serde_json::from_str::<SkillMetadata>(&record.metadata_json).map_err(|error| {
+                MsError::ValidationFailed(format!(
+                    "failed to parse skill '{}' metadata: {error}",
+                    record.id
+                ))
+            })?;
+        }
+    }
+    let spec = repository
+        .get(&record.id)?
+        .ok_or_else(|| MsError::SkillNotFound(record.id.clone()))?;
+    let mut resolved = resolve_full(&spec, repository)?;
+    let overlay_context = crate::core::overlay::OverlayContext::from_env();
+    crate::core::overlay::apply_overlays_from_dir_with_warnings(
+        &mut resolved.spec,
+        &ctx.ms_root,
+        &overlay_context,
+    );
+    crate::core::validation::validate_conditional_blocks(&resolved.spec)?;
+    Ok(resolved)
+}
+
+fn unavailable_report(
+    record: &SkillRecord,
+    category: &str,
+    message: String,
+) -> SkillRequirementReport {
+    SkillRequirementReport {
+        skill_id: record.id.clone(),
+        skill_name: record.name.clone(),
+        satisfied: false,
+        checks: vec![SkillCheck {
+            name: format!("{category}:{}", record.id),
+            category: category.to_string(),
+            required: true,
+            satisfied: false,
+            message: Some(message),
+        }],
+    }
+}
+
+fn collect_requirement_catalog(ctx: &AppContext) -> Result<RequirementCatalog> {
+    let records = indexed_records(ctx)?;
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut resolved = HashMap::new();
+    let mut blocked = HashSet::new();
+    let mut failures = BTreeMap::new();
+
+    for record in &records {
+        if record.is_deprecated {
+            blocked.insert(record.id.clone());
+            failures.insert(
+                record.id.clone(),
+                unavailable_report(
+                    record,
+                    "availability",
+                    "This indexed skill is deprecated and is not an available provider; check its replacement by ID or alias".into(),
+                ),
+            );
+            continue;
+        }
+        match resolve_record(ctx, &repository, record) {
+            Ok(skill) => {
+                let missing: Vec<_> = skill
+                    .warnings
                     .iter()
-                    .filter_map(|v| v.as_str().map(String::from))
+                    .filter_map(|warning| match warning {
+                        ResolutionWarning::IncludedSkillNotFound {
+                            skill_id,
+                            included_by,
+                        } => Some(format!(
+                            "Included skill '{skill_id}' required by '{included_by}' is missing"
+                        )),
+                        _ => None,
+                    })
                     .collect();
+                if !missing.is_empty() {
+                    blocked.insert(record.id.clone());
+                    failures.insert(
+                        record.id.clone(),
+                        unavailable_report(record, "composition", missing.join("; ")),
+                    );
+                }
+                resolved.insert(record.id.clone(), skill);
+            }
+            Err(error) => {
+                blocked.insert(record.id.clone());
+                failures.insert(
+                    record.id.clone(),
+                    unavailable_report(record, "resolution", error.to_string()),
+                );
             }
         }
     }
-    Ok(spec)
+
+    // A permissively parsed legacy parent must not make a child appear valid
+    // after the parent's own diagnostic has rejected its package. Propagate
+    // unavailable composition sources before computing capability availability.
+    loop {
+        let mut newly_blocked = Vec::new();
+        for record in &records {
+            if blocked.contains(&record.id) {
+                continue;
+            }
+            if let Some(skill) = resolved.get(&record.id) {
+                let unavailable = skill
+                    .inheritance_chain
+                    .iter()
+                    .chain(&skill.included_from)
+                    .find(|source| *source != &record.id && blocked.contains(*source));
+                if let Some(source) = unavailable {
+                    newly_blocked.push((
+                        record.id.clone(),
+                        unavailable_report(
+                            record,
+                            "composition",
+                            format!("Composition source '{source}' is unavailable; check its requirements report"),
+                        ),
+                    ));
+                }
+            }
+        }
+        if newly_blocked.is_empty() {
+            break;
+        }
+        for (id, report) in newly_blocked {
+            blocked.insert(id.clone());
+            failures.insert(id, report);
+        }
+    }
+
+    // Share the loader's canonical alias ownership, inherited metadata, and
+    // fixed-point removal of providers with unmet prerequisites. In particular,
+    // an unavailable skill named "git" must not fall back to the git executable.
+    let prepared = super::load::prepare_requirement_catalog(ctx, records, &blocked)?;
+    let mut reports: BTreeMap<_, _> = prepared.reports.into_iter().collect();
+    reports.extend(failures);
+
+    for (id, skill) in resolved {
+        if blocked.contains(&id) {
+            continue;
+        }
+        if let Some(report) = reports.get_mut(&id) {
+            // Hard requirements above are authoritative. Preserve optional
+            // context checks and gated version diagnostics for binaries already
+            // recognized as available tools. Catalog-owned names never reach
+            // the executable fallback in this diagnostic pass.
+            let mut context_spec = skill.spec;
+            context_spec.metadata.requires = report
+                .checks
+                .iter()
+                .filter(|check| check.required && check.satisfied && check.category == "tool")
+                .map(|check| {
+                    format!(
+                        "tool:{}",
+                        check.name.strip_prefix("tool:").unwrap_or(&check.name)
+                    )
+                })
+                .collect();
+            context_spec.metadata.platforms.clear();
+            context_spec.extends = None;
+            context_spec.includes.clear();
+            let context_report =
+                crate::core::requirements::check_skill_requirements(&context_spec, &HashSet::new());
+            for check in context_report.checks {
+                if !check.required {
+                    report.checks.push(check);
+                } else if let Some(original) = report.checks.iter_mut().find(|original| {
+                    original.category == "tool"
+                        && original
+                            .name
+                            .strip_prefix("tool:")
+                            .unwrap_or(&original.name)
+                            == check.name.strip_prefix("tool:").unwrap_or(&check.name)
+                }) {
+                    original.message = check.message;
+                }
+            }
+        }
+    }
+
+    let resolution_errors = reports
+        .values()
+        .flat_map(|report| {
+            report
+                .checks
+                .iter()
+                .filter(|check| {
+                    check.required
+                        && !check.satisfied
+                        && matches!(check.category.as_str(), "resolution" | "composition")
+                })
+                .map(|check| {
+                    serde_json::json!({
+                        "skill_id": report.skill_id,
+                        "error": check.message,
+                    })
+                })
+        })
+        .collect();
+    Ok(RequirementCatalog {
+        reports,
+        resolution_errors,
+    })
+}
+
+fn finish_report(satisfied: bool, json_output: bool, message: String) -> Result<()> {
+    if satisfied {
+        Ok(())
+    } else if json_output {
+        Err(MsError::ReportedValidationFailed(message))
+    } else {
+        Err(MsError::ValidationFailed(message))
+    }
 }
 
 fn run_skill_requirements(
@@ -238,74 +407,44 @@ fn run_skill_requirements(
     args: &RequirementsArgs,
     skill_ref: &str,
 ) -> Result<()> {
-    let record = if let Some(s) = ctx.db.get_skill(skill_ref)? {
-        s
-    } else if let Some(alias) = ctx.db.resolve_alias(skill_ref)? {
-        ctx.db.get_skill(&alias.canonical_id)?.ok_or_else(|| {
-            crate::error::MsError::SkillNotFound(format!("skill not found: {skill_ref}"))
-        })?
+    let reference = resolve_skill_reference(&ctx.db, skill_ref)?
+        .ok_or_else(|| MsError::SkillNotFound(format!("skill not found: {skill_ref}")))?;
+    let catalog = collect_requirement_catalog(ctx)?;
+    let report = catalog.reports.get(&reference.skill.id).ok_or_else(|| {
+        MsError::ValidationFailed(format!(
+            "requirement report missing for indexed skill '{}'",
+            reference.skill.id
+        ))
+    })?;
+    let json_output = ctx.output_format != OutputFormat::Human || args.format == "json";
+    if json_output {
+        crate::cli::output::emit_json(report)?;
     } else {
-        return Err(crate::error::MsError::SkillNotFound(format!(
-            "skill not found: {skill_ref}"
-        )));
-    };
-
-    let (_, available) = collect_available_skills_and_capabilities(ctx)?;
-    let spec = build_spec_from_record(&record)?;
-    let report = crate::core::requirements::check_skill_requirements(&spec, &available);
-
-    if ctx.output_format != OutputFormat::Human || args.format == "json" {
-        return crate::cli::output::emit_json(&report);
+        for warning in &reference.warnings {
+            eprintln!("Warning: {warning}");
+        }
+        print_skill_report(report);
     }
-
-    print_skill_report(&report);
-    Ok(())
+    finish_report(
+        report.satisfied,
+        json_output,
+        format!("requirements are not satisfied for '{}'", report.skill_id),
+    )
 }
 
 fn run_all_skill_requirements(ctx: &AppContext, args: &RequirementsArgs) -> Result<()> {
-    let (records, available) = collect_available_skills_and_capabilities(ctx)?;
-    if records.is_empty() {
-        return Err(crate::error::MsError::ValidationFailed(
+    let catalog = collect_requirement_catalog(ctx)?;
+    if catalog.reports.is_empty() {
+        return Err(MsError::ValidationFailed(
             "no indexed skills found to check requirements".to_string(),
         ));
     }
+    let reports: Vec<_> = catalog.reports.values().collect();
+    let all_satisfied = reports.iter().all(|report| report.satisfied);
+    let json_output = ctx.output_format != OutputFormat::Human || args.format == "json";
 
-    let mut reports = Vec::with_capacity(records.len());
-    let mut parse_errors = Vec::new();
-
-    for record in &records {
-        match build_spec_from_record(record) {
-            Ok(spec) => {
-                reports.push(crate::core::requirements::check_skill_requirements(
-                    &spec, &available,
-                ));
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                parse_errors.push(serde_json::json!({
-                    "skill_id": record.id,
-                    "error": err_msg,
-                }));
-                reports.push(crate::core::requirements::SkillRequirementReport {
-                    skill_id: record.id.clone(),
-                    skill_name: record.name.clone(),
-                    satisfied: false,
-                    checks: vec![crate::core::requirements::RequirementCheck {
-                        name: "skill-markdown".to_string(),
-                        category: "parse".to_string(),
-                        required: true,
-                        satisfied: false,
-                        message: Some(err_msg),
-                    }],
-                });
-            }
-        }
-    }
-
-    let all_satisfied = parse_errors.is_empty() && reports.iter().all(|r| r.satisfied);
-
-    if ctx.output_format != OutputFormat::Human || args.format == "json" {
-        let status = if !parse_errors.is_empty() {
+    if json_output {
+        let status = if !catalog.resolution_errors.is_empty() {
             "error"
         } else if all_satisfied {
             "ok"
@@ -315,37 +454,30 @@ fn run_all_skill_requirements(ctx: &AppContext, args: &RequirementsArgs) -> Resu
         crate::cli::output::emit_json(&serde_json::json!({
             "status": status,
             "total_skills": reports.len(),
-            "satisfied_skills": reports.iter().filter(|r| r.satisfied).count(),
-            "parse_error_count": parse_errors.len(),
-            "parse_errors": parse_errors,
+            "satisfied_skills": reports.iter().filter(|report| report.satisfied).count(),
+            // Keep the existing diagnostic keys for machine consumers. These now
+            // include canonical resolution and composition errors as well.
+            "parse_error_count": catalog.resolution_errors.len(),
+            "parse_errors": catalog.resolution_errors,
             "skills": reports,
         }))?;
-        if !parse_errors.is_empty() {
-            return Err(crate::error::MsError::ReportedValidationFailed(format!(
-                "failed to parse {} indexed skill(s) during requirements check",
-                parse_errors.len()
-            )));
-        }
-        return Ok(());
-    }
-
-    println!("{}", "All Indexed Skills Requirements Check".bold());
-    println!("{}", "─".repeat(60));
-    println!();
-    for report in &reports {
-        print_skill_report(report);
+    } else {
+        println!("{}", "All Indexed Skills Requirements Check".bold());
+        println!("{}", "─".repeat(60));
         println!();
+        for report in &reports {
+            print_skill_report(report);
+            println!();
+        }
     }
-    if !parse_errors.is_empty() {
-        return Err(crate::error::MsError::ValidationFailed(format!(
-            "failed to parse {} indexed skill(s) during requirements check",
-            parse_errors.len()
-        )));
-    }
-    Ok(())
+    finish_report(
+        all_satisfied,
+        json_output,
+        "one or more indexed skills have unsatisfied requirements".into(),
+    )
 }
 
-fn print_skill_report(report: &crate::core::requirements::SkillRequirementReport) {
+fn print_skill_report(report: &SkillRequirementReport) {
     let status = if report.satisfied {
         "✓".green()
     } else {
@@ -397,5 +529,18 @@ mod tests {
         assert!(args.skill.is_none());
         assert_eq!(args.format, "text");
         assert!(!args.all);
+    }
+
+    #[test]
+    fn unsatisfied_json_report_preserves_nonzero_status_without_a_second_document() {
+        assert!(matches!(
+            finish_report(false, true, "missing tool".into()),
+            Err(MsError::ReportedValidationFailed(_))
+        ));
+        assert!(matches!(
+            finish_report(false, false, "missing tool".into()),
+            Err(MsError::ValidationFailed(_))
+        ));
+        assert!(finish_report(true, true, String::new()).is_ok());
     }
 }

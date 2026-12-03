@@ -114,8 +114,13 @@ mod tool_checks {
 
         fn requirements(&mut self, gate: &str, path: &str) -> Value {
             let output = self.ms(&["--robot", "requirements", "tool-check"], gate, path);
-            self.fixture.assert_success(&output, "requirements");
-            output.json()
+            let report = output.json();
+            assert_eq!(
+                output.success,
+                report["satisfied"].as_bool().expect("requirement result"),
+                "exit status must reflect hard requirement failures: {report}"
+            );
+            report
         }
 
         fn tool_ran(&self) -> bool {
