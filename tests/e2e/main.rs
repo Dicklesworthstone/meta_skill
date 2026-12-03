@@ -18,6 +18,7 @@ mod index_workflow;
 mod layer_conflict;
 mod list_workflow;
 mod load_workflow;
+mod mcp_http_workflow;
 mod mcp_workflow;
 mod meta_skill_workflow;
 mod prune_workflow;

@@ -2,7 +2,7 @@
 //!
 //! Exposes ms functionality as an MCP server for tool-based integration
 //! with AI coding agents. Supports stdio transport (primary) and optional
-//! TCP transport.
+//! TCP and Streamable HTTP transports.
 //!
 //! # Output Safety
 //!
@@ -33,6 +33,9 @@ use crate::core::spec_lens::parse_markdown;
 use crate::error::{MsError, Result};
 use crate::lint::rules::all_rules;
 use crate::lint::{ValidationConfig, ValidationEngine};
+
+#[path = "mcp_http.rs"]
+mod http_transport;
 
 /// MCP server protocol version
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -214,7 +217,7 @@ pub struct McpArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum McpCommand {
-    /// Start MCP server with stdio transport
+    /// Start MCP server (stdio by default, optional HTTP or raw TCP)
     Serve(ServeArgs),
     /// List available MCP tools
     Tools,
@@ -222,6 +225,10 @@ pub enum McpCommand {
 
 #[derive(Args, Debug)]
 pub struct ServeArgs {
+    /// Serve Streamable HTTP at http://127.0.0.1:PORT/mcp
+    #[arg(long, conflicts_with = "tcp_port")]
+    pub port: Option<u16>,
+
     /// Serve concurrent clients over TCP on localhost instead of stdio
     #[arg(long)]
     pub tcp_port: Option<u16>,
@@ -831,9 +838,23 @@ fn run_serve(ctx: &AppContext, args: &ServeArgs) -> Result<()> {
     let debug = args.debug;
 
     if debug {
-        eprintln!("[ms-mcp] Starting MCP server (stdio mode)");
+        let mode = if args.port.is_some() {
+            "HTTP"
+        } else if args.tcp_port.is_some() {
+            "TCP"
+        } else {
+            "stdio"
+        };
+        eprintln!("[ms-mcp] Starting MCP server ({mode} mode)");
         eprintln!("[ms-mcp] Server: {SERVER_NAME} v{SERVER_VERSION}");
-        eprintln!("[ms-mcp] Protocol: {PROTOCOL_VERSION}");
+        eprintln!(
+            "[ms-mcp] Protocol: {}",
+            if args.port.is_some() {
+                http_transport::PROTOCOL_VERSION
+            } else {
+                PROTOCOL_VERSION
+            }
+        );
     }
 
     // CRITICAL: Check if rich output would have been enabled and warn
@@ -845,6 +866,10 @@ fn run_serve(ctx: &AppContext, args: &ServeArgs) -> Result<()> {
         if debug {
             eprintln!("[ms-mcp] Note: Rich output blocked for MCP (would be enabled by: {reason})");
         }
+    }
+
+    if let Some(port) = args.port {
+        return run_http_server(ctx.clone(), port, debug);
     }
 
     if let Some(port) = args.tcp_port {
@@ -867,6 +892,126 @@ fn run_serve(ctx: &AppContext, args: &ServeArgs) -> Result<()> {
     // while it runs (issue #135). The clone shares the same open `Arc` handles
     // until the first reopen swaps in fresh ones.
     run_stdio_server(ctx.clone(), debug)
+}
+
+fn run_http_server(mut ctx: AppContext, port: u16, debug: bool) -> Result<()> {
+    let mut server = http_transport::HttpServer::bind(port).map_err(|error| {
+        MsError::Config(format!(
+            "Failed to bind MCP HTTP server on 127.0.0.1:{port}: {error}"
+        ))
+    })?;
+    if debug {
+        eprintln!(
+            "[ms-mcp] HTTP transport listening on http://{}/mcp",
+            server.address()
+        );
+    }
+    let mut opened = ctx.store_identity();
+    while let Some(event) = server.next_event() {
+        match event {
+            http_transport::HttpEvent::Request(request) => {
+                // Skip queued work once its HTTP response receiver has closed.
+                // Started operations keep their normal transaction/recovery
+                // behavior if a client disconnects before receiving the reply.
+                if request.reply.is_closed() {
+                    continue;
+                }
+                let response = handle_http_request(
+                    &mut ctx,
+                    &mut opened,
+                    &request.body,
+                    request.protocol_version.as_deref(),
+                    debug,
+                );
+                let _ = request.reply.send(response);
+            }
+            http_transport::HttpEvent::Failed(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// HTTP has its own negotiated protocol profile. Keep legacy stdio and raw TCP
+/// behavior intact while refusing unsupported HTTP versions before tool work.
+fn handle_http_request(
+    ctx: &mut AppContext,
+    opened: &mut StoreIdentity,
+    body: &str,
+    protocol_version: Option<&str>,
+    debug: bool,
+) -> http_transport::HttpReply {
+    let failure = |response: JsonRpcResponse| http_transport::HttpReply {
+        status: 400,
+        body: Some(serialize_response_safe(&response)),
+    };
+    let request = match parse_request(body) {
+        Ok(request) => request,
+        Err(response) => return failure(response),
+    };
+    // MCP IDs are strings or integers, unlike JSON-RPC's broader null/number
+    // allowance. An invalid notification must not invoke a mutating tool.
+    if request
+        .id
+        .as_ref()
+        .is_some_and(|id| !id.is_string() && !(id.as_i64().is_some() || id.as_u64().is_some()))
+        || (request.id.is_none() && !request.method.starts_with("notifications/"))
+        || (!request.params.is_null() && !request.params.is_object())
+    {
+        return failure(JsonRpcResponse::error(
+            None,
+            INVALID_REQUEST,
+            "Invalid MCP request envelope".to_string(),
+            None,
+        ));
+    }
+    if request.method == "initialize" {
+        let params = &request.params;
+        let client_info = params.get("clientInfo");
+        if params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .is_none()
+            || !params.get("capabilities").is_some_and(Value::is_object)
+            || !client_info.is_some_and(|info| {
+                info.get("name").is_some_and(Value::is_string)
+                    && info.get("version").is_some_and(Value::is_string)
+            })
+        {
+            return failure(JsonRpcResponse::error(
+                request.id,
+                INVALID_PARAMS,
+                "initialize requires protocolVersion, capabilities, and clientInfo name/version"
+                    .to_string(),
+                None,
+            ));
+        }
+        // If a client proposes another version, counteroffer the one HTTP
+        // profile we implement. No session is minted; subsequent requests name
+        // the negotiated version in their MCP-Protocol-Version header.
+        let response = initialize_response(request.id, http_transport::PROTOCOL_VERSION);
+        return http_transport::HttpReply {
+            status: 200,
+            body: Some(serialize_response_safe(&response)),
+        };
+    }
+    if protocol_version != Some(http_transport::PROTOCOL_VERSION) {
+        return failure(JsonRpcResponse::error(
+            request.id,
+            INVALID_REQUEST,
+            "MCP-Protocol-Version: 2025-11-25 is required after initialization".to_string(),
+            None,
+        ));
+    }
+    match handle_request(ctx, opened, body, debug) {
+        Some(response) => http_transport::HttpReply {
+            status: 200,
+            body: Some(serialize_response_safe(&response)),
+        },
+        None => http_transport::HttpReply {
+            status: 202,
+            body: None,
+        },
+    }
 }
 
 // Keep socket I/O concurrent without sharing the non-Sync database/archive
@@ -1242,8 +1387,12 @@ fn handle_request(
 }
 
 fn handle_initialize(id: Option<Value>, _params: &Value) -> JsonRpcResponse {
+    initialize_response(id, PROTOCOL_VERSION)
+}
+
+fn initialize_response(id: Option<Value>, protocol_version: &str) -> JsonRpcResponse {
     let result = InitializeResult {
-        protocol_version: PROTOCOL_VERSION.to_string(),
+        protocol_version: protocol_version.to_string(),
         capabilities: ServerCapabilities {
             tools: ToolsCapability {
                 list_changed: false,

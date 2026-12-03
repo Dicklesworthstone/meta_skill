@@ -30,7 +30,13 @@ clap = { version = "4.5.60", features = ["derive", "cargo", "env", "unicode", "w
 clap_complete = "4.6.5"
 
 # Async runtime
-tokio = { version = "1.51.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "time", "signal"] }
+tokio = { version = "1.51.1", features = ["rt-multi-thread", "macros", "fs", "io-util", "net", "sync", "time", "signal"] }
+
+# Local MCP Streamable HTTP transport. These versions are already shared with
+# the HTTP client/test stack; Hyper owns HTTP parsing and connection framing.
+hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+http-body-util = "0.1.5"
 
 # Error handling
 thiserror = "2.0.17"
