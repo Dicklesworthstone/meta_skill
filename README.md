@@ -751,6 +751,7 @@ ms backup restore --latest --approve # Restore latest snapshot
 ms backup recover                    # Preview an interrupted restore's recovery
 ms backup recover --approve          # Complete the recorded restore or rollback
 ms compile skill.spec.json --out SKILL.md  # Render a canonical spec without a workspace
+ms edit ./skills/my-skill --import-markdown  # Adopt edits to a generated SKILL.md
 ms fmt                               # Normalize skill formatting
 ms diff skill-a skill-b              # Semantic diff
 ms version history rust-error-handling --limit 10  # Inspect archived package revisions

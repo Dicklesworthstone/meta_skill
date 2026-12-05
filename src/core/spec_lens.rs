@@ -515,6 +515,205 @@ pub fn compile_markdown(spec: &SkillSpec) -> String {
     output
 }
 
+/// Adopt a Markdown projection without transferring canonical identities or
+/// provenance from an unrelated block. Check the resulting view before any write.
+pub(crate) fn import_markdown_edits(before: &SkillSpec, edited: &str) -> Result<SkillSpec> {
+    use std::collections::HashSet;
+    let edited = edited.replace("\r\n", "\n");
+    if let Some(error) = frontmatter_error(&edited) {
+        return Err(MsError::ValidationFailed(format!(
+            "invalid YAML frontmatter: {error}"
+        )));
+    }
+    let baseline = compile_markdown(before);
+    if baseline.trim_end() == edited.trim_end() {
+        return Ok(before.clone());
+    }
+    let projected = parse_markdown(&baseline)?;
+    let mut updated = parse_markdown(&edited)?;
+    // The loose-file parser supplies defaults (e.g. a version) for fields
+    // absent or empty. A compiled package carries its actual metadata here.
+    let document = import_document(&edited)?;
+    updated.metadata = serde_yaml::from_value::<FrontmatterSpec>(document.0.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("invalid canonical frontmatter: {err}")))?
+        .metadata;
+    if projected.sections.len() != before.sections.len()
+        || projected
+            .sections
+            .iter()
+            .zip(&before.sections)
+            .any(|(view, original)| view.title != original.title)
+    {
+        return Err(import_ambiguity("canonical section boundaries"));
+    }
+    fn titles(spec: &SkillSpec) -> Vec<&str> {
+        spec.sections.iter().map(|s| s.title.as_str()).collect()
+    }
+    let sections = match_import_items(&titles(&projected), &titles(&updated))?;
+    let mut section_ids: HashSet<String> = before.sections.iter().map(|s| s.id.clone()).collect();
+    let mut block_ids: HashSet<String> = before
+        .sections
+        .iter()
+        .flat_map(|s| s.blocks.iter().map(|b| b.id.clone()))
+        .collect();
+    for (section, original_index) in updated.sections.iter_mut().zip(sections) {
+        let Some(index) = original_index else {
+            section.id = fresh_import_id(&mut section_ids, &section.id);
+            for block in &mut section.blocks {
+                block.id = fresh_import_id(&mut block_ids, &block.id);
+            }
+            continue;
+        };
+        import_section(
+            &before.sections[index],
+            &projected.sections[index],
+            section,
+            &mut block_ids,
+        )?;
+    }
+    let rendered = compile_markdown(&updated);
+    if import_document(&rendered)? != document {
+        return Err(MsError::ValidationFailed(
+            "the canonical spec cannot reproduce the edited SKILL.md without losing content; reconcile its frontmatter and body or edit the structured spec".into(),
+        ));
+    }
+    Ok(updated)
+}
+
+fn import_section(
+    original: &SkillSection,
+    view: &SkillSection,
+    edited: &mut SkillSection,
+    reserved: &mut std::collections::HashSet<String>,
+) -> Result<()> {
+    fn paragraphs(s: &SkillSection) -> Vec<&str> {
+        s.blocks.iter().map(|b| b.content.as_str()).collect()
+    }
+    fn unfenced(text: &str) -> Option<&str> {
+        text.strip_prefix("```\n")?.strip_suffix("\n```")
+    }
+    edited.id.clone_from(&original.id);
+    let old_text = paragraphs(view);
+    let new_text = paragraphs(edited);
+    if old_text == new_text {
+        // A single canonical block may span several Markdown paragraphs.
+        edited.blocks.clone_from(&original.blocks);
+        return Ok(());
+    }
+    if view.blocks.len() != original.blocks.len()
+        || !old_text.iter().zip(&original.blocks).all(|(&text, block)| {
+            let canonical = block.content.trim_end();
+            text == canonical || unfenced(text) == Some(canonical)
+        })
+    {
+        return Err(import_ambiguity("canonical block boundaries"));
+    }
+    let matches = match_import_items(&old_text, &new_text)?;
+    for (block, old_index) in edited.blocks.iter_mut().zip(matches) {
+        let Some(i) = old_index else {
+            block.id = fresh_import_id(reserved, &block.id);
+            continue;
+        };
+        let old = &original.blocks[i];
+        if block.content == old_text[i] {
+            block.clone_from(old);
+            continue;
+        }
+        block.id.clone_from(&old.id);
+        block.block_type.clone_from(&old.block_type);
+        // Remove only a fence the compiler itself added to this block.
+        if old_text[i] != old.content.trim_end()
+            && let Some(inner) = unfenced(&block.content)
+        {
+            block.content = inner.to_owned();
+        }
+    }
+    Ok(())
+}
+
+fn import_document(input: &str) -> Result<(serde_yaml::Value, &str)> {
+    let (header, body) = input
+        .strip_prefix("---\n")
+        .and_then(|s| s.split_once("\n---\n"))
+        .ok_or_else(|| {
+            MsError::ValidationFailed("expected the package's canonical YAML frontmatter".into())
+        })?;
+    Ok((
+        serde_yaml::from_str(header)
+            .map_err(|err| MsError::ValidationFailed(format!("invalid frontmatter: {err}")))?,
+        body.trim_end(),
+    ))
+}
+
+fn import_ambiguity(what: &str) -> MsError {
+    MsError::ValidationFailed(format!(
+        "cannot unambiguously match {what}; use the structured editor to preserve block identities"
+    ))
+}
+
+/// Match uniquely recognizable items even after moves. Between ordered anchors
+/// a single replacement can inherit its old ID. Multiple replacements cannot.
+fn match_import_items(old: &[&str], new: &[&str]) -> Result<Vec<Option<usize>>> {
+    use std::collections::HashMap;
+    if old == new {
+        return Ok((0..old.len()).map(Some).collect());
+    }
+    let mut old_positions = HashMap::new();
+    for (i, text) in old.iter().enumerate() {
+        old_positions
+            .entry(text)
+            .and_modify(|pos| *pos = None)
+            .or_insert(Some(i));
+    }
+    let mut used = vec![false; old.len()];
+    let mut matched = vec![None; new.len()];
+    for (j, text) in new.iter().enumerate() {
+        if let Some(pos) = old_positions.get(text) {
+            let i = pos.ok_or_else(|| import_ambiguity("repeated content"))?;
+            if std::mem::replace(&mut used[i], true) {
+                return Err(import_ambiguity("repeated content"));
+            }
+            matched[j] = Some(i);
+        }
+    }
+    if used.iter().all(|b| *b) || matched.iter().all(Option::is_some) {
+        return Ok(matched);
+    }
+    let anchors = matched
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &i)| i.map(|i| (i, j)))
+        .chain(std::iter::once((old.len(), new.len())))
+        .collect::<Vec<_>>();
+    let (mut start_old, mut start_new) = (0, 0);
+    for (i, j) in anchors {
+        if i < start_old {
+            return Err(import_ambiguity("moves mixed with replacements"));
+        }
+        if i > start_old && j > start_new {
+            if i - start_old != 1 || j - start_new != 1 {
+                return Err(import_ambiguity("adjacent replacements"));
+            }
+            matched[start_new] = Some(start_old);
+        }
+        (start_old, start_new) = (i + 1, j + 1);
+    }
+    Ok(matched)
+}
+
+fn fresh_import_id(reserved: &mut std::collections::HashSet<String>, base: &str) -> String {
+    if reserved.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    for n in 2.. {
+        let id = format!("{base}-{n}");
+        if reserved.insert(id.clone()) {
+            return id;
+        }
+    }
+    unreachable!()
+}
+
 /// Produce archive source maps during rendering, before identical text can be
 /// confused with frontmatter, headings, earlier blocks or generated fences.
 pub(crate) fn compile_with_lens(
@@ -666,6 +865,45 @@ fn json_equivalent(left: &JsonValue, right: &JsonValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BlockType, PREAMBLE_SECTION_ID, compile_markdown, parse_markdown};
+
+    #[test]
+    fn markdown_import_preserves_code_storage_and_unmodified_compound_blocks() {
+        let mut spec = parse_markdown(
+            "# Example\n\nGuide.\n\n## Verify\n\ncargo test\n\n## References\n\nRead more.",
+        )
+        .unwrap();
+        spec.sections[0].blocks[0].block_type = BlockType::Command;
+        spec.sections[0].blocks[0].id = "run-tests".into();
+        spec.sections[1].blocks[0].content = "One paragraph.\n\nAnother paragraph.".into();
+        let edited = compile_markdown(&spec).replace("cargo test", "cargo test --locked");
+        let imported = super::import_markdown_edits(&spec, &edited).unwrap();
+        let block = &imported.sections[0].blocks[0];
+        assert_eq!(block.content, "cargo test --locked");
+        assert_eq!(block.block_type, BlockType::Command);
+        assert_eq!(block.id, "run-tests");
+        assert_eq!(imported.sections[1].blocks.len(), 1);
+        assert_eq!(compile_markdown(&imported), edited);
+    }
+
+    #[test]
+    fn markdown_import_rejects_ambiguous_replacements_and_unrepresentable_fields() {
+        let spec = parse_markdown("# Example\n\nGuide.\n\n## Rules\n\nFirst.\n\nSecond.").unwrap();
+        let base = compile_markdown(&spec);
+        let edited = base.replace("First.", "One.").replace("Second.", "Two.");
+        assert!(
+            super::import_markdown_edits(&spec, &edited)
+                .unwrap_err()
+                .to_string()
+                .contains("adjacent replacements")
+        );
+        let unknown = base.replacen("---\n", "---\nteam-specific: preserve-me\n", 1);
+        assert!(
+            super::import_markdown_edits(&spec, &unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("losing content")
+        );
+    }
 
     #[test]
     fn source_map_points_to_each_emitted_block_despite_repeated_unicode_text() {

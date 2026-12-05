@@ -641,3 +641,103 @@ esac
     let saved: Value = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
     assert_eq!(saved, serde_json::to_value(&spec).unwrap());
 }
+
+#[test]
+fn edit_import_markdown_republishes_the_source_and_reconciles_evidence() {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec, spec_lens::compile_markdown};
+    let root = tempdir().unwrap();
+    let source = tempdir().unwrap();
+    let path = source.path().join("SKILL.md");
+    let sidecar = source.path().join("skill.spec.json");
+    let evidence_path = source.path().join("evidence.json");
+    let run = |args: &[&str]| {
+        Command::cargo_bin("ms")
+            .unwrap()
+            .env("MS_ROOT", root.path())
+            .env("MS_CONFIG", root.path().join("config.toml"))
+            .arg("--robot")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let mut spec = SkillSpec::new("adopt", "Adopt");
+    spec.metadata.description = "Import a changed projection.".into();
+    spec.sections.push(SkillSection {
+        id: "stable-section".into(),
+        title: "Guide".into(),
+        blocks: [
+            ("custom-a", "First rule."),
+            ("guide-block-1", "Second rule."),
+        ]
+        .map(|(id, content)| SkillBlock {
+            id: id.into(),
+            content: content.into(),
+            block_type: BlockType::Rule,
+        })
+        .into(),
+    });
+    let md = compile_markdown(&spec);
+    std::fs::write(&path, &md).unwrap();
+    std::fs::write(&sidecar, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let pointer = serde_json::json!({
+        "session_id":"a-session","message_range":[0,1],"snippet_hash":"a-hash",
+        "confidence":0.75,"level":"pointer"
+    });
+    let evidence = serde_json::json!({
+        "rules":{"custom-a":[pointer.clone()], "guide-block-1":[pointer]},
+        "coverage":{"total_rules":2,"rules_with_evidence":2,"avg_confidence":0.75}
+    });
+    std::fs::write(&evidence_path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    experiment_json(&run(&["index", source.path().to_str().unwrap()]));
+    let edited = md
+        .replace("First rule.", "New introduction.\n\nFirst rule.")
+        .replace("Second rule.", "Revised cardinality rule.");
+    std::fs::write(&path, &edited).unwrap();
+    let result = experiment_json(&run(&["edit", "adopt", "--import-markdown"]));
+    assert_eq!(result["changed"], true);
+    let imported: SkillSpec = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    assert_eq!(compile_markdown(&imported), edited);
+    assert_eq!(imported.sections[0].id, "stable-section");
+    let blocks = &imported.sections[0].blocks;
+    assert_ne!(blocks[0].id, "guide-block-1");
+    assert_eq!(blocks[1].id, "custom-a");
+    assert_eq!(blocks[2].id, "guide-block-1");
+    assert_eq!(blocks[2].block_type, BlockType::Rule);
+    let saved: Value = serde_json::from_slice(&std::fs::read(&evidence_path).unwrap()).unwrap();
+    assert_eq!(saved["rules"]["custom-a"], evidence["rules"]["custom-a"]);
+    assert_eq!(saved["rules"]["guide-block-1"], serde_json::json!([]));
+    assert_eq!(saved["coverage"]["rules_with_evidence"], 1);
+    let indexed = Database::open(root.path().join("ms.db"))
+        .unwrap()
+        .get_skill("adopt")
+        .unwrap()
+        .unwrap();
+    assert!(indexed.body.contains("Revised cardinality rule."));
+    let archive = root.path().join("archive/skills/by-id/adopt");
+    assert_eq!(
+        std::fs::read_to_string(archive.join("SKILL.md")).unwrap(),
+        edited
+    );
+    assert_eq!(
+        experiment_json(&run(&["edit", "adopt", "--import-markdown"]))["changed"],
+        false
+    );
+
+    let mut independently_edited = imported;
+    independently_edited.metadata.version = "2.0.0".into();
+    let spec_bytes = serde_json::to_vec(&independently_edited).unwrap();
+    std::fs::write(&sidecar, &spec_bytes).unwrap();
+    let work = edited.replace("First rule.", "Other change.");
+    std::fs::write(&path, &work).unwrap();
+    let conflict = run(&["edit", "adopt", "--import-markdown"]);
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stdout).contains("both the canonical spec and SKILL.md")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), work);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), spec_bytes);
+    assert_eq!(
+        std::fs::read_to_string(archive.join("SKILL.md")).unwrap(),
+        edited
+    );
+}

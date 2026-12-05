@@ -25,11 +25,28 @@ pub struct EditArgs {
     /// Edit metadata only
     #[arg(long)]
     pub meta: bool,
+
+    /// Adopt edits already made to a package's SKILL.md into its canonical spec
+    #[arg(long, conflicts_with_all = ["editor", "meta"])]
+    pub import_markdown: bool,
 }
 
 pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
-    let skill_md = std::path::absolute(resolve_skill_markdown(ctx, &args.skill)?)?;
     let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
+    let mut skill_md = std::path::absolute(resolve_skill_markdown(ctx, &args.skill)?)?;
+    if args.import_markdown {
+        // An indexed ID can resolve to its compiled archive copy even when the
+        // author edited the external package. An explicit path always wins.
+        if !super::expand_path(&args.skill).exists()
+            && let Some(dir) = skill_md.parent()
+            && let Some(id) = dir.file_name().and_then(|s| s.to_str())
+            && ctx.git.skill_path(id).as_deref() == Some(dir)
+            && let Some((origin, _)) = ctx.db.get_skill_origin(id)?
+        {
+            skill_md = std::path::absolute(origin)?;
+        }
+        return import_markdown(ctx, &skill_md);
+    }
     let skill_dir = skill_md
         .parent()
         .ok_or_else(|| crate::error::MsError::Config("invalid skill path".to_string()))?;
@@ -79,8 +96,59 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
             .map_err(|err| crate::error::MsError::ValidationFailed(format!("spec parse: {err}")))?
     };
     publish_skill_change(ctx, &skill_md, &spec, &updated_spec, evidence)?;
-    record_field_history(skill_dir, &spec, &updated_spec)?;
+    record_field_history(skill_dir, &spec, &updated_spec, false)?;
     Ok(())
+}
+
+fn import_markdown(ctx: &AppContext, path: &Path) -> Result<()> {
+    use crate::cli::output::{OutputFormat, emit_json_for_format};
+    let dir = path
+        .parent()
+        .ok_or_else(|| MsError::Config("invalid skill path".into()))?;
+    if path.file_name().is_none_or(|name| name != "SKILL.md")
+        || !dir.join("skill.spec.json").try_exists()?
+    {
+        return Err(MsError::ValidationFailed(
+            "--import-markdown requires a SKILL.md package with a canonical skill.spec.json".into(),
+        ));
+    }
+    crate::security::path_policy::deny_symlink_escape(path, dir)?;
+    crate::security::path_policy::deny_symlink_escape(&dir.join(".ms/field_history.jsonl"), dir)?;
+    let raw = std::fs::read_to_string(path)?;
+    let (before, evidence) = crate::core::validation::formatting_source(path, &raw)?;
+    let id = &before.metadata.id;
+    let indexed_source = ctx.db.skill_came_from(id, path)?
+        || ctx.git.skill_path(id).is_some_and(|archive| archive == dir);
+    if indexed_source
+        && let Some(committed) = ctx.git.read_committed_skill(id)?
+        && serde_json::to_value(&committed)? != serde_json::to_value(&before)?
+        && raw.replace("\r\n", "\n").trim_end() != compile_markdown(&before).trim_end()
+    {
+        return Err(MsError::ValidationFailed(
+            "both the canonical spec and SKILL.md have changed since indexing; reconcile the two sources before importing".into(),
+        ));
+    }
+
+    let updated = crate::core::spec_lens::import_markdown_edits(&before, &raw)?;
+    let changed = serde_json::to_value(&before)? != serde_json::to_value(&updated)?;
+    // Also publish on a retry after the local source write succeeded and the
+    // archive/search update failed.
+    publish_skill_change(ctx, path, &before, &updated, evidence)?;
+    record_field_history(dir, &before, &updated, true)?;
+    if ctx.output_format == OutputFormat::Human {
+        println!(
+            "Imported {} into the canonical spec for {id}.",
+            path.display()
+        );
+        Ok(())
+    } else {
+        emit_json_for_format(
+            &serde_json::json!({
+                "status": "ok", "skill_id": id, "source": path, "changed": changed,
+            }),
+            ctx.output_format,
+        )
+    }
 }
 
 /// A loose Markdown file does not own the sidecars in its containing directory.
@@ -417,11 +485,22 @@ fn record_field_history(
     skill_dir: &std::path::Path,
     before: &crate::core::SkillSpec,
     after: &crate::core::SkillSpec,
+    markdown_import: bool,
 ) -> Result<()> {
     let mut entries = Vec::new();
     let who = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
     let now = chrono::Utc::now().to_rfc3339();
 
+    if markdown_import {
+        diff_field(
+            &mut entries,
+            "markdown_import.spec_hash",
+            &crate::storage::tx::compute_content_hash(before)?,
+            &crate::storage::tx::compute_content_hash(after)?,
+            &now,
+            &who,
+        );
+    }
     diff_field(
         &mut entries,
         "metadata.name",

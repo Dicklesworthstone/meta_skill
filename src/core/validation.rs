@@ -168,7 +168,7 @@ fn decode_skill_package(
             crate::core::spec_lens::compile_markdown(&spec).trim_end()
                 != markdown.replace("\r\n", "\n").trim_end()
         }) {
-            return Err(invalid("skill.spec.json does not compile to SKILL.md; reconcile the spec and markdown before indexing".to_string()));
+            return Err(invalid("skill.spec.json does not compile to SKILL.md; use ms edit <path> --import-markdown to adopt Markdown edits or ms fmt <path> to regenerate it from the spec".to_string()));
         }
         spec
     } else {
