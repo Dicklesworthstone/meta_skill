@@ -192,6 +192,54 @@ fn seed_learning(fixture: &E2EFixture) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn create_meta_skill_from_selected_slices_then_load_it() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("meta_create")?;
+    let create = [
+        "--robot",
+        "meta",
+        "create",
+        "review-kit",
+        "--from",
+        "tracked-beta",
+        "--from",
+        "tracked-alpha:alpha-t*,alpha-two",
+    ];
+    let output = fixture.run_ms(&create);
+    fixture.assert_success(&output, "create composed skill");
+    let created = output.json();
+    assert_eq!(created["slices"][0]["skill_id"], "tracked-beta");
+    assert_eq!(
+        created["slices"][1]["slice_ids"],
+        serde_json::json!(["alpha-two"])
+    );
+
+    let output = fixture.run_ms(&["--robot", "load", "review-kit", "--no-track"]);
+    fixture.assert_success(&output, "load composed skill by ID");
+    let loaded = output.json();
+    let content = loaded["data"]["content"].as_str().unwrap();
+    assert!(content.contains("BETA_GUIDANCE"));
+    assert!(content.contains("ALPHA_SECOND_GUIDANCE"));
+    assert!(!content.contains("ALPHA_FIRST_GUIDANCE"));
+
+    let path = fixture.ms_root.join("meta-skills/review-kit.toml");
+    let original = fs::read(&path)?;
+    assert!(!fixture.run_ms(&create).success);
+    assert_eq!(fs::read(&path)?, original);
+    for (id, from) in [
+        ("bad-kit", "tracked-alpha:alpha-*,typo"),
+        ("bad-kit", "missing-source"),
+        ("tracked-alpha", "tracked-beta"),
+        ("../escape", "tracked-beta"),
+    ] {
+        let output = fixture.run_ms(&["--robot", "meta", "create", id, "--from", from]);
+        assert!(!output.success, "unexpectedly accepted {id} / {from}");
+    }
+    assert!(!fixture.ms_root.join("meta-skills/bad-kit.toml").exists());
+    assert!(!fixture.ms_root.join("escape.toml").exists());
+    Ok(())
+}
+
 /// A read-only load must not replay unrelated pending learning work either.
 fn seed_pending_recovery(fixture: &E2EFixture) -> Result<()> {
     let mut contextual = ContextualBandit::load(&fixture.ms_root.join("contextual_bandit.json"))?;

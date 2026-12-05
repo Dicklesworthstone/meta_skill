@@ -369,6 +369,19 @@ ms suggest                           # Context-aware recommendations
 ms suggest --cwd /path/to/project    # Explicit context
 ```
 
+### Composing Skills
+
+Save a selection of indexed slices as one skill that can be loaded by name.
+Pass a source ID to select all its current slices, or quote a list of slice ID
+patterns. Each pattern must match. The definition stores the matching IDs and
+reads their current content on each load.
+
+```bash
+ms meta create frontend-polish --from 'ui-guidelines:rule-*,checklist-*' --from accessibility
+ms meta show frontend-polish
+ms load frontend-polish --pack 1200
+```
+
 ### Context-Aware Auto-Loading
 
 Automatically load relevant skills based on your current project context:

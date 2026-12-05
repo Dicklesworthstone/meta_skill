@@ -1,6 +1,7 @@
 //! Meta-skill CLI commands.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
@@ -9,8 +10,11 @@ use colored::Colorize;
 use crate::app::AppContext;
 use crate::cass::mining::TaintLabel;
 use crate::cli::output::{OutputFormat, emit_json};
-use crate::error::Result;
-use crate::meta_skills::{ConditionContext, MetaSkillManager, MetaSkillQuery, MetaSkillRegistry};
+use crate::error::{MsError, Result};
+use crate::meta_skills::{
+    ConditionContext, MetaSkillDoc, MetaSkillHeader, MetaSkillManager, MetaSkillQuery,
+    MetaSkillRegistry, MetaSkillSliceRef,
+};
 use crate::security::contains_sensitive_data;
 use crate::security::secret_scanner::{contains_secrets, redact_secrets};
 use crate::utils::format::truncate_string;
@@ -23,6 +27,8 @@ pub struct MetaArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum MetaCommand {
+    /// Compose a reusable meta-skill from indexed skill slices
+    Create(CreateArgs),
     /// List available meta-skills
     List(ListArgs),
     /// Show details of a meta-skill
@@ -37,6 +43,32 @@ pub enum MetaCommand {
     Update(UpdateArgs),
     /// Validate the 'ms' skill and all meta-skill definitions
     Validate(ValidateArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct CreateArgs {
+    /// Unique ID of the new meta-skill
+    pub id: String,
+
+    /// Source skill and optional comma-separated slice ID globs. Repeat for more sources.
+    #[arg(long, required = true, value_name = "SKILL[:PATTERN,...]")]
+    pub from: Vec<String>,
+
+    /// Display name (defaults to the ID)
+    #[arg(long)]
+    pub name: Option<String>,
+
+    /// Description shown by meta list and search
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Default token budget when loading the composed skill
+    #[arg(long, default_value = "4000")]
+    pub budget: usize,
+
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -135,6 +167,7 @@ pub struct ValidateArgs {
 
 pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
     match &args.command {
+        MetaCommand::Create(create_args) => run_create(ctx, create_args),
         MetaCommand::List(list_args) => run_list(ctx, list_args),
         MetaCommand::Show(show_args) => run_show(ctx, show_args),
         MetaCommand::Load(load_args) => run_load(ctx, load_args),
@@ -143,6 +176,108 @@ pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
         MetaCommand::Update(update_args) => run_update(ctx, update_args),
         MetaCommand::Validate(validate_args) => run_validate(ctx, validate_args),
     }
+}
+
+fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
+    crate::security::validate_path_component(&args.id)?;
+    let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
+    let mut registry = MetaSkillRegistry::new();
+    registry.load_from_paths(&get_meta_skill_paths(ctx))?;
+    if registry.get(&args.id).is_some()
+        || crate::core::resolution::resolve_skill_reference(&ctx.db, &args.id)?.is_some()
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "a skill, alias, or meta-skill already uses '{}'",
+            args.id
+        )));
+    }
+
+    let manager = MetaSkillManager::new(ctx);
+    let mut slices: Vec<MetaSkillSliceRef> = Vec::new();
+    for selector in &args.from {
+        let (reference, patterns) = selector.split_once(':').unwrap_or((selector, "*"));
+        let (skill_id, available) = manager.source_slice_ids(reference.trim())?;
+        let selected = select_slice_ids(&skill_id, &available, patterns)?;
+        if let Some(existing) = slices.iter_mut().find(|entry| entry.skill_id == skill_id) {
+            for id in selected {
+                if !existing.slice_ids.contains(&id) {
+                    existing.slice_ids.push(id);
+                }
+            }
+        } else {
+            slices.push(MetaSkillSliceRef {
+                skill_id,
+                slice_ids: selected,
+                level: None,
+                priority: 0,
+                required: false,
+                conditions: Vec::new(),
+            });
+        }
+    }
+
+    let doc = MetaSkillDoc {
+        meta_skill: MetaSkillHeader {
+            id: args.id.clone(),
+            name: args.name.clone().unwrap_or_else(|| args.id.clone()),
+            description: args.description.clone().unwrap_or_else(|| {
+                let sources: Vec<_> = slices.iter().map(|entry| entry.skill_id.as_str()).collect();
+                format!("Selected slices from {}", sources.join(", "))
+            }),
+            pin_strategy: Default::default(),
+            metadata: Default::default(),
+            min_context_tokens: 0,
+            recommended_context_tokens: args.budget,
+        },
+        slices,
+    };
+    let content =
+        toml::to_string_pretty(&doc).map_err(|err| MsError::Serialization(err.to_string()))?;
+    let meta = doc.into_meta_skill()?;
+    let directory = ctx.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{}.toml", args.id));
+    let mut file = tempfile::NamedTempFile::new_in(&directory)?;
+    file.write_all(content.as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(&path).map_err(|err| err.error)?;
+
+    if args.json || ctx.output_format != OutputFormat::Human {
+        return emit_meta_output(
+            ctx,
+            args.json,
+            &serde_json::json!({
+                "id": meta.id, "path": path, "slices": meta.slices,
+            }),
+        );
+    }
+    println!("Created {} at {}", args.id, path.display());
+    Ok(())
+}
+
+fn select_slice_ids(skill_id: &str, available: &[String], patterns: &str) -> Result<Vec<String>> {
+    let mut selected = HashSet::new();
+    for pattern in patterns.split(',').map(str::trim) {
+        let glob = glob::Pattern::new(pattern).map_err(|err| {
+            MsError::ValidationFailed(format!("invalid slice pattern '{pattern}': {err}"))
+        })?;
+        let mut matched = false;
+        for id in available.iter().filter(|id| glob.matches(id)) {
+            selected.insert(id.as_str());
+            matched = true;
+        }
+        if !matched {
+            return Err(MsError::ValidationFailed(format!(
+                "no slices in '{skill_id}' match '{pattern}'. Available: {}",
+                available.join(", ")
+            )));
+        }
+    }
+    Ok(available
+        .iter()
+        .filter(|id| selected.remove(id.as_str()))
+        .cloned()
+        .collect())
 }
 
 fn emit_meta_output<T: serde::Serialize>(

@@ -19,7 +19,6 @@ use crate::core::skill::{
 };
 use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
-use crate::storage::sqlite::SkillRecord;
 
 use super::types::{
     MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, PinStrategy, SliceCondition,
@@ -1002,11 +1001,24 @@ impl<'a> MetaSkillManager<'a> {
             .collect()
     }
 
-    fn lookup_skill(&self, skill_id: &str) -> Option<SkillRecord> {
-        // Only use exact match for meta-skill resolution to ensure deterministic
-        // and safe dependency loading. Fuzzy search (FTS) is appropriate for
-        // user queries but not for spec resolution.
-        self.ctx.db.get_skill(skill_id).ok().flatten()
+    /// List addressable slices, including conditional slices that are inactive here.
+    /// Authors select from the same composed, overlaid spec used during loading.
+    pub(crate) fn source_slice_ids(&self, reference: &str) -> Result<(String, Vec<String>)> {
+        let source = resolve_skill_reference(&self.ctx.db, reference)?
+            .ok_or_else(|| MsError::SkillNotFound(reference.to_string()))?;
+        if source.skill.is_deprecated {
+            return Err(MsError::ValidationFailed(format!(
+                "source '{reference}' is deprecated without an active replacement"
+            )));
+        }
+        let id = source.skill.id;
+        let spec = self.read_source_spec(&id, &mut Vec::new())?;
+        let ids = SkillSlicer::slice(&spec)
+            .slices
+            .into_iter()
+            .map(|slice| slice.id)
+            .collect();
+        Ok((id, ids))
     }
 
     fn cache_source_spec(
@@ -1018,12 +1030,15 @@ impl<'a> MetaSkillManager<'a> {
         if cache.contains_key(skill_id) {
             return Ok(());
         }
-        let record = self
-            .lookup_skill(skill_id)
-            .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()))?;
+        let spec = self.read_source_spec(skill_id, warnings)?;
+        cache.insert(skill_id.to_string(), spec);
+        Ok(())
+    }
+
+    fn read_source_spec(&self, skill_id: &str, warnings: &mut Vec<String>) -> Result<SkillSpec> {
         let repository = DbSkillRepository::with_archive(&self.ctx.db, &self.ctx.git);
         let spec = repository
-            .get(&record.id)?
+            .get(skill_id)?
             .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()))?;
         let resolved = resolve_full(&spec, &repository)?;
         warnings.extend(
@@ -1040,8 +1055,7 @@ impl<'a> MetaSkillManager<'a> {
         );
         warnings.extend(overlay_report.warnings.iter().map(ToString::to_string));
         crate::core::validation::validate_conditional_blocks(&spec)?;
-        cache.insert(skill_id.to_string(), spec);
-        Ok(())
+        Ok(spec)
     }
 
     fn check_source_version(
