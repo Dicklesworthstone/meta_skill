@@ -42,6 +42,7 @@ pub enum MetaCommand {
     /// Self-mine CASS sessions and usage logs to update the 'ms' meta-skill
     Update(UpdateArgs),
     /// Validate the 'ms' skill and all meta-skill definitions
+    #[command(visible_alias = "doctor")]
     Validate(ValidateArgs),
 }
 
@@ -180,6 +181,16 @@ pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
 
 fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
     crate::security::validate_path_component(&args.id)?;
+    if args.id.contains(':') {
+        return Err(MsError::ValidationFailed(
+            "meta-skill IDs cannot contain the ':' slice selector separator".to_string(),
+        ));
+    }
+    if args.id == "ms" {
+        return Err(MsError::ValidationFailed(
+            "the 'ms' skill ID is reserved for ms meta bootstrap".to_string(),
+        ));
+    }
     let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
     let mut registry = MetaSkillRegistry::new();
     registry.load_from_paths(&get_meta_skill_paths(ctx))?;
@@ -196,7 +207,9 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
     let mut slices: Vec<MetaSkillSliceRef> = Vec::new();
     for selector in &args.from {
         let (reference, patterns) = selector.split_once(':').unwrap_or((selector, "*"));
-        let (skill_id, available) = manager.source_slice_ids(reference.trim())?;
+        let (skill_id, available) = manager
+            .source_slice_ids(reference.trim(), &Default::default())?
+            .ok_or_else(|| MsError::SkillNotFound(reference.to_string()))?;
         let selected = select_slice_ids(&skill_id, &available, patterns)?;
         if let Some(existing) = slices.iter_mut().find(|entry| entry.skill_id == skill_id) {
             for id in selected {
@@ -983,34 +996,51 @@ fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
     let meta_skill_paths = get_meta_skill_paths(ctx);
     let loaded_count = registry.load_from_paths(&meta_skill_paths)?;
     let mut validated_toml = Vec::new();
+    let mut warnings = Vec::new();
+    let manager = MetaSkillManager::new(ctx);
 
-    let query = MetaSkillQuery {
-        text: None,
-        tags: Vec::new(),
-        tech_stack: None,
-    };
-    for ms in registry.search(&query) {
-        if let Some(ref target_id) = args.id {
-            if target_id != "ms" && &ms.id != target_id {
-                continue;
-            }
+    let mut definitions = registry.all();
+    definitions.sort_by(|a, b| a.id.cmp(&b.id));
+    for ms in definitions {
+        if args.id.as_ref().is_some_and(|target| target != &ms.id) {
+            continue;
         }
         let mut slice_errors = Vec::new();
+        let mut slice_warnings = Vec::new();
         for slice_ref in &ms.slices {
-            if slice_ref.required && ctx.db.get_skill(&slice_ref.skill_id)?.is_none() {
-                let msg = format!(
-                    "Meta-skill '{}' references missing required skill '{}'",
-                    ms.id, slice_ref.skill_id
-                );
-                slice_errors.push(msg.clone());
-                issues.push(msg);
+            let source = &slice_ref.skill_id;
+            match manager.source_slice_ids(source, &ms.pin_strategy) {
+                Ok(Some((id, available))) => {
+                    for slice in &slice_ref.slice_ids {
+                        if !available.contains(slice) {
+                            slice_errors.push(format!(
+                                "Meta-skill '{}' references missing slice '{id}:{slice}'",
+                                ms.id
+                            ));
+                        }
+                    }
+                }
+                Ok(None) if slice_ref.required => slice_errors.push(format!(
+                    "Meta-skill '{}' references missing required skill '{source}'",
+                    ms.id
+                )),
+                Ok(None) => slice_warnings.push(format!(
+                    "Meta-skill '{}' references unavailable optional skill '{source}'",
+                    ms.id
+                )),
+                Err(err) => {
+                    slice_errors.push(format!("Meta-skill '{}', source '{source}': {err}", ms.id))
+                }
             }
         }
+        issues.extend_from_slice(&slice_errors);
+        warnings.extend_from_slice(&slice_warnings);
         validated_toml.push(serde_json::json!({
             "id": ms.id,
             "slice_count": ms.slices.len(),
             "valid": slice_errors.is_empty(),
             "errors": slice_errors,
+            "warnings": slice_warnings,
         }));
     }
 
@@ -1038,6 +1068,7 @@ fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
         "toml_meta_skills_loaded": loaded_count,
         "toml_meta_skills": validated_toml,
         "issues": issues,
+        "warnings": warnings,
     });
 
     if args.json || ctx.output_format != OutputFormat::Human {
@@ -1051,6 +1082,9 @@ fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
         return Ok(());
     }
 
+    for warning in &warnings {
+        println!("Warning: {warning}");
+    }
     if ok {
         println!(
             "{} Meta-skill validation passed (ms_bootstrapped={}, toml_meta_skills={}, quality={:.2})",

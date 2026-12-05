@@ -231,12 +231,77 @@ fn create_meta_skill_from_selected_slices_then_load_it() -> Result<()> {
         ("bad-kit", "missing-source"),
         ("tracked-alpha", "tracked-beta"),
         ("../escape", "tracked-beta"),
+        ("C:escape", "tracked-beta"),
     ] {
         let output = fixture.run_ms(&["--robot", "meta", "create", id, "--from", from]);
         assert!(!output.success, "unexpectedly accepted {id} / {from}");
     }
     assert!(!fixture.ms_root.join("meta-skills/bad-kit.toml").exists());
     assert!(!fixture.ms_root.join("escape.toml").exists());
+    Ok(())
+}
+
+#[test]
+fn diagnose_meta_skill_slice_drift_and_optional_sources() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("meta_validate_drift")?;
+    write_meta(
+        &fixture,
+        vec![
+            source_ref("tracked-alpha", &["alpha-one", "removed-rule"], false),
+            source_ref("missing-optional", &[], false),
+        ],
+    )?;
+    let command = ["--robot", "meta", "doctor", KIT];
+    let output = fixture.run_ms(&command);
+    assert!(!output.success);
+    let report = output.json();
+    assert_eq!(report["ok"], false);
+    assert!(
+        report["issues"][0]
+            .as_str()
+            .unwrap()
+            .contains("tracked-alpha:removed-rule")
+    );
+    assert!(
+        report["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("missing-optional")
+    );
+
+    let alias = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "alpha",
+        "--target",
+        "tracked-alpha",
+    ]);
+    fixture.assert_success(&alias, "add alias for source");
+    write_meta(
+        &fixture,
+        vec![
+            source_ref("alpha", &["alpha-one"], true),
+            source_ref("missing-optional", &[], false),
+        ],
+    )?;
+    let output = fixture.run_ms(&command);
+    fixture.assert_success(&output, "validate repaired reference");
+    assert_eq!(output.json()["issues"], serde_json::json!([]));
+    assert_eq!(output.json()["warnings"].as_array().unwrap().len(), 1);
+
+    let path = fixture.ms_root.join(format!("meta-skills/{KIT}.toml"));
+    let mut doc: MetaSkillDoc = toml::from_str(&fs::read_to_string(&path)?).unwrap();
+    doc.meta_skill.pin_strategy = PinStrategy::ExactVersion("0.9.0".into());
+    fs::write(path, toml::to_string_pretty(&doc).unwrap())?;
+    let output = fixture.run_ms(&command);
+    assert!(!output.success);
+    assert!(
+        output.json()["issues"][0]
+            .as_str()
+            .unwrap()
+            .contains("version mismatch")
+    );
     Ok(())
 }
 

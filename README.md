@@ -379,6 +379,7 @@ reads their current content on each load.
 ```bash
 ms meta create frontend-polish --from 'ui-guidelines:rule-*,checklist-*' --from accessibility
 ms meta show frontend-polish
+ms meta doctor frontend-polish  # Check source versions and slice IDs after reindexing
 ms load frontend-polish --pack 1200
 ```
 

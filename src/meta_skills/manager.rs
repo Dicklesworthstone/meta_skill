@@ -1003,9 +1003,14 @@ impl<'a> MetaSkillManager<'a> {
 
     /// List addressable slices, including conditional slices that are inactive here.
     /// Authors select from the same composed, overlaid spec used during loading.
-    pub(crate) fn source_slice_ids(&self, reference: &str) -> Result<(String, Vec<String>)> {
-        let source = resolve_skill_reference(&self.ctx.db, reference)?
-            .ok_or_else(|| MsError::SkillNotFound(reference.to_string()))?;
+    pub(crate) fn source_slice_ids(
+        &self,
+        reference: &str,
+        pin_strategy: &PinStrategy,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let Some(source) = resolve_skill_reference(&self.ctx.db, reference)? else {
+            return Ok(None);
+        };
         if source.skill.is_deprecated {
             return Err(MsError::ValidationFailed(format!(
                 "source '{reference}' is deprecated without an active replacement"
@@ -1013,12 +1018,14 @@ impl<'a> MetaSkillManager<'a> {
         }
         let id = source.skill.id;
         let spec = self.read_source_spec(&id, &mut Vec::new())?;
+        Self::check_source_version(&spec, &self.canonical_pins(pin_strategy))
+            .map_err(MsError::ValidationFailed)?;
         let ids = SkillSlicer::slice(&spec)
             .slices
             .into_iter()
             .map(|slice| slice.id)
             .collect();
-        Ok((id, ids))
+        Ok(Some((id, ids)))
     }
 
     fn cache_source_spec(
