@@ -266,7 +266,9 @@ impl AppContext {
         let search_readonly_preferred = db_readonly_preferred
             || matches!(
                 cli.command,
-                crate::cli::Commands::Mcp(_) | crate::cli::Commands::Load(_)
+                crate::cli::Commands::Mcp(_)
+                    | crate::cli::Commands::Load(_)
+                    | crate::cli::Commands::Browse(_)
             )
             || matches!(
                 &cli.command,

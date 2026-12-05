@@ -3,14 +3,18 @@
 //! A rich terminal UI for browsing, searching, and previewing skills interactively.
 //! Provides two-pane layout with search, filtering, and keyboard navigation.
 
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Stdout};
 use std::time::Duration;
 
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    },
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use fsqlite::compat::RowExt;
 use ratatui::{
     Frame, Terminal,
     backend::CrosstermBackend,
@@ -21,6 +25,7 @@ use ratatui::{
 };
 
 use crate::error::{MsError, Result};
+use crate::storage::conn::ConnectionExt;
 use crate::storage::sqlite::{Database, SkillRecord};
 
 /// Focus state for TUI panels.
@@ -86,6 +91,12 @@ pub enum Action {
     Continue,
 }
 
+#[derive(Clone, Copy)]
+enum Preference {
+    Favorite,
+    Hidden,
+}
+
 /// Summary data for displaying a skill in the list.
 #[derive(Debug, Clone)]
 pub struct SkillSummary {
@@ -101,30 +112,31 @@ pub struct SkillSummary {
 impl From<&SkillRecord> for SkillSummary {
     fn from(r: &SkillRecord) -> Self {
         // Parse tags from metadata_json
-        let tags = serde_json::from_str::<serde_json::Value>(&r.metadata_json)
-            .ok()
-            .and_then(|meta| meta.get("tags")?.as_array().cloned())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
-
         Self {
             id: r.id.clone(),
             name: r.name.clone(),
             description: r.description.clone(),
             layer: normalize_layer(&r.source_layer),
             quality_score: r.quality_score,
-            tags,
+            tags: skill_tags(&r.metadata_json),
             body: r.body.clone(),
         }
     }
 }
 
+fn skill_tags(metadata: &str) -> Vec<String> {
+    serde_json::from_str::<serde_json::Value>(metadata)
+        .ok()
+        .and_then(|meta| meta.get("tags")?.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|value| value.as_str().map(String::from))
+        .collect()
+}
+
 /// TUI application state.
-pub struct BrowseTui {
+pub struct BrowseTui<'db> {
+    db: Option<&'db Database>,
     /// All loaded skills
     skills: Vec<SkillSummary>,
     /// Indices into skills after filtering
@@ -133,6 +145,8 @@ pub struct BrowseTui {
     list_state: ListState,
     /// Current search query
     search_query: String,
+    /// Text being edited before Enter applies the filter.
+    search_draft: String,
     /// Whether search box is focused
     search_focused: bool,
     /// Active filters
@@ -146,45 +160,64 @@ pub struct BrowseTui {
     /// Status message to display
     status_message: Option<String>,
     /// Favorited skill IDs
-    favorites: std::collections::HashSet<String>,
+    favorites: HashSet<String>,
     /// Hidden skill IDs
-    hidden: std::collections::HashSet<String>,
+    hidden: HashSet<String>,
     /// Whether hidden skills are currently shown
     show_hidden: bool,
 }
 
-impl BrowseTui {
+impl<'db> BrowseTui<'db> {
     /// Create a new Browse TUI with skills from the database.
-    pub fn new(db: &Database) -> Result<Self> {
-        let records = db.list_skills(1000, 0)?;
-        let skills: Vec<SkillSummary> = records.iter().map(SkillSummary::from).collect();
-        let filtered: Vec<usize> = (0..skills.len()).collect();
-
-        let mut list_state = ListState::default();
-        if !filtered.is_empty() {
-            list_state.select(Some(0));
+    pub fn new(db: &'db Database) -> Result<Self> {
+        // Select just the display fields and a bounded preview. A catalog has
+        // no fixed size limit; loading full packages here would retain every
+        // skill's body and assets for the lifetime of the browser.
+        let skills = db.conn().query_map_collect(
+            "SELECT id, name, description, source_layer, quality_score, metadata_json, \
+                    substr(body, 1, 4097) FROM skills ORDER BY modified_at DESC, id",
+            &[],
+            |row| {
+                let preview: String = row.get_typed(6)?;
+                Ok(SkillSummary {
+                    id: row.get_typed(0)?,
+                    name: row.get_typed(1)?,
+                    description: row.get_typed(2)?,
+                    layer: normalize_layer(&row.get_typed::<String>(3)?),
+                    quality_score: row.get_typed(4)?,
+                    tags: skill_tags(&row.get_typed::<String>(5)?),
+                    body: truncate(&preview, 4096),
+                })
+            },
+        )?;
+        let preferences = db.conn().query_map_collect(
+            "SELECT skill_id, preference_type FROM user_preferences",
+            &[],
+            |row| Ok((row.get_typed::<String>(0)?, row.get_typed::<String>(1)?)),
+        )?;
+        let mut app = Self::from_skills(skills, Some(db));
+        for (id, preference) in preferences {
+            match preference.as_str() {
+                "favorite" => {
+                    app.favorites.insert(id);
+                }
+                "hidden" => {
+                    app.hidden.insert(id);
+                }
+                _ => {}
+            }
         }
-
-        Ok(Self {
-            skills,
-            filtered,
-            list_state,
-            search_query: String::new(),
-            search_focused: false,
-            filters: Filters::default(),
-            focus: FocusPanel::List,
-            detail_scroll: 0,
-            show_help: false,
-            status_message: None,
-            favorites: std::collections::HashSet::new(),
-            hidden: std::collections::HashSet::new(),
-            show_hidden: false,
-        })
+        app.apply_filters();
+        Ok(app)
     }
 
     /// Create a BrowseTui with pre-loaded skills (for testing).
     #[cfg(test)]
     pub fn with_test_skills(skills: Vec<SkillSummary>) -> Self {
+        Self::from_skills(skills, None)
+    }
+
+    fn from_skills(skills: Vec<SkillSummary>, db: Option<&'db Database>) -> Self {
         let filtered: Vec<usize> = (0..skills.len()).collect();
         let mut list_state = ListState::default();
         if !filtered.is_empty() {
@@ -192,18 +225,20 @@ impl BrowseTui {
         }
 
         Self {
+            db,
             skills,
             filtered,
             list_state,
             search_query: String::new(),
+            search_draft: String::new(),
             search_focused: false,
             filters: Filters::default(),
             focus: FocusPanel::List,
             detail_scroll: 0,
             show_help: false,
             status_message: None,
-            favorites: std::collections::HashSet::new(),
-            hidden: std::collections::HashSet::new(),
+            favorites: HashSet::new(),
+            hidden: HashSet::new(),
             show_hidden: false,
         }
     }
@@ -217,7 +252,9 @@ impl BrowseTui {
             terminal.draw(|f| self.draw(f))?;
 
             if event::poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = event::read()? {
+                if let Event::Key(key) = event::read()?
+                    && key.kind != KeyEventKind::Release
+                {
                     match self.handle_key(key.code, key.modifiers) {
                         Action::Quit => return Ok(None),
                         Action::Load(skill_id) => return Ok(Some(skill_id)),
@@ -279,7 +316,7 @@ impl BrowseTui {
         };
 
         let search_text = if self.search_focused {
-            format!("{}_", self.search_query)
+            format!("{}_", self.search_draft)
         } else if self.search_query.is_empty() {
             "Type / to search...".to_string()
         } else {
@@ -346,6 +383,14 @@ impl BrowseTui {
                     ),
                     Span::styled(fav_prefix, Style::default().fg(Color::Yellow)),
                     Span::raw(truncate(&s.name, 30)),
+                    Span::styled(
+                        if self.hidden.contains(&s.id) {
+                            " [hidden]"
+                        } else {
+                            ""
+                        },
+                        Style::default().fg(Color::DarkGray),
+                    ),
                 ]))
             })
             .collect();
@@ -552,6 +597,7 @@ impl BrowseTui {
             KeyCode::Char('q') => return Action::Quit,
             KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => return Action::Quit,
             KeyCode::Char('/') => {
+                self.search_draft.clone_from(&self.search_query);
                 self.search_focused = true;
                 return Action::Continue;
             }
@@ -587,6 +633,7 @@ impl BrowseTui {
         match key {
             KeyCode::Enter => {
                 self.search_focused = false;
+                self.search_query = std::mem::take(&mut self.search_draft);
                 self.apply_filters();
                 self.status_message = if self.search_query.is_empty() {
                     Some("Search cleared".to_string())
@@ -596,13 +643,13 @@ impl BrowseTui {
             }
             KeyCode::Esc => {
                 self.search_focused = false;
-                // Don't apply changes on Esc
+                self.search_draft.clear();
             }
             KeyCode::Char(c) => {
-                self.search_query.push(c);
+                self.search_draft.push(c);
             }
             KeyCode::Backspace => {
-                self.search_query.pop();
+                self.search_draft.pop();
             }
             _ => {}
         }
@@ -635,39 +682,14 @@ impl BrowseTui {
                 return self.load_selected();
             }
             KeyCode::Char('f') => {
-                if let Some(selected_idx) = self.list_state.selected() {
-                    if let Some(&skill_idx) = self.filtered.get(selected_idx) {
-                        if let Some(skill) = self.skills.get(skill_idx) {
-                            let id = skill.id.clone();
-                            if self.favorites.remove(&id) {
-                                self.status_message = Some(format!("Unfavorited: {id}"));
-                            } else {
-                                self.favorites.insert(id.clone());
-                                self.status_message = Some(format!("Favorited: {id}"));
-                            }
-                        }
-                    }
-                }
+                self.toggle_preference(Preference::Favorite);
             }
             KeyCode::Char('h') => {
-                if let Some(selected_idx) = self.list_state.selected() {
-                    if let Some(&skill_idx) = self.filtered.get(selected_idx) {
-                        if let Some(skill) = self.skills.get(skill_idx) {
-                            let id = skill.id.clone();
-                            if self.hidden.remove(&id) {
-                                self.status_message = Some(format!("Unhidden: {id}"));
-                            } else {
-                                self.hidden.insert(id.clone());
-                                self.status_message = Some(format!("Hidden: {id}"));
-                            }
-                            self.apply_filters();
-                        }
-                    }
-                }
+                self.toggle_preference(Preference::Hidden);
             }
             KeyCode::Char('H') => {
                 self.show_hidden = !self.show_hidden;
-                self.apply_filters();
+                self.refilter_visibility();
                 self.status_message = Some(if self.show_hidden {
                     "Showing hidden skills".to_string()
                 } else {
@@ -738,14 +760,60 @@ impl BrowseTui {
     }
 
     fn load_selected(&self) -> Action {
-        if let Some(selected_idx) = self.list_state.selected() {
-            if let Some(&skill_idx) = self.filtered.get(selected_idx) {
-                if let Some(skill) = self.skills.get(skill_idx) {
-                    return Action::Load(skill.id.clone());
-                }
+        self.selected_skill()
+            .map_or(Action::Continue, |skill| Action::Load(skill.id.clone()))
+    }
+
+    fn selected_skill(&self) -> Option<&SkillSummary> {
+        self.skills
+            .get(*self.filtered.get(self.list_state.selected()?)?)
+    }
+
+    fn toggle_preference(&mut self, preference: Preference) {
+        let Some(id) = self.selected_skill().map(|skill| skill.id.clone()) else {
+            return;
+        };
+        let (ids, kind, add_label, remove_label) = match preference {
+            Preference::Favorite => (&mut self.favorites, "favorite", "Favorited", "Unfavorited"),
+            Preference::Hidden => (&mut self.hidden, "hidden", "Hidden", "Unhidden"),
+        };
+        let enable = !ids.contains(&id);
+        if let Some(db) = self.db {
+            let saved = if enable {
+                db.set_user_preference(&id, kind).map(|_| ())
+            } else {
+                db.remove_user_preference(&id, kind).map(|_| ())
+            };
+            if let Err(err) = saved {
+                self.status_message = Some(format!("Could not save {kind} for {id}: {err}"));
+                return;
             }
         }
-        Action::Continue
+        let label = if enable {
+            ids.insert(id.clone());
+            add_label
+        } else {
+            ids.remove(&id);
+            remove_label
+        };
+        self.status_message = Some(format!("{label}: {id}"));
+        if matches!(preference, Preference::Hidden) {
+            self.refilter_visibility();
+        }
+    }
+
+    fn refilter_visibility(&mut self) {
+        let old_pos = self.list_state.selected().unwrap_or(0);
+        let old_skill = self.filtered.get(old_pos).copied();
+        self.apply_filters();
+        if !self.filtered.is_empty() {
+            let position = self
+                .filtered
+                .iter()
+                .position(|&idx| Some(idx) == old_skill)
+                .unwrap_or_else(|| old_pos.min(self.filtered.len() - 1));
+            self.list_state.select(Some(position));
+        }
     }
 
     fn apply_filters(&mut self) {
@@ -1181,6 +1249,13 @@ mod tests {
         assert!(!app.search_focused);
         assert_eq!(app.search_query, "sk");
         assert_eq!(app.status_message.as_deref(), Some("Searching: sk"));
+
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::empty());
+        app.handle_key(KeyCode::Char('z'), KeyModifiers::empty());
+        app.handle_key(KeyCode::Esc, KeyModifiers::empty());
+        app.handle_key(KeyCode::Char('H'), KeyModifiers::empty());
+        assert_eq!(app.search_query, "sk");
+        assert_eq!(app.filtered_count(), 2);
     }
 
     #[test]
@@ -1243,5 +1318,50 @@ mod tests {
         app.handle_list_key(KeyCode::Char('H'));
         assert!(app.show_hidden);
         assert_eq!(app.filtered_count(), 2);
+    }
+
+    #[test]
+    fn browser_loads_the_whole_catalog_and_round_trips_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ms.db");
+        let db = Database::open(&path).unwrap();
+        db.with_transaction(|db| {
+            for index in 0..=1000 {
+                let id = format!("skill-{index:04}");
+                db.conn().execute_compat(
+                    "INSERT INTO skills (id, name, description, source_path, source_layer, \
+                       content_hash, body, metadata_json, assets_json, token_count, \
+                       quality_score, indexed_at, modified_at) VALUES \
+                       (?1, ?1, '', '', 'project', '', 'body', '{}', '{}', 1, 0.5, '', '')",
+                    crate::ms_params![id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.set_user_preference("skill-0000", "hidden").unwrap();
+        db.set_user_preference("skill-1000", "favorite").unwrap();
+
+        let mut app = BrowseTui::new(&db).unwrap();
+        assert_eq!(app.filtered_count(), 1000);
+        app.set_search_query("skill-1000");
+        assert_eq!(app.load_selected(), Action::Load("skill-1000".into()));
+        assert!(app.favorites.contains("skill-1000"));
+        app.handle_list_key(KeyCode::Char('f'));
+        app.handle_list_key(KeyCode::Char('h'));
+        assert_eq!(app.filtered_count(), 0);
+        drop(app);
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        assert!(!db.has_user_preference("skill-1000", "favorite").unwrap());
+        let mut app = BrowseTui::new(&db).unwrap();
+        app.set_search_query("skill-1000");
+        assert_eq!(app.filtered_count(), 0);
+        app.handle_list_key(KeyCode::Char('H'));
+        app.handle_list_key(KeyCode::Char('h'));
+        app.handle_list_key(KeyCode::Char('f'));
+        assert!(!db.has_user_preference("skill-1000", "hidden").unwrap());
+        assert!(db.has_user_preference("skill-1000", "favorite").unwrap());
     }
 }

@@ -6,6 +6,7 @@
 use clap::Args;
 
 use crate::app::AppContext;
+use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill, output_human};
 use crate::cli::output::OutputFormat;
 use crate::error::{MsError, Result};
 
@@ -70,15 +71,33 @@ pub fn run(ctx: &AppContext, args: &BrowseArgs) -> Result<()> {
     // Run the TUI and capture any loaded skill
     let result = crate::tui::browse::run_browse_tui_with_query(&ctx.db, initial_query)?;
 
-    // If a skill was selected, output its content
+    // Load the selected catalog entry after restoring the terminal. Use full
+    // disclosure for the body, applying the same composition, conditions,
+    // prerequisite loading, and usage tracking as an explicit full load.
     if let Some(skill_id) = result {
-        let skill = ctx
-            .db
-            .get_skill(&skill_id)?
-            .ok_or_else(|| MsError::SkillNotFound(skill_id.clone()))?;
-
-        // Output the skill body
-        println!("{}", skill.body);
+        let load_args = LoadArgs {
+            skill: Some(skill_id.clone()),
+            auto: false,
+            no_track: false,
+            threshold: None,
+            max_skills: None,
+            confirm: false,
+            dry_run: false,
+            level: None,
+            pack: None,
+            mode: CliPackMode::Balanced,
+            contract: None,
+            contract_id: None,
+            max_per_group: 2,
+            full: true,
+            complete: false,
+            deps: DepsMode::Auto,
+            experiment_id: None,
+            variant_id: None,
+            for_ntm: false,
+        };
+        let loaded = load_skill(ctx, &load_args, &skill_id)?;
+        output_human(ctx, &loaded, &load_args)?;
     }
 
     Ok(())
