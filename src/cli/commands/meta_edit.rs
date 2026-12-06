@@ -74,8 +74,11 @@ pub(super) fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
     let rows = document
         .get_mut("slices")
         .ok_or_else(|| MsError::InvalidSkill("missing slices".into()))?;
+    // Keep the settings and position of an explicit row while this edit replaces
+    // its last ID. A saved empty selection already means disclosure by level.
+    let mut emptied = vec![false; source_rows(rows).count()];
     for selector in &args.remove {
-        remove_selection(rows, selector)?;
+        remove_selection(rows, selector, &mut emptied)?;
     }
     let manager = MetaSkillManager::new(ctx);
     for selector in &args.add {
@@ -90,7 +93,12 @@ pub(super) fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
                 .trim()
                 .to_owned(),
         );
-        add_selection(rows, &source, &names, &ids)?;
+        add_selection(rows, &source, &names, &ids, &mut emptied)?;
+    }
+    for (i, pending_removal) in emptied.into_iter().enumerate().rev() {
+        if pending_removal {
+            remove_row(rows, i);
+        }
     }
 
     // Validate the entire edit before publishing, including removal of the last source.
@@ -143,6 +151,7 @@ fn add_selection(
     source: &str,
     names: &HashSet<String>,
     ids: &[String],
+    emptied: &mut Vec<bool>,
 ) -> Result<()> {
     let matches: Vec<_> = source_rows(rows)
         .filter(|(_, name)| names.contains(*name))
@@ -161,10 +170,11 @@ fn add_selection(
             } else if let Some(array) = rows.as_array_mut() {
                 array.push(table.into_inline_table());
             }
+            emptied.push(false);
         }
         [index] => {
             let selected = rows[*index].get_mut("slice_ids").and_then(Item::as_array_mut)
-                .filter(|array| !array.is_empty())
+                .filter(|array| emptied[*index] || !array.is_empty())
                 .ok_or_else(|| MsError::ValidationFailed(format!(
                     "'{source}' uses a disclosure level; remove its source entry before replacing it with explicit slices"
                 )))?;
@@ -176,6 +186,7 @@ fn add_selection(
                     selected.push(id.as_str());
                 }
             }
+            emptied[*index] = false;
         }
         _ => {
             return Err(MsError::ValidationFailed(format!(
@@ -186,11 +197,12 @@ fn add_selection(
     Ok(())
 }
 
-fn remove_selection(rows: &mut Item, selector: &str) -> Result<()> {
+fn remove_selection(rows: &mut Item, selector: &str, emptied: &mut Vec<bool>) -> Result<()> {
     let (source, patterns) = selector.split_once(':').unwrap_or((selector, "*"));
     let source = source.trim();
+    let remove_source = patterns.trim() == "*";
     let indices: Vec<_> = source_rows(rows)
-        .filter(|(_, name)| *name == source)
+        .filter(|(i, name)| *name == source && (remove_source || !emptied[*i]))
         .map(|(i, _)| i)
         .collect();
     if indices.is_empty() {
@@ -198,7 +210,6 @@ fn remove_selection(rows: &mut Item, selector: &str) -> Result<()> {
             "no saved reference to '{source}'"
         )));
     }
-    let remove_source = patterns.trim() == "*";
     let mut removed = HashSet::new();
     if !remove_source {
         let mut available = Vec::new();
@@ -210,19 +221,21 @@ fn remove_selection(rows: &mut Item, selector: &str) -> Result<()> {
         removed.extend(super::select_slice_ids(source, &available, patterns)?);
     }
     for i in indices.into_iter().rev() {
-        if !remove_source
-            && let Some(ids) = rows[i].get_mut("slice_ids").and_then(Item::as_array_mut)
-        {
+        if remove_source {
+            remove_row(rows, i);
+            emptied.remove(i);
+        } else if let Some(ids) = rows[i].get_mut("slice_ids").and_then(Item::as_array_mut) {
             ids.retain(|value| value.as_str().is_none_or(|id| !removed.contains(id)));
-            if !ids.is_empty() {
-                continue;
-            }
-        }
-        if let Some(tables) = rows.as_array_of_tables_mut() {
-            tables.remove(i);
-        } else if let Some(array) = rows.as_array_mut() {
-            array.remove(i);
+            emptied[i] = ids.is_empty();
         }
     }
     Ok(())
+}
+
+fn remove_row(rows: &mut Item, i: usize) {
+    if let Some(tables) = rows.as_array_of_tables_mut() {
+        tables.remove(i);
+    } else if let Some(array) = rows.as_array_mut() {
+        array.remove(i);
+    }
 }

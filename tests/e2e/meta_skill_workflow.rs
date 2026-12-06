@@ -319,6 +319,53 @@ fn edit_meta_skill_repairs_stale_slices_and_preserves_source_settings() -> Resul
 }
 
 #[test]
+fn replacing_a_sources_last_slice_preserves_its_policy() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("meta_replace_last_slice")?;
+    let source_id = "tracked-alpha";
+    let mut policy = source_ref(source_id, &["obsolete"], true);
+    policy.conditions.push(SliceCondition::FileExists {
+        value: "enable-alpha".into(),
+    });
+    write_meta(
+        &fixture,
+        vec![policy, source_ref("tracked-beta", &["beta-one"], false)],
+    )?;
+    let path = fixture.ms_root.join(format!("meta-skills/{KIT}.toml"));
+    let before = fs::read_to_string(&path)?.replacen(
+        "[[slices]]",
+        "[[slices]] # Keep this source policy",
+        1,
+    );
+    fs::write(&path, before)?;
+    let replaced = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "edit",
+        KIT,
+        "--remove",
+        "tracked-alpha:obsolete",
+        "--add",
+        "tracked-alpha:alpha-two",
+    ]);
+    fixture.assert_success(&replaced, "replace the last stale ID in place");
+    let saved = fs::read_to_string(&path)?;
+    assert!(saved.contains("# Keep this source policy"));
+    let parsed = ms::meta_skills::MetaSkillParser::parse_path(&path)?;
+    assert_eq!(parsed.slices.len(), 2);
+    let first = &parsed.slices[0];
+    assert_eq!(first.skill_id, source_id);
+    assert_eq!(first.slice_ids, ["alpha-two"]);
+    assert!(first.required);
+    assert_eq!(first.priority, 10);
+    assert_eq!(first.level, Some(MetaDisclosureLevel::Deep));
+    assert!(matches!(
+        first.conditions.as_slice(),
+        [SliceCondition::FileExists { value }] if value == "enable-alpha"
+    ));
+    Ok(())
+}
+
+#[test]
 fn diagnose_meta_skill_slice_drift_and_optional_sources() -> Result<()> {
     let mut fixture = setup_tracking_fixture("meta_validate_drift")?;
     write_meta(
