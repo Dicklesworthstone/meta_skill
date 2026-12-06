@@ -378,10 +378,16 @@ reads their current content on each load.
 
 ```bash
 ms meta create frontend-polish --from 'ui-guidelines:rule-*,checklist-*' --from accessibility
+ms meta edit frontend-polish --remove ui-guidelines:rule-obsolete --add 'ui-guidelines:rule-focus*'
 ms meta show frontend-polish
 ms meta doctor frontend-polish  # Check source versions and slice IDs after reindexing
 ms load frontend-polish --pack 1200
 ```
+
+Edits remove saved references first, then add slices from the current index.
+This lets you replace a retired source in one command. A bare `--remove SOURCE`
+removes its entire entry. The command preserves the definition if a selector
+fails or the edit would leave it empty.
 
 ### Context-Aware Auto-Loading
 

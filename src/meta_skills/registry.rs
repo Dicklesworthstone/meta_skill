@@ -11,6 +11,7 @@ use super::types::MetaSkill;
 #[derive(Debug, Default)]
 pub struct MetaSkillRegistry {
     meta_skills: HashMap<String, MetaSkill>,
+    source_files: HashMap<String, Vec<PathBuf>>,
     tag_index: HashMap<String, Vec<String>>,
     tech_stack_index: HashMap<String, Vec<String>>,
 }
@@ -112,10 +113,7 @@ impl MetaSkillRegistry {
         let mut count = 0usize;
         for path in paths {
             if path.is_file() {
-                if let Some(meta) = parse_if_meta_skill(path)? {
-                    self.insert(meta)?;
-                    count += 1;
-                }
+                count += usize::from(self.load_file(path)?);
                 continue;
             }
 
@@ -129,14 +127,49 @@ impl MetaSkillRegistry {
                     if !entry_path.is_file() {
                         continue;
                     }
-                    if let Some(meta) = parse_if_meta_skill(entry_path)? {
-                        self.insert(meta)?;
-                        count += 1;
-                    }
+                    count += usize::from(self.load_file(entry_path)?);
                 }
             }
         }
         Ok(count)
+    }
+
+    fn load_file(&mut self, path: &Path) -> Result<bool> {
+        let Some(meta) = parse_if_meta_skill(path)? else {
+            return Ok(false);
+        };
+        let id = meta.id.clone();
+        self.insert(meta)?;
+        self.source_files
+            .entry(id)
+            .or_default()
+            .push(path.to_path_buf());
+        Ok(true)
+    }
+
+    /// Resolve one physical file for an edit, even when discovery roots overlap.
+    pub(crate) fn definition_path(&self, id: &str) -> Result<PathBuf> {
+        let paths = self
+            .source_files
+            .get(id)
+            .ok_or_else(|| MsError::NotFound(format!("meta-skill: {id}")))?;
+        let mut paths = paths
+            .iter()
+            .map(std::fs::canonicalize)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        paths.sort();
+        paths.dedup();
+        match paths.as_slice() {
+            [path] => Ok(path.clone()),
+            _ => Err(MsError::ValidationFailed(format!(
+                "multiple definitions for '{id}'; pass the intended TOML file to ms meta edit: {}",
+                paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
     }
 
     #[must_use]
@@ -179,7 +212,7 @@ fn parse_if_meta_skill(path: &Path) -> Result<Option<MetaSkill>> {
         return Ok(None);
     }
 
-    let meta = MetaSkillParser::parse_path(path)?;
+    let meta = MetaSkillParser::parse_str(&content, path)?;
     Ok(Some(meta))
 }
 

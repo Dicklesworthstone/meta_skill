@@ -19,6 +19,9 @@ use crate::security::contains_sensitive_data;
 use crate::security::secret_scanner::{contains_secrets, redact_secrets};
 use crate::utils::format::truncate_string;
 
+#[path = "meta_edit.rs"]
+mod edit;
+
 #[derive(Args, Debug)]
 pub struct MetaArgs {
     #[command(subcommand)]
@@ -29,6 +32,8 @@ pub struct MetaArgs {
 pub enum MetaCommand {
     /// Compose a reusable meta-skill from indexed skill slices
     Create(CreateArgs),
+    /// Add or remove source slices in an existing meta-skill
+    Edit(edit::EditArgs),
     /// List available meta-skills
     List(ListArgs),
     /// Show details of a meta-skill
@@ -169,6 +174,7 @@ pub struct ValidateArgs {
 pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
     match &args.command {
         MetaCommand::Create(create_args) => run_create(ctx, create_args),
+        MetaCommand::Edit(edit_args) => edit::run(ctx, edit_args),
         MetaCommand::List(list_args) => run_list(ctx, list_args),
         MetaCommand::Show(show_args) => run_show(ctx, show_args),
         MetaCommand::Load(load_args) => run_load(ctx, load_args),
@@ -206,11 +212,7 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
     let manager = MetaSkillManager::new(ctx);
     let mut slices: Vec<MetaSkillSliceRef> = Vec::new();
     for selector in &args.from {
-        let (reference, patterns) = selector.split_once(':').unwrap_or((selector, "*"));
-        let (skill_id, available) = manager
-            .source_slice_ids(reference.trim(), &Default::default())?
-            .ok_or_else(|| MsError::SkillNotFound(reference.to_string()))?;
-        let selected = select_slice_ids(&skill_id, &available, patterns)?;
+        let (skill_id, selected) = resolve_selection(&manager, selector, &Default::default())?;
         if let Some(existing) = slices.iter_mut().find(|entry| entry.skill_id == skill_id) {
             for id in selected {
                 if !existing.slice_ids.contains(&id) {
@@ -266,6 +268,19 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
     }
     println!("Created {} at {}", args.id, path.display());
     Ok(())
+}
+
+fn resolve_selection(
+    manager: &MetaSkillManager<'_>,
+    selector: &str,
+    pins: &crate::meta_skills::PinStrategy,
+) -> Result<(String, Vec<String>)> {
+    let (reference, patterns) = selector.split_once(':').unwrap_or((selector, "*"));
+    let (id, available) = manager
+        .source_slice_ids(reference.trim(), pins)?
+        .ok_or_else(|| MsError::SkillNotFound(reference.to_string()))?;
+    let selected = select_slice_ids(&id, &available, patterns)?;
+    Ok((id, selected))
 }
 
 fn select_slice_ids(skill_id: &str, available: &[String], patterns: &str) -> Result<Vec<String>> {

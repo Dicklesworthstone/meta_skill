@@ -242,6 +242,83 @@ fn create_meta_skill_from_selected_slices_then_load_it() -> Result<()> {
 }
 
 #[test]
+fn edit_meta_skill_repairs_stale_slices_and_preserves_source_settings() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("meta_edit")?;
+    write_meta(
+        &fixture,
+        vec![
+            source_ref("tracked-alpha", &["alpha-one", "obsolete"], true),
+            source_ref("removed-skill", &["old"], false),
+        ],
+    )?;
+    let path = fixture.ms_root.join(format!("meta-skills/{KIT}.toml"));
+    let original = fs::read_to_string(&path)?.replacen(
+        "[meta_skill]",
+        "# Authored by the team\n[meta_skill]\nteam_field = 7",
+        1,
+    );
+    fs::write(&path, original)?;
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "edit",
+        KIT,
+        "--remove",
+        "removed-skill",
+        "--remove",
+        "tracked-alpha:obsolete",
+        "--add",
+        "tracked-alpha:alpha-two",
+        "--add",
+        "tracked-beta:beta-*",
+    ]);
+    fixture.assert_success(&output, "repair and extend kit");
+    let report = output.json();
+    assert_eq!(report["changed"], true);
+    assert_eq!(
+        report["slices"][0]["slice_ids"],
+        serde_json::json!(["alpha-one", "alpha-two"])
+    );
+    assert_eq!(report["slices"][0]["required"], true);
+    assert_eq!(report["slices"][0]["priority"], 10);
+    assert_eq!(report["slices"][1]["skill_id"], "tracked-beta");
+    let updated = fs::read_to_string(&path)?;
+    assert!(updated.contains("# Authored by the team"));
+    assert!(updated.contains("team_field = 7"));
+    let load = fixture.run_ms(&["--robot", "load", KIT, "--no-track", "--pack", "600"]);
+    fixture.assert_success(&load, "load edited kit");
+    let loaded = load.json();
+    assert!(
+        loaded["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("BETA_GUIDANCE")
+    );
+
+    let repeat = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "edit",
+        path.to_str().unwrap(),
+        "--add",
+        "tracked-beta:beta-one",
+    ]);
+    fixture.assert_success(&repeat, "idempotent add by path");
+    assert_eq!(repeat.json()["changed"], false);
+    for changes in [
+        ["--remove", "tracked-alpha", "--add", "tracked-beta:typo"],
+        ["--remove", "tracked-alpha", "--remove", "tracked-beta"],
+    ] {
+        let mut command = vec!["--robot", "meta", "edit", KIT];
+        command.extend(changes);
+        assert!(!fixture.run_ms(&command).success);
+        assert_eq!(fs::read_to_string(&path)?, updated);
+    }
+    Ok(())
+}
+
+#[test]
 fn diagnose_meta_skill_slice_drift_and_optional_sources() -> Result<()> {
     let mut fixture = setup_tracking_fixture("meta_validate_drift")?;
     write_meta(
