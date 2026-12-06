@@ -288,6 +288,12 @@ fn self_mining_preview_and_retry_preserve_archive_history() -> Result<()> {
     assert_eq!(deferred["updated"], false);
     assert_eq!(head()?, published_head);
 
+    fs::write(fixture.ms_root.join("session_marks.json"), "{")?;
+    let invalid_marks = fixture.run_ms_with_env(&["--robot", "meta", "update"], &env);
+    assert!(
+        !invalid_marks.success,
+        "enabled session mining must validate marks"
+    );
     let local_only =
         fixture.run_ms_with_env(&["--robot", "meta", "update", "--max-sessions", "0"], &env);
     fixture.assert_success(&local_only, "explicitly mine local usage alone");

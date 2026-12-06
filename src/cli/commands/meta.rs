@@ -813,16 +813,21 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
     let mut lines_refused = 0usize;
     let mut cass_error = None;
     let mut session_errors: Vec<String> = Vec::new();
-    let excluded: HashSet<_> = super::cross_project::load_session_marks(&ctx.ms_root)?
-        .into_iter()
-        .filter(super::cross_project::SessionMarkRecord::excludes_positive_evidence)
-        .map(|mark| mark.session_id)
-        .collect();
+    let client = crate::cass::CassClient::from_context(ctx);
+    let use_sessions = client.is_enabled() && args.max_sessions > 0;
+    let excluded: HashSet<_> = if use_sessions {
+        super::cross_project::load_session_marks(&ctx.ms_root)?
+            .into_iter()
+            .filter(super::cross_project::SessionMarkRecord::excludes_positive_evidence)
+            .map(|mark| mark.session_id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let mut seen = HashSet::new();
 
     // 1. Try mining CASS sessions for `ms` CLI usage patterns (honoring config & SafetyGate)
-    let client = crate::cass::CassClient::from_context(ctx);
-    let sessions = if client.is_enabled() && args.max_sessions > 0 {
+    let sessions = if use_sessions {
         client.search(
             "ms search OR ms load OR ms suggest",
             args.max_sessions.saturating_add(excluded.len()),
@@ -832,13 +837,13 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
     };
     match sessions {
         Ok(matches) => {
+            let excluded_paths =
+                crate::cass::client::marked_source_paths(&matches, |key| excluded.contains(key));
             for m in &matches {
                 if sessions_examined >= args.max_sessions {
                     break;
                 }
-                if m.source_keys().iter().any(|key| excluded.contains(*key))
-                    || !seen.insert(&m.path)
-                {
+                if excluded_paths.contains(&m.path) || !seen.insert(&m.path) {
                     continue;
                 }
                 match client.get_session(&m.path) {

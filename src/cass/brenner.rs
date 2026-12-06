@@ -1027,12 +1027,15 @@ impl BrennerWizard {
 
     /// Set session search results
     pub fn set_session_results(&mut self, mut new_results: Vec<SessionMatch>) {
-        new_results.retain(|hit| {
-            !hit.source_keys()
-                .iter()
-                .any(|&key| self.source_marks.excluded.contains(key))
+        let excluded_paths = super::client::marked_source_paths(&new_results, |key| {
+            self.source_marks.excluded.contains(key)
         });
+        new_results.retain(|hit| !excluded_paths.contains(&hit.path));
+        // Put an exemplary alias first so the representative for its path
+        // retains its mark in the selection UI and checkpoint.
         new_results.sort_by_key(|hit| !self.is_exemplary(hit));
+        let mut seen = HashSet::new();
+        new_results.retain(|hit| seen.insert(hit.path.clone()));
         new_results.truncate(self.config.max_sessions);
         if self.redact {
             for result in &mut new_results {

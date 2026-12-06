@@ -332,6 +332,8 @@ case "$1:$2" in
 search:support|search:'"cargo test"') echo '{"hits":[{"source_path":"/sessions/one.jsonl"},{"source_path":"/sessions/copy.jsonl"},{"source_path":"/sessions/two.jsonl"},{"source_path":"/sessions/unrelated.jsonl"}]}' ;;
 search:counter) echo '{"hits":[{"source_path":"/sessions/one.jsonl"}]}' ;;
 search:boundary) echo '{"hits":[{"source_path":"/sessions/two.jsonl"}]}' ;;
+search:alias-first) echo '{"hits":[{"session_id":"ordinary","path":"/never-export"},{"session_id":"first","path":"/sessions/two.jsonl"},{"session_id":"second","path":"/sessions/two.jsonl"},{"path":"/sessions/one.jsonl"}]}' ;;
+search:alias-later) echo '{"hits":[{"session_id":"blocked","path":"/never-export"},{"session_id":"counterexample","path":"/sessions/two.jsonl"}]}' ;;
 search:*) echo '{"hits":[]}' ;;
 export:/sessions/one.jsonl|export:/sessions/copy.jsonl) echo '[{"role":"user","content":"First workspace"},{"role":"assistant","content":"Validate first workspace","tool_calls":[{"id":"one","name":"Bash","arguments":{"command":"cargo test"}}]}]' ;;
 export:/sessions/two.jsonl) echo '[{"role":"user","content":"Second independent workspace"},{"role":"assistant","content":"Validate second workspace","tool_calls":[{"id":"two","name":"Bash","arguments":{"command":"cargo test"}}]}]' ;;
@@ -348,6 +350,55 @@ esac
     )?;
     fs::set_permissions(&dcg, fs::Permissions::from_mode(0o755))?;
     Ok((cass, dcg))
+}
+
+#[cfg(unix)]
+#[test]
+fn alias_marks_apply_across_queries_before_export_or_positive_credit() -> Result<()> {
+    let mut fixture = E2EFixture::new("uncertainty_marked_alias");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let mut item = candidate("aliases");
+    item["suggested_queries"] = json!([
+        {"id":"first","query_type":"positive","query":"alias-first","expected_evidence":"occurrences","priority":3,"executed":false},
+        {"id":"later","query_type":"positive","query":"alias-later","expected_evidence":"occurrences","priority":2,"executed":false}
+    ]);
+    seed_queue(&fixture, &[item])?;
+    for (id, mark) in [
+        ("blocked", "--ignore"),
+        ("counterexample", "--anti-pattern"),
+    ] {
+        let marked = fixture.run_ms(&["--robot", "mark", id, mark]);
+        fixture.assert_success(&marked, "mark alias");
+    }
+    let (cass, dcg) = mining_binaries(&fixture)?;
+    let resolved = fixture.run_ms_with_env(
+        &["--robot", "uncertainties", "resolve", "aliases", "--mine"],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(
+        &resolved,
+        "ignore blocked paths and classify counterexamples",
+    );
+    let item = &resolved.json()["item"];
+    let observations = item["assessment"]["observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 2, "{item}");
+    assert!(
+        observations
+            .iter()
+            .any(|o| o["session_id"] == "two" && o["query_type"] == "negative")
+    );
+    assert!(
+        observations
+            .iter()
+            .any(|o| o["session_id"] == "one" && o["query_type"] == "positive")
+    );
+    assert_eq!(item["suggested_queries"][0]["results"]["sessions_found"], 2);
+    assert_eq!(item["suggested_queries"][1]["results"]["sessions_found"], 1);
+    Ok(())
 }
 
 #[cfg(unix)]

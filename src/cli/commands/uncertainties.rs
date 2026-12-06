@@ -629,15 +629,33 @@ pub(super) fn gather_evidence(
 ) -> Result<Vec<EvidenceObservation>> {
     let key = semantic_pattern_key(&item.pattern_candidate.pattern_type)?;
     let mut observed = Vec::new();
+    let mut observed_types = HashSet::new();
     let mut examined = HashMap::new();
+    let mut ignored_paths = HashSet::new();
+    let mut negative_paths = HashSet::new();
+    let mut batches = Vec::new();
     for query in &mut item.suggested_queries {
         if query.superseded_by.is_some() || only_query.is_some_and(|id| id != query.id) {
             continue;
         }
         let started = Instant::now();
-        let mut hits = client.search(query.cass_query.as_deref().unwrap_or(&query.query), 5)?;
-        hits.retain(|hit| !hit.source_keys().iter().any(|&key| ignored.contains(key)));
-        let mut ignored_paths = HashSet::new();
+        let hits = client.search(query.cass_query.as_deref().unwrap_or(&query.query), 5)?;
+        // Another query may return a marked alias of a path already found.
+        // Resolve the policy before exporting any of these transcripts.
+        ignored_paths.extend(crate::cass::client::marked_source_paths(&hits, |key| {
+            ignored.contains(key)
+        }));
+        negative_paths.extend(crate::cass::client::marked_source_paths(&hits, |key| {
+            excluded.contains(key)
+        }));
+        batches.push((query, hits, started.elapsed()));
+    }
+    for (query, mut hits, search_time) in batches {
+        let started = Instant::now();
+        let mut seen_paths = HashSet::new();
+        hits.retain(|hit| {
+            !ignored_paths.contains(&hit.path) && seen_paths.insert(hit.path.clone())
+        });
         for hit in &hits {
             if !examined.contains_key(&hit.path) {
                 let source = client.get_session(&hit.path)?;
@@ -662,12 +680,15 @@ pub(super) fn gather_evidence(
             let query_type = if *tainted
                 || excluded.contains(&source.id)
                 || excluded.contains(&source.path)
-                || hit.source_keys().iter().any(|&key| excluded.contains(key))
+                || negative_paths.contains(&hit.path)
             {
                 QueryType::Negative
             } else {
                 query.query_type
             };
+            if !observed_types.insert((hit.path.clone(), query_type)) {
+                continue;
+            }
             observed.push(EvidenceObservation {
                 query_type,
                 session_id: source.id.clone(),
@@ -683,7 +704,8 @@ pub(super) fn gather_evidence(
             sessions_found: hits.len(),
             session_ids: hits.iter().map(|hit| hit.session_id.clone()).collect(),
             relevance_scores: hits.iter().map(|hit| hit.score).collect(),
-            execution_time_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            execution_time_ms: u64::try_from((search_time + started.elapsed()).as_millis())
+                .unwrap_or(u64::MAX),
         });
     }
     Ok(observed)

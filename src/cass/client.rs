@@ -1180,6 +1180,18 @@ impl SessionMatch {
     }
 }
 
+/// Each search row can name the same export differently. Resolve marks across
+/// all matching rows before selecting or fetching the first row for a path.
+pub(crate) fn marked_source_paths(
+    hits: &[SessionMatch],
+    is_marked: impl Fn(&str) -> bool,
+) -> std::collections::HashSet<String> {
+    hits.iter()
+        .filter(|hit| hit.source_keys().into_iter().any(&is_marked))
+        .map(|hit| hit.path.clone())
+        .collect()
+}
+
 /// Full session content
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {

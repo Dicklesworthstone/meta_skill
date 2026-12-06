@@ -1008,18 +1008,15 @@ impl SpecificToGeneralTransformer {
         mut fetch: impl FnMut(&str) -> Result<Session>,
     ) -> Result<VerifiedInstances> {
         let seed_embedding = self.embedder.embed(&seed.content);
-        let mut paths = HashSet::new();
+        let mut paths = super::client::marked_source_paths(&matches, |key| {
+            self.excluded_sessions.contains(key)
+        });
         let mut sessions = HashSet::new();
         let mut hashes = HashSet::new();
         let mut instances = Vec::new();
         let mut evidence = HashMap::new();
         for hit in matches {
-            if hit
-                .source_keys()
-                .iter()
-                .any(|&key| self.excluded_sessions.contains(key))
-                || !paths.insert(hit.path.clone())
-            {
+            if !paths.insert(hit.path.clone()) {
                 continue;
             }
             let source = fetch(&hit.path)?;
@@ -1539,6 +1536,7 @@ mod tests {
             timestamp: None,
         };
         let hits = vec![
+            matched("unmarked-first", "never-open"),
             matched("marked", "never-open"),
             matched("other", "marked-path"),
             matched("a", "good"),

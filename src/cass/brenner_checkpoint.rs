@@ -240,6 +240,41 @@ mod tests {
     }
 
     #[test]
+    fn a_later_alias_can_exclude_or_prioritize_the_whole_export() {
+        let root = tempfile::tempdir().unwrap();
+        let mut wizard =
+            configured(root.path()).with_source_marks(super::super::GuidedSourceMarks {
+                excluded: ["skip-id".into()].into(),
+                exemplary: ["expert-id".into()].into(),
+            });
+        wizard.config.max_sessions = 2;
+        let hit = |id: &str, path: &str| {
+            let mut hit = source().match_data;
+            hit.session_id = id.into();
+            hit.path = path.into();
+            hit
+        };
+        wizard.set_session_results(vec![
+            hit("apparently-ordinary", "/ignored"),
+            hit("ordinary", "/ordinary"),
+            hit("duplicate", "/ordinary"),
+            hit("alternate", "/preferred"),
+            hit("skip-id", "/ignored"),
+            hit("expert-id", "/preferred"),
+        ]);
+        let WizardState::SessionSelection { results, .. } = wizard.state() else {
+            panic!("expected source selection")
+        };
+        assert_eq!(
+            results
+                .iter()
+                .map(|hit| hit.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["expert-id", "ordinary"]
+        );
+    }
+
+    #[test]
     fn source_marks_filter_aliases_and_keep_selected_paths_after_migration() {
         let root = tempfile::tempdir().unwrap();
         let mut wizard = configured(root.path());
