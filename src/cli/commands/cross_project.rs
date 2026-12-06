@@ -981,12 +981,16 @@ pub struct MarkArgs {
     pub session: String,
 
     /// Mark session as an exemplary reference for skill extraction
-    #[arg(long, conflicts_with = "anti_pattern")]
+    #[arg(long, conflicts_with_all = ["anti_pattern", "ignore"])]
     pub exemplary: bool,
 
     /// Mark session as an anti-pattern to avoid
-    #[arg(long = "anti-pattern", conflicts_with = "exemplary")]
+    #[arg(long = "anti-pattern", conflicts_with_all = ["exemplary", "ignore"])]
     pub anti_pattern: bool,
+
+    /// Exclude this session from both positive evidence and counterexample mining
+    #[arg(long, conflicts_with_all = ["exemplary", "anti_pattern"])]
+    pub ignore: bool,
 
     /// Comma-separated topics associated with this session
     #[arg(long)]
@@ -1005,6 +1009,12 @@ pub struct SessionMarkRecord {
     pub topics: Vec<String>,
     pub reason: Option<String>,
     pub marked_at: String,
+}
+
+impl SessionMarkRecord {
+    pub(crate) fn excludes_positive_evidence(&self) -> bool {
+        matches!(self.mark_type.as_str(), "ignore" | "anti_pattern")
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1049,19 +1059,20 @@ pub fn load_session_marks(ms_root: &std::path::Path) -> Result<Vec<SessionMarkRe
 fn save_session_marks(ms_root: &std::path::Path, marks: &[SessionMarkRecord]) -> Result<()> {
     let path = ms_root.join("session_marks.json");
     let json = serde_json::to_string_pretty(marks)?;
-    std::fs::write(path, json)?;
-    Ok(())
+    crate::core::recovery::atomic_write(&path, json.as_bytes())
 }
 
 /// Execute `ms mark`
 pub fn run_mark(ctx: &AppContext, args: &MarkArgs) -> Result<()> {
-    if !args.exemplary && !args.anti_pattern {
+    if !args.exemplary && !args.anti_pattern && !args.ignore {
         return Err(MsError::ValidationFailed(
-            "Specify either --exemplary or --anti-pattern when marking a session".to_string(),
+            "Specify --exemplary, --anti-pattern, or --ignore when marking a session".to_string(),
         ));
     }
 
-    let mark_type = if args.anti_pattern {
+    let mark_type = if args.ignore {
+        "ignore".to_string()
+    } else if args.anti_pattern {
         "anti_pattern".to_string()
     } else {
         "exemplary".to_string()
@@ -1085,6 +1096,7 @@ pub fn run_mark(ctx: &AppContext, args: &MarkArgs) -> Result<()> {
         marked_at: Utc::now().to_rfc3339(),
     };
 
+    let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
     let mut marks = load_session_marks(&ctx.ms_root)?;
     if let Some(existing) = marks.iter_mut().find(|m| m.session_id == args.session) {
         *existing = record.clone();
@@ -1131,6 +1143,9 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
     // 1. Fold in marked sessions from session_marks.json
     let marks = load_session_marks(&ctx.ms_root)?;
     for mark in &marks {
+        if mark.mark_type == "ignore" {
+            continue;
+        }
         for topic in &mark.topics {
             *topic_sessions.entry(topic.clone()).or_insert(0) += 1;
             if mark.mark_type == "anti_pattern" {
@@ -1148,6 +1163,11 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
     let cass_error = if cass_available {
         let matches = client.search(&args.query, args.limit)?;
         for m in matches {
+            if marks.iter().any(|mark| {
+                mark.mark_type == "ignore" && m.source_keys().contains(&mark.session_id.as_str())
+            }) {
+                continue;
+            }
             if let Some(proj) = m
                 .project
                 .as_deref()

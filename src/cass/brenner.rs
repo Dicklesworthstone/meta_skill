@@ -1103,7 +1103,7 @@ impl BrennerWizard {
                 .any(|key| self.source_marks.excluded.contains(key))
             {
                 return Err(MsError::ValidationFailed(format!(
-                    "Session '{}' is marked as an anti-pattern and cannot support a guided rule",
+                    "Session '{}' is excluded from guided rule evidence by a session mark",
                     hit.session_id
                 )));
             }

@@ -571,12 +571,24 @@ fn mine_with_client(
         }
         None
     };
-    let excluded: HashSet<_> = super::cross_project::load_session_marks(&ctx.ms_root)?
+    let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
+    let excluded: HashSet<_> = marks
+        .iter()
+        .filter(|mark| mark.excludes_positive_evidence())
+        .map(|mark| mark.session_id.clone())
+        .collect();
+    let ignored = marks
         .into_iter()
-        .filter(|mark| mark.mark_type == "anti_pattern")
+        .filter(|mark| mark.mark_type == "ignore")
         .map(|mark| mark.session_id)
         .collect();
-    let observations = gather_evidence(client, &mut updated, &excluded, only_query.as_deref())?;
+    let observations = gather_evidence(
+        client,
+        &mut updated,
+        &excluded,
+        &ignored,
+        only_query.as_deref(),
+    )?;
     let executed = updated
         .suggested_queries
         .iter()
@@ -612,6 +624,7 @@ pub(super) fn gather_evidence(
     client: &CassClient,
     item: &mut UncertaintyItem,
     excluded: &HashSet<String>,
+    ignored: &HashSet<String>,
     only_query: Option<&str>,
 ) -> Result<Vec<EvidenceObservation>> {
     let key = semantic_pattern_key(&item.pattern_candidate.pattern_type)?;
@@ -622,10 +635,16 @@ pub(super) fn gather_evidence(
             continue;
         }
         let started = Instant::now();
-        let hits = client.search(query.cass_query.as_deref().unwrap_or(&query.query), 5)?;
+        let mut hits = client.search(query.cass_query.as_deref().unwrap_or(&query.query), 5)?;
+        hits.retain(|hit| !hit.source_keys().iter().any(|&key| ignored.contains(key)));
+        let mut ignored_paths = HashSet::new();
         for hit in &hits {
             if !examined.contains_key(&hit.path) {
                 let source = client.get_session(&hit.path)?;
+                if ignored.contains(&source.id) || ignored.contains(&source.path) {
+                    ignored_paths.insert(hit.path.clone());
+                    continue;
+                }
                 let mut evidence = Vec::new();
                 let mut tainted = false;
                 for pattern in extract_from_session(&source)? {
@@ -642,8 +661,8 @@ pub(super) fn gather_evidence(
             }
             let query_type = if *tainted
                 || excluded.contains(&source.id)
-                || excluded.contains(&hit.path)
-                || excluded.contains(&hit.session_id)
+                || excluded.contains(&source.path)
+                || hit.source_keys().iter().any(|&key| excluded.contains(key))
             {
                 QueryType::Negative
             } else {
@@ -657,6 +676,7 @@ pub(super) fn gather_evidence(
                 evidence: evidence.clone(),
             });
         }
+        hits.retain(|hit| !ignored_paths.contains(&hit.path));
         query.executed = true;
         query.results = Some(QueryResults {
             executed_at: Utc::now(),

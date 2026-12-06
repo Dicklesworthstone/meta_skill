@@ -285,7 +285,7 @@ impl AutoBuildCheckpoint {
                     .iter()
                     .any(|candidate| {
                         candidate.matched.session_id == source.candidate_id
-                            && candidate.mark.as_deref() != Some("anti_pattern")
+                            && !matches!(candidate.mark.as_deref(), Some("ignore" | "anti_pattern"))
                     })
             {
                 return Err(invalid(

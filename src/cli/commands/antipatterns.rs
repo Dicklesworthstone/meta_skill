@@ -107,9 +107,29 @@ fn looks_like_session_path(session_ref: &str) -> bool {
 }
 
 /// Resolve either a session path or a bare session ID via CASS and export the session.
-fn resolve_and_load_session(cass: &CassClient, session_ref: &str) -> Result<crate::cass::Session> {
+fn resolve_and_load_session(
+    cass: &CassClient,
+    session_ref: &str,
+    ignored: &std::collections::HashSet<String>,
+) -> Result<crate::cass::Session> {
+    let skip = || MsError::ValidationFailed(format!("session '{session_ref}' is marked --ignore"));
+    let load = |path: &str| {
+        if ignored.contains(path)
+            || ignored.contains(&crate::cass::client::session_id_from_path(path))
+        {
+            return Err(skip());
+        }
+        let session = cass.get_session(path)?;
+        if ignored.contains(&session.id) || ignored.contains(&session.path) {
+            return Err(skip());
+        }
+        Ok(session)
+    };
+    if ignored.contains(session_ref) {
+        return Err(skip());
+    }
     if looks_like_session_path(session_ref) {
-        return cass.get_session(session_ref);
+        return load(session_ref);
     }
 
     let matches_id = |m: &crate::cass::SessionMatch| {
@@ -123,13 +143,16 @@ fn resolve_and_load_session(cass: &CassClient, session_ref: &str) -> Result<crat
     for (query, limit) in [(session_ref, 50usize), ("*", 200usize)] {
         if let Ok(hits) = cass.search(query, limit) {
             if let Some(found) = hits.into_iter().find(matches_id) {
-                return cass.get_session(&found.path);
+                if found.source_keys().iter().any(|&key| ignored.contains(key)) {
+                    return Err(skip());
+                }
+                return load(&found.path);
             }
         }
     }
 
     // Fallback: let `cass export` attempt the identifier directly and surface its error.
-    cass.get_session(session_ref)
+    load(session_ref)
 }
 
 fn antipatterns_store_path(ctx: &AppContext) -> std::path::PathBuf {
@@ -166,11 +189,16 @@ fn run_mine(ctx: &AppContext, args: &MineArgs) -> Result<()> {
 
     // Load sessions from CASS (honoring config and SafetyGate)
     let cass = CassClient::from_context(ctx);
+    let ignored = super::cross_project::load_session_marks(&ctx.ms_root)?
+        .into_iter()
+        .filter(|mark| mark.mark_type == "ignore")
+        .map(|mark| mark.session_id)
+        .collect();
     let mut sessions = Vec::new();
     let mut load_errors = Vec::new();
 
     for session_ref in &args.sessions {
-        match resolve_and_load_session(&cass, session_ref) {
+        match resolve_and_load_session(&cass, session_ref, &ignored) {
             Ok(session) => sessions.push(session),
             Err(e) => {
                 tracing::warn!(session = %session_ref, error = %e, "failed to load session for antipattern mining");

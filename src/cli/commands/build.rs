@@ -1714,7 +1714,7 @@ fn guided_source_marks(
             "exemplary" => {
                 source_marks.exemplary.insert(mark.session_id);
             }
-            "anti_pattern" => {
+            "anti_pattern" | "ignore" => {
                 source_marks.excluded.insert(mark.session_id);
             }
             _ => {}
@@ -2420,7 +2420,7 @@ fn append_auto_candidates(
     saved.excluded_positive_sources.extend(
         marks
             .iter()
-            .filter(|mark| mark.mark_type == "anti_pattern")
+            .filter(|mark| mark.excludes_positive_evidence())
             .map(|mark| mark.session_id.clone()),
     );
     saved.excluded_positive_sources.sort();
@@ -2438,17 +2438,22 @@ fn append_auto_candidates(
         let mark = marks
             .iter()
             .filter(|mark| matched.source_keys().contains(&mark.session_id.as_str()))
-            // A negative mark wins over an exemplary mark under another key.
-            .min_by_key(|mark| mark.mark_type != "anti_pattern");
+            // Ignoring a source overrides every other mark on its aliases.
+            .min_by_key(|mark| match mark.mark_type.as_str() {
+                "ignore" => 0,
+                "anti_pattern" => 1,
+                _ => 2,
+            });
         // Search snippets are not needed to replay a fetch and may contain secrets.
         matched.snippet = None;
+        let annotations = mark.filter(|mark| mark.mark_type != "ignore");
         candidates.push(BuildCandidate {
             matched,
             mark: mark.map(|mark| mark.mark_type.clone()),
-            mark_reason: mark
+            mark_reason: annotations
                 .and_then(|mark| mark.reason.as_deref())
                 .and_then(|reason| safe_build_text(reason, &saved.options)),
-            mark_topics: mark
+            mark_topics: annotations
                 .map(|mark| {
                     mark.topics
                         .iter()
@@ -2624,7 +2629,9 @@ fn run_auto_session_inner(
                             });
                         }
                     }
-                } else if saved.sources.len() < args.sessions {
+                } else if candidate.mark.as_deref() != Some("ignore")
+                    && saved.sources.len() < args.sessions
+                {
                     let client = cass_client.as_ref().expect("quality client");
                     let mut source = match client.get_session(&candidate.matched.path) {
                         Ok(source) => source,
@@ -3862,7 +3869,13 @@ fn gather_uncertainty_evidence(
     item: &mut crate::cass::UncertaintyItem,
     excluded: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>> {
-    let observations = super::uncertainties::gather_evidence(client, item, excluded, None)?;
+    let observations = super::uncertainties::gather_evidence(
+        client,
+        item,
+        excluded,
+        &std::collections::HashSet::new(),
+        None,
+    )?;
     item.incorporate_evidence(observations, Vec::new(), 0.0);
     Ok(item.supporting_sessions().into_iter().collect())
 }

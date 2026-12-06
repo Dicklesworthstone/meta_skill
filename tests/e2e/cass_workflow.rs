@@ -2177,6 +2177,42 @@ mod marked_build_sources {
     }
 
     #[test]
+    fn ignored_sessions_never_supply_positive_or_negative_build_evidence() -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("ignored_build_source", false)?;
+        // A path mark still identifies this source as a counterexample. Its
+        // ignored export ID takes precedence over that other alias.
+        let marked = fixture.run_ms(&["--robot", "mark", "failed-rollout", "--ignore"]);
+        fixture.assert_success(&marked, "ignore a previously marked source");
+        assert_eq!(
+            serde_json::from_str::<Value>(&marked.stdout)?["mark"]["mark_type"],
+            "ignore"
+        );
+        let built = fixture.root.join("ignored-session-build");
+        let result = build(&mut fixture, &cass, &dcg, &built, "1", &[]);
+        assert_eq!(result["status"], "complete");
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(built.join("build-manifest.json"))?)?;
+        assert!(
+            manifest["counterexample_sessions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let evidence = fs::read_to_string(built.join("evidence.json"))?;
+        assert!(!evidence.contains("failed-rollout"));
+        let env = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ];
+        let mine =
+            fixture.run_ms_with_env(&["--robot", "antipatterns", "mine", FAILURE_PATH], &env);
+        assert!(!mine.success);
+        assert!(format!("{}{}", mine.stdout, mine.stderr).contains("marked --ignore"));
+        assert!(!fs::read_to_string(fixture.root.join("export-log"))?.contains(FAILURE_PATH));
+        Ok(())
+    }
+
+    #[test]
     fn counterexamples_respect_opt_out_and_do_not_satisfy_positive_quality_gates() -> Result<()> {
         let (mut fixture, cass, dcg) = setup("marked_build_gates", false)?;
         let built = fixture.root.join("no-antipatterns");
