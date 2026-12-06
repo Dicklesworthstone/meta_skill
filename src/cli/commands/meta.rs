@@ -822,10 +822,15 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
 
     // 1. Try mining CASS sessions for `ms` CLI usage patterns (honoring config & SafetyGate)
     let client = crate::cass::CassClient::from_context(ctx);
-    match client.search(
-        "ms search OR ms load OR ms suggest",
-        args.max_sessions.saturating_add(excluded.len()),
-    ) {
+    let sessions = if client.is_enabled() && args.max_sessions > 0 {
+        client.search(
+            "ms search OR ms load OR ms suggest",
+            args.max_sessions.saturating_add(excluded.len()),
+        )
+    } else {
+        Ok(Vec::new())
+    };
+    match sessions {
         Ok(matches) => {
             for m in &matches {
                 if sessions_examined >= args.max_sessions {
@@ -883,7 +888,9 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
     }
 
     // 2. Also incorporate top frequently loaded skills from local usage telemetry
-    if let Ok((_total_loads, per_skill_counts, _last_loaded)) = ctx.db.get_skill_usage_stats() {
+    let usage = ctx.db.get_skill_usage_stats();
+    let usage_error = usage.as_ref().err().map(ToString::to_string);
+    if let Ok((_total_loads, per_skill_counts, _last_loaded)) = usage {
         let mut usage_pairs: Vec<(String, u64)> = per_skill_counts
             .into_iter()
             .filter(|(_, count)| *count > 0)
@@ -907,12 +914,26 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
         bootstrap_spec()?
     };
     let mut spec = before.clone();
-    let changed = apply_mined_commands(&mut spec, &mined_patterns);
+    let inputs_complete =
+        cass_error.is_none() && session_errors.is_empty() && usage_error.is_none();
+    let proposed_change = apply_mined_commands(&mut spec, &mined_patterns);
+    // A partial sample can seed a new block. Replacing a previous one with
+    // that sample would silently discard commands from the unavailable source.
+    let deferred = proposed_change
+        && !inputs_complete
+        && before.sections.iter().any(|section| {
+            section.id == "mined-usage-patterns"
+                && section
+                    .blocks
+                    .iter()
+                    .any(|block| block.id == "mined-commands")
+        });
+    let changed = proposed_change && !deferred;
     if !args.dry_run && (!exists || changed) {
         publish_self_skill(ctx, exists.then_some(&before), &spec)?;
     }
 
-    let complete = cass_error.is_none() && session_errors.is_empty() && lines_refused == 0;
+    let complete = inputs_complete && lines_refused == 0;
     let payload = serde_json::json!({
         "status": if complete { "ok" } else { "partial" },
         "skill_id": "ms",
@@ -921,7 +942,9 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
         "patterns": mined_patterns,
         "lines_refused": lines_refused,
         "cass_error": cass_error,
+        "usage_error": usage_error,
         "session_errors": session_errors,
+        "deferred": deferred,
         "updated": changed && !args.dry_run,
         "created": !exists && !args.dry_run,
         "would_create": !exists,
@@ -949,6 +972,9 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
             println!("  {pattern}");
         }
     }
+    if deferred {
+        println!("Kept previously mined commands because some sources could not be read.");
+    }
     if lines_refused > 0 {
         println!(
             "{} Refused {lines_refused} command line(s) that may hold sensitive data",
@@ -957,6 +983,9 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
     }
     if let Some(err) = &cass_error {
         println!("{} Mined no sessions: {err}", "!".yellow());
+    }
+    if let Some(err) = &usage_error {
+        println!("{} Could not read skill usage: {err}", "!".yellow());
     }
     for err in &session_errors {
         println!("{} Failed to process session: {err}", "!".yellow());

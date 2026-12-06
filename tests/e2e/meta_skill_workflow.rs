@@ -277,6 +277,25 @@ fn self_mining_preview_and_retry_preserve_archive_history() -> Result<()> {
     assert_eq!(repeated["would_update"], false);
     assert_eq!(repeated["updated"], false);
     assert_eq!(published_head, head()?);
+
+    let load = fixture.run_ms(&["--robot", "load", "tracked-beta"]);
+    fixture.assert_success(&load, "record more usage while CASS is unavailable");
+    let partial = fixture.run_ms_with_env(&["--robot", "meta", "update"], &env);
+    fixture.assert_success(&partial, "keep existing commands from unavailable sources");
+    let deferred = partial.json();
+    assert_eq!(deferred["status"], "partial");
+    assert_eq!(deferred["deferred"], true);
+    assert_eq!(deferred["updated"], false);
+    assert_eq!(head()?, published_head);
+
+    let local_only =
+        fixture.run_ms_with_env(&["--robot", "meta", "update", "--max-sessions", "0"], &env);
+    fixture.assert_success(&local_only, "explicitly mine local usage alone");
+    let local = local_only.json();
+    assert_eq!(local["status"], "ok");
+    assert_eq!(local["deferred"], false);
+    assert_eq!(local["updated"], true);
+    assert_ne!(head()?, published_head);
     Ok(())
 }
 

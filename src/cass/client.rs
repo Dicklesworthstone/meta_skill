@@ -44,6 +44,10 @@ pub struct CassClient {
 }
 
 impl CassClient {
+    pub(crate) const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// Create a new CASS client with default settings
     #[must_use]
     pub fn new() -> Self {
