@@ -351,15 +351,15 @@ pub(crate) fn recommend(
     let mut suggestions: Vec<Suggestion> = recommendations
         .iter()
         .filter_map(|rec| {
+            let task_score = match &task_matches {
+                Some(matches) => Some(matches.get(&rec.skill_id)?.score()),
+                None => None,
+            };
             let skill = skill_map.get(&rec.skill_id)?;
             let tags = parse_tags_from_metadata(&skill.metadata_json);
             if !eligible_suggestion(skill, &tags, args, &hidden, &cache, fingerprint) {
                 return None;
             }
-            let task_score = match &task_matches {
-                Some(matches) => Some(matches.get(&rec.skill_id)?.score()),
-                None => None,
-            };
             let is_favorite = favorites.contains(&rec.skill_id);
             let metadata = suggestion_metadata(skill, &scoring_context);
             let relevance = scorer.score(&metadata, &scoring_context);

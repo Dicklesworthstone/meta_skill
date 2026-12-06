@@ -2062,7 +2062,7 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
 
 #[test]
 fn test_task_suggestions_retrieve_body_text_and_scope_cooldowns() -> Result<()> {
-    let fixture = setup_mcp_fixture("mcp_suggest_task")?;
+    let mut fixture = setup_mcp_fixture("mcp_suggest_task")?;
     let db = ms::storage::sqlite::Database::open(fixture.ms_root.join("ms.db"))?;
     db.set_user_preference("python-async", "favorite")?;
     db.set_user_preference("rust-testing", "hidden")?;
