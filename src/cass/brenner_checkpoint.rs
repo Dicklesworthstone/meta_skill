@@ -25,6 +25,8 @@ pub struct PersistedWizard {
     /// from the observed evidence used to produce the draft.
     #[serde(default)]
     pub model_reviews: BTreeMap<String, super::GuidedRuleReview>,
+    #[serde(default)]
+    pub(crate) source_marks: Option<super::GuidedSourceMarks>,
     /// Typed by the calling application; the wizard never interprets CLI settings.
     pub context: serde_json::Value,
 }
@@ -235,6 +237,47 @@ mod tests {
             session,
             confirmed: true,
         }
+    }
+
+    #[test]
+    fn source_marks_filter_aliases_and_keep_selected_paths_after_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let mut wizard = configured(root.path());
+        let ordinary = source().match_data;
+        let mut preferred = ordinary.clone();
+        preferred.session_id = "preferred-alias".into();
+        preferred.path = "/source/preferred.jsonl".into();
+        let mut excluded = ordinary.clone();
+        excluded.session_id = "positive-search-alias".into();
+        excluded.path = "/source/failure.jsonl".into();
+        wizard.config.max_sessions = 3;
+        wizard.set_session_results(vec![ordinary.clone(), excluded.clone(), preferred.clone()]);
+        wizard.toggle_session(0);
+        wizard.toggle_session(1);
+        let marks = super::super::GuidedSourceMarks {
+            exemplary: ["preferred".to_string(), "positive-search-alias".to_string()].into(),
+            excluded: ["failure".to_string(), "hydrated-id".to_string()].into(),
+        };
+        let mut migrated = wizard.with_source_marks(marks);
+        let WizardState::SessionSelection {
+            results, selected, ..
+        } = migrated.state()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            results.iter().map(|hit| &hit.path).collect::<Vec<_>>(),
+            [&preferred.path, &ordinary.path]
+        );
+        assert_eq!(selected.iter().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!(migrated.search_limit(), 5);
+        let mut hydrated = source();
+        hydrated.session.id = "hydrated-id".into();
+        assert!(migrated.confirm_sessions(vec![hydrated]).is_err());
+        assert!(matches!(
+            migrated.state(),
+            WizardState::SessionSelection { .. }
+        ));
     }
 
     #[test]

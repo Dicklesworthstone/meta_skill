@@ -1705,6 +1705,24 @@ impl GuidedBuildSettings {
     }
 }
 
+fn guided_source_marks(
+    ms_root: &std::path::Path,
+) -> Result<crate::cass::brenner::GuidedSourceMarks> {
+    let mut source_marks = crate::cass::brenner::GuidedSourceMarks::default();
+    for mark in super::cross_project::load_session_marks(ms_root)? {
+        match mark.mark_type.as_str() {
+            "exemplary" => {
+                source_marks.exemplary.insert(mark.session_id);
+            }
+            "anti_pattern" => {
+                source_marks.excluded.insert(mark.session_id);
+            }
+            _ => {}
+        }
+    }
+    Ok(source_marks)
+}
+
 fn run_guided(
     ctx: &AppContext,
     args: &BuildArgs,
@@ -1767,6 +1785,7 @@ fn run_guided(
         output_dir,
     };
     let wizard = BrennerWizard::new(&query, config)
+        .with_source_marks(guided_source_marks(&ctx.ms_root)?)
         .with_safety_options(!args.no_redact, !args.no_injection_filter)
         .with_initial_name(args.name.clone());
     let wizard = if let Some(context) = &settings.cm_context {
@@ -1804,7 +1823,20 @@ fn run_guided_resume(ctx: &AppContext, args: &BuildArgs, envelope: Checkpoint) -
     settings.options.tui |= args.tui;
     let mut saved = saved;
     saved.context = serde_json::to_value(&settings)?;
+    // Old checkpoints never captured marks. Adopt today's policy while the
+    // user can still choose sources, preserving already accepted evidence
+    // and frozen publications in later phases.
+    let migrate_selection = saved.source_marks.is_none()
+        && matches!(
+            saved.checkpoint.state,
+            crate::cass::WizardState::SessionSelection { .. }
+        );
     let wizard = BrennerWizard::resume_saved(saved, ctx.ms_root.clone())?;
+    let wizard = if migrate_selection {
+        wizard.with_source_marks(guided_source_marks(&ctx.ms_root)?)
+    } else {
+        wizard
+    };
     let wizard = if let Some(context) = &settings.cm_context {
         context.seed_wizard(wizard)
     } else {
@@ -2405,10 +2437,7 @@ fn append_auto_candidates(
         }
         let mark = marks
             .iter()
-            .filter(|mark| {
-                [matched.session_id.as_str(), matched.path.as_str()]
-                    .contains(&mark.session_id.as_str())
-            })
+            .filter(|mark| matched.source_keys().contains(&mark.session_id.as_str()))
             // A negative mark wins over an exemplary mark under another key.
             .min_by_key(|mark| mark.mark_type != "anti_pattern");
         // Search snippets are not needed to replay a fetch and may contain secrets.

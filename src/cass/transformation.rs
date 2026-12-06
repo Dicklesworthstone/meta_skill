@@ -692,7 +692,7 @@ impl SpecificToGeneralTransformer {
 
     /// Keep explicitly marked failures out of the positive similarity search too.
     pub fn with_excluded_sessions(mut self, sessions: impl IntoIterator<Item = String>) -> Self {
-        self.excluded_sessions = sessions.into_iter().collect();
+        self.excluded_sessions.extend(sessions);
         self
     }
 
@@ -1014,8 +1014,10 @@ impl SpecificToGeneralTransformer {
         let mut instances = Vec::new();
         let mut evidence = HashMap::new();
         for hit in matches {
-            if self.excluded_sessions.contains(&hit.session_id)
-                || self.excluded_sessions.contains(&hit.path)
+            if hit
+                .source_keys()
+                .iter()
+                .any(|&key| self.excluded_sessions.contains(key))
                 || !paths.insert(hit.path.clone())
             {
                 continue;

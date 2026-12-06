@@ -2009,6 +2009,57 @@ mod marked_build_sources {
     }
 
     #[test]
+    fn guided_source_marks_survive_resume_and_exclude_negative_sources() -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("guided_mark_selection", false)?;
+        let env = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ];
+        let started = fixture.run_ms_with_env(
+            &[
+                "--robot",
+                "build",
+                "--guided",
+                "--from-cass",
+                "deployment",
+                "--sessions",
+                "3",
+            ],
+            &env,
+        );
+        fixture.assert_success(&started, "start marked guided build");
+        let report: Value = serde_json::from_str(&started.stdout)?;
+        let id = report["checkpoint_id"].as_str().unwrap();
+        // Resuming a reviewed build uses its own source policy even if a later
+        // build would treat this session differently.
+        let remarked = fixture.run_ms(&["--robot", "mark", "exemplary", "--anti-pattern"]);
+        fixture.assert_success(&remarked, "change a live mark after starting");
+        let output =
+            super::run_guided_with_input(&fixture, &["build", "--resume", id], &env, "0\nc\nq\n")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let screen = String::from_utf8_lossy(&output.stdout);
+        assert!(screen.contains("0: exemplary [exemplary]"), "{screen}");
+        assert!(screen.contains("1: ordinary"), "{screen}");
+        assert!(!screen.contains("failed-rollout"), "{screen}");
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("export-log"))?.trim(),
+            "/sessions/exemplary.jsonl"
+        );
+        let checkpoint = ms::core::recovery::Checkpoint::load(&fixture.ms_root, id)?.unwrap();
+        let saved = ms::cass::brenner::PersistedWizard::load(&checkpoint)?;
+        let ms::cass::WizardState::MoveExtraction { sessions, .. } = saved.checkpoint.state else {
+            panic!("selection was not preserved");
+        };
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session.id, "exemplary");
+        Ok(())
+    }
+
+    #[test]
     fn marked_counterexamples_survive_offline_resume_without_becoming_positive_rules() -> Result<()>
     {
         let (mut fixture, cass, dcg) = setup("marked_build_resume", true)?;

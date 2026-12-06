@@ -804,8 +804,13 @@ impl BuildTui {
                     let prefix = if selected.contains(&i) { "[x]" } else { "[ ]" };
                     (
                         format!(
-                            "{} {}",
+                            "{} {}{}",
                             prefix,
+                            if self.wizard.is_exemplary(r) {
+                                "[exemplary] "
+                            } else {
+                                ""
+                            },
                             r.snippet.as_deref().unwrap_or(&r.session_id)
                         ),
                         r.score,

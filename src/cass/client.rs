@@ -658,10 +658,14 @@ fn classify_cass_error(exit_code: i32, stderr: &str) -> MsError {
 /// Derive a stable session id from a session file path: the file stem
 /// (e.g. `/…/<uuid>.jsonl` → `<uuid>`).
 pub(crate) fn session_id_from_path(path: &str) -> String {
+    session_stem(path).to_owned()
+}
+
+fn session_stem(path: &str) -> &str {
     std::path::Path::new(path)
         .file_stem()
         .and_then(|s| s.to_str())
-        .map_or_else(|| path.to_string(), str::to_string)
+        .unwrap_or(path)
 }
 
 /// Fill in fields cass 0.6.x no longer emits (currently the derived `session_id`).
@@ -1163,6 +1167,13 @@ pub struct SessionMatch {
     /// Session timestamp. cass 0.6.x emits epoch-ms `created_at`; coerced to a string.
     #[serde(default, alias = "created_at", deserialize_with = "de_opt_timestamp")]
     pub timestamp: Option<String>,
+}
+
+impl SessionMatch {
+    /// CASS search IDs can differ from the file-stem identity returned by export.
+    pub(crate) fn source_keys(&self) -> [&str; 3] {
+        [&self.session_id, &self.path, session_stem(&self.path)]
+    }
 }
 
 /// Full session content

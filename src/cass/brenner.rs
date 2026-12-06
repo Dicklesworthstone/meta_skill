@@ -8,7 +8,7 @@
 //! 1. Effective coding has a generative grammar - cognitive moves can be identified
 //! 2. Understanding = ability to reproduce - a skill is valid only if executable
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
@@ -718,6 +718,15 @@ pub struct BrennerWizard {
     initial_name: Option<String>,
     initial_moves: Vec<CognitiveMove>,
     initial_pitfalls: Vec<String>,
+    source_marks: GuidedSourceMarks,
+}
+
+/// Freeze the source identities relevant to guided extraction; mark notes can
+/// contain private text and are not needed to make selection decisions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct GuidedSourceMarks {
+    pub exemplary: BTreeSet<String>,
+    pub excluded: BTreeSet<String>,
 }
 
 /// Configuration for the Brenner wizard
@@ -769,6 +778,7 @@ impl BrennerWizard {
             initial_name: None,
             initial_moves: Vec::new(),
             initial_pitfalls: Vec::new(),
+            source_marks: GuidedSourceMarks::default(),
         }
     }
 
@@ -789,6 +799,7 @@ impl BrennerWizard {
             initial_name: None,
             initial_moves: Vec::new(),
             initial_pitfalls: Vec::new(),
+            source_marks: GuidedSourceMarks::default(),
         }
     }
 
@@ -800,6 +811,7 @@ impl BrennerWizard {
         wizard.filter_injections = saved.filter_injections;
         wizard.initial_name = saved.initial_name;
         wizard.model_reviews = saved.model_reviews;
+        wizard.source_marks = saved.source_marks.unwrap_or_default();
         if let Some(queue) = &wizard.uncertainty_queue {
             for item in saved.uncertainties {
                 let _ = queue.enqueue(item);
@@ -874,6 +886,7 @@ impl BrennerWizard {
                 .map(|queue| queue.list(None))
                 .unwrap_or_default(),
             model_reviews: self.model_reviews.clone(),
+            source_marks: Some(self.source_marks.clone()),
             context: store.context.clone(),
         }
         .save(&store.ms_root)?;
@@ -895,8 +908,10 @@ impl BrennerWizard {
     }
 
     #[must_use]
-    pub const fn search_limit(&self) -> usize {
-        self.config.max_sessions
+    pub fn search_limit(&self) -> usize {
+        self.config
+            .max_sessions
+            .saturating_add(self.source_marks.excluded.len())
     }
 
     #[must_use]
@@ -912,8 +927,27 @@ impl BrennerWizard {
     /// Attach a SpecificToGeneralTransformer to this wizard
     #[must_use]
     pub fn with_transformer(mut self, transformer: SpecificToGeneralTransformer) -> Self {
-        self.transformer = Some(transformer);
+        self.transformer =
+            Some(transformer.with_excluded_sessions(self.source_marks.excluded.iter().cloned()));
         self
+    }
+
+    pub(crate) fn with_source_marks(mut self, marks: GuidedSourceMarks) -> Self {
+        self.source_marks = marks;
+        if let WizardState::SessionSelection { results, .. } = &self.state
+            && !results.is_empty()
+        {
+            // Migrate a cached pre-policy selection without moving its checked
+            // boxes onto different sessions when priorities change.
+            self.set_session_results(results.clone());
+        }
+        self
+    }
+
+    pub(crate) fn is_exemplary(&self, hit: &SessionMatch) -> bool {
+        hit.source_keys()
+            .iter()
+            .any(|&key| self.source_marks.exemplary.contains(key))
     }
 
     /// Review accepted rules with the configured external model before completion.
@@ -993,6 +1027,13 @@ impl BrennerWizard {
 
     /// Set session search results
     pub fn set_session_results(&mut self, mut new_results: Vec<SessionMatch>) {
+        new_results.retain(|hit| {
+            !hit.source_keys()
+                .iter()
+                .any(|&key| self.source_marks.excluded.contains(key))
+        });
+        new_results.sort_by_key(|hit| !self.is_exemplary(hit));
+        new_results.truncate(self.config.max_sessions);
         if self.redact {
             for result in &mut new_results {
                 result.snippet = result
@@ -1002,9 +1043,23 @@ impl BrennerWizard {
             }
         }
         if let WizardState::SessionSelection {
-            ref mut results, ..
+            ref mut results,
+            ref mut selected,
+            ..
         } = self.state
         {
+            // Selection indices belong to the old ordering.
+            let selected_paths: HashSet<_> = selected
+                .iter()
+                .filter_map(|&idx| results.get(idx))
+                .map(|hit| &hit.path)
+                .collect();
+            *selected = new_results
+                .iter()
+                .enumerate()
+                .filter(|(_, hit)| selected_paths.contains(&hit.path))
+                .map(|(idx, _)| idx)
+                .collect();
             *results = new_results;
             self.checkpoint.update(self.state.clone());
         }
@@ -1039,6 +1094,19 @@ impl BrennerWizard {
         }
 
         for selected in &mut sessions {
+            let hit = &selected.match_data;
+            if hit
+                .source_keys()
+                .iter()
+                .copied()
+                .chain([selected.session.id.as_str(), selected.session.path.as_str()])
+                .any(|key| self.source_marks.excluded.contains(key))
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "Session '{}' is marked as an anti-pattern and cannot support a guided rule",
+                    hit.session_id
+                )));
+            }
             selected.session =
                 super::mining::without_tainted_messages(&selected.session, !self.filter_injections);
             if self.redact {
@@ -1629,7 +1697,7 @@ pub fn run_interactive(
             if let WizardState::SessionSelection { query, results, .. } = wizard.state() {
                 if results.is_empty() {
                     let query_str = query.clone();
-                    let max_sessions = wizard.config.max_sessions;
+                    let max_sessions = wizard.search_limit();
                     if let Ok(found) = client.search(&query_str, max_sessions) {
                         if !found.is_empty() {
                             wizard.set_session_results(found);
@@ -1660,8 +1728,14 @@ pub fn run_interactive(
                     for (idx, item) in results.iter().enumerate() {
                         let mark = if selected.contains(&idx) { "x" } else { " " };
                         println!(
-                            "  [{mark}] {idx}: {} (score: {:.2})",
-                            item.session_id, item.score
+                            "  [{mark}] {idx}: {}{} (score: {:.2})",
+                            item.session_id,
+                            if wizard.is_exemplary(item) {
+                                " [exemplary]"
+                            } else {
+                                ""
+                            },
+                            item.score
                         );
                     }
                 }
