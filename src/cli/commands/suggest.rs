@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 
 use clap::Args;
@@ -18,6 +19,7 @@ use crate::context::{
 use crate::core::SkillMetadata;
 use crate::core::requirements::SkillRequirementReport;
 use crate::error::{MsError, Result};
+use crate::search::hybrid::weight_task_matches;
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
 use crate::suggestions::bandit::features::{
@@ -29,6 +31,10 @@ use crate::suggestions::{CooldownStatus, SuggestionCooldownCache};
 
 #[derive(Args, Debug)]
 pub struct SuggestArgs {
+    /// Recommend skills matching this task using the search index
+    #[arg(long)]
+    pub query: Option<String>,
+
     /// Maximum number of suggestions to return
     #[arg(long, short, default_value = "5")]
     pub limit: usize,
@@ -107,6 +113,7 @@ pub struct Suggestion {
 /// Score breakdown for explanation mode.
 #[derive(Debug, Clone, Default)]
 pub struct ScoreBreakdown {
+    pub task_score: Option<f32>,
     pub contextual_score: f32,
     pub thompson_score: f32,
     pub exploration_bonus: f32,
@@ -148,16 +155,22 @@ pub(crate) fn recommend(
         ));
     }
 
+    let query = args.query.as_deref().map(str::trim);
+    if query == Some("") {
+        return Err(MsError::ValidationFailed(
+            "task query must not be empty".to_string(),
+        ));
+    }
     // 1. Capture working context and update in-memory session fingerprint cache
     let cwd_path: Option<PathBuf> = args.cwd.as_ref().map(PathBuf::from);
     let capture = ContextCapture::capture_current(cwd_path.clone())?;
-    let fingerprint = ContextFingerprint::capture(&capture);
+    let fingerprint = task_fingerprint(ContextFingerprint::capture(&capture).as_u64(), query);
     let session_key = capture.repo_root.display().to_string();
     let _previous_fp = ctx.cache.get_fingerprint(&session_key);
     ctx.cache.put_fingerprint(
         &session_key,
         crate::search::SessionFingerprint {
-            content_hash: format!("{:016x}", fingerprint.as_u64()),
+            content_hash: format!("{fingerprint:016x}"),
             keywords: capture
                 .open_files
                 .iter()
@@ -170,6 +183,13 @@ pub(crate) fn recommend(
         },
     );
 
+    // Finish retrieval (including any configured embedding API request) before
+    // taking the learning lock. Retrieve every match so hidden or cooling-down
+    // skills at the top cannot displace an eligible candidate further down.
+    let all_skills = list_suggestion_skills(ctx)?;
+    let mut task_matches = query
+        .map(|query| super::search::task_matches(ctx, query, all_skills.len()))
+        .transpose()?;
     let learning_guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
 
     // 2. Load cooldown cache (preserve corrupt files on disk unless --reset-cooldowns)
@@ -278,13 +298,11 @@ pub(crate) fn recommend(
         ),
     };
 
-    // 6. Read the complete catalog. A fixed first page silently hides older skills.
-    let all_skills = list_suggestion_skills(ctx)?;
     if all_skills.is_empty() {
         return Ok(build_recommendation(
             ctx,
             args,
-            &fingerprint,
+            fingerprint,
             &[],
             &[],
             &[],
@@ -306,12 +324,22 @@ pub(crate) fn recommend(
     // hidden or out-of-domain arms crowd all eligible skills out of the result.
     let fetch_limit = contextual_bandit.num_skills();
     let (recommendations, scorer) = if args.no_bandit {
+        if let Some(matches) = &mut task_matches {
+            weight_task_matches(matches, 1.0, 1.0);
+        }
         (
             contextual_bandit.recommend_deterministic(&context_features, fetch_limit),
             RelevanceScorer::default(),
         )
     } else {
         let weights = signal_bandit.select_weights(&feedback_context.signals);
+        if let Some(matches) = &mut task_matches {
+            weight_task_matches(
+                matches,
+                weights.get(SignalType::Bm25) as f32,
+                weights.get(SignalType::Embedding) as f32,
+            );
+        }
         let recs = contextual_bandit.recommend(&context_features, fetch_limit);
         (recs, suggestion_scorer(&weights))
     };
@@ -325,15 +353,22 @@ pub(crate) fn recommend(
         .filter_map(|rec| {
             let skill = skill_map.get(&rec.skill_id)?;
             let tags = parse_tags_from_metadata(&skill.metadata_json);
-            if !eligible_suggestion(skill, &tags, args, &hidden, &cache, fingerprint.as_u64()) {
+            if !eligible_suggestion(skill, &tags, args, &hidden, &cache, fingerprint) {
                 return None;
             }
+            let task_score = match &task_matches {
+                Some(matches) => Some(matches.get(&rec.skill_id)?.score()),
+                None => None,
+            };
             let is_favorite = favorites.contains(&rec.skill_id);
             let metadata = suggestion_metadata(skill, &scoring_context);
             let relevance = scorer.score(&metadata, &scoring_context);
             // The bandit has no per-skill context knowledge at cold start. Ground
             // its exploration in the skill's declared project/file/tool context.
             let score = (1.0 - bandit_blend) * relevance + bandit_blend * rec.score;
+            // When a task is explicit, give task relevance and the existing
+            // context/history blend equal weight before preference adjustments.
+            let score = task_score.map_or(score, |task| (task + score) / 2.0);
             let exploration_bonus = rec.components.exploration_bonus.min(rec.score);
 
             Some(Suggestion {
@@ -342,6 +377,7 @@ pub(crate) fn recommend(
                 description: skill.description.clone(),
                 score: score.clamp(0.0, 1.0),
                 breakdown: ScoreBreakdown {
+                    task_score,
                     contextual_score: relevance,
                     // Use the score actually sampled for ranking. The bandit's
                     // component explanation draws a separate Thompson sample.
@@ -402,7 +438,11 @@ pub(crate) fn recommend(
 
     // 12. Honor disclosure.auto_suggest: when disabled and not explicitly forced,
     // only surface high-confidence or favorite suggestions.
-    if !ctx.config.disclosure.auto_suggest && !args.load && !args.discover && !args.ignore_cooldowns
+    if !ctx.config.disclosure.auto_suggest
+        && query.is_none()
+        && !args.load
+        && !args.discover
+        && !args.ignore_cooldowns
     {
         suggestions.retain(|s| s.score >= 0.75 || s.is_favorite);
     }
@@ -487,24 +527,52 @@ pub(crate) fn recommend(
                 .map(|s| s.skill_id.clone())
                 .collect();
             let mut attributions = HashMap::new();
-            if !args.no_bandit && !signal_bandit_corrupt && bandit_blend < 1.0 {
+            if !args.no_bandit
+                && !signal_bandit_corrupt
+                && (bandit_blend < 1.0 || task_matches.is_some())
+            {
                 for skill_id in &all_suggested_ids {
                     let Some(skill) = skill_map.get(skill_id) else {
                         continue;
                     };
                     let metadata = suggestion_metadata(skill, &scoring_context);
-                    if let Some(attribution) = SignalAttribution::from_relevance(
+                    let mut attribution = SignalAttribution::from_relevance(
                         &scorer.breakdown(&metadata, &scoring_context),
                         scorer.weights(),
                         feedback_context.signals.clone(),
-                    ) {
+                    )
+                    .unwrap_or_else(|| SignalAttribution {
+                        contributions: HashMap::new(),
+                        context: feedback_context.signals.clone(),
+                    });
+                    if let Some(hit) = task_matches
+                        .as_ref()
+                        .and_then(|matches| matches.get(skill_id))
+                    {
+                        // Both sides are halved in the ranking. Their common
+                        // factor cancels when the observation is normalized.
+                        for weight in attribution.contributions.values_mut() {
+                            *weight *= f64::from(1.0 - bandit_blend);
+                        }
+                        if hit.lexical > 0.0 {
+                            attribution
+                                .contributions
+                                .insert(SignalType::Bm25, f64::from(hit.lexical));
+                        }
+                        if hit.semantic > 0.0 {
+                            attribution
+                                .contributions
+                                .insert(SignalType::Embedding, f64::from(hit.semantic));
+                        }
+                    }
+                    if !attribution.contributions.is_empty() {
                         attributions.insert(skill_id.clone(), attribution);
                     }
                 }
             }
             feedback_collector.on_suggestions_shown_with_attributions(
                 &all_suggested_ids,
-                Some(fingerprint.as_u64()),
+                Some(fingerprint),
                 Some(feedback_context),
                 &attributions,
             );
@@ -529,11 +597,7 @@ pub(crate) fn recommend(
     if !cache_corrupt {
         let cooldown_seconds = ctx.config.disclosure.cooldown_seconds;
         for suggestion in suggestions.iter().chain(discovery_suggestions.iter()) {
-            cache.record(
-                fingerprint.as_u64(),
-                suggestion.skill_id.clone(),
-                cooldown_seconds,
-            );
+            cache.record(fingerprint, suggestion.skill_id.clone(), cooldown_seconds);
         }
         cache.purge_expired();
     }
@@ -566,12 +630,20 @@ pub(crate) fn recommend(
     Ok(build_recommendation(
         ctx,
         args,
-        &fingerprint,
+        fingerprint,
         &suggestions,
         &discovery_suggestions,
         &loaded_skills,
         &collected_context,
     ))
+}
+
+fn task_fingerprint(context: u64, query: Option<&str>) -> u64 {
+    query.map_or(context, |query| {
+        let mut hasher = DefaultHasher::new();
+        (context, query).hash(&mut hasher);
+        hasher.finish()
+    })
 }
 
 pub(super) fn list_suggestion_skills(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
@@ -839,7 +911,7 @@ fn auto_load_suggestions(
 fn build_recommendation(
     ctx: &AppContext,
     args: &SuggestArgs,
-    fingerprint: &ContextFingerprint,
+    fingerprint: u64,
     suggestions: &[Suggestion],
     discovery_suggestions: &[Suggestion],
     loaded_skills: &[LoadedSuggestionSkill],
@@ -855,7 +927,7 @@ fn build_recommendation(
             .take(10)
             .map(|f| f.path.display().to_string())
             .collect(),
-        fingerprint: Some(fingerprint.as_u64()),
+        fingerprint: Some(fingerprint),
     };
 
     // Build output
@@ -890,6 +962,9 @@ fn build_recommendation(
     // Add discovery suggestions
     for s in discovery_suggestions {
         let mut reason_parts: Vec<String> = Vec::new();
+        if s.breakdown.task_score.is_some() {
+            reason_parts.push("Task query match".to_string());
+        }
 
         // Favorite status
         if s.is_favorite {
@@ -930,15 +1005,25 @@ fn build_recommendation(
 
 fn suggestion_percentages(suggestion: &Suggestion, bandit_blend: f32) -> ScorePercentageBreakdown {
     let blend = bandit_blend.clamp(0.0, 1.0);
-    let context = (1.0 - blend) * suggestion.breakdown.contextual_score;
-    let history = blend * suggestion.breakdown.thompson_score;
-    let exploration = blend * suggestion.breakdown.exploration_bonus;
+    let context_share = if suggestion.breakdown.task_score.is_some() {
+        0.5
+    } else {
+        1.0
+    };
+    let task = 0.5 * suggestion.breakdown.task_score.unwrap_or_default();
+    let context = context_share * (1.0 - blend) * suggestion.breakdown.contextual_score;
+    let history = context_share * blend * suggestion.breakdown.thompson_score;
+    let exploration = context_share * blend * suggestion.breakdown.exploration_bonus;
     let preferences = suggestion.breakdown.personal_boost;
-    let total = context + history + exploration + preferences;
+    let total = task + context + history + exploration + preferences;
     if total <= 0.0 {
         return ScorePercentageBreakdown::default();
     }
     ScorePercentageBreakdown {
+        query_pct: suggestion
+            .breakdown
+            .task_score
+            .map(|_| (100.0 * task / total).round()),
         context_pct: (100.0 * context / total).round(),
         history_pct: (100.0 * history / total).round(),
         exploration_pct: (100.0 * exploration / total).round(),
@@ -949,6 +1034,9 @@ fn suggestion_percentages(suggestion: &Suggestion, bandit_blend: f32) -> ScorePe
 /// Build a human-readable reason for why a skill was suggested.
 fn build_suggestion_reason(s: &Suggestion) -> Option<String> {
     let mut reasons: Vec<String> = Vec::new();
+    if s.breakdown.task_score.is_some() {
+        reasons.push("Task query match".to_string());
+    }
 
     // Favorite status is important - mention first
     if s.is_favorite {
@@ -1194,6 +1282,7 @@ mod tests {
             description: "A test skill".to_string(),
             score: 0.5,
             breakdown: ScoreBreakdown {
+                task_score: None,
                 contextual_score,
                 thompson_score: 0.5,
                 exploration_bonus: 0.1,
@@ -1471,6 +1560,7 @@ mod tests {
     #[test]
     fn test_suggest_breakdown_display() {
         let breakdown = ScoreBreakdown {
+            task_score: None,
             contextual_score: 0.6,
             thompson_score: 0.5,
             exploration_bonus: 0.1,

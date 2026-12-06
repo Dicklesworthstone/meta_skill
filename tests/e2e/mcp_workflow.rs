@@ -2061,6 +2061,90 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
 }
 
 #[test]
+fn test_task_suggestions_retrieve_body_text_and_scope_cooldowns() -> Result<()> {
+    let fixture = setup_mcp_fixture("mcp_suggest_task")?;
+    let db = ms::storage::sqlite::Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("python-async", "favorite")?;
+    db.set_user_preference("rust-testing", "hidden")?;
+    drop(db);
+    let cwd = fixture.root.to_string_lossy().into_owned();
+    let cli = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--query",
+        "thiserror",
+        "--cwd",
+        &cwd,
+        "--no-bandit",
+        "--explain",
+        "--discover",
+    ]);
+    fixture.assert_success(&cli, "CLI task-directed suggestions");
+    let cli = cli.json();
+    let items = cli["suggestions"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{cli}");
+    assert_eq!(items[0]["skill_id"], "rust-error-handling");
+    assert!(items[0]["breakdown"]["query_pct"].as_f64().unwrap() > 0.0);
+    assert!(cli["discovery_suggestions"].as_array().unwrap().is_empty());
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut args = json!({
+        "cwd": cwd, "no_bandit": true, "query": "thiserror", "discover": true,
+        "explain": true, "threshold": 0.0,
+    });
+    // A suggestion shown by the CLI is already on cooldown in MCP.
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let same_task: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(
+        same_task["context"]["fingerprint"],
+        cli["context"]["fingerprint"]
+    );
+    assert_eq!(same_task["count"], 0);
+
+    // Both Rust skills match this task; the hidden one remains ineligible.
+    args["query"] = json!("rust");
+    args["load"] = json!(true);
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let different_task: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_ne!(
+        different_task["context"]["fingerprint"],
+        cli["context"]["fingerprint"]
+    );
+    assert_eq!(different_task["count"], 1, "{different_task}");
+    assert_eq!(
+        different_task["suggestions"][0]["skill_id"],
+        "rust-error-handling"
+    );
+    assert_eq!(different_task["loaded_skills"].as_array().unwrap().len(), 1);
+    assert!(
+        different_task["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    args["query"] = json!("quasarhandbook");
+    let response = client.call_tool("suggest", args.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let absent: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(absent["count"], 0);
+    assert!(absent["loaded_skills"].as_array().unwrap().is_empty());
+    assert!(
+        absent["discovery_suggestions"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    args["query"] = json!("   ");
+    assert!(client.call_tool("suggest", args)?.tool_is_error());
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()> {
     use ms::storage::sqlite::Database;
     use ms::suggestions::FeedbackCollector;

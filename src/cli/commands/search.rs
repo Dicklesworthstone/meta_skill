@@ -12,6 +12,7 @@ use crate::app::AppContext;
 use crate::cli::formatters::SearchResults;
 use crate::cli::output::{Formattable, OutputFormat};
 use crate::error::{MsError, Result};
+use crate::search::hybrid::TaskMatch;
 use crate::search::{
     FilterResult, HybridResult, RrfConfig, SearchContext, SearchFilters, SearchLayer, VectorIndex,
     admit_semantic_candidates, build_embedder, fuse_results, matches_skill_record,
@@ -257,23 +258,77 @@ fn bm25_ranked(
         .collect())
 }
 
-fn search_hybrid(
+/// Retrieve the whole candidate pool once. Eligibility, preferences, and
+/// cooldowns are applied by the recommender before it limits the results.
+pub(super) fn task_matches(
     ctx: &AppContext,
-    args: &SearchArgs,
-    filters: &SearchFilters,
-    fetch_limit: usize,
-    cwd: Option<&std::path::Path>,
-) -> Result<RankedSearch> {
-    // Lexical retrieval is layer-scoped, so cached candidates must be as well.
-    let layer = filters.layer.map_or("", |layer| layer.as_str());
-    let query_cache_key = format!("{layer}\0{}", args.query);
-
-    let default_k = RrfConfig::with_k(60.0).k;
-    let mut config = RrfConfig::with_weights(
+    query: &str,
+    catalog_size: usize,
+) -> Result<std::collections::HashMap<String, TaskMatch>> {
+    use std::collections::HashMap;
+    if catalog_size == 0 {
+        return Ok(HashMap::new());
+    }
+    let exact = match ctx.db.get_skill_candidate(query)? {
+        Some(skill) => Some(skill.id),
+        None => ctx.db.resolve_alias(query)?.map(|alias| alias.canonical_id),
+    };
+    if let Some(id) = exact {
+        return Ok(HashMap::from([(
+            id,
+            TaskMatch {
+                exact: true,
+                ..TaskMatch::default()
+            },
+        )]));
+    }
+    let config = RrfConfig::with_weights(
         ctx.config.search.bm25_weight,
         ctx.config.search.semantic_weight,
     );
-    config.k = default_k;
+    if ctx.config.search.use_embeddings
+        && let Some(hits) = hybrid_candidates(ctx, query, None, catalog_size, &config)?
+    {
+        return Ok(hits
+            .into_iter()
+            .map(|hit| {
+                let contribution = |rank: Option<usize>, weight| {
+                    rank.map_or(0.0, |r| weight / (config.k + r as f32))
+                };
+                (
+                    hit.skill_id,
+                    TaskMatch {
+                        lexical: contribution(hit.bm25_rank, config.bm25_weight),
+                        semantic: contribution(hit.semantic_rank, config.semantic_weight),
+                        exact: false,
+                    },
+                )
+            })
+            .collect());
+    }
+    Ok(bm25_ranked(ctx, query, None, catalog_size)?
+        .into_iter()
+        .map(|(id, score)| {
+            (
+                id,
+                TaskMatch {
+                    lexical: score,
+                    ..TaskMatch::default()
+                },
+            )
+        })
+        .collect())
+}
+
+fn hybrid_candidates(
+    ctx: &AppContext,
+    query: &str,
+    layer: Option<&str>,
+    fetch_limit: usize,
+    config: &RrfConfig,
+) -> Result<Option<Vec<HybridResult>>> {
+    // Lexical retrieval is layer-scoped, so cached candidates must be as well.
+    let query_cache_key = format!("{}\0{query}", layer.unwrap_or_default());
 
     let fused: Vec<HybridResult> = if let Some(cached) =
         ctx.cache.get_query(&query_cache_key, fetch_limit)
@@ -293,26 +348,21 @@ fn search_hybrid(
             Ok(backend) => backend,
             Err(err) => {
                 debug!(target: "search", error = %err, "semantic backend unavailable; using BM25");
-                return search_bm25(ctx, args, filters, fetch_limit, cwd);
+                return Ok(None);
             }
         };
 
         // BM25 search (Tantivy, with substring-scan fallback)
-        let bm25_results = bm25_ranked(
-            ctx,
-            &args.query,
-            filters.layer.map(|layer| layer.as_str()),
-            fetch_limit,
-        )?;
+        let bm25_results = bm25_ranked(ctx, query, layer, fetch_limit)?;
 
-        let query_embedding = match ctx.cache.embed_query(embedder.as_ref(), &args.query) {
+        let query_embedding = match ctx.cache.embed_query(embedder.as_ref(), query) {
             Ok(embedding) => embedding,
             Err(err) => {
                 // An available provider can still fail for this request. Do
                 // not cache its failure or a lexical-only result as hybrid:
                 // the next request must be able to recover automatically.
                 debug!(target: "search", error = %err, "semantic request failed; using BM25");
-                return search_bm25(ctx, args, filters, fetch_limit, cwd);
+                return Ok(None);
             }
         };
 
@@ -330,12 +380,35 @@ fn search_hybrid(
             embedder.name() == "hash",
         );
 
-        let fused = fuse_results(&bm25_results, &semantic_results, &config);
+        let fused = fuse_results(&bm25_results, &semantic_results, config);
         ctx.cache
             .put_query(&query_cache_key, fetch_limit, fused.clone());
         fused
     };
+    Ok(Some(fused))
+}
 
+fn search_hybrid(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    filters: &SearchFilters,
+    fetch_limit: usize,
+    cwd: Option<&std::path::Path>,
+) -> Result<RankedSearch> {
+    let config = RrfConfig::with_weights(
+        ctx.config.search.bm25_weight,
+        ctx.config.search.semantic_weight,
+    );
+    let Some(fused) = hybrid_candidates(
+        ctx,
+        &args.query,
+        filters.layer.map(|layer| layer.as_str()),
+        fetch_limit,
+        &config,
+    )?
+    else {
+        return search_bm25(ctx, args, filters, fetch_limit, cwd);
+    };
     let search_ctx = build_search_context(ctx, cwd);
     let mut filter_audit = FilterResult::new(fused.len(), filters);
 

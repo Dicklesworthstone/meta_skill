@@ -619,6 +619,11 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "description": "Filter suggestions by domain, tag, name, or description"
                     },
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Task to retrieve matching skills for before applying context and preferences"
+                    },
                     "discover": {
                         "type": "boolean",
                         "description": "Include up to three eligible under-explored skills",
@@ -2017,6 +2022,7 @@ fn handle_tool_lint(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[serde(deny_unknown_fields)]
 struct SuggestToolArgs {
     cwd: Option<String>,
+    query: Option<String>,
     limit: Option<usize>,
     #[serde(default)]
     explain: bool,
@@ -2060,6 +2066,7 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 
     let threshold = args.threshold.unwrap_or(0.3);
     let suggest_args = super::suggest::SuggestArgs {
+        query: args.query,
         limit: args.limit.unwrap_or(5),
         discover: args.discover,
         personal: args.personal,
@@ -2619,6 +2626,7 @@ mod tests {
         assert!(props.get("cwd").is_some());
         assert!(props.get("limit").is_some());
         assert!(props.get("explain").is_some());
+        assert!(props.get("query").is_some());
     }
 
     #[test]

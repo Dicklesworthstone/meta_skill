@@ -9,6 +9,9 @@ use crate::core::requirements::SkillRequirementReport;
 /// Percentage breakdown of signal contributions to a suggestion score
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ScorePercentageBreakdown {
+    /// Share of the score attributable to an explicit task query.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_pct: Option<f32>,
     /// Project/context match percentage
     pub context_pct: f32,
     /// Historical usage percentage
@@ -47,6 +50,7 @@ impl ScorePercentageBreakdown {
         }
 
         Self {
+            query_pct: None,
             context_pct: (context_raw / sum * 100.0).round(),
             history_pct: (history_raw / sum * 100.0).round(),
             exploration_pct: (exploration_raw / sum * 100.0).round(),
@@ -56,7 +60,8 @@ impl ScorePercentageBreakdown {
 
     /// Check if any meaningful breakdown is available
     pub fn has_breakdown(&self) -> bool {
-        self.context_pct > 0.0
+        self.query_pct.is_some_and(|pct| pct > 0.0)
+            || self.context_pct > 0.0
             || self.history_pct > 0.0
             || self.exploration_pct > 0.0
             || self.favorites_pct > 0.0
@@ -281,6 +286,12 @@ impl SuggestionOutput {
                 // Percentage breakdown (when --explain is used)
                 if let Some(ref breakdown) = suggestion.breakdown {
                     if breakdown.has_breakdown() {
+                        if let Some(pct) = breakdown.query_pct {
+                            out.push_str(&format!(
+                                "   {} Task query match\n",
+                                style(format!("[{pct:.0}%]")).cyan()
+                            ));
+                        }
                         // Format: "  - [80%] Context match"
                         if breakdown.context_pct > 0.0 {
                             out.push_str(&format!(

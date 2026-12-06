@@ -18,6 +18,50 @@
 
 use std::collections::HashMap;
 
+/// Retrieval contributions to a task-directed suggestion. Exact IDs and aliases
+/// express relevance independently of either search backend.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TaskMatch {
+    pub lexical: f32,
+    pub semantic: f32,
+    pub exact: bool,
+}
+
+impl TaskMatch {
+    pub(crate) fn score(self) -> f32 {
+        if self.exact {
+            1.0
+        } else {
+            self.lexical + self.semantic
+        }
+    }
+}
+
+/// Put lexical and vector contributions on the recommender's 0..1 scale
+/// while preserving their relative influence for feedback attribution.
+pub(crate) fn weight_task_matches(
+    matches: &mut HashMap<String, TaskMatch>,
+    lexical_weight: f32,
+    semantic_weight: f32,
+) {
+    let mut best = 0.0_f32;
+    matches.retain(|_, hit| {
+        hit.lexical *= lexical_weight;
+        hit.semantic *= semantic_weight;
+        let score = hit.score();
+        if score.is_finite() && score > 0.0 {
+            best = best.max(score);
+            true
+        } else {
+            false
+        }
+    });
+    for hit in matches.values_mut() {
+        hit.lexical /= best;
+        hit.semantic /= best;
+    }
+}
+
 /// Reciprocal Rank Fusion configuration
 #[derive(Debug, Clone)]
 pub struct RrfConfig {
@@ -219,6 +263,36 @@ pub fn fuse_with_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_rank_preserves_weighted_evidence_and_skips_unusable_hits() {
+        let hit = |lexical, semantic| TaskMatch {
+            lexical,
+            semantic,
+            exact: false,
+        };
+        let mut matches = HashMap::from([
+            ("mixed".into(), hit(1.0, 2.0)),
+            ("lexical".into(), hit(2.0, 0.0)),
+            ("invalid".into(), hit(f32::INFINITY, 0.0)),
+            ("none".into(), hit(0.0, 0.0)),
+        ]);
+        weight_task_matches(&mut matches, 2.0, 3.0);
+        assert_eq!(matches.len(), 2);
+        assert_eq!(matches["mixed"].score(), 1.0);
+        assert_eq!(matches["mixed"].lexical, 0.25);
+        assert_eq!(matches["mixed"].semantic, 0.75);
+        assert_eq!(matches["lexical"].score(), 0.5);
+        let mut exact = HashMap::from([(
+            "alias".into(),
+            TaskMatch {
+                exact: true,
+                ..Default::default()
+            },
+        )]);
+        weight_task_matches(&mut exact, 0.0, 0.0);
+        assert_eq!(exact["alias"].score(), 1.0);
+    }
 
     fn ids(results: &[(String, f32)]) -> Vec<&str> {
         results.iter().map(|(id, _)| id.as_str()).collect()
