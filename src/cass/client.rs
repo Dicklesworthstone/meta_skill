@@ -412,6 +412,18 @@ impl CassClient {
         limit: usize,
         excluded_paths: &std::collections::HashSet<String>,
     ) -> Result<Vec<SessionMatch>> {
+        self.incremental_matches(query, limit, excluded_paths, false)
+    }
+
+    /// Marked builds must see aliases on later pages and in supplemental
+    /// queries before deciding whether a transcript may be opened at all.
+    pub(crate) fn incremental_matches(
+        &self,
+        query: &str,
+        limit: usize,
+        excluded_paths: &std::collections::HashSet<String>,
+        metadata_only: bool,
+    ) -> Result<Vec<SessionMatch>> {
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -452,22 +464,16 @@ impl CassClient {
                 .filter(|value| !value.is_empty());
             for mut matched in results.hits.into_iter().map(normalize_match) {
                 self.check_deadline()?;
-                if excluded_paths.contains(&matched.path)
-                    || !self.matches_filters(&matched)
-                    || !seen_paths.insert(matched.path.clone())
-                {
+                if excluded_paths.contains(&matched.path) || !self.matches_filters(&matched) {
                     continue;
                 }
-                if let Some(cache) = &self.fingerprint_cache {
-                    // Basenames can collide across projects. Only a completed
-                    // build of this exact source path consumes its fingerprint.
-                    if let Some(cached_hash) = cache.content_hash(&matched.path)? {
-                        let source = self.get_session(&matched.path)?;
-                        if source.content_hash == cached_hash {
-                            continue;
-                        }
-                        matched.content_hash = Some(source.content_hash);
-                    }
+                if metadata_only {
+                    seen_paths.insert(matched.path.clone());
+                    delta.push(matched);
+                    continue;
+                }
+                if !seen_paths.insert(matched.path.clone()) || !self.source_changed(&mut matched)? {
+                    continue;
                 }
                 delta.push(matched);
                 if delta.len() == limit {
@@ -476,6 +482,11 @@ impl CassClient {
                 }
             }
             self.check_deadline()?;
+            // Finish this page so a later hit for the same path can still supply
+            // a stronger mark. Further pages belong to the next discovery window.
+            if metadata_only && seen_paths.len() >= limit {
+                return Ok(delta);
+            }
             match next_cursor {
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
@@ -499,6 +510,21 @@ impl CassClient {
                 None => return Ok(delta),
             }
         }
+    }
+
+    /// Search-result hashes are not export fingerprints. Compare the bytes
+    /// for this exact path only after its eligibility has been established.
+    pub(crate) fn source_changed(&self, matched: &mut SessionMatch) -> Result<bool> {
+        if let Some(cache) = &self.fingerprint_cache
+            && let Some(previous) = cache.content_hash(&matched.path)?
+        {
+            let source = self.get_session(&matched.path)?;
+            if source.content_hash == previous {
+                return Ok(false);
+            }
+            matched.content_hash = Some(source.content_hash);
+        }
+        Ok(true)
     }
 
     /// Update the cache after processing this exact source path successfully.

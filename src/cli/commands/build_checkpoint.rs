@@ -83,6 +83,13 @@ pub(super) struct AutoBuildCheckpoint {
     pub cm_context: Option<CmBuildContext>,
     pub cm_queries_used: Vec<String>,
     pub excluded_positive_sources: Vec<String>,
+    /// Missing in older checkpoints. Once captured, subsequent discovery
+    /// windows keep the same mark decisions and sanitized annotations.
+    #[serde(default)]
+    pub source_marks: Option<Vec<super::super::cross_project::SessionMarkRecord>>,
+    /// Incremental candidates already found unchanged or excluded in this build.
+    #[serde(default)]
+    pub inactive_paths: std::collections::BTreeSet<String>,
     pub candidates: Vec<BuildCandidate>,
     pub quality_cursor: usize,
     pub sources: Vec<QualifiedSource>,
@@ -137,6 +144,8 @@ impl AutoBuildCheckpoint {
             cm_context,
             cm_queries_used: Vec::new(),
             excluded_positive_sources: Vec::new(),
+            source_marks: None,
+            inactive_paths: Default::default(),
             candidates: Vec::new(),
             quality_cursor: 0,
             sources: Vec::new(),

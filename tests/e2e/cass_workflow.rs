@@ -2213,6 +2213,93 @@ mod marked_build_sources {
     }
 
     #[test]
+    fn incremental_resume_keeps_ignore_on_a_later_search_alias_before_fingerprint_export()
+    -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("incremental_alias_marks", false)?;
+        let root = &fixture.root;
+        let pause = root.join("pause-search");
+        fs::write(&pause, "yes")?;
+        let first = json!({
+            "hits": [{"source_path": FAILURE_PATH,"session_id":"first-index-name"}],
+            "_meta": {"next_cursor": "second"}
+        });
+        let second = json!({
+            "hits": [
+                {"source_path": FAILURE_PATH,"session_id":"private-index-name"},
+                {"source_path":"/sessions/exemplary.jsonl"}
+            ],
+            "_meta": {"next_cursor": null}
+        });
+        fs::write(
+            &cass,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n\
+             --version) echo 'cass 0.6.0' ;;\n\
+             search) if [ \"$(cat '{root}/pause-search')\" = yes ]; then sleep 5; fi\n\
+               case \" $* \" in *' --cursor second '*) echo '{second}' ;; *) echo '{first}' ;; esac ;;\n\
+             export) echo \"$2\" >> '{root}/export-log'\n\
+               case \"$2\" in /sessions/exemplary.jsonl) cat '{root}/exemplary.json' ;; *) exit 1 ;; esac ;;\n\
+             *) exit 1 ;;\nesac\n",
+                root = root.display()
+            ),
+        )?;
+        // A cached path normally triggers a full export during incremental discovery.
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        cache.update(FAILURE_PATH, "older-fingerprint")?;
+        let marked = fixture.run_ms(&["--robot", "mark", "private-index-name", "--ignore"]);
+        fixture.assert_success(&marked, "ignore the second search identity");
+        let output = fixture.root.join("alias-build");
+        let env = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ];
+        let start = fixture.run_ms_with_env(
+            &[
+                "--robot",
+                "build",
+                "--auto",
+                "--from-cass",
+                "*",
+                "--sessions",
+                "1",
+                "--min-sessions",
+                "1",
+                "--min-patterns",
+                "1",
+                "--min-session-quality",
+                "0.99",
+                "--min-confidence",
+                "0.1",
+                "--duration",
+                "1s",
+                "--output",
+                output.to_str().unwrap(),
+            ],
+            &env,
+        );
+        fixture.assert_success(&start, "pause marked incremental discovery");
+        let paused: Value = serde_json::from_str(&start.stdout)?;
+        assert_eq!(paused["status"], "timeout", "{paused}");
+        let id = paused["session_id"].as_str().unwrap();
+        let changed = fixture.run_ms(&["--robot", "mark", "private-index-name", "--exemplary"]);
+        fixture.assert_success(&changed, "change the live mark between attempts");
+        fs::write(pause, "no")?;
+        let resume = fixture.run_ms_with_env(
+            &["--robot", "build", "--resume", id, "--duration", "30s"],
+            &env,
+        );
+        fixture.assert_success(&resume, "resume with frozen marks");
+        let completed: Value = serde_json::from_str(&resume.stdout)?;
+        assert_eq!(completed["status"], "complete", "{completed}");
+        assert!(
+            fs::read_to_string(output.join("patterns.json"))?.contains("cargo test --workspace")
+        );
+        assert!(!fs::read_to_string(output.join("evidence.json"))?.contains("failed-rollout"));
+        assert!(!fs::read_to_string(fixture.root.join("export-log"))?.contains(FAILURE_PATH));
+        Ok(())
+    }
+
+    #[test]
     fn counterexamples_respect_opt_out_and_do_not_satisfy_positive_quality_gates() -> Result<()> {
         let (mut fixture, cass, dcg) = setup("marked_build_gates", false)?;
         let built = fixture.root.join("no-antipatterns");

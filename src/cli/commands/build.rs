@@ -977,6 +977,7 @@ fn extend_with_cm_queries(
     context: Option<&CmBuildContext>,
     matches: &mut Vec<crate::cass::SessionMatch>,
     excluded_paths: &std::collections::HashSet<String>,
+    metadata_only: bool,
 ) -> Result<Vec<String>> {
     let mut used = Vec::new();
     if let Some(context) = context {
@@ -985,7 +986,7 @@ fn extend_with_cm_queries(
                 continue;
             }
             let search = if query == "*" {
-                client.incremental_search_excluding(suggested, limit, excluded_paths)
+                client.incremental_matches(suggested, limit, excluded_paths, metadata_only)
             } else {
                 client.search(suggested, limit)
             };
@@ -1005,8 +1006,6 @@ fn extend_with_cm_queries(
         }
     }
     validate_session_match_sources(matches.iter())?;
-    let mut seen_paths = std::collections::HashSet::new();
-    matches.retain(|matched| seen_paths.insert(matched.path.clone()));
     Ok(used)
 }
 
@@ -1919,6 +1918,7 @@ fn run_guided_wizard(
                     settings.cm_context.as_ref(),
                     &mut matches,
                     &std::collections::HashSet::new(),
+                    true,
                 )?;
                 for query in used {
                     if !settings.cm_queries_used.contains(&query) {
@@ -2321,6 +2321,7 @@ fn run_auto(
         cass_config,
         cm_context.cloned(),
     )?;
+    freeze_auto_source_marks(ctx, &mut saved)?;
     session.save_auto_checkpoint(&ctx.ms_root, &mut saved)?;
 
     if ctx.output_format != OutputFormat::Human {
@@ -2403,11 +2404,97 @@ fn source_phase_summary(source: &crate::cass::Session) -> serde_json::Value {
     })
 }
 
+fn freeze_auto_source_marks(ctx: &AppContext, saved: &mut AutoBuildCheckpoint) -> Result<()> {
+    if saved.source_marks.is_some() {
+        return Ok(());
+    }
+    let mut marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
+    marks.retain(|m| {
+        matches!(
+            m.mark_type.as_str(),
+            "ignore" | "anti_pattern" | "exemplary"
+        )
+    });
+    // Older checkpoints retained exclusions but not their original mark types. Preserve
+    // those exclusions when discovering new sources without changing assessed candidates.
+    for key in &saved.excluded_positive_sources {
+        if !marks
+            .iter()
+            .any(|m| m.session_id == *key && m.excludes_positive_evidence())
+        {
+            marks.push(super::cross_project::SessionMarkRecord {
+                session_id: key.clone(),
+                mark_type: "ignore".into(),
+                topics: Vec::new(),
+                reason: None,
+                marked_at: String::new(),
+            });
+        }
+    }
+    for mark in &mut marks {
+        if mark.mark_type == "anti_pattern" {
+            mark.reason = mark
+                .reason
+                .as_deref()
+                .and_then(|text| safe_build_text(text, &saved.options));
+            mark.topics = mark
+                .topics
+                .iter()
+                .filter_map(|text| safe_build_text(text, &saved.options))
+                .collect();
+        } else {
+            mark.reason = None;
+            mark.topics.clear();
+        }
+    }
+    saved.excluded_positive_sources.extend(
+        marks
+            .iter()
+            .filter(|mark| mark.excludes_positive_evidence())
+            .map(|mark| mark.session_id.clone()),
+    );
+    saved.excluded_positive_sources.sort();
+    saved.excluded_positive_sources.dedup();
+    saved.source_marks = Some(marks);
+    Ok(())
+}
+
+/// Classify the physical transcript using every identity search returned for its path.
+fn auto_marks_by_path<'a>(
+    matches: &[crate::cass::SessionMatch],
+    marks: &'a [super::cross_project::SessionMarkRecord],
+) -> std::collections::HashMap<String, &'a super::cross_project::SessionMarkRecord> {
+    let priority = |mark: &super::cross_project::SessionMarkRecord| match mark.mark_type.as_str() {
+        "ignore" => 0,
+        "anti_pattern" => 1,
+        _ => 2,
+    };
+    let mut by_key = std::collections::HashMap::new();
+    for mark in marks {
+        let previous = by_key.entry(mark.session_id.as_str()).or_insert(mark);
+        if priority(mark) < priority(previous) {
+            *previous = mark;
+        }
+    }
+    let mut by_path = std::collections::HashMap::new();
+    for hit in matches {
+        for key in hit.source_keys() {
+            if let Some(&mark) = by_key.get(key) {
+                let previous = by_path.entry(hit.path.clone()).or_insert(mark);
+                if priority(mark) < priority(previous) {
+                    *previous = mark;
+                }
+            }
+        }
+    }
+    by_path
+}
+
 /// Append one discovery batch without reordering candidates already assessed.
 fn append_auto_candidates(
-    ctx: &AppContext,
     saved: &mut AutoBuildCheckpoint,
     matches: Vec<crate::cass::SessionMatch>,
+    incremental: Option<&CassClient>,
 ) -> Result<usize> {
     validate_session_match_sources(
         saved
@@ -2416,13 +2503,21 @@ fn append_auto_candidates(
             .map(|candidate| &candidate.matched)
             .chain(matches.iter()),
     )?;
-    let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
-    saved.excluded_positive_sources.extend(
-        marks
-            .iter()
-            .filter(|mark| mark.excludes_positive_evidence())
-            .map(|mark| mark.session_id.clone()),
+    let marks = auto_marks_by_path(
+        &matches,
+        saved
+            .source_marks
+            .as_deref()
+            .expect("source marks frozen before discovery"),
     );
+    for (path, mark) in &marks {
+        if mark.excludes_positive_evidence() {
+            saved.excluded_positive_sources.push(path.clone());
+            saved
+                .excluded_positive_sources
+                .push(crate::cass::client::session_id_from_path(path));
+        }
+    }
     saved.excluded_positive_sources.sort();
     saved.excluded_positive_sources.dedup();
     let mut seen_paths: std::collections::HashSet<_> = saved
@@ -2435,39 +2530,92 @@ fn append_auto_candidates(
         if !seen_paths.insert(matched.path.clone()) {
             continue;
         }
-        let mark = marks
-            .iter()
-            .filter(|mark| matched.source_keys().contains(&mark.session_id.as_str()))
-            // Ignoring a source overrides every other mark on its aliases.
-            .min_by_key(|mark| match mark.mark_type.as_str() {
-                "ignore" => 0,
-                "anti_pattern" => 1,
-                _ => 2,
-            });
+        let mark = marks.get(&matched.path).copied();
         // Search snippets are not needed to replay a fetch and may contain secrets.
         matched.snippet = None;
-        let annotations = mark.filter(|mark| mark.mark_type != "ignore");
         candidates.push(BuildCandidate {
             matched,
             mark: mark.map(|mark| mark.mark_type.clone()),
-            mark_reason: annotations
-                .and_then(|mark| mark.reason.as_deref())
-                .and_then(|reason| safe_build_text(reason, &saved.options)),
-            mark_topics: annotations
-                .map(|mark| {
-                    mark.topics
-                        .iter()
-                        .filter_map(|topic| safe_build_text(topic, &saved.options))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            mark_reason: mark.and_then(|mark| mark.reason.clone()),
+            mark_topics: mark.map(|mark| mark.topics.clone()).unwrap_or_default(),
         });
     }
     // Preserve CASS order within each group while prioritizing exemplary sources.
     candidates.sort_by_key(|candidate| candidate.mark.as_deref() != Some("exemplary"));
+    if let Some(client) = incremental {
+        let mut changed = Vec::new();
+        for mut candidate in candidates {
+            if candidate.mark.as_deref() == Some("ignore")
+                || (candidate.mark.as_deref() == Some("anti_pattern")
+                    && saved.options.no_antipatterns)
+            {
+                saved.inactive_paths.insert(candidate.matched.path);
+                continue;
+            }
+            if client.source_changed(&mut candidate.matched)? {
+                changed.push(candidate);
+            } else {
+                saved.inactive_paths.insert(candidate.matched.path);
+            }
+        }
+        candidates = changed;
+    }
     let added = candidates.len();
     saved.candidates.extend(candidates);
     Ok(added)
+}
+
+fn discover_auto_candidates(
+    client: &CassClient,
+    saved: &mut AutoBuildCheckpoint,
+    query: &str,
+    limit: usize,
+) -> Result<usize> {
+    let incremental = query == "*";
+    let marked_incremental = incremental
+        && saved
+            .source_marks
+            .as_ref()
+            .is_some_and(|marks| !marks.is_empty());
+    let mut assessed: std::collections::HashSet<_> = saved
+        .candidates
+        .iter()
+        .map(|candidate| candidate.matched.path.clone())
+        .chain(saved.inactive_paths.iter().cloned())
+        .collect();
+    loop {
+        let mut matches = if incremental {
+            client.incremental_matches(query, limit, &assessed, marked_incremental)?
+        } else {
+            client.search(query, limit)?
+        };
+        let queries = extend_with_cm_queries(
+            client,
+            query,
+            limit,
+            saved.cm_context.as_ref(),
+            &mut matches,
+            &assessed,
+            marked_incremental,
+        )?;
+        for query in queries {
+            if !saved.cm_queries_used.contains(&query) {
+                saved.cm_queries_used.push(query);
+            }
+        }
+        if matches.is_empty() {
+            return Ok(0);
+        }
+        if marked_incremental {
+            assessed.extend(matches.iter().map(|hit| hit.path.clone()));
+        }
+        let added = append_auto_candidates(saved, matches, marked_incremental.then_some(client))?;
+        if added > 0 || !marked_incremental {
+            return Ok(added);
+        }
+        // A full window of unchanged or excluded paths does not mean that the
+        // index is exhausted. Continue with those paths already assessed.
+    }
 }
 
 /// Continue only unfinished work. Sources and patterns always come from the saved snapshot
@@ -2503,6 +2651,13 @@ fn run_auto_session_inner(
         .from_cass
         .as_deref()
         .expect("validated checkpoint query");
+    if saved.source_marks.is_none()
+        && (session.phase == BuildPhase::SearchSessions
+            || (session.phase == BuildPhase::QualityFilter && query == "*"))
+    {
+        freeze_auto_source_marks(ctx, saved)?;
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
     let mut cass_client = if matches!(
         session.phase,
         BuildPhase::SearchSessions | BuildPhase::QualityFilter | BuildPhase::ExtractPatterns
@@ -2541,20 +2696,7 @@ fn run_auto_session_inner(
             .sessions
             .checked_mul(3)
             .ok_or_else(|| MsError::Config("--sessions is too large".into()))?;
-        let mut matches = if query == "*" {
-            client.incremental_sessions(search_limit)?
-        } else {
-            client.search(query, search_limit)?
-        };
-        saved.cm_queries_used = extend_with_cm_queries(
-            client,
-            query,
-            search_limit,
-            saved.cm_context.as_ref(),
-            &mut matches,
-            &std::collections::HashSet::new(),
-        )?;
-        append_auto_candidates(ctx, saved, matches)?;
+        discover_auto_candidates(client, saved, query, search_limit)?;
         if saved.candidates.is_empty() {
             if session.is_timed_out() {
                 return output_auto_timeout(ctx, session, saved);
@@ -2741,32 +2883,12 @@ fn run_auto_session_inner(
             // window. Continue in bounded batches while keeping those inputs
             // unconsumed for builds with different quality or exclusion settings.
             session.save_auto_checkpoint(&ctx.ms_root, saved)?;
-            let assessed_paths = saved
-                .candidates
-                .iter()
-                .map(|candidate| candidate.matched.path.clone())
-                .collect();
             let client = cass_client.as_ref().expect("quality client");
             let search_limit = args
                 .sessions
                 .checked_mul(3)
                 .ok_or_else(|| MsError::Config("--sessions is too large".into()))?;
-            let mut matches =
-                client.incremental_search_excluding(query, search_limit, &assessed_paths)?;
-            let used = extend_with_cm_queries(
-                client,
-                query,
-                search_limit,
-                saved.cm_context.as_ref(),
-                &mut matches,
-                &assessed_paths,
-            )?;
-            for query in used {
-                if !saved.cm_queries_used.contains(&query) {
-                    saved.cm_queries_used.push(query);
-                }
-            }
-            if append_auto_candidates(ctx, saved, matches)? == 0 {
+            if discover_auto_candidates(client, saved, query, search_limit)? == 0 {
                 break;
             }
             session.phase_progress = saved.quality_cursor as f64 / saved.candidates.len() as f64;
