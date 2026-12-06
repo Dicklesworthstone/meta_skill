@@ -306,7 +306,11 @@ fn publish_with_source(
 }
 
 /// Keep source references only for instructions whose stable ID, type and content survived.
-fn reconcile_evidence(before: &SkillSpec, after: &SkillSpec, evidence: &mut SkillEvidenceIndex) {
+pub(super) fn reconcile_evidence(
+    before: &SkillSpec,
+    after: &SkillSpec,
+    evidence: &mut SkillEvidenceIndex,
+) {
     let old: std::collections::HashMap<_, _> = before
         .sections
         .iter()

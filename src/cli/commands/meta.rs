@@ -594,6 +594,7 @@ fn run_search(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
 
 fn run_bootstrap(ctx: &AppContext) -> Result<()> {
     let is_robot = ctx.output_format != OutputFormat::Human;
+    let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
     if ctx.git.skill_exists("ms") {
         if let Some(record) = ctx.db.get_skill("ms")? {
             let already_indexed = ctx
@@ -618,14 +619,19 @@ fn run_bootstrap(ctx: &AppContext) -> Result<()> {
         return Ok(());
     }
 
-    if ctx.search.is_readonly() {
-        return Err(crate::error::MsError::SearchIndex(
-            tantivy::TantivyError::InternalError(
-                "Index opened in read-only mode; cannot bootstrap meta skill 'ms'".to_string(),
-            ),
-        ));
+    let spec = bootstrap_spec()?;
+    let score = publish_self_skill(ctx, None, &spec)?;
+    if is_robot {
+        return emit_json(&serde_json::json!({
+            "status": "ok", "skill_id": "ms", "created": true, "quality_score": score,
+            "message": "Bootstrapped meta skill 'ms'."
+        }));
     }
+    println!("Bootstrapped meta skill 'ms'.");
+    Ok(())
+}
 
+fn bootstrap_spec() -> Result<crate::core::SkillSpec> {
     let content = r#"---
 id: ms
 name: Using meta_skill (ms)
@@ -770,59 +776,71 @@ ms meta bootstrap
 ```
 "#;
 
-    let spec = crate::core::spec_lens::parse_markdown(content).map_err(|e| {
+    crate::core::spec_lens::parse_markdown(content).map_err(|e| {
         crate::error::MsError::ValidationFailed(format!("Failed to parse meta skill: {e}"))
-    })?;
+    })
+}
 
-    // Use 2PC to ensure consistency
+/// Publish under the global writer lock, then refresh the derived search views.
+fn publish_self_skill(
+    ctx: &AppContext,
+    previous: Option<&crate::core::SkillSpec>,
+    spec: &crate::core::SkillSpec,
+) -> Result<f32> {
+    ctx.require_writable_search()?;
     let tx_mgr =
         crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
-
-    tx_mgr.write_skill_with_layer(&spec, crate::core::SkillLayer::Base)?;
-
+    let mut evidence = ctx.git.read_committed_evidence("ms")?;
+    if let (Some(before), Some(index)) = (previous, evidence.as_mut()) {
+        super::edit::reconcile_evidence(before, spec, index);
+    }
+    tx_mgr.write_skills_batch_with_evidence(&[(
+        spec,
+        crate::core::SkillLayer::Base,
+        evidence.as_ref(),
+    )])?;
     let scorer = crate::quality::QualityScorer::with_defaults();
-    let quality = scorer.score_spec(&spec, &crate::quality::QualityContext::default());
+    let quality = scorer.score_spec(spec, &crate::quality::QualityContext::default());
     ctx.db
         .update_skill_quality("ms", f64::from(quality.overall))?;
-    if let Some(record) = ctx.db.get_skill("ms")? {
-        ctx.search.index_skill(&record)?;
-        ctx.search.commit()?;
-    }
-
-    if is_robot {
-        return emit_json(&serde_json::json!({
-            "status": "ok",
-            "skill_id": "ms",
-            "created": true,
-            "quality_score": quality.overall,
-            "message": "Bootstrapped meta skill 'ms'."
-        }));
-    }
-
-    println!("Bootstrapped meta skill 'ms'.");
-    Ok(())
+    super::index::refresh_published_skill(ctx, std::slice::from_ref(&spec.metadata.id))?;
+    Ok(quality.overall)
 }
 
 fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
-    // Ensure the 'ms' skill exists first
-    if !ctx.git.skill_exists("ms") {
-        run_bootstrap(ctx)?;
-    }
-
-    let mut spec = ctx.git.read_skill("ms")?;
     let mut mined_patterns: Vec<String> = Vec::new();
     let mut sessions_examined = 0usize;
     let mut lines_refused = 0usize;
     let mut cass_error = None;
     let mut session_errors: Vec<String> = Vec::new();
+    let excluded: HashSet<_> = super::cross_project::load_session_marks(&ctx.ms_root)?
+        .into_iter()
+        .filter(super::cross_project::SessionMarkRecord::excludes_positive_evidence)
+        .map(|mark| mark.session_id)
+        .collect();
+    let mut seen = HashSet::new();
 
     // 1. Try mining CASS sessions for `ms` CLI usage patterns (honoring config & SafetyGate)
     let client = crate::cass::CassClient::from_context(ctx);
-    match client.search("ms search OR ms load OR ms suggest", args.max_sessions) {
+    match client.search(
+        "ms search OR ms load OR ms suggest",
+        args.max_sessions.saturating_add(excluded.len()),
+    ) {
         Ok(matches) => {
-            for m in matches.iter().take(args.max_sessions) {
+            for m in &matches {
+                if sessions_examined >= args.max_sessions {
+                    break;
+                }
+                if m.source_keys().iter().any(|key| excluded.contains(*key))
+                    || !seen.insert(&m.path)
+                {
+                    continue;
+                }
                 match client.get_session(&m.path) {
                     Ok(session) => {
+                        if excluded.contains(&session.id) || excluded.contains(&session.path) {
+                            continue;
+                        }
                         sessions_examined += 1;
                         match crate::cass::mining::extract_from_session(&session) {
                             Ok(patterns) => {
@@ -870,47 +888,28 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
             .into_iter()
             .filter(|(_, count)| *count > 0)
             .collect();
-        usage_pairs.sort_by(|a, b| b.1.cmp(&a.1));
+        usage_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         for (skill_id, count) in usage_pairs.into_iter().take(3) {
             mined_patterns.push(format!("ms load {skill_id} # loaded {count} time(s)"));
         }
     }
 
-    let mut updated = false;
-    if !mined_patterns.is_empty() {
-        let section_id = "mined-usage-patterns";
-        let content_block = format!(
-            "Observed high-signal `ms` workflow commands:\n```bash\n{}\n```",
-            mined_patterns.join("\n")
-        );
-        if let Some(sec) = spec.sections.iter_mut().find(|s| s.id == section_id) {
-            sec.blocks = vec![crate::core::SkillBlock {
-                id: "mined-commands".to_string(),
-                block_type: crate::core::BlockType::Command,
-                content: content_block,
-            }];
-        } else {
-            spec.sections.push(crate::core::SkillSection {
-                id: section_id.to_string(),
-                title: "Mined Usage Patterns".to_string(),
-                blocks: vec![crate::core::SkillBlock {
-                    id: "mined-commands".to_string(),
-                    block_type: crate::core::BlockType::Command,
-                    content: content_block,
-                }],
-            });
-        }
-        updated = true;
-    }
-
-    if updated && !args.dry_run {
-        let tx_mgr =
-            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
-        tx_mgr.write_skill_with_layer(&spec, crate::core::SkillLayer::Base)?;
-        if let Some(record) = ctx.db.get_skill("ms")? {
-            ctx.search.index_skill(&record)?;
-            ctx.search.commit()?;
-        }
+    // Mine first, then base the update on the latest spec under the writer lock.
+    let _lock = if args.dry_run {
+        None
+    } else {
+        Some(crate::storage::GlobalLock::acquire(&ctx.ms_root)?)
+    };
+    let exists = ctx.git.skill_exists("ms");
+    let before = if exists {
+        ctx.git.read_skill("ms")?
+    } else {
+        bootstrap_spec()?
+    };
+    let mut spec = before.clone();
+    let changed = apply_mined_commands(&mut spec, &mined_patterns);
+    if !args.dry_run && (!exists || changed) {
+        publish_self_skill(ctx, exists.then_some(&before), &spec)?;
     }
 
     let complete = cass_error.is_none() && session_errors.is_empty() && lines_refused == 0;
@@ -923,7 +922,10 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
         "lines_refused": lines_refused,
         "cass_error": cass_error,
         "session_errors": session_errors,
-        "updated": updated && !args.dry_run,
+        "updated": changed && !args.dry_run,
+        "created": !exists && !args.dry_run,
+        "would_create": !exists,
+        "would_update": changed,
         "dry_run": args.dry_run,
     });
 
@@ -931,13 +933,22 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
         return emit_meta_output(ctx, args.json, &payload);
     }
 
+    let action = match (args.dry_run, exists, changed) {
+        (true, false, _) => "Would create",
+        (true, true, true) => "Would update",
+        (false, false, _) => "Created",
+        (false, true, true) => "Updated",
+        (_, true, false) => "No changes to",
+    };
     println!(
-        "{} Meta skill 'ms' update complete (sessions: {}, patterns: {}, dry_run: {})",
-        "✓".green().bold(),
-        sessions_examined,
-        mined_patterns.len(),
-        args.dry_run
+        "{action} the 'ms' skill ({sessions_examined} sessions examined, {} patterns).",
+        mined_patterns.len()
     );
+    if args.dry_run && changed {
+        for pattern in &mined_patterns {
+            println!("  {pattern}");
+        }
+    }
     if lines_refused > 0 {
         println!(
             "{} Refused {lines_refused} command line(s) that may hold sensitive data",
@@ -951,6 +962,42 @@ fn run_update(ctx: &AppContext, args: &UpdateArgs) -> Result<()> {
         println!("{} Failed to process session: {err}", "!".yellow());
     }
     Ok(())
+}
+
+/// Refresh only the generated block. Authored notes can share its section.
+fn apply_mined_commands(spec: &mut crate::core::SkillSpec, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let block = crate::core::SkillBlock {
+        id: "mined-commands".into(),
+        block_type: crate::core::BlockType::Command,
+        content: format!(
+            "Observed high-signal `ms` workflow commands:\n```bash\n{}\n```",
+            patterns.join("\n")
+        ),
+    };
+    if let Some(section) = spec
+        .sections
+        .iter_mut()
+        .find(|s| s.id == "mined-usage-patterns")
+    {
+        if let Some(existing) = section.blocks.iter_mut().find(|b| b.id == block.id) {
+            if existing.block_type == block.block_type && existing.content == block.content {
+                return false;
+            }
+            *existing = block;
+        } else {
+            section.blocks.push(block);
+        }
+    } else {
+        spec.sections.push(crate::core::SkillSection {
+            id: "mined-usage-patterns".into(),
+            title: "Mined Usage Patterns".into(),
+            blocks: vec![block],
+        });
+    }
+    true
 }
 
 /// Add a session's `ms` commands to `mined` and return how many it refused. The skill is
@@ -1190,6 +1237,29 @@ mod tests {
     struct TestCli {
         #[command(subcommand)]
         cmd: MetaCommand,
+    }
+
+    #[test]
+    fn self_mining_replaces_only_its_generated_block() {
+        let mut spec = bootstrap_spec().unwrap();
+        let patterns = vec!["ms suggest".into()];
+        assert!(apply_mined_commands(&mut spec, &patterns));
+        spec.sections
+            .last_mut()
+            .unwrap()
+            .blocks
+            .push(crate::core::SkillBlock {
+                id: "team-notes".into(),
+                block_type: crate::core::BlockType::Rule,
+                content: "Include local conventions".into(),
+            });
+        assert!(!apply_mined_commands(&mut spec, &patterns));
+        assert!(apply_mined_commands(&mut spec, &["ms list".into()]));
+        assert!(!apply_mined_commands(&mut spec, &[]));
+        let blocks = &spec.sections.last().unwrap().blocks;
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].content.contains("ms list"));
+        assert_eq!(blocks[1].content, "Include local conventions");
     }
 
     #[test]

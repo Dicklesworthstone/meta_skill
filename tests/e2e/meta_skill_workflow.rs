@@ -242,6 +242,45 @@ fn create_meta_skill_from_selected_slices_then_load_it() -> Result<()> {
 }
 
 #[test]
+fn self_mining_preview_and_retry_preserve_archive_history() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("self_mining_preview")?;
+    let load = fixture.run_ms(&["--robot", "load", "tracked-alpha"]);
+    fixture.assert_success(&load, "record local usage");
+    let cass = fixture.root.join("missing-cass");
+    let env = [("MS_CASS_PATH", cass.to_str().unwrap())];
+    let archive = fixture.ms_root.join("archive");
+    let head = || -> Result<git2::Oid> {
+        let repo = git2::Repository::open(&archive)?;
+        Ok(repo.head()?.peel_to_commit()?.id())
+    };
+    let initial_head = head()?;
+    let preview = fixture.run_ms_with_env(&["--robot", "meta", "update", "--dry-run"], &env);
+    fixture.assert_success(&preview, "preview first self-mining update");
+    let proposed = preview.json();
+    assert_eq!(proposed["would_create"], true);
+    assert_eq!(proposed["would_update"], true);
+    assert_eq!(proposed["created"], false);
+    assert_eq!(proposed["updated"], false);
+    assert_eq!(initial_head, head()?);
+
+    let update = fixture.run_ms_with_env(&["--robot", "meta", "update"], &env);
+    fixture.assert_success(&update, "publish bootstrap and observed usage together");
+    let published = update.json();
+    assert_eq!(published["created"], true);
+    assert_eq!(published["updated"], true);
+    assert_eq!(published["patterns"], proposed["patterns"]);
+    let published_head = head()?;
+    assert_ne!(initial_head, published_head);
+    let replay = fixture.run_ms_with_env(&["--robot", "meta", "update"], &env);
+    fixture.assert_success(&replay, "repeat self-mining update");
+    let repeated = replay.json();
+    assert_eq!(repeated["would_update"], false);
+    assert_eq!(repeated["updated"], false);
+    assert_eq!(published_head, head()?);
+    Ok(())
+}
+
+#[test]
 fn edit_meta_skill_repairs_stale_slices_and_preserves_source_settings() -> Result<()> {
     let mut fixture = setup_tracking_fixture("meta_edit")?;
     write_meta(
