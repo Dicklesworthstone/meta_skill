@@ -1533,34 +1533,36 @@ fn run_redaction_report(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
     let mut by_type: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut masked_samples: Vec<String> = Vec::new();
 
-    if client.is_available() {
-        if let Ok(matches) = client.search(query, args.sessions.max(1) * 3) {
-            for m in matches.into_iter().take(args.sessions.max(1)) {
-                if let Ok(sess) = client.get_session(&m.path) {
-                    sessions_scanned += 1;
-                    let combined = sess
-                        .messages
-                        .iter()
-                        .map(|msg| msg.content.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let summary = crate::security::secret_scanner::scan_secrets_summary(&combined);
-                    if summary.total_count > 0 {
-                        sessions_with_secrets += 1;
-                        total_secrets_detected += summary.total_count;
-                        for (k, v) in summary.by_type {
-                            *by_type.entry(k.to_string()).or_insert(0) += v;
-                        }
-                        if masked_samples.len() < 10 {
-                            for sm in crate::security::secret_scanner::scan_secrets(&combined) {
-                                if masked_samples.len() < 10 {
-                                    masked_samples.push(sm.masked_preview());
-                                }
-                            }
-                        }
-                    }
+    // The report scans the same fields the build redacts, including unescaped
+    // nested tool arguments. Never turn a failed search or export into a clean scan.
+    let matches = client.incremental_search(query, args.sessions.max(1))?;
+    for matched in matches {
+        let session = client.get_session(&matched.path)?;
+        sessions_scanned += 1;
+        let before = total_secrets_detected;
+        let mut scan = |text: &str| {
+            for secret in crate::security::secret_scanner::scan_secrets(text) {
+                total_secrets_detected += 1;
+                *by_type.entry(secret.secret_type.to_string()).or_default() += 1;
+                if masked_samples.len() < 10 {
+                    masked_samples.push(secret.masked_preview());
                 }
             }
+        };
+        if let Some(project) = &session.metadata.project {
+            scan(project);
+        }
+        for message in &session.messages {
+            scan(&message.content);
+            for call in &message.tool_calls {
+                scan_argument_strings(&call.arguments, &mut scan);
+            }
+            for result in &message.tool_results {
+                scan(&result.content);
+            }
+        }
+        if total_secrets_detected > before {
+            sessions_with_secrets += 1;
         }
     }
 
@@ -1590,6 +1592,23 @@ fn run_redaction_report(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
         println!("  Redaction enabled: {}", !args.no_redact);
     }
     Ok(())
+}
+
+fn scan_argument_strings(value: &serde_json::Value, scan: &mut impl FnMut(&str)) {
+    match value {
+        serde_json::Value::String(text) => scan(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scan_argument_strings(item, scan);
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            for value in fields.values() {
+                scan_argument_strings(value, scan);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Run guided build using Brenner Method wizard

@@ -2499,6 +2499,49 @@ mod mined_anti_patterns {
     }
 
     #[test]
+    fn test_redaction_report_scans_nested_arguments_and_tool_results() -> Result<()> {
+        let aws_key = "AKIAIOSFODNN7EXAMPLE";
+        let session = json!([{
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "lookup", "name": "fetch",
+                "arguments": {"headers": [{"value": ARGUMENT_TOKEN}]}
+            }],
+            "tool_results": [{
+                "tool_call_id": "lookup", "content": aws_key, "is_error": false
+            }]
+        }]);
+        let (mut fixture, cass) = build_bench("redaction_report_tools", &session)?;
+        let args = ["--robot", "build", "--redaction-report"];
+        let env = [("MS_CASS_PATH", cass.to_str().unwrap())];
+        let result = fixture.run_ms_with_env(&args, &env);
+        fixture.assert_success(&result, "scan tool-only session");
+        let report = result.json();
+        assert_eq!(report["sessions_scanned"], 1);
+        assert_eq!(report["sessions_with_secrets"], 1);
+        let previews = report["masked_samples"].as_array().unwrap();
+        for prefix in ["ghp_", "AKIA"] {
+            assert!(
+                previews
+                    .iter()
+                    .any(|preview| preview.as_str().unwrap().starts_with(prefix))
+            );
+        }
+        for raw in [ARGUMENT_TOKEN, aws_key] {
+            assert!(!result.stdout.contains(raw));
+            assert!(!result.stderr.contains(raw));
+        }
+
+        // Failure after discovery must not produce a successful empty report.
+        fs::write(fixture.root.join("export.json"), "{invalid")?;
+        let failed = fixture.run_ms_with_env(&args, &env);
+        assert!(!failed.success);
+        assert!(!failed.stdout.contains("redaction_report"));
+        Ok(())
+    }
+
+    #[test]
     fn test_mine_redacts_a_token_it_prints() -> Result<()> {
         let rules = mine("mine_redacts", &session_with_tokens())?;
         assert!(rules.contains("from the vault"), "the rule stays: {rules}");
