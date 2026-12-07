@@ -815,3 +815,40 @@ fn backup_diff_reports_package_restore_actions_without_opening_live_stores() -> 
     assert!(invalid.stdout.contains("checksum mismatch"), "{}", invalid.stdout);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn failed_backup_can_retry_the_same_id_and_never_appears_in_the_catalog() -> Result<()> {
+    let mut fixture = setup_workspace("backup_retry_same_id")?;
+    let skills = fixture.ms_root.join("meta-skills");
+    fs::create_dir_all(&skills)?;
+    let link = skills.join("unsafe-link");
+    std::os::unix::fs::symlink(&fixture.config_path, &link)?;
+    let args = ["--robot", "backup", "create", "--id", "retryable"];
+    let failed = fixture.run_ms(&args);
+    assert!(!failed.success);
+    let backups = fixture.ms_root.join("backups");
+    assert!(!backups.join("retryable").exists());
+
+    // Model an interrupted creator that never published its directory, and
+    // an incomplete legacy directory left by an older version.
+    fs::create_dir(backups.join("..ms-backup-interrupted"))?;
+    fs::create_dir(backups.join("legacy-incomplete"))?;
+    let listed = fixture.run_ms(&["--robot", "backup", "list"]);
+    fixture.assert_success(&listed, "list after failed backup");
+    assert_eq!(listed.json()["count"], 0);
+
+    fs::rename(link, fixture.root.join("saved-link"))?;
+    let retried = fixture.run_ms(&args);
+    fixture.assert_success(&retried, "retry the same backup ID");
+    let manifest = retried.json();
+    for entry in manifest["entries"].as_array().unwrap() {
+        let path = std::path::Path::new(entry["backup_path"].as_str().unwrap());
+        assert!(path.starts_with(backups.join("retryable")));
+        assert!(path.exists());
+    }
+    let listed = fixture.run_ms(&["--robot", "backup", "list", "--limit", "1"]);
+    fixture.assert_success(&listed, "list completed backup");
+    assert_eq!(listed.json()["backups"][0]["id"], "retryable");
+    Ok(())
+}

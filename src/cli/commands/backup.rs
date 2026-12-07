@@ -205,102 +205,73 @@ fn run_create(ctx: &AppContext, args: &BackupCreateArgs) -> Result<()> {
     let backup_id = args.id.clone().unwrap_or_else(timestamp_id);
     validate_backup_id(&backup_id)?;
 
-    let backup_dir = backup_root.join(&backup_id);
-    if backup_dir.exists() {
+    let published = backup_root.join(&backup_id);
+    if published.try_exists()? {
         return Err(MsError::ValidationFailed(format!(
             "backup {backup_id} already exists"
         )));
     }
     std::fs::create_dir_all(&backup_root)?;
-    create_private_directory(&backup_dir)
-        .map_err(|err| MsError::Config(format!("create {}: {err}", backup_dir.display())))?;
+    // The staging name is never a valid backup ID. A crash before the final
+    // rename therefore cannot consume the caller's ID or expose a partial backup.
+    let staging = tempfile::Builder::new().prefix("..ms-backup-").tempdir_in(&backup_root)?;
+    let backup_dir = staging.path();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(backup_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
 
     let mut entries = Vec::new();
-    let mut total_bytes = 0u64;
 
     // The database engine captures committed WAL contents into one verified
     // image. Raw main/WAL/SHM copies can come from different generations.
     let database_snapshot = backup_dir.join("ms.db");
     ctx.db.snapshot_to(&database_snapshot)?;
     let database_bytes = std::fs::metadata(&database_snapshot)?.len();
-    total_bytes += database_bytes;
     entries.push(BackupEntry {
         name: "ms.db".to_string(),
         source_path: ctx.ms_root.join("ms.db").display().to_string(),
-        backup_path: database_snapshot.display().to_string(),
+        backup_path: published.join("ms.db").display().to_string(),
         bytes: database_bytes,
         is_dir: false,
         sha256: Some(digest_path(&database_snapshot)?),
     });
 
-    let archive = ctx.ms_root.join("archive");
-    if archive.exists() {
-        let backup_path = backup_dir.join("archive");
-        let bytes = copy_dir_recursive(&archive, &backup_path)?;
-        total_bytes += bytes;
-        entries.push(BackupEntry {
-            name: "archive".to_string(),
-            source_path: archive.display().to_string(),
-            backup_path: backup_path.display().to_string(),
-            bytes,
-            is_dir: true,
-            sha256: Some(digest_path(&backup_path)?),
-        });
-    }
-
-    let index = ctx.ms_root.join("index");
-    if index.exists() {
-        let backup_path = backup_dir.join("index");
-        let bytes = copy_dir_recursive(&index, &backup_path)?;
-        total_bytes += bytes;
-        entries.push(BackupEntry {
-            name: "index".to_string(),
-            source_path: index.display().to_string(),
-            backup_path: backup_path.display().to_string(),
-            bytes,
-            is_dir: true,
-            sha256: Some(digest_path(&backup_path)?),
-        });
-    }
-
-    let config_path = if ctx.config_path.exists() {
-        let backup_path = backup_dir.join("config.toml");
-        let bytes = copy_file(&ctx.config_path, &backup_path)?;
-        total_bytes += bytes;
-        entries.push(BackupEntry {
-            name: "config".to_string(),
-            source_path: ctx.config_path.display().to_string(),
-            backup_path: backup_path.display().to_string(),
-            bytes,
-            is_dir: false,
-            sha256: Some(digest_path(&backup_path)?),
-        });
-        Some(ctx.config_path.display().to_string())
-    } else {
-        None
-    };
-
-    for (name, is_dir) in state_entries(true) {
-        let source = ctx.ms_root.join(name);
-        let destination = backup_dir.join(name);
-        if !source.try_exists()? {
-            continue;
-        }
-        if is_dir {
-            let bytes = copy_dir_recursive(&source, &destination)?;
-            total_bytes += bytes;
-            entries.push(BackupEntry {
-                name: name.to_string(),
-                source_path: source.display().to_string(),
-                backup_path: destination.display().to_string(),
-                bytes,
-                is_dir,
-                sha256: Some(digest_path(&destination)?),
-            });
+    let mut config_path = None;
+    for (name, is_dir) in [("archive", true), ("index", true), ("config", false)]
+        .into_iter()
+        .chain(state_entries(true))
+    {
+        let (source, filename) = if name == "config" {
+            (ctx.config_path.clone(), "config.toml")
         } else {
-            push_file_entry(&mut entries, &mut total_bytes, name, &source, &destination)?;
+            (ctx.ms_root.join(name), name)
+        };
+        match std::fs::symlink_metadata(&source) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
         }
+        let destination = backup_dir.join(filename);
+        let bytes = if is_dir {
+            copy_dir_recursive(&source, &destination)?
+        } else {
+            copy_file(&source, &destination)?
+        };
+        if name == "config" {
+            config_path = Some(source.display().to_string());
+        }
+        entries.push(BackupEntry {
+            name: name.to_string(),
+            source_path: source.display().to_string(),
+            backup_path: published.join(filename).display().to_string(),
+            bytes,
+            is_dir,
+            sha256: Some(digest_path(&destination)?),
+        });
     }
+    let total_bytes = entries.iter().map(|entry| entry.bytes).sum();
 
     let manifest = BackupManifest {
         format_version: CURRENT_MANIFEST_VERSION,
@@ -315,13 +286,18 @@ fn run_create(ctx: &AppContext, args: &BackupCreateArgs) -> Result<()> {
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|err| MsError::Config(format!("serialize manifest: {err}")))?;
     crate::core::recovery::atomic_write(&manifest_path, manifest_json.as_bytes())?;
+    sync_directory(backup_dir)?;
+    std::fs::rename(backup_dir, &published)?;
+    // Publication moved the entire directory; disarm cleanup of the old name.
+    let _ = staging.keep();
+    sync_directory(&backup_root)?;
 
     if ctx.output_format != OutputFormat::Human {
         return crate::cli::output::emit_json(&manifest);
     }
 
     println!("Backup created: {backup_id}");
-    println!("Path: {}", backup_dir.display());
+    println!("Path: {}", published.display());
     println!("Entries: {}", manifest.entries.len());
     println!("Size: {} bytes", manifest.total_bytes);
     Ok(())
@@ -329,46 +305,8 @@ fn run_create(ctx: &AppContext, args: &BackupCreateArgs) -> Result<()> {
 
 fn run_list(ctx: &BackupPaths<'_>, args: &BackupListArgs) -> Result<()> {
     let backup_root = ctx.ms_root.join("backups");
-    if !backup_root.exists() {
-        if ctx.output_format != OutputFormat::Human {
-            return crate::cli::output::emit_json(&serde_json::json!({
-                "status": "ok",
-                "count": 0,
-                "backups": []
-            }));
-        }
-        println!("No backups found.");
-        return Ok(());
-    }
-
-    let mut backups = Vec::new();
-    let mut dirs = std::fs::read_dir(&backup_root)
-        .map_err(|err| MsError::Config(format!("read {}: {err}", backup_root.display())))?
-        .filter_map(std::result::Result::ok)
-        .filter(|entry| entry.path().is_dir())
-        .collect::<Vec<_>>();
-    dirs.sort_by_key(std::fs::DirEntry::file_name);
-    dirs.reverse();
-
-    for entry in dirs.into_iter().take(args.limit) {
-        let path = entry.path();
-        let manifest_path = path.join("manifest.json");
-        if let Ok(content) = std::fs::read_to_string(&manifest_path) {
-            if let Ok(manifest) = serde_json::from_str::<BackupManifest>(&content) {
-                backups.push(manifest);
-                continue;
-            }
-        }
-        backups.push(BackupManifest {
-            format_version: 1,
-            id: entry.file_name().to_string_lossy().to_string(),
-            created_at: String::new(),
-            ms_root: ctx.ms_root.display().to_string(),
-            config_path: None,
-            entries: Vec::new(),
-            total_bytes: 0,
-        });
-    }
+    let mut backups = completed_backups(&backup_root)?;
+    backups.truncate(args.limit);
 
     if ctx.output_format != OutputFormat::Human {
         return crate::cli::output::emit_json(&serde_json::json!({
@@ -385,12 +323,7 @@ fn run_list(ctx: &BackupPaths<'_>, args: &BackupListArgs) -> Result<()> {
 
     println!("Backups:");
     for backup in backups {
-        let created = if backup.created_at.is_empty() {
-            "unknown".to_string()
-        } else {
-            backup.created_at.clone()
-        };
-        println!("  {}  {}  {} bytes", backup.id, created, backup.total_bytes);
+        println!("  {}  {}  {} bytes", backup.id, backup.created_at, backup.total_bytes);
     }
     Ok(())
 }
@@ -1851,64 +1784,46 @@ fn normalize_path(path: &Path) -> PathBuf {
     crate::security::path_policy::normalize_path(path)
 }
 
-fn latest_backup_id(root: &Path) -> Result<String> {
-    if !root.exists() {
-        return Err(MsError::NotFound("no backups found".to_string()));
-    }
-    let mut latest = None;
-    for entry in std::fs::read_dir(root)? {
+fn completed_backups(root: &Path) -> Result<Vec<BackupManifest>> {
+    let directory = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut completed = Vec::new();
+    for entry in directory {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        let manifest_path = entry.path().join("manifest.json");
-        let Ok(bytes) = std::fs::read(&manifest_path) else {
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if validate_backup_id(id).is_err() {
+            continue;
+        }
+        let Ok(manifest) = read_backup_manifest(&entry.path(), id) else {
             continue;
         };
-        let Ok(manifest) = serde_json::from_slice::<BackupManifest>(&bytes) else {
-            continue;
-        };
-        if manifest.id != entry.file_name().to_string_lossy()
-            || validate_backup_id(&manifest.id).is_err()
+        if manifest.id != id
             || !(1..=CURRENT_MANIFEST_VERSION).contains(&manifest.format_version)
             || !manifest.entries.iter().any(|item| item.name == "ms.db")
         {
             continue;
         }
-        let Ok(created_at) = chrono::DateTime::parse_from_rfc3339(&manifest.created_at) else {
-            continue;
-        };
-        let candidate = (created_at, manifest.id);
-        if latest.as_ref().is_none_or(|current| &candidate > current) {
-            latest = Some(candidate);
+        if let Ok(created) = chrono::DateTime::parse_from_rfc3339(&manifest.created_at) {
+            completed.push((created, manifest));
         }
     }
-    latest.map(|(_, id)| id).ok_or_else(|| {
-        MsError::NotFound("no completed backups with valid timestamps found".to_string())
-    })
+    completed.sort_by(|(a_time, a), (b_time, b)| {
+        b_time.cmp(a_time).then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(completed.into_iter().map(|(_, manifest)| manifest).collect())
 }
 
-fn push_file_entry(
-    entries: &mut Vec<BackupEntry>,
-    total_bytes: &mut u64,
-    name: &str,
-    src: &Path,
-    dst: &Path,
-) -> Result<()> {
-    if !src.exists() {
-        return Ok(());
-    }
-    let bytes = copy_file(src, dst)?;
-    *total_bytes += bytes;
-    entries.push(BackupEntry {
-        name: name.to_string(),
-        source_path: src.display().to_string(),
-        backup_path: dst.display().to_string(),
-        bytes,
-        is_dir: false,
-        sha256: Some(digest_path(dst)?),
-    });
-    Ok(())
+fn latest_backup_id(root: &Path) -> Result<String> {
+    completed_backups(root)?.into_iter().next().map(|backup| backup.id).ok_or_else(|| {
+        MsError::NotFound("no completed backups with valid timestamps found".to_string())
+    })
 }
 
 /// Keep checkpoint payloads private while copying files and applying their modes.
@@ -2715,6 +2630,9 @@ mod tests {
         let backup_root = dir.path().join("backups");
         std::fs::create_dir(backup_root.join("zzzz-incomplete")).unwrap();
         assert_eq!(latest_backup_id(&backup_root).unwrap(), "a-new");
+        let listed: Vec<_> = completed_backups(&backup_root).unwrap().into_iter()
+            .map(|backup| backup.id).collect();
+        assert_eq!(listed, ["a-new", "z-old"]);
     }
 
     #[test]
