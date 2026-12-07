@@ -307,7 +307,7 @@ pub struct ContextSummary {
     pub tools: Vec<String>,
 }
 
-/// Fixed-level disclosures already emitted by one automatic invocation. Packed
+/// Fixed-level disclosures already emitted by one multi-skill invocation. Packed
 /// views are deliberately excluded: their size-derived level does not prove
 /// that all the instructions in a prerequisite's requested view were included.
 #[derive(Default)]
@@ -1132,6 +1132,152 @@ pub(crate) fn load_skill_in_dir(
     working_dir: &Path,
 ) -> Result<LoadResult> {
     load_skill_with_indexes(ctx, args, skill_ref, working_dir, None)
+}
+
+/// One requested root in an explicit, ordered pack. Duplicate requests point
+/// back to their first occurrence, including when that first request failed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub(super) struct PackRequestResult {
+    pub requested: String,
+    pub skill_id: Option<String>,
+    pub status: PackRequestStatus,
+    pub packed_index: Option<usize>,
+    pub duplicate_of: Option<usize>,
+    pub budget_available: usize,
+    /// New disclosure charged to this request, including new prerequisites.
+    pub token_estimate: usize,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PackRequestStatus {
+    Packed,
+    Duplicate,
+    Skipped,
+    Error,
+}
+
+pub(super) struct PackSkillsResult {
+    pub requests: Vec<PackRequestResult>,
+    pub packed: Vec<LoadResult>,
+    pub budget_tokens: usize,
+    pub total_tokens: usize,
+}
+
+impl PackSkillsResult {
+    pub fn satisfied(&self) -> bool {
+        self.requests
+            .iter()
+            .all(|request| request.packed_index.is_some())
+    }
+}
+
+/// Plan explicit roots in caller order under one budget. The shared load engine
+/// keeps conditions, contracts, composition, and prerequisite views identical to
+/// individual loads. This operation never records usage, trials, feedback, or
+/// persistent resolution-cache entries, even if a caller passes tracked args.
+pub(super) fn pack_skills_in_dir(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_refs: &[String],
+    working_dir: &Path,
+) -> Result<PackSkillsResult> {
+    if skill_refs.is_empty() || skill_refs.iter().any(|skill| skill.trim().is_empty()) {
+        return Err(MsError::ValidationFailed(
+            "skill_ids must contain at least one non-empty skill reference".into(),
+        ));
+    }
+    let budget_tokens = args.pack.filter(|budget| *budget > 0).ok_or_else(|| {
+        MsError::ValidationFailed("budget_tokens must be greater than zero".into())
+    })?;
+    // Reject an invalid shared contract before beginning any root planning.
+    resolve_contract(ctx, args)?;
+    let indexes = build_dependency_indexes(ctx, false)?;
+    let mut batch = AutoLoadBatch::default();
+    let mut first_requests = HashMap::<String, usize>::new();
+    let mut result = PackSkillsResult {
+        requests: Vec::with_capacity(skill_refs.len()),
+        packed: Vec::new(),
+        budget_tokens,
+        total_tokens: 0,
+    };
+
+    for requested in skill_refs {
+        let remaining = budget_tokens.saturating_sub(result.total_tokens);
+        let mut request = PackRequestResult {
+            requested: requested.clone(),
+            skill_id: None,
+            status: PackRequestStatus::Error,
+            packed_index: None,
+            duplicate_of: None,
+            budget_available: remaining,
+            token_estimate: 0,
+            warnings: Vec::new(),
+            error: None,
+        };
+        let reference = match resolve_skill(ctx, requested) {
+            Ok(reference) => reference,
+            Err(error) => {
+                request.error = Some(error.to_string());
+                result.requests.push(request);
+                continue;
+            }
+        };
+        let canonical_id = reference.skill.id;
+        request.skill_id = Some(canonical_id.clone());
+        request.warnings = reference.warnings;
+        if let Some(&first_index) = first_requests.get(&canonical_id) {
+            let first = &result.requests[first_index];
+            request.status = PackRequestStatus::Duplicate;
+            request.duplicate_of = Some(first_index);
+            request.packed_index = first.packed_index;
+            request.error = first.error.clone();
+            result.requests.push(request);
+            continue;
+        }
+        first_requests.insert(canonical_id, result.requests.len());
+        if remaining == 0 {
+            request.status = PackRequestStatus::Skipped;
+            request.error = Some("the shared token budget is exhausted".into());
+            result.requests.push(request);
+            continue;
+        }
+
+        let mut root_args = args.clone();
+        root_args.skill = Some(requested.clone());
+        root_args.auto = false;
+        root_args.no_track = true;
+        root_args.dry_run = true;
+        root_args.pack = Some(remaining);
+        root_args.level = None;
+        root_args.full = false;
+        root_args.complete = false;
+        root_args.experiment_id = None;
+        root_args.variant_id = None;
+        match load_skill_with_batch(
+            ctx,
+            &root_args,
+            requested,
+            working_dir,
+            Some(&indexes),
+            Some(&batch),
+        ) {
+            Ok(loaded) => {
+                request.status = PackRequestStatus::Packed;
+                request.packed_index = Some(result.packed.len());
+                request.token_estimate = loaded.total_token_count();
+                result.total_tokens += request.token_estimate;
+                // Only disclosures that actually fit can satisfy later roots.
+                batch.accept(&loaded);
+                result.packed.push(loaded);
+            }
+            Err(error) => request.error = Some(error.to_string()),
+        }
+        result.requests.push(request);
+    }
+    Ok(result)
 }
 
 /// The complete package shared by disclosure and experiment content pinning.

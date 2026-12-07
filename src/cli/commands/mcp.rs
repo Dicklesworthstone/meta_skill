@@ -524,6 +524,66 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "pack".to_string(),
+            description: "Pack explicit indexed skills in caller order under one total token budget, including shared prerequisite content. Resolves and deduplicates aliases, reports every request's outcome, and never records usage or feedback. Partial results retain their content with isError=true.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill_ids": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Indexed skill IDs or aliases, highest priority first. Canonical duplicates are charged once. Meta-skills use the load tool."
+                    },
+                    "budget_tokens": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Shared budget for disclosed skill metadata, instructions, and newly emitted prerequisites"
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Existing project directory used for conditions and prerequisites; defaults to the server working directory"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["balanced", "utility-first", "coverage-first", "pitfall-safe"],
+                        "default": "balanced",
+                        "description": "Slice selection strategy within each root; earlier roots receive the remaining budget first"
+                    },
+                    "contract": {
+                        "type": "string",
+                        "enum": ["complete", "debug", "refactor", "learn", "quickref", "codegen"],
+                        "description": "Required coverage for each root; cannot be combined with contract_id"
+                    },
+                    "contract_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Custom contract required of each root; cannot be combined with contract"
+                    },
+                    "max_per_group": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 2,
+                        "description": "Maximum slices per coverage group unless overridden by the contract"
+                    },
+                    "deps": {
+                        "type": "string",
+                        "enum": ["auto", "full", "off"],
+                        "default": "auto",
+                        "description": "Prerequisite disclosure; shared prerequisite views are returned once and counted once"
+                    },
+                    "for_ntm": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Optimize slice selection for NTM multi-agent swarm sessions"
+                    }
+                },
+                "required": ["skill_ids", "budget_tokens"]
+            }),
+        },
+        Tool {
             name: "deps".to_string(),
             description: "Inspect a skill's prerequisite load order, missing capabilities, and cycles without loading content or recording usage".to_string(),
             input_schema: serde_json::json!({
@@ -1701,6 +1761,7 @@ fn handle_tools_call(
     let result = match name {
         "search" => handle_tool_search(ctx, &arguments),
         "load" => handle_tool_load(ctx, &arguments),
+        "pack" => handle_tool_pack(ctx, &arguments),
         "deps" => handle_tool_deps(ctx, &arguments),
         "requirements" => handle_tool_requirements(ctx, &arguments),
         "evidence" => handle_tool_evidence(ctx, &arguments),
@@ -1901,9 +1962,7 @@ struct LoadToolArgs {
     deps: Option<String>,
 }
 
-fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let args: LoadToolArgs = serde_json::from_value(args.clone())
-        .map_err(|err| MsError::ValidationFailed(format!("Invalid load parameters: {err}")))?;
+fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std::path::PathBuf)> {
     let mode = args
         .mode
         .as_deref()
@@ -1991,6 +2050,13 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         variant_id: None,
         for_ntm: args.for_ntm,
     };
+    Ok((load_args, working_dir))
+}
+
+fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: LoadToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid load parameters: {err}")))?;
+    let (load_args, working_dir) = load_tool_options(&args)?;
 
     if let Some(meta) =
         super::load::try_load_meta_skill_in_dir(ctx, &load_args, &args.skill, &working_dir)?
@@ -2041,6 +2107,91 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     });
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PackToolArgs {
+    skill_ids: Vec<String>,
+    budget_tokens: usize,
+    cwd: Option<String>,
+    mode: Option<String>,
+    contract: Option<String>,
+    contract_id: Option<String>,
+    max_per_group: Option<usize>,
+    deps: Option<String>,
+    #[serde(default)]
+    for_ntm: bool,
+}
+
+fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: PackToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid pack parameters: {err}")))?;
+    let options = LoadToolArgs {
+        skill: String::new(),
+        cwd: args.cwd,
+        full: false,
+        level: None,
+        pack: Some(args.budget_tokens),
+        mode: args.mode,
+        contract: args.contract,
+        contract_id: args.contract_id,
+        max_per_group: args.max_per_group,
+        no_track: true,
+        for_ntm: args.for_ntm,
+        deps: args.deps,
+    };
+    let (load_args, working_dir) = load_tool_options(&options)?;
+    let packed = super::load::pack_skills_in_dir(ctx, &load_args, &args.skill_ids, &working_dir)?;
+    let satisfied = packed.satisfied();
+    let status = if satisfied {
+        "ok"
+    } else if packed.packed.is_empty() {
+        "unavailable"
+    } else {
+        "partial"
+    };
+    let skills: Vec<_> = packed
+        .packed
+        .iter()
+        .map(|root| {
+            serde_json::json!({
+                "skill_id": root.skill_id,
+                "name": root.name,
+                "frontmatter": root.disclosed.frontmatter,
+                "content": root.disclosed.body,
+                "level": root.disclosed.level.name(),
+                "token_estimate": root.disclosed.token_estimate,
+                "slices_included": root.slices_included,
+                "inheritance_chain": root.inheritance_chain,
+                "included_from": root.included_from,
+                "dependencies_loaded": root.dependencies_loaded,
+                "scripts": root.disclosed.scripts,
+                "references": root.disclosed.references,
+                "assets": root.disclosed.assets,
+                "warnings": root.warnings,
+            })
+        })
+        .collect();
+    let dependencies: Vec<_> = packed
+        .packed
+        .iter()
+        .flat_map(super::load::LoadResult::dependency_payloads)
+        .collect();
+    ToolResult::diagnostic(
+        &serde_json::json!({
+            "status": status,
+            "selection_order": "caller",
+            "cwd": working_dir.display().to_string(),
+            "budget_tokens": packed.budget_tokens,
+            "token_estimate": packed.total_tokens,
+            "remaining_tokens": packed.budget_tokens.saturating_sub(packed.total_tokens),
+            "requests": packed.requests,
+            "skills": skills,
+            "dependencies": dependencies,
+        }),
+        satisfied,
+    )
 }
 
 #[derive(Deserialize)]
@@ -2104,8 +2255,9 @@ struct VersionHistoryToolArgs {
 }
 
 fn handle_tool_version_history(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let args: VersionHistoryToolArgs = serde_json::from_value(args.clone())
-        .map_err(|err| MsError::ValidationFailed(format!("Invalid version_history parameters: {err}")))?;
+    let args: VersionHistoryToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid version_history parameters: {err}"))
+    })?;
     let report = super::version::history(&ctx.git, &args.skill, args.limit.unwrap_or(20))?;
     Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
@@ -2119,9 +2271,15 @@ struct VersionDiffToolArgs {
 }
 
 fn handle_tool_version_diff(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let args: VersionDiffToolArgs = serde_json::from_value(args.clone())
-        .map_err(|err| MsError::ValidationFailed(format!("Invalid version_diff parameters: {err}")))?;
-    let report = super::version::diff(&ctx.git, &args.skill, &args.from, args.to.as_deref().unwrap_or("HEAD"))?;
+    let args: VersionDiffToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid version_diff parameters: {err}"))
+    })?;
+    let report = super::version::diff(
+        &ctx.git,
+        &args.skill,
+        &args.from,
+        args.to.as_deref().unwrap_or("HEAD"),
+    )?;
     Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
