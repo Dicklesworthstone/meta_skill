@@ -113,6 +113,25 @@ const STATE_ENTRIES: &[(&str, bool)] = &[
     ("cooldowns.json", false),
 ];
 
+// Manifest v3 is the first format that owns these workspace paths. Older
+// snapshots cannot distinguish an absent component from one they never saved.
+const AUTHORING_ENTRIES: &[(&str, bool)] = &[
+    ("meta-skills", true),
+    ("checkpoints", true),
+    ("builds", true),
+    ("proposals", true),
+    ("tombstones", true),
+    ("antipatterns.json", false),
+    ("session_marks.json", false),
+];
+
+const CURRENT_MANIFEST_VERSION: u32 = 3;
+
+fn state_entries(with_authoring: bool) -> impl Iterator<Item = (&'static str, bool)> {
+    let extra = if with_authoring { AUTHORING_ENTRIES } else { &[] };
+    STATE_ENTRIES.iter().chain(extra).copied()
+}
+
 pub fn run(ctx: &AppContext, args: &BackupArgs) -> Result<()> {
     let paths = BackupPaths {
         ms_root: &ctx.ms_root,
@@ -182,7 +201,8 @@ fn run_create(ctx: &AppContext, args: &BackupCreateArgs) -> Result<()> {
             "backup {backup_id} already exists"
         )));
     }
-    std::fs::create_dir_all(&backup_dir)
+    std::fs::create_dir_all(&backup_root)?;
+    create_private_directory(&backup_dir)
         .map_err(|err| MsError::Config(format!("create {}: {err}", backup_dir.display())))?;
 
     let mut entries = Vec::new();
@@ -250,7 +270,7 @@ fn run_create(ctx: &AppContext, args: &BackupCreateArgs) -> Result<()> {
         None
     };
 
-    for &(name, is_dir) in STATE_ENTRIES {
+    for (name, is_dir) in state_entries(true) {
         let source = ctx.ms_root.join(name);
         let destination = backup_dir.join(name);
         if !source.try_exists()? {
@@ -273,7 +293,7 @@ fn run_create(ctx: &AppContext, args: &BackupCreateArgs) -> Result<()> {
     }
 
     let manifest = BackupManifest {
-        format_version: 2,
+        format_version: CURRENT_MANIFEST_VERSION,
         id: backup_id.clone(),
         created_at: Utc::now().to_rfc3339(),
         ms_root: ctx.ms_root.display().to_string(),
@@ -492,7 +512,8 @@ fn stage_restore(
     manifest: &BackupManifest,
     plan: &[(PathBuf, PathBuf, bool)],
 ) -> Result<StagedRestore> {
-    validate_restore_destinations(ctx, plan)?;
+    let with_authoring = manifest.format_version >= 3;
+    validate_restore_destinations(ctx, plan, with_authoring)?;
     let root = ctx.ms_root.canonicalize()?;
     let restore_root = root.join("restores");
     if let Ok(metadata) = std::fs::symlink_metadata(&restore_root) {
@@ -505,7 +526,7 @@ fn stage_restore(
     std::fs::create_dir_all(&restore_root)?;
     let restore_id = uuid::Uuid::new_v4().to_string();
     let directory = restore_root.join(&restore_id);
-    std::fs::create_dir(&directory)?;
+    create_private_directory(&directory)?;
     let incoming = directory.join("incoming");
     let previous = directory.join("previous");
     std::fs::create_dir(&incoming)?;
@@ -581,7 +602,7 @@ fn stage_restore(
     // would undo the restore on the next command.
     for (name, is_dir) in [("archive", true), ("index", true)]
         .into_iter()
-        .chain(STATE_ENTRIES.iter().copied())
+        .chain(state_entries(with_authoring))
     {
         let destination = root.join(name);
         if !moves.iter().any(|entry| entry.destination == destination) {
@@ -610,7 +631,7 @@ fn stage_restore(
     sync_directory(&directory)?;
     sync_directory(&restore_root)?;
     Ok(StagedRestore {
-        format_version: 1,
+        format_version: if with_authoring { 2 } else { 1 },
         backup_id: manifest.id.clone(),
         directory,
         database,
@@ -671,6 +692,7 @@ fn absolute_destination(path: &Path) -> Result<PathBuf> {
 fn validate_restore_destinations(
     ctx: &BackupPaths<'_>,
     plan: &[(PathBuf, PathBuf, bool)],
+    with_authoring: bool,
 ) -> Result<()> {
     let root = ctx.ms_root.canonicalize()?;
     let config = absolute_destination(ctx.config_path)?;
@@ -686,7 +708,7 @@ fn validate_restore_destinations(
         "ms.lock.holder",
     ]
     .into_iter()
-    .chain(STATE_ENTRIES.iter().map(|(name, _)| *name))
+    .chain(state_entries(with_authoring).map(|(name, _)| name))
     {
         let reserved = root.join(name);
         if config.starts_with(&reserved) || reserved.starts_with(&config) {
@@ -856,7 +878,7 @@ fn read_pending_restore(ms_root: &Path) -> Result<Option<StagedRestore>> {
     }
     let staged: StagedRestore = serde_json::from_slice(&bytes)
         .map_err(|error| recovery_error(format!("invalid journal: {error}")))?;
-    if staged.format_version != 1 {
+    if !(1..=2).contains(&staged.format_version) {
         return Err(recovery_error(
             "journal has no supported integrity fingerprints (legacy or unknown format); \
              it requires manual recovery",
@@ -871,7 +893,8 @@ fn validate_recovery_layout(ctx: &BackupPaths<'_>, staged: &StagedRestore) -> Re
     validate_backup_id(&staged.backup_id)?;
     let root = ctx.ms_root.canonicalize()?;
     let config = absolute_destination(ctx.config_path)?;
-    validate_restore_destinations(ctx, &[])?;
+    let with_authoring = staged.format_version >= 2;
+    validate_restore_destinations(ctx, &[], with_authoring)?;
     let restore_root = root.join("restores");
     let id = staged
         .directory
@@ -902,7 +925,7 @@ fn validate_recovery_layout(ctx: &BackupPaths<'_>, staged: &StagedRestore) -> Re
     }
     let required: Vec<_> = [("ms.db", false), ("archive", true), ("index", true)]
         .into_iter()
-        .chain(STATE_ENTRIES.iter().copied())
+        .chain(state_entries(with_authoring))
         .collect();
     let mut seen = std::collections::HashSet::new();
     for entry in &staged.moves {
@@ -1474,7 +1497,7 @@ fn prepare_restore_plan(
 ) -> Result<Vec<(PathBuf, PathBuf, bool)>> {
     use std::collections::HashSet;
 
-    if !(1..=2).contains(&manifest.format_version) {
+    if !(1..=CURRENT_MANIFEST_VERSION).contains(&manifest.format_version) {
         return Err(MsError::ValidationFailed(format!(
             "unsupported backup format version {}",
             manifest.format_version
@@ -1502,10 +1525,14 @@ fn prepare_restore_plan(
                 entry.name
             )));
         }
-        let (source, dest, is_dir) =
-            restore_paths_for_entry(ms_root, config_path, backup_dir, &entry.name).ok_or_else(
-                || MsError::ValidationFailed(format!("unknown backup entry '{}'", entry.name)),
-            )?;
+        let (source, dest, is_dir) = restore_paths_for_entry(
+            ms_root,
+            config_path,
+            backup_dir,
+            &entry.name,
+            manifest.format_version,
+        )
+        .ok_or_else(|| MsError::ValidationFailed(format!("unknown backup entry '{}'", entry.name)))?;
         if entry.is_dir != is_dir {
             return Err(MsError::ValidationFailed(format!(
                 "backup entry '{}' has incorrect type",
@@ -1691,6 +1718,7 @@ fn restore_paths_for_entry(
     config_path: &Path,
     backup_dir: &Path,
     entry_name: &str,
+    manifest_version: u32,
 ) -> Option<(PathBuf, PathBuf, bool)> {
     match entry_name {
         "ms.db" => Some((backup_dir.join("ms.db"), ms_root.join("ms.db"), false)),
@@ -1711,14 +1739,13 @@ fn restore_paths_for_entry(
             config_path.to_path_buf(),
             false,
         )),
-        _ => STATE_ENTRIES
-            .iter()
+        _ => state_entries(manifest_version >= 3)
             .find(|(name, _)| *name == entry_name)
             .map(|(_, is_dir)| {
                 (
                     backup_dir.join(entry_name),
                     ms_root.join(entry_name),
-                    *is_dir,
+                    is_dir,
                 )
             }),
     }
@@ -1749,7 +1776,7 @@ fn latest_backup_id(root: &Path) -> Result<String> {
         };
         if manifest.id != entry.file_name().to_string_lossy()
             || validate_backup_id(&manifest.id).is_err()
-            || !(1..=2).contains(&manifest.format_version)
+            || !(1..=CURRENT_MANIFEST_VERSION).contains(&manifest.format_version)
             || !manifest.entries.iter().any(|item| item.name == "ms.db")
         {
             continue;
@@ -1790,6 +1817,17 @@ fn push_file_entry(
     Ok(())
 }
 
+/// Keep checkpoint payloads private while copying files and applying their modes.
+fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(path)
+}
+
 fn copy_file(src: &Path, dst: &Path) -> Result<u64> {
     let source_metadata = std::fs::symlink_metadata(src)?;
     if !source_metadata.is_file() || source_metadata.file_type().is_symlink() {
@@ -1811,11 +1849,14 @@ fn copy_file(src: &Path, dst: &Path) -> Result<u64> {
     let previous_permissions = make_destination_writable(dst)?;
     let copied = match (|| -> std::io::Result<u64> {
         let mut source = std::fs::File::open(src)?;
-        let mut destination = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(dst)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut destination = options.open(dst)?;
         let bytes = std::io::copy(&mut source, &mut destination)?;
         // Flush before applying a read-only Git object's source permissions.
         // This also works on Windows, where a read-only handle cannot flush.
@@ -1909,6 +1950,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
         }
     }
     sync_directory(dst)?;
+    std::fs::set_permissions(dst, source_metadata.permissions())?;
     Ok(total)
 }
 
@@ -2458,7 +2500,7 @@ mod tests {
                 config_path: &config,
                 output_format: OutputFormat::Json,
             };
-            assert!(validate_restore_destinations(&paths, &[]).is_err());
+            assert!(validate_restore_destinations(&paths, &[], true).is_err());
         }
     }
 
@@ -2475,7 +2517,7 @@ mod tests {
             config_path: &config,
             output_format: OutputFormat::Json,
         };
-        assert!(validate_restore_destinations(&paths, &[]).is_err());
+        assert!(validate_restore_destinations(&paths, &[], true).is_err());
         assert!(!root.join("archive/new").exists());
     }
 
@@ -2496,7 +2538,7 @@ mod tests {
             absolute_destination(&config).unwrap(),
             root.canonicalize().unwrap().join("archive/config.toml")
         );
-        assert!(validate_restore_destinations(&paths, &[]).is_err());
+        assert!(validate_restore_destinations(&paths, &[], true).is_err());
         assert!(!root.join("archive/config.toml").exists());
     }
 
@@ -2746,13 +2788,13 @@ mod tests {
         let backup_dir = Path::new("/tmp/ms-backups/20240101010101");
 
         let (src, dst, is_dir) =
-            restore_paths_for_entry(ms_root, config_path, backup_dir, "archive").unwrap();
+            restore_paths_for_entry(ms_root, config_path, backup_dir, "archive", 3).unwrap();
         assert_eq!(src, backup_dir.join("archive"));
         assert_eq!(dst, ms_root.join("archive"));
         assert!(is_dir);
 
         let (src, dst, is_dir) =
-            restore_paths_for_entry(ms_root, config_path, backup_dir, "config").unwrap();
+            restore_paths_for_entry(ms_root, config_path, backup_dir, "config", 3).unwrap();
         assert_eq!(src, backup_dir.join("config.toml"));
         assert_eq!(dst, config_path);
         assert!(!is_dir);

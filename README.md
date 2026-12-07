@@ -822,7 +822,12 @@ use the loader's default overview disclosure. `context.cwd` selects the project
 directory used for conditional content without changing the test process directory.
 
 Backups contain a self-contained database snapshot and checksums for their
-payloads. Restore validates and stages the complete snapshot before replacing
+payloads. Format 3 snapshots also capture workspace meta-skills, build
+checkpoints and default build outputs, prune proposals, tombstones, anti-pattern
+definitions, and session marks. Restoring a format 1 or 2 snapshot preserves
+those live authoring files because older backups did not capture them.
+
+Restore validates and stages the complete snapshot before replacing
 live files, refuses to run while another database connection is open, and
 retains the previous generation with recovery paths recorded in its journal.
 Close other `ms` commands and MCP servers before restoring. Failed file

@@ -720,3 +720,61 @@ fn test_backup_recovery_refuses_malformed_journal_without_opening_corrupt_config
     }
     Ok(())
 }
+
+#[test]
+fn backup_restores_authoring_state_and_respects_legacy_snapshot_scope() -> Result<()> {
+    let mut fixture = setup_workspace("backup_authoring_state")?;
+    let root = fixture.ms_root.clone();
+    let components = [
+        ("meta-skills", "release.toml"),
+        ("checkpoints", "guided-build.json"),
+        ("builds", "draft/SKILL.md"),
+        ("proposals", "next.json"),
+        ("tombstones", "retired.txt"),
+        ("antipatterns.json", ""),
+        ("session_marks.json", ""),
+    ];
+    let path_for = |name: &str, child: &str| {
+        let path = root.join(name);
+        if child.is_empty() { path } else { path.join(child) }
+    };
+    for (name, child) in components {
+        let path = path_for(name, child);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, format!("snapshot-{name}"))?;
+    }
+    let saved = fixture.run_ms(&["--robot", "backup", "create", "--id", "authoring"]);
+    fixture.assert_success(&saved, "capture authoring state");
+    let manifest = saved.json();
+    assert_eq!(manifest["format_version"], 3);
+    for (name, child) in components {
+        assert!(manifest["entries"].as_array().unwrap().iter().any(|e| e["name"] == name));
+        fs::write(path_for(name, child), format!("edited-{name}"))?;
+    }
+    let late = root.join("checkpoints/later.json");
+    fs::write(&late, "post-backup checkpoint")?;
+    let restored = fixture.run_ms(&["--robot", "backup", "restore", "authoring", "--approve"]);
+    fixture.assert_success(&restored, "restore authoring generation");
+    assert!(!late.exists());
+    let retained = restored.json();
+    let previous = std::path::Path::new(retained["retained_generation"].as_str().unwrap());
+    assert_eq!(fs::read(previous.join("previous/checkpoints/later.json"))?, b"post-backup checkpoint");
+    for (name, child) in components {
+        assert_eq!(fs::read_to_string(path_for(name, child))?, format!("snapshot-{name}"));
+    }
+
+    // A v2 manifest cannot say whether these paths existed. Leave the live
+    // authoring files alone when restoring a snapshot created by that release.
+    let mut legacy = manifest;
+    legacy["format_version"] = 2.into();
+    let entries = legacy["entries"].as_array_mut().unwrap();
+    entries.retain(|entry| !components.iter().any(|(name, _)| entry["name"] == *name));
+    let bytes: u64 = entries.iter().map(|entry| entry["bytes"].as_u64().unwrap()).sum();
+    legacy["total_bytes"] = bytes.into();
+    fs::write(root.join("backups/authoring/manifest.json"), serde_json::to_vec(&legacy)?)?;
+    fs::write(&late, "preserve this checkpoint")?;
+    let restored = fixture.run_ms(&["--robot", "backup", "restore", "--latest", "--approve"]);
+    fixture.assert_success(&restored, "restore legacy generation");
+    assert_eq!(fs::read(&late)?, b"preserve this checkpoint");
+    Ok(())
+}
