@@ -686,6 +686,18 @@ ms bundle create my-bundle --skills release-workflow
 ms bundle install ./my-bundle.msb --skills release-workflow
 ```
 
+To publish a curated collection, select roots by indexed tags and minimum quality,
+or export the entire active index:
+
+```bash
+ms bundle create rust-toolkit --tags rust,systems --min-quality 0.8
+ms bundle create team-library --all
+```
+
+Tag matching is case-insensitive and accepts any requested tag. The quality
+threshold is inclusive. Automatic selection skips deprecated roots and still
+includes prerequisites outside the selected tags or quality range.
+
 Indexed creation includes transitive parents, includes, and skill or capability
 prerequisites from the committed archive, together with their companion files.
 Database-only aliases are rewritten to canonical references so the bundle works

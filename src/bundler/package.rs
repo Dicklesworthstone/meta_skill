@@ -128,7 +128,9 @@ impl BundlePackage {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let manifest_toml = self.manifest.to_toml_string()?;
-        let mut blobs = self.blobs.clone();
+        check_transport_size("manifest size", manifest_toml.len() as u64, MAX_MANIFEST_SIZE)?;
+        check_transport_size("blob count", self.blobs.len() as u64, MAX_BLOB_COUNT)?;
+        let mut blobs: Vec<_> = self.blobs.iter().collect();
         blobs.sort_by(|a, b| a.hash.cmp(&b.hash));
 
         let mut out = Vec::new();
@@ -138,6 +140,8 @@ impl BundlePackage {
         out.extend_from_slice(manifest_toml.as_bytes());
         write_u64(&mut out, blobs.len() as u64);
         for blob in blobs {
+            check_transport_size("hash size", blob.hash.len() as u64, MAX_HASH_SIZE)?;
+            check_transport_size("blob size", blob.bytes.len() as u64, MAX_BLOB_SIZE)?;
             write_u64(&mut out, blob.hash.len() as u64);
             out.extend_from_slice(blob.hash.as_bytes());
             write_u64(&mut out, blob.bytes.len() as u64);
@@ -157,11 +161,7 @@ impl BundlePackage {
         cursor += header.len();
 
         let manifest_len = read_u64(bytes, &mut cursor)?;
-        if manifest_len > MAX_MANIFEST_SIZE as u64 {
-            return Err(MsError::ValidationFailed(format!(
-                "manifest size {manifest_len} exceeds maximum {MAX_MANIFEST_SIZE}",
-            )));
-        }
+        check_transport_size("manifest size", manifest_len, MAX_MANIFEST_SIZE)?;
         let manifest_len = manifest_len as usize;
         let manifest_bytes = read_slice(bytes, &mut cursor, manifest_len)?;
         let manifest_str = std::str::from_utf8(manifest_bytes)
@@ -169,31 +169,19 @@ impl BundlePackage {
         let manifest = BundleManifest::from_toml_str(manifest_str)?;
 
         let blob_count = read_u64(bytes, &mut cursor)?;
-        if blob_count > MAX_BLOB_COUNT as u64 {
-            return Err(MsError::ValidationFailed(format!(
-                "blob count {blob_count} exceeds maximum {MAX_BLOB_COUNT}",
-            )));
-        }
+        check_transport_size("blob count", blob_count, MAX_BLOB_COUNT)?;
         let blob_count = blob_count as usize;
         let mut blobs = Vec::with_capacity(blob_count);
         for _ in 0..blob_count {
             let hash_len = read_u64(bytes, &mut cursor)?;
-            if hash_len > MAX_HASH_SIZE as u64 {
-                return Err(MsError::ValidationFailed(format!(
-                    "hash size {hash_len} exceeds maximum {MAX_HASH_SIZE}",
-                )));
-            }
+            check_transport_size("hash size", hash_len, MAX_HASH_SIZE)?;
             let hash_len = hash_len as usize;
             let hash_bytes = read_slice(bytes, &mut cursor, hash_len)?;
             let hash = std::str::from_utf8(hash_bytes)
                 .map_err(|_| MsError::ValidationFailed("invalid blob hash".to_string()))?
                 .to_string();
             let blob_len = read_u64(bytes, &mut cursor)?;
-            if blob_len > MAX_BLOB_SIZE as u64 {
-                return Err(MsError::ValidationFailed(format!(
-                    "blob size {blob_len} exceeds maximum {MAX_BLOB_SIZE}",
-                )));
-            }
+            check_transport_size("blob size", blob_len, MAX_BLOB_SIZE)?;
             let blob_len = blob_len as usize;
             let blob_bytes = read_slice(bytes, &mut cursor, blob_len)?.to_vec();
             blobs.push(BundleBlob {
@@ -472,6 +460,15 @@ fn hash_bytes(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(digest))
 }
 
+fn check_transport_size(field: &str, size: u64, maximum: usize) -> Result<()> {
+    if size > maximum as u64 {
+        return Err(MsError::ValidationFailed(format!(
+            "{field} {size} exceeds maximum {maximum}"
+        )));
+    }
+    Ok(())
+}
+
 fn write_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_be_bytes());
 }
@@ -567,6 +564,19 @@ mod tests {
             .verify()
             .unwrap();
         assert!(BundlePackage::build_from_files(in_memory_manifest(), &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn writer_rejects_collections_larger_than_the_reader_can_open() {
+        let mut package = BundlePackage {
+            manifest: in_memory_manifest(),
+            blobs: Vec::new(),
+        };
+        package.manifest.bundle.description = Some("x".repeat(MAX_MANIFEST_SIZE));
+        assert!(package.to_bytes().unwrap_err().to_string().contains("manifest size"));
+        package.manifest.bundle.description = None;
+        package.blobs = vec![BundleBlob { hash: String::new(), bytes: Vec::new() }; MAX_BLOB_COUNT + 1];
+        assert!(package.to_bytes().unwrap_err().to_string().contains("blob count"));
     }
 
     #[test]

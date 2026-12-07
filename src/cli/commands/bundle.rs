@@ -60,6 +60,18 @@ pub struct BundleCreateArgs {
     #[arg(long)]
     pub skills: Vec<String>,
 
+    /// Include every active indexed skill
+    #[arg(long, conflicts_with_all = ["skills", "from_dir", "tags", "min_quality"])]
+    pub all: bool,
+
+    /// Include active indexed skills matching any tag (repeatable, comma-separated)
+    #[arg(long, conflicts_with_all = ["skills", "from_dir"])]
+    pub tags: Vec<String>,
+
+    /// Minimum indexed quality for selected roots (inclusive, 0.0 to 1.0)
+    #[arg(long, conflicts_with_all = ["skills", "from_dir"])]
+    pub min_quality: Option<f32>,
+
     /// Directory containing skills to discover and include
     #[arg(long, visible_alias = "from", conflicts_with = "skills")]
     pub from_dir: Option<PathBuf>,
@@ -280,16 +292,17 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
         .is_none()
         .then(|| GlobalLock::acquire(&ctx.ms_root))
         .transpose()?;
-    // Discover skills from --skills list or --from-dir directory
     let skills = if let Some(ref from_dir) = args.from_dir {
         discover_skills_in_dir(from_dir)?
+    } else if args.all || !args.tags.is_empty() || args.min_quality.is_some() {
+        catalog_bundle_roots(&ctx.db, &args.tags, args.min_quality)?
     } else {
         normalize_skill_list(&args.skills)
     };
 
     if skills.is_empty() {
         return Err(MsError::ValidationFailed(
-            "bundle create requires --skills or --from-dir".to_string(),
+            "bundle create requires --skills, --from-dir, --all, --tags or --min-quality".to_string(),
         ));
     }
 
@@ -331,20 +344,20 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
                     spec.metadata.id
                 )));
             }
-            (PathBuf::from(&skill_id), Some(spec.metadata.version))
+            (PathBuf::from(&skill_id), spec.metadata.version)
         } else {
             let spec = &export.specs[&skill_id];
             let files = committed_bundle_files(ctx, spec)?;
             captured_files.insert(skill_id.clone(), files);
             (
                 PathBuf::from("skills/by-id").join(&skill_id),
-                Some(spec.metadata.version.clone()),
+                spec.metadata.version.clone(),
             )
         };
         entries.push(BundledSkill {
             name: skill_id,
             path,
-            version,
+            version: (!version.trim().is_empty()).then_some(version),
             hash: None,
             optional: false,
         });
@@ -512,6 +525,57 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Select root IDs from the index. Prerequisites are added by the same
+/// archive resolution pass used for explicitly named skills.
+fn catalog_bundle_roots(
+    db: &crate::storage::Database,
+    tags: &[String],
+    min_quality: Option<f32>,
+) -> Result<Vec<String>> {
+    use crate::search::{SearchFilters, matches_skill_record};
+
+    let mut requested_tags = Vec::new();
+    for argument in tags {
+        let normalized = SearchFilters::parse_tags(argument);
+        if normalized.is_empty() {
+            return Err(MsError::ValidationFailed(
+                "--tags needs a nonempty tag".into(),
+            ));
+        }
+        requested_tags.extend(normalized);
+    }
+    let mut filters = SearchFilters::with_tags(requested_tags);
+    if let Some(score) = min_quality {
+        if !(0.0..=1.0).contains(&score) {
+            return Err(MsError::ValidationFailed(
+                "--min-quality must be a finite number between 0 and 1".into(),
+            ));
+        }
+        filters = filters.min_quality(score);
+    }
+    let mut ids = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = db.list_skills(200, offset)?;
+        if page.is_empty() {
+            break;
+        }
+        offset += page.len();
+        ids.extend(
+            page.into_iter()
+                .filter(|skill| matches_skill_record(&filters, skill))
+                .map(|skill| skill.id),
+        );
+    }
+    ids.sort();
+    if ids.is_empty() {
+        return Err(MsError::SkillNotFound(
+            "no active indexed skills match this bundle selection".into(),
+        ));
+    }
+    Ok(ids)
 }
 
 #[derive(Default)]
@@ -4073,6 +4137,77 @@ mod tests {
         }
         publication.seal().unwrap();
         publication
+    }
+
+    #[test]
+    fn catalog_bundle_creation_filters_roots_and_keeps_their_prerequisites() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct CreateCli {
+            #[command(flatten)]
+            create: BundleCreateArgs,
+        }
+
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut release = crate::core::SkillSpec::new("release", "Release");
+        release.metadata.version = "1.0.0".into();
+        release.metadata.tags = vec!["Rust".into()];
+        release.metadata.requires = vec!["helper".into()];
+        let helper = crate::core::SkillSpec::new("helper", "Helper");
+        let mut draft = crate::core::SkillSpec::new("draft", "Draft");
+        draft.metadata.tags = vec!["rust".into()];
+        let mut retired = crate::core::SkillSpec::new("retired", "Retired");
+        retired.metadata.tags = vec!["rust".into()];
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skills_batch(&[release, helper, draft, retired])
+            .unwrap();
+        ctx.db.update_skill_quality("release", 0.8).unwrap();
+        ctx.db.update_skill_quality("retired", 0.9).unwrap();
+        ctx.db.update_skill_quality("draft", 0.79).unwrap();
+        ctx.db
+            .update_skill_deprecation("retired", true, None)
+            .unwrap();
+
+        let mut args = CreateCli::parse_from([
+            "test",
+            "curated",
+            "--tags",
+            " RUST ,docs",
+            "--min-quality",
+            "0.8",
+        ])
+        .create;
+        let output = temp.path().join("curated.msb");
+        args.output = Some(output.clone());
+        run_create(&ctx, &args).unwrap();
+        let package = BundlePackage::from_bytes(&fs::read(output).unwrap()).unwrap();
+        package.verify().unwrap();
+        let ids: Vec<_> = package
+            .manifest
+            .skills
+            .iter()
+            .map(|skill| skill.name.as_str())
+            .collect();
+        assert_eq!(ids, ["helper", "release"]);
+        assert_eq!(package.manifest.skills[0].version, None);
+        assert_eq!(package.manifest.skills[1].version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            catalog_bundle_roots(&ctx.db, &[], None).unwrap(),
+            ["draft", "helper", "release"]
+        );
+        args.output = Some(temp.path().join("empty.msb"));
+        args.tags = vec!["missing".into()];
+        assert!(run_create(&ctx, &args).is_err());
+        assert!(!args.output.unwrap().exists());
+        assert!(catalog_bundle_roots(&ctx.db, &[", ".into()], None).is_err());
+        assert!(catalog_bundle_roots(&ctx.db, &[], Some(f32::NAN)).is_err());
+        assert!(
+            CreateCli::try_parse_from(["test", "x", "--skills", "root", "--tags", "rust"]).is_err()
+        );
+        assert!(CreateCli::try_parse_from(["test", "x", "--all", "--from-dir", "."]).is_err());
     }
 
     #[test]
