@@ -1,7 +1,7 @@
 //! ms requirements - Check environment and canonical skill requirements.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Args;
@@ -152,9 +152,34 @@ pub fn run(ctx: &AppContext, args: &RequirementsArgs) -> Result<()> {
     Ok(())
 }
 
-struct RequirementCatalog {
+pub(super) struct RequirementCatalog {
     reports: BTreeMap<String, SkillRequirementReport>,
     resolution_errors: Vec<serde_json::Value>,
+}
+
+impl RequirementCatalog {
+    pub(super) fn all_satisfied(&self) -> bool {
+        self.reports.values().all(|report| report.satisfied)
+    }
+
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        let reports: Vec<_> = self.reports.values().collect();
+        let status = if !self.resolution_errors.is_empty() {
+            "error"
+        } else if self.all_satisfied() {
+            "ok"
+        } else {
+            "unsatisfied"
+        };
+        serde_json::json!({
+            "status": status,
+            "total_skills": reports.len(),
+            "satisfied_skills": reports.iter().filter(|report| report.satisfied).count(),
+            "parse_error_count": self.resolution_errors.len(),
+            "parse_errors": self.resolution_errors,
+            "skills": reports,
+        })
+    }
 }
 
 fn indexed_records(ctx: &AppContext) -> Result<Vec<SkillRecord>> {
@@ -227,7 +252,7 @@ fn unavailable_report(
     }
 }
 
-fn collect_requirement_catalog(ctx: &AppContext) -> Result<RequirementCatalog> {
+fn collect_requirement_catalog(ctx: &AppContext, working_dir: &Path) -> Result<RequirementCatalog> {
     let records = indexed_records(ctx)?;
     let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
     let mut resolved = HashMap::new();
@@ -348,8 +373,11 @@ fn collect_requirement_catalog(ctx: &AppContext) -> Result<RequirementCatalog> {
             context_spec.metadata.platforms.clear();
             context_spec.extends = None;
             context_spec.includes.clear();
-            let context_report =
-                crate::core::requirements::check_skill_requirements(&context_spec, &HashSet::new());
+            let context_report = crate::core::requirements::check_skill_requirements_in_dir(
+                &context_spec,
+                &HashSet::new(),
+                working_dir,
+            );
             for check in context_report.checks {
                 if !check.required {
                     report.checks.push(check);
@@ -402,28 +430,48 @@ fn finish_report(satisfied: bool, json_output: bool, message: String) -> Result<
     }
 }
 
-fn run_skill_requirements(
+/// Build the canonical report without writing stdout or recording a load.
+pub(super) fn inspect_skill(
     ctx: &AppContext,
-    args: &RequirementsArgs,
     skill_ref: &str,
-) -> Result<()> {
+    working_dir: &Path,
+) -> Result<(SkillRequirementReport, Vec<String>)> {
     let reference = resolve_skill_reference(&ctx.db, skill_ref)?
         .ok_or_else(|| MsError::SkillNotFound(format!("skill not found: {skill_ref}")))?;
-    let catalog = collect_requirement_catalog(ctx)?;
-    let report = catalog.reports.get(&reference.skill.id).ok_or_else(|| {
+    let mut catalog = collect_requirement_catalog(ctx, working_dir)?;
+    let report = catalog.reports.remove(&reference.skill.id).ok_or_else(|| {
         MsError::ValidationFailed(format!(
             "requirement report missing for indexed skill '{}'",
             reference.skill.id
         ))
     })?;
+    Ok((report, reference.warnings))
+}
+
+pub(super) fn inspect_all(ctx: &AppContext, working_dir: &Path) -> Result<RequirementCatalog> {
+    let catalog = collect_requirement_catalog(ctx, working_dir)?;
+    if catalog.reports.is_empty() {
+        return Err(MsError::ValidationFailed(
+            "no indexed skills found to check requirements".to_string(),
+        ));
+    }
+    Ok(catalog)
+}
+
+fn run_skill_requirements(
+    ctx: &AppContext,
+    args: &RequirementsArgs,
+    skill_ref: &str,
+) -> Result<()> {
+    let (report, warnings) = inspect_skill(ctx, skill_ref, &std::env::current_dir()?)?;
     let json_output = ctx.output_format != OutputFormat::Human || args.format == "json";
     if json_output {
-        crate::cli::output::emit_json(report)?;
+        crate::cli::output::emit_json(&report)?;
     } else {
-        for warning in &reference.warnings {
+        for warning in &warnings {
             eprintln!("Warning: {warning}");
         }
-        print_skill_report(report);
+        print_skill_report(&report);
     }
     finish_report(
         report.satisfied,
@@ -433,39 +481,17 @@ fn run_skill_requirements(
 }
 
 fn run_all_skill_requirements(ctx: &AppContext, args: &RequirementsArgs) -> Result<()> {
-    let catalog = collect_requirement_catalog(ctx)?;
-    if catalog.reports.is_empty() {
-        return Err(MsError::ValidationFailed(
-            "no indexed skills found to check requirements".to_string(),
-        ));
-    }
-    let reports: Vec<_> = catalog.reports.values().collect();
-    let all_satisfied = reports.iter().all(|report| report.satisfied);
+    let catalog = inspect_all(ctx, &std::env::current_dir()?)?;
+    let all_satisfied = catalog.all_satisfied();
     let json_output = ctx.output_format != OutputFormat::Human || args.format == "json";
 
     if json_output {
-        let status = if !catalog.resolution_errors.is_empty() {
-            "error"
-        } else if all_satisfied {
-            "ok"
-        } else {
-            "unsatisfied"
-        };
-        crate::cli::output::emit_json(&serde_json::json!({
-            "status": status,
-            "total_skills": reports.len(),
-            "satisfied_skills": reports.iter().filter(|report| report.satisfied).count(),
-            // Keep the existing diagnostic keys for machine consumers. These now
-            // include canonical resolution and composition errors as well.
-            "parse_error_count": catalog.resolution_errors.len(),
-            "parse_errors": catalog.resolution_errors,
-            "skills": reports,
-        }))?;
+        crate::cli::output::emit_json(&catalog.to_json())?;
     } else {
         println!("{}", "All Indexed Skills Requirements Check".bold());
         println!("{}", "─".repeat(60));
         println!();
-        for report in &reports {
+        for report in catalog.reports.values() {
             print_skill_report(report);
             println!();
         }

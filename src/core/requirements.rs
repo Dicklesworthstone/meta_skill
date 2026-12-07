@@ -305,13 +305,24 @@ pub fn check_skill_requirements(
     spec: &SkillSpec,
     available_skills_and_capabilities: &HashSet<String>,
 ) -> SkillRequirementReport {
+    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    check_skill_requirements_in_dir(spec, available_skills_and_capabilities, &working_dir)
+}
+
+/// Evaluate optional block conditions in the caller's project without changing
+/// the process working directory, including in a long-lived MCP server.
+#[must_use]
+pub fn check_skill_requirements_in_dir(
+    spec: &SkillSpec,
+    available_skills_and_capabilities: &HashSet<String>,
+    working_dir: &std::path::Path,
+) -> SkillRequirementReport {
     let mut checks = metadata_requirement_checks(
         &spec.metadata,
         available_skills_and_capabilities,
         available_skills_and_capabilities,
         check_binary,
     );
-    let working_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
 
     // 2. Check parent skill if `extends` is set
     if let Some(parent) = &spec.extends {
@@ -404,7 +415,7 @@ pub fn check_skill_requirements(
         for block in &section.blocks {
             let (_, condition, _) = extract_block_directives(&block.content);
             if let Some(pred) = condition {
-                let satisfied = pred.evaluate(&working_dir);
+                let satisfied = pred.evaluate(working_dir);
                 checks.push(RequirementCheck {
                     name: format!("condition:{}", pred.expr),
                     category: "block_condition".to_string(),

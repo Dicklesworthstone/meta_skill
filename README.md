@@ -164,7 +164,7 @@ ms mcp serve --port 8080  # HTTP transport for other integrations
 The server exposes tools for retrieval, learning, and maintenance. Run
 `ms mcp tools` to inspect their current schemas:
 
-- Retrieval: `search`, `load`, `evidence`, `list`, and `show`
+- Retrieval and prerequisite checks: `search`, `load`, `deps`, `requirements`, `evidence`, `list`, and `show`
 - Learning: `suggest` and `feedback`
 - Maintenance: `index`, `lint`, `validate`, `doctor`, and `dedup`
 - Configuration and policy: `config`, `safety`, and `security`
@@ -748,6 +748,16 @@ ms mcp serve --port 8080              # Streamable HTTP on localhost
 ms mcp serve --tcp-port 9847          # Newline-delimited JSON-RPC over raw TCP
 ms mcp tools                         # Inspect available tool schemas
 ```
+
+Agents can inspect a skill before loading it with `deps` and `requirements`.
+Call `deps` with `{"skill":"my-skill","graph":true}` to get the canonical
+prerequisite order, missing capabilities, cycles, and dependency edges. Call
+`requirements` with `{"skill":"my-skill","cwd":"/path/to/project"}` for
+tool, environment, platform, composition, and provider diagnostics, or with
+`{"all":true}` to inspect the whole indexed catalog. Aliases resolve through the
+same rules as the CLI. Unresolved dependencies and unmet requirements retain
+their structured reports and set `isError: true`; optional block conditions do
+not make a skill unusable. These checks do not record usage or train suggestions.
 
 HTTP listens at `http://127.0.0.1:8080/mcp`. It binds to the loopback interface,
 validates Host and Origin, and bounds request sizes and connection admission.

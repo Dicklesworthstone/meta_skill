@@ -922,7 +922,10 @@ fn alias_changes_republish_composite_search_for_a_running_mcp_reader() -> Result
     let mut fixture = E2EFixture::new("mcp_alias_publication");
     let output = fixture.init();
     fixture.assert_success(&output, "init");
-    for (id, word) in [("source-one", "firstcanary"), ("source-two", "secondcanary")] {
+    for (id, word) in [
+        ("source-one", "firstcanary"),
+        ("source-two", "secondcanary"),
+    ] {
         fixture.create_skill(
             id,
             &format!("---\nid: {id}\nname: {id}\ndescription: Source guidance\n---\n\n# {id}\n\n## Rules\n\n- Apply {word}.\n"),
@@ -949,24 +952,43 @@ fn alias_changes_republish_composite_search_for_a_running_mcp_reader() -> Result
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
     let mut check = |query: &str, expected: bool| -> Result<()> {
-        let response = client.call_tool("search", json!({"query": query, "search_type": "bm25"}))?;
+        let response =
+            client.call_tool("search", json!({"query": query, "search_type": "bm25"}))?;
         assert!(!response.tool_is_error(), "{}", response.raw);
         let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
         let matches = payload["results"].as_array().expect("search results");
         for id in ["composite", "nested"] {
-            assert_eq!(matches.iter().any(|item| item["id"] == id), expected, "{payload}");
+            assert_eq!(
+                matches.iter().any(|item| item["id"] == id),
+                expected,
+                "{payload}"
+            );
         }
         Ok(())
     };
     check("firstcanary", false)?;
     let empty = vector()?;
-    let add = fixture.run_ms(&["--robot", "alias", "add", "current-source", "--target", "source-one"]);
+    let add = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "current-source",
+        "--target",
+        "source-one",
+    ]);
     fixture.assert_success(&add, "introduce previously missing alias");
     check("firstcanary", true)?;
     let first = vector()?;
     assert_ne!(first, empty);
 
-    let retarget = fixture.run_ms(&["--robot", "alias", "add", "current-source", "--target", "source-two"]);
+    let retarget = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "current-source",
+        "--target",
+        "source-two",
+    ]);
     fixture.assert_success(&retarget, "retarget alias");
     check("firstcanary", false)?;
     check("secondcanary", true)?;
@@ -983,7 +1005,12 @@ fn alias_changes_republish_composite_search_for_a_running_mcp_reader() -> Result
     {
         let _lock = GlobalLock::acquire(&fixture.ms_root)?;
         TxManager::mark_search_pending(&fixture.ms_root, &[String::from("*")])?;
-        Database::open(&db_path)?.upsert_alias("current-source", "source-one", "short", "2025-01-01")?;
+        Database::open(&db_path)?.upsert_alias(
+            "current-source",
+            "source-one",
+            "short",
+            "2025-01-01",
+        )?;
     }
     check("firstcanary", true)?;
     assert_eq!(first, vector()?);
@@ -1930,6 +1957,225 @@ fn test_mcp_load_returns_dependency_content_and_shared_token_count() -> Result<(
     assert_eq!(payload["dependencies"], json!([]));
     assert_eq!(payload["dependencies_loaded"], json!([]));
     client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_preflight_matches_cli_dependencies_and_requirements_without_tracking() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_preflight_parity")?;
+    for (id, requires, provides) in [
+        ("preflight-base", vec![], vec!["prepare-workspace"]),
+        ("preflight-root", vec!["prepare-workspace"], vec![]),
+        (
+            "preflight-blocked",
+            vec!["bin:ms_preflight_missing_binary_568fa1"],
+            vec!["blocked-capability"],
+        ),
+        ("preflight-consumer", vec!["blocked-capability"], vec![]),
+        (
+            "preflight-missing",
+            vec!["missing-capability-568fa1"],
+            vec![],
+        ),
+        ("preflight-cycle-a", vec!["preflight-cycle-b"], vec![]),
+        ("preflight-cycle-b", vec!["preflight-cycle-a"], vec![]),
+    ] {
+        let mut spec = ms::core::SkillSpec::new(id, id);
+        spec.metadata.description = "Prerequisite inspection fixture".into();
+        spec.metadata.version = "1.0.0".into();
+        spec.metadata.requires = requires.into_iter().map(str::to_string).collect();
+        spec.metadata.provides = provides.into_iter().map(str::to_string).collect();
+        spec.sections.push(ms::core::SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![ms::core::SkillBlock {
+                id: "rule".into(),
+                block_type: ms::core::BlockType::Rule,
+                content: "Inspect prerequisites before carrying out the task.".into(),
+            }],
+        });
+        fixture.create_skill_in_layer(
+            id,
+            &ms::core::spec_lens::compile_markdown(&spec),
+            "project",
+        )?;
+        std::fs::write(
+            fixture.skills_dirs["project"]
+                .join(id)
+                .join("skill.spec.json"),
+            serde_json::to_vec_pretty(&spec)?,
+        )?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index preflight skills");
+    let alias = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "preflight-alias",
+        "--target",
+        "preflight-root",
+    ]);
+    fixture.assert_success(&alias, "create prerequisite alias");
+
+    let state_paths = [
+        "suggestion_tracking.json",
+        "cooldowns.json",
+        "contextual_bandit.json",
+        "bandit.json",
+        "pending-feedback.json",
+    ];
+    let before: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let tools = client.list_tools()?;
+    for name in ["deps", "requirements"] {
+        assert!(
+            tools.result().unwrap()["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+        );
+    }
+
+    for (skill, resolved) in [
+        ("preflight-alias", true),
+        ("preflight-missing", false),
+        ("preflight-cycle-a", false),
+    ] {
+        let cli = fixture.run_ms(&["--robot", "deps", skill, "--graph"]);
+        fixture.assert_success(&cli, "inspect CLI prerequisite graph");
+        let response = client.call_tool("deps", json!({"skill": skill, "graph": true}))?;
+        assert_eq!(response.tool_is_error(), !resolved, "{}", response.raw);
+        let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(report, cli.json());
+        assert_eq!(report["data"]["resolved"], resolved);
+        if resolved {
+            assert_eq!(
+                report["data"]["load_order"],
+                json!(["preflight-base", "preflight-root"])
+            );
+        } else {
+            assert_eq!(report["data"]["load_order"], json!([]));
+        }
+    }
+    let concise = client.call_tool("deps", json!({"skill": "preflight-root"}))?;
+    let concise: Value = serde_json::from_str(concise.tool_text().unwrap())?;
+    assert!(concise["data"].get("graph").is_none());
+
+    for (skill, satisfied) in [("preflight-alias", true), ("preflight-consumer", false)] {
+        let cli = fixture.run_ms(&["--robot", "requirements", skill]);
+        assert_eq!(cli.success, satisfied);
+        let response = client.call_tool("requirements", json!({"skill": skill}))?;
+        assert_eq!(response.tool_is_error(), !satisfied, "{}", response.raw);
+        let mut report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert!(report["warnings"].is_array());
+        report.as_object_mut().unwrap().remove("warnings");
+        assert_eq!(report, cli.json());
+    }
+    let cli = fixture.run_ms(&["--robot", "requirements", "--all"]);
+    assert!(!cli.success);
+    let response = client.call_tool("requirements", json!({"all": true}))?;
+    assert!(response.tool_is_error());
+    let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(report, cli.json());
+    let consumer = report["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|report| report["skill_id"] == "preflight-consumer")
+        .unwrap();
+    assert_eq!(consumer["satisfied"], false);
+    assert!(
+        consumer["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| { check["name"] == "blocked-capability" && check["satisfied"] == false })
+    );
+    client.kill();
+
+    for (path, previous) in state_paths.iter().zip(before) {
+        assert_eq!(std::fs::read(fixture.ms_root.join(path)).ok(), previous);
+    }
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    for skill in ["preflight-base", "preflight-root", "preflight-consumer"] {
+        assert_eq!(db.count_skill_usage(skill)?, 0);
+        assert_eq!(db.count_skill_feedback(skill)?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_mcp_preflight_scopes_conditions_and_rejects_invalid_requests() -> Result<()> {
+    let fixture = setup_mcp_scoped_source_fixture("mcp_preflight_context")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    for (project, expected) in [
+        ("alpha", "alpha.flag"),
+        ("beta", "beta.flag"),
+        ("", "server.flag"),
+    ] {
+        let response = client.call_tool(
+            "requirements",
+            json!({"skill": "scoped-source", "cwd": fixture.root.join(project)}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        let conditions: Vec<_> = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|check| check["category"] == "block_condition")
+            .collect();
+        assert_eq!(conditions.len(), 3, "{report}");
+        for condition in conditions {
+            assert_eq!(condition["required"], false);
+            assert_eq!(
+                condition["satisfied"],
+                condition["name"].as_str().unwrap().contains(expected)
+            );
+        }
+    }
+    for args in [
+        json!({}),
+        json!({"skill": ""}),
+        json!({"skill": 4}),
+        json!({"skill": "scoped-source", "graph": "true"}),
+        json!({"skill": "scoped-source", "unexpected": true}),
+        json!({"skill": "missing-preflight-skill"}),
+    ] {
+        let response = client.call_tool("deps", args)?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    for args in [
+        json!({}),
+        json!({"all": false}),
+        json!({"skill": "   "}),
+        json!({"skill": "scoped-source", "all": true}),
+        json!({"all": "true"}),
+        json!({"skill": "scoped-source", "cwd": ""}),
+        json!({"skill": "scoped-source", "cwd": fixture.root.join("server.flag")}),
+        json!({"all": true, "cwd": fixture.root.join("nonexistent-project")}),
+        json!({"all": true, "unexpected": 1}),
+        json!({"skill": "missing-preflight-skill"}),
+    ] {
+        let response = client.call_tool("requirements", args)?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+    }
+    let healthy = client.call_tool("requirements", json!({"skill": "scoped-source"}))?;
+    assert!(
+        !healthy.tool_is_error(),
+        "invalid requests must not poison later calls"
+    );
+    client.kill();
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("scoped-source")?, 0);
     Ok(())
 }
 

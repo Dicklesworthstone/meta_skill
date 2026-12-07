@@ -393,6 +393,15 @@ impl ToolResult {
             is_error: Some(true),
         }
     }
+
+    /// Failed preflight checks retain their structured diagnostics for the agent.
+    fn diagnostic(report: &impl Serialize, satisfied: bool) -> Result<Self> {
+        let mut result = Self::text(serde_json::to_string_pretty(report)?);
+        if !satisfied {
+            result.is_error = Some(true);
+        }
+        Ok(result)
+    }
 }
 
 // ============================================================================
@@ -512,6 +521,56 @@ fn define_tools() -> Vec<Tool> {
                     }
                 },
                 "required": ["skill"]
+            }),
+        },
+        Tool {
+            name: "deps".to_string(),
+            description: "Inspect a skill's prerequisite load order, missing capabilities, and cycles without loading content or recording usage".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Indexed skill ID or alias"
+                    },
+                    "graph": {
+                        "type": "boolean",
+                        "description": "Include reachable skill IDs and the capability behind each dependency edge",
+                        "default": false
+                    }
+                },
+                "required": ["skill"]
+            }),
+        },
+        Tool {
+            name: "requirements".to_string(),
+            description: "Check canonical skill requirements, composition, and available providers before loading. Select one skill or all indexed skills; unmet requirements return detailed checks with isError=true.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Indexed skill ID or alias; mutually exclusive with all=true"
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "Check every indexed skill instead of selecting one skill",
+                        "default": false
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Existing project directory for optional block-condition diagnostics; defaults to the server working directory"
+                    }
+                },
+                "oneOf": [
+                    {"required": ["skill"], "properties": {"all": {"const": false}}},
+                    {"required": ["all"], "properties": {"all": {"const": true}}, "not": {"required": ["skill"]}}
+                ]
             }),
         },
         Tool {
@@ -1570,6 +1629,8 @@ fn handle_tools_call(
     let result = match name {
         "search" => handle_tool_search(ctx, &arguments),
         "load" => handle_tool_load(ctx, &arguments),
+        "deps" => handle_tool_deps(ctx, &arguments),
+        "requirements" => handle_tool_requirements(ctx, &arguments),
         "evidence" => handle_tool_evidence(ctx, &arguments),
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
@@ -1613,6 +1674,71 @@ fn handle_shutdown(id: Option<Value>) -> JsonRpcResponse {
 // ============================================================================
 // Tool Handlers
 // ============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DepsToolArgs {
+    skill: String,
+    #[serde(default)]
+    graph: bool,
+}
+
+fn handle_tool_deps(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: DepsToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid deps parameters: {err}")))?;
+    if args.skill.trim().is_empty() {
+        return Err(MsError::ValidationFailed("skill must not be empty".into()));
+    }
+    let inspection = super::deps::inspect(ctx, &args.skill)?;
+    ToolResult::diagnostic(&inspection.to_json(args.graph), inspection.plan.is_ok())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequirementsToolArgs {
+    skill: Option<String>,
+    #[serde(default)]
+    all: bool,
+    cwd: Option<String>,
+}
+
+fn handle_tool_requirements(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: RequirementsToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid requirements parameters: {err}"))
+    })?;
+    if args.skill.is_some() == args.all {
+        return Err(MsError::ValidationFailed(
+            "provide exactly one of skill or all=true".into(),
+        ));
+    }
+    if args
+        .skill
+        .as_deref()
+        .is_some_and(|skill| skill.trim().is_empty())
+    {
+        return Err(MsError::ValidationFailed("skill must not be empty".into()));
+    }
+    let working_dir = match args.cwd {
+        Some(cwd) => {
+            if cwd.trim().is_empty() || !std::path::Path::new(&cwd).is_dir() {
+                return Err(MsError::ValidationFailed(
+                    "cwd must name an existing working directory".into(),
+                ));
+            }
+            std::path::PathBuf::from(cwd)
+        }
+        None => std::env::current_dir()?,
+    };
+    if let Some(skill) = args.skill {
+        let (report, warnings) = super::requirements::inspect_skill(ctx, &skill, &working_dir)?;
+        let mut payload = serde_json::to_value(&report)?;
+        payload["warnings"] = serde_json::json!(warnings);
+        ToolResult::diagnostic(&payload, report.satisfied)
+    } else {
+        let catalog = super::requirements::inspect_all(ctx, &working_dir)?;
+        ToolResult::diagnostic(&catalog.to_json(), catalog.all_satisfied())
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
