@@ -1671,6 +1671,96 @@ fn run_guided_with_input(
     Ok(child.wait_with_output()?)
 }
 
+/// util-linux script supplies a real terminal to the normal CLI entry point.
+#[cfg(target_os = "linux")]
+#[test]
+fn bare_terminal_build_resolves_its_topic_before_requesting_cm() -> Result<()> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut fixture = E2EFixture::new("bare_terminal_build_topic");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    let cass = stand_in_cass(&fixture, &serde_json::json!([]))?;
+    let cm = stand_in_cm(&fixture)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let log = fixture.root.join("cm-invocations");
+    let traced = fs::read_to_string(&cm)?.replacen(
+        "#!/bin/sh\n",
+        "#!/bin/sh\nprintf '%s\\t%s\\n' \"$1\" \"$2\" >> \"$CM_CALL_LOG\"\n",
+        1,
+    );
+    fs::write(&cm, traced)?;
+
+    let run = |input: &[u8]| -> Result<std::process::Output> {
+        let mut child = Command::new("script")
+            .args([
+                "-q", "-e", "-c",
+                r#"exec "$MS_TEST_BINARY" --output-format human build --name "Named skill" --with-cm"#,
+                "/dev/null",
+            ])
+            .env("MS_TEST_BINARY", env!("CARGO_BIN_EXE_ms"))
+            .env("HOME", &fixture.root)
+            .env("MS_ROOT", &fixture.ms_root)
+            .env("MS_CONFIG", &fixture.config_path)
+            .env("MS_CASS_PATH", &cass)
+            .env("MS_CM_PATH", &cm)
+            .env("CM_CALL_LOG", &log)
+            .env("MS_SAFETY_DCG_BIN", &dcg)
+            .current_dir(&fixture.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(input)?;
+        Ok(child.wait_with_output()?)
+    };
+    let cancel = run(b"/cancel\n")?;
+    assert!(cancel.status.success());
+    assert!(String::from_utf8_lossy(&cancel.stdout).contains("Build cancelled."));
+    assert!(!log.exists(), "CM ran before the user chose a topic");
+
+    let start = run(b"workspace checks\nq\n")?;
+    let transcript = String::from_utf8_lossy(&start.stdout);
+    assert!(start.status.success(), "{transcript}");
+    assert!(transcript.contains("Query: workspace checks"), "{transcript}");
+    let calls = fs::read_to_string(log)?;
+    assert!(calls.lines().any(|line| line == "context\tworkspace checks"), "{calls}");
+    assert!(!calls.contains("context\tNamed skill"));
+    let checkpoint = fs::read_dir(fixture.ms_root.join("checkpoints"))?
+        .filter_map(std::result::Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .expect("paused terminal build has a checkpoint");
+    let envelope = serde_json::from_slice(&fs::read(checkpoint)?)?;
+    let saved = ms::cass::brenner::PersistedWizard::load(&envelope)?;
+    assert_eq!(saved.checkpoint.query, "workspace checks");
+    assert_eq!(saved.initial_name.as_deref(), Some("Named skill"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn bare_piped_and_robot_builds_do_not_read_a_topic() -> Result<()> {
+    let mut fixture = E2EFixture::new("bare_nonterminal_build");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    let piped = run_guided_with_input(
+        &fixture,
+        &["--output-format", "human", "build"],
+        &[],
+        "workspace checks\n",
+    )?;
+    assert!(piped.status.success());
+    let stdout = String::from_utf8_lossy(&piped.stdout);
+    assert!(stdout.contains("Usage: ms build --from-cass"));
+    assert!(!stdout.contains("What topic"));
+    let robot = fixture.run_ms(&["--robot", "build"]);
+    fixture.assert_success(&robot, "legacy robot guidance");
+    assert_eq!(robot.json()["code"], "interactive_required");
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn guided_build_cites_tool_only_native_messages_without_exposing_hidden_fields() -> Result<()> {

@@ -10,7 +10,7 @@
 //! structured reasoning and high-quality skill extraction.
 
 use std::fs;
-use std::io::{self, Write as IoWrite};
+use std::io::{self, IsTerminal, Write as IoWrite};
 use std::path::PathBuf;
 
 use clap::Args;
@@ -1437,6 +1437,33 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
         }
     }
 
+    // Resolve the interactive topic before CM discovery or bead tracking.
+    // Explicit build modes and non-terminal callers retain their own defaults.
+    let prompted_args;
+    let args = if ctx.output_format == OutputFormat::Human
+        && args.from_cass.is_none()
+        && !args.guided
+        && !args.auto
+        && !args.resolve_uncertainties
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        let Some(query) = prompt_build_topic(
+            &mut io::stdin().lock(),
+            &mut io::stdout().lock(),
+            args.name.as_deref(),
+        )? else {
+            return Ok(());
+        };
+        prompted_args = BuildArgs {
+            from_cass: Some(query),
+            ..args.clone()
+        };
+        &prompted_args
+    } else {
+        args
+    };
+
     // Initialize CM client if --with-cm flag is set
     let cm_context = if args.with_cm {
         let mut cm_client = CmClient::from_config(&ctx.config.cm);
@@ -1521,6 +1548,31 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
 
     // Default: interactive but not guided
     run_interactive_build(ctx, args, cm_context.as_ref(), bead_tracker)
+}
+
+fn prompt_build_topic(
+    input: &mut impl io::BufRead,
+    output: &mut impl IoWrite,
+    name: Option<&str>,
+) -> Result<Option<String>> {
+    let default = name.map(str::trim).filter(|name| !name.is_empty());
+    writeln!(output, "What topic should I look for in your CASS sessions?")?;
+    match default {
+        Some(name) => write!(output, "Topic [Enter for {name}, /cancel to quit]> ")?,
+        None => write!(output, "Topic [Enter or /cancel to quit]> ")?,
+    }
+    output.flush()?;
+    let mut input_line = String::new();
+    let bytes_read = input.read_line(&mut input_line)?;
+    let topic = match (bytes_read, input_line.trim()) {
+        (0, _) | (_, "/cancel") => None,
+        (_, "") => default,
+        (_, topic) => Some(topic),
+    };
+    if topic.is_none() {
+        writeln!(output, "Build cancelled.")?;
+    }
+    Ok(topic.map(str::to_owned))
 }
 
 /// Emit a secret redaction report across matching CASS sessions without building a skill.
@@ -4183,6 +4235,25 @@ esac
             1
         );
         Ok(())
+    }
+
+    #[test]
+    fn build_topic_prompt_handles_named_defaults_eof_and_cancellation() {
+        for (input, name, expected) in [
+            ("  async error handling  \n", Some("My skill"), Some("async error handling")),
+            ("\n", Some("My skill"), Some("My skill")),
+            ("\n", None, None),
+            ("", Some("Do not start on EOF"), None),
+            ("/cancel\n", Some("Do not start on cancellation"), None),
+        ] {
+            let mut output = Vec::new();
+            let topic = prompt_build_topic(&mut input.as_bytes(), &mut output, name).unwrap();
+            assert_eq!(topic.as_deref(), expected);
+            assert_eq!(
+                String::from_utf8(output).unwrap().contains("Build cancelled."),
+                expected.is_none()
+            );
+        }
     }
 
     fn cm_build_args() -> BuildArgs {
