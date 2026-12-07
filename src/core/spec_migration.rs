@@ -71,21 +71,6 @@ fn migrate_0_1_to_0_9(mut spec: SkillSpec) -> Result<SkillSpec> {
     if spec.metadata.version.trim().is_empty() {
         spec.metadata.version = "0.1.0".to_string();
     }
-    for (sec_idx, section) in spec.sections.iter_mut().enumerate() {
-        if section.id.trim().is_empty() {
-            let slug = slugify_identifier(&section.title);
-            section.id = if slug.is_empty() {
-                format!("section-{}", sec_idx + 1)
-            } else {
-                slug
-            };
-        }
-        for (blk_idx, block) in section.blocks.iter_mut().enumerate() {
-            if block.id.trim().is_empty() {
-                block.id = format!("{}-block-{}", section.id, blk_idx + 1);
-            }
-        }
-    }
     Ok(spec)
 }
 
@@ -103,6 +88,47 @@ fn migrate_0_9_to_1_0(mut spec: SkillSpec) -> Result<SkillSpec> {
         .filter(|t| !t.is_empty() && seen_tags.insert(t.clone()))
         .collect();
     Ok(spec)
+}
+
+/// Reserve all explicit identities before deriving any missing ones. Evidence
+/// and overlays may reference an ID belonging to a later section or block.
+fn restore_legacy_ids(spec: &mut SkillSpec) -> Result<()> {
+    let mut section_ids = std::collections::HashSet::new();
+    let mut block_ids = std::collections::HashSet::new();
+    for section in &spec.sections {
+        if !section.id.trim().is_empty() && !section_ids.insert(section.id.clone()) {
+            return Err(MsError::ValidationFailed(format!(
+                "ambiguous legacy section ID '{}'",
+                section.id
+            )));
+        }
+        for block in &section.blocks {
+            if !block.id.trim().is_empty() && !block_ids.insert(block.id.clone()) {
+                return Err(MsError::ValidationFailed(format!(
+                    "ambiguous legacy block ID '{}'",
+                    block.id
+                )));
+            }
+        }
+    }
+    for (sec_idx, section) in spec.sections.iter_mut().enumerate() {
+        if section.id.trim().is_empty() {
+            let slug = slugify_identifier(&section.title);
+            let base = if slug.is_empty() {
+                format!("section-{}", sec_idx + 1)
+            } else {
+                slug
+            };
+            section.id = super::spec_lens::fresh_id(&mut section_ids, &base);
+        }
+        for (blk_idx, block) in section.blocks.iter_mut().enumerate() {
+            if block.id.trim().is_empty() {
+                let base = format!("{}-block-{}", section.id, blk_idx + 1);
+                block.id = super::spec_lens::fresh_id(&mut block_ids, &base);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl MigrationRegistry {
@@ -125,6 +151,7 @@ pub fn migrate_spec(mut spec: SkillSpec) -> Result<(SkillSpec, bool)> {
 
     if spec.format_version.trim().is_empty() {
         spec.format_version = target.to_string();
+        restore_legacy_ids(&mut spec)?;
         return Ok((spec, true));
     }
 
@@ -152,6 +179,7 @@ pub fn migrate_spec(mut spec: SkillSpec) -> Result<(SkillSpec, bool)> {
         }
     }
 
+    restore_legacy_ids(&mut spec)?;
     Ok((spec, changed))
 }
 
@@ -223,6 +251,42 @@ mod tests {
         );
         assert_eq!(migrated.sections[0].id, "getting-started");
         assert_eq!(migrated.sections[0].blocks[0].id, "getting-started-block-1");
+    }
+
+    #[test]
+    fn repeated_headings_and_reserved_ids_survive_legacy_migration() {
+        let mut spec = base_spec();
+        spec.format_version = "0.1".into();
+        let section = SkillSection {
+            id: String::new(),
+            title: "Guide".into(),
+            blocks: vec![SkillBlock {
+                id: String::new(),
+                block_type: BlockType::Rule,
+                content: "Keep me".into(),
+            }],
+        };
+        spec.sections = vec![section.clone(), section.clone(), section];
+        spec.sections[2].id = "guide".into();
+        spec.sections[2].blocks[0].id = "guide-2-block-1".into();
+        let (migrated, _) = migrate_spec(spec).unwrap();
+        let ids: Vec<_> = migrated.sections.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["guide-2", "guide-3", "guide"]);
+        let blocks: Vec<_> = migrated
+            .sections
+            .iter()
+            .map(|s| s.blocks[0].id.as_str())
+            .collect();
+        assert_eq!(
+            blocks,
+            ["guide-2-block-1-2", "guide-3-block-1", "guide-2-block-1"]
+        );
+
+        let mut ambiguous = migrated.clone();
+        ambiguous.format_version = "0.9".into();
+        ambiguous.sections[0].blocks[0].id = ambiguous.sections[1].blocks[0].id.clone();
+        assert!(migrate_spec(ambiguous).is_err());
+        assert!(!migrate_spec(migrated).unwrap().1);
     }
 
     #[test]

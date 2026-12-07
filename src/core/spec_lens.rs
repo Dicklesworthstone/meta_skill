@@ -558,9 +558,9 @@ pub(crate) fn import_markdown_edits(before: &SkillSpec, edited: &str) -> Result<
         .collect();
     for (section, original_index) in updated.sections.iter_mut().zip(sections) {
         let Some(index) = original_index else {
-            section.id = fresh_import_id(&mut section_ids, &section.id);
+            section.id = fresh_id(&mut section_ids, &section.id);
             for block in &mut section.blocks {
-                block.id = fresh_import_id(&mut block_ids, &block.id);
+                block.id = fresh_id(&mut block_ids, &block.id);
             }
             continue;
         };
@@ -611,7 +611,7 @@ fn import_section(
     let matches = match_import_items(&old_text, &new_text)?;
     for (block, old_index) in edited.blocks.iter_mut().zip(matches) {
         let Some(i) = old_index else {
-            block.id = fresh_import_id(reserved, &block.id);
+            block.id = fresh_id(reserved, &block.id);
             continue;
         };
         let old = &original.blocks[i];
@@ -701,7 +701,7 @@ fn match_import_items(old: &[&str], new: &[&str]) -> Result<Vec<Option<usize>>> 
     Ok(matched)
 }
 
-fn fresh_import_id(reserved: &mut std::collections::HashSet<String>, base: &str) -> String {
+pub(super) fn fresh_id(reserved: &mut std::collections::HashSet<String>, base: &str) -> String {
     if reserved.insert(base.to_owned()) {
         return base.to_owned();
     }
