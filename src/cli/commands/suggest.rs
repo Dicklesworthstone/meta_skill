@@ -989,13 +989,14 @@ fn auto_load_suggestions(
     working_dir: &std::path::Path,
     indexes: &super::load::DependencyIndexes,
 ) -> Vec<LoadedSuggestionSkill> {
-    use crate::cli::commands::load::load_skill_with_indexes;
+    use super::load::AutoLoadBatch;
 
     let total_budget = args
         .budget
         .unwrap_or(ctx.config.disclosure.token_budget as usize);
     let mut remaining_budget = total_budget;
     let mut loaded = Vec::new();
+    let mut batch = AutoLoadBatch::default();
     // Inherited requirements or disclosure budgets can reject a candidate after
     // ranking. Count successful root loads so a later candidate can fill its slot.
     let mut loaded_roots = 0;
@@ -1007,17 +1008,14 @@ fn auto_load_suggestions(
         if loaded_roots >= args.top || remaining_budget == 0 {
             break;
         }
-        let budget = args.pack.map_or(remaining_budget, |cap| cap.min(remaining_budget));
+        let budget = args
+            .pack
+            .map_or(remaining_budget, |cap| cap.min(remaining_budget));
         let load_args = suggestion_load_args(args, &suggestion.skill_id, budget, false);
         // Validate the full root + prerequisite budget before recording a load,
         // evaluating all conditions in the same project used for recommendation.
-        if let Ok(result) = load_skill_with_indexes(
-            ctx,
-            &load_args,
-            &suggestion.skill_id,
-            working_dir,
-            Some(indexes),
-        ) {
+        if let Ok(result) = batch.load(ctx, &load_args, &suggestion.skill_id, working_dir, indexes)
+        {
             loaded_roots += 1;
             remaining_budget = remaining_budget.saturating_sub(result.total_token_count());
             for dependency in result.dependencies {
@@ -1026,6 +1024,7 @@ fn auto_load_suggestions(
                     name: dependency.name,
                     token_count: dependency.disclosed.token_estimate,
                     content: dependency.disclosed.body,
+                    dependencies_loaded: dependency.dependencies_loaded,
                 });
             }
             loaded.push(LoadedSuggestionSkill {
@@ -1033,6 +1032,7 @@ fn auto_load_suggestions(
                 name: result.name,
                 token_count: result.disclosed.token_estimate,
                 content: result.disclosed.body,
+                dependencies_loaded: result.dependencies_loaded,
             });
         }
     }
@@ -1816,6 +1816,7 @@ mod tests {
     #[test]
     fn test_suggest_output_with_loaded_skills_json_and_human() {
         let mut output = SuggestionOutput::new().with_loaded_skills(vec![LoadedSuggestionSkill {
+            dependencies_loaded: Vec::new(),
             skill_id: "loaded-1".to_string(),
             name: "Loaded One".to_string(),
             token_count: 42,

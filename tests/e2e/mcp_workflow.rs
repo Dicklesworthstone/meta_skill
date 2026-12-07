@@ -3522,6 +3522,120 @@ fn test_mcp_suggest_full_catalog_filters_threshold_and_cooldowns() -> Result<()>
 }
 
 #[test]
+fn suggested_roots_share_prerequisites_once_per_cli_or_mcp_request() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_mcp_fixture("suggest_shared_batch")?;
+    let mut foundation =
+        "---\nname: Shared foundation\ndescription: Common preconditions\n---\n\n".to_string();
+    for step in 1..=24 {
+        foundation.push_str(&format!(
+            "## Setup check {step}\n\n- Inspect the inputs for step {step}.\n\n"
+        ));
+    }
+    fixture.create_skill("shared-foundation", &foundation)?;
+    for id in ["batch-alpha", "batch-beta"] {
+        fixture.create_skill(id, &format!(
+            "---\nname: {id}\ndescription: Batch task\ntags: [shared-plan]\nrequires: [shared-foundation]\n---\n\n## Rules\n\n- Follow the {id} guidance.\n",
+        ))?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index shared prerequisites");
+
+    let mut root_tokens = 0;
+    let mut foundation_tokens = 0;
+    for id in ["batch-alpha", "batch-beta"] {
+        let result = fixture.run_ms(&["--robot", "load", id, "--pack", "100000", "--no-track"]);
+        fixture.assert_success(&result, "measure independent disclosure");
+        let payload = result.json();
+        root_tokens += payload["data"]["root_token_count"].as_u64().unwrap();
+        foundation_tokens = payload["data"]["dependencies"][0]["token_count"]
+            .as_u64()
+            .unwrap();
+    }
+    // Either order fits with one copy. A second copy alone exceeds the
+    // allowance left after the first root.
+    assert!(foundation_tokens > root_tokens);
+    let budget = root_tokens + foundation_tokens;
+    let verify = |payload: &Value| {
+        let loaded = payload["loaded_skills"].as_array().unwrap();
+        assert_eq!(loaded.len(), 3, "{payload}");
+        assert_eq!(loaded[0]["skill_id"], "shared-foundation");
+        assert!(
+            loaded[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Setup check")
+        );
+        let mut ids = Vec::new();
+        for root in &loaded[1..] {
+            let id = root["skill_id"].as_str().unwrap();
+            assert!(root["content"].as_str().unwrap().contains(id), "{payload}");
+            assert_eq!(root["dependencies_loaded"], json!(["shared-foundation"]));
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, ["batch-alpha", "batch-beta"]);
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|item| item["token_count"].as_u64().unwrap())
+                .sum::<u64>(),
+            budget
+        );
+    };
+    let actual = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "shared-plan",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--load",
+        "--top",
+        "2",
+        "--limit",
+        "2",
+        "--budget",
+        &budget.to_string(),
+    ]);
+    fixture.assert_success(&actual, "load recommended roots together");
+    verify(&actual.json());
+
+    // A new MCP request needs its own copy of the provider. Requesting per-root
+    // previews must keep their standalone estimates intact alongside the batch.
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "suggest",
+        json!({
+            "domain": "shared-plan", "threshold": 0, "no_bandit": true, "ignore_cooldowns": true,
+            "load": true, "top": 2, "limit": 2, "budget": budget, "pack": 100000
+        }),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    verify(&payload);
+    let standalone = payload["suggestions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["packed_token_estimate"].as_u64().unwrap())
+        .sum::<u64>();
+    assert_eq!(standalone, budget + foundation_tokens);
+    client.kill();
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["batch-alpha", "batch-beta", "shared-foundation"] {
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            2,
+            "each request must track {id} once"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() -> Result<()> {
     use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
     use ms::storage::sqlite::Database;

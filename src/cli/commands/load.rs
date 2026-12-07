@@ -311,11 +311,26 @@ pub struct ContextSummary {
 /// views are deliberately excluded: their size-derived level does not prove
 /// that all the instructions in a prerequisite's requested view were included.
 #[derive(Default)]
-struct AutoLoadBatch {
+pub(super) struct AutoLoadBatch {
     disclosed: HashMap<String, DisclosureLevel>,
 }
 
 impl AutoLoadBatch {
+    /// Only a successful, validated disclosure can satisfy a later prerequisite.
+    pub(super) fn load(
+        &mut self,
+        ctx: &AppContext,
+        args: &LoadArgs,
+        skill_id: &str,
+        working_dir: &Path,
+        indexes: &DependencyIndexes,
+    ) -> Result<LoadResult> {
+        let result =
+            load_skill_with_batch(ctx, args, skill_id, working_dir, Some(indexes), Some(self))?;
+        self.accept(&result);
+        Ok(result)
+    }
+
     fn satisfies(&self, skill_id: &str, requested: DisclosureLevel) -> bool {
         self.disclosed
             .get(skill_id)
@@ -546,20 +561,16 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         if let Some(budget) = ntm_budget {
             candidate_args.pack = Some(budget.saturating_sub(total_tokens));
         }
-        match load_skill_with_batch(
+        match batch.load(
             ctx,
             &candidate_args,
             &candidate.skill_id,
             &working_dir,
-            Some(&indexes),
-            Some(&batch),
+            &indexes,
         ) {
             Ok(result) => {
                 let tokens = result.total_token_count();
                 total_tokens = total_tokens.saturating_add(tokens);
-                // Failed or declined candidates never make their prerequisites
-                // available to later roots. Preview uses this identical plan.
-                batch.accept(&result);
                 if args.dry_run {
                     preview.push((candidate, tokens));
                 } else {

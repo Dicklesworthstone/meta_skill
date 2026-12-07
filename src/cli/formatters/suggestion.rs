@@ -140,6 +140,9 @@ pub struct LoadedSuggestionSkill {
     pub name: String,
     /// Estimated token count of disclosed content
     pub token_count: usize,
+    /// Prerequisite IDs satisfied, including content already emitted for another root.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependencies_loaded: Vec<String>,
     /// Disclosed skill content
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
