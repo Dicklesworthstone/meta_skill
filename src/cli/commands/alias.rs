@@ -190,7 +190,7 @@ fn remove_alias(ctx: &AppContext, alias: &str) -> Result<()> {
     Ok(())
 }
 
-fn alias_write_lock(ctx: &AppContext) -> Result<GlobalLock> {
+pub(super) fn alias_write_lock(ctx: &AppContext) -> Result<GlobalLock> {
     let lock = GlobalLock::acquire(&ctx.ms_root)?;
     ctx.require_writable_search()?;
     // Another publisher may have failed since this command opened its stores.
@@ -201,7 +201,9 @@ fn alias_write_lock(ctx: &AppContext) -> Result<GlobalLock> {
     Ok(lock)
 }
 
-fn publish_alias_change(
+/// Publish a redirect and its related registry metadata as one SQLite change,
+/// then refresh every affected resolved view. The caller holds alias_write_lock.
+pub(super) fn publish_alias_change(
     ctx: &AppContext,
     alias: &str,
     change: impl FnOnce() -> Result<()>,
@@ -212,7 +214,14 @@ fn publish_alias_change(
     // after both the mapping and the derived search views are committed.
     let pending = [String::from("*")];
     TxManager::mark_search_pending(&ctx.ms_root, &pending)?;
-    change()?;
+    ctx.db.conn().begin_transaction()?;
+    let changed = change().and_then(|()| ctx.db.conn().commit_transaction().map_err(MsError::from));
+    if let Err(error) = changed {
+        if let Err(rollback) = ctx.db.conn().rollback_transaction() {
+            tracing::warn!(%rollback, "registry redirect rollback failed; search recovery remains pending");
+        }
+        return Err(error);
+    }
     let invalid = super::index::refresh_journaled_search(ctx, &[alias.to_owned()], &pending)?;
     Ok(invalid
         .into_iter()

@@ -9,6 +9,223 @@
 use super::fixture::E2EFixture;
 use ms::error::Result;
 
+mod retirement_publication {
+    use super::*;
+    use ms::search::SearchIndex;
+    use ms::storage::{Database, TxManager};
+
+    fn setup(name: &str) -> Result<E2EFixture> {
+        let mut fixture = E2EFixture::new(name);
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize retirement fixture");
+        for (id, content) in [
+            (
+                "retiring-base",
+                "---\nid: retiring-base\nname: Retiring Base\ndescription: Original workflow\n---\n\n## Original Rules\n\n- Inspect oldretirementnebula before publication.\n",
+            ),
+            (
+                "replacement-base",
+                "---\nid: replacement-base\nname: Replacement Base\ndescription: Replacement workflow\n---\n\n## Replacement Rules\n\n- Inspect newretirementquasar before publication.\n",
+            ),
+            (
+                "derived-workflow",
+                "---\nid: derived-workflow\nname: Derived Workflow\ndescription: Composed publication workflow\nextends: retiring-base\n---\n\n## Child Rules\n\n- Record the publication receipt.\n",
+            ),
+        ] {
+            fixture.create_skill(id, content)?;
+        }
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index retirement sources");
+        Ok(fixture)
+    }
+
+    fn assert_active(fixture: &E2EFixture) -> Result<()> {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        assert!(!db.get_skill("retiring-base")?.unwrap().is_deprecated);
+        assert!(db.resolve_alias("retiring-base")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_republishes_composed_search_and_aliases_without_losing_the_source() -> Result<()>
+    {
+        let mut fixture = setup("retirement_dependent_publication")?;
+        let warmed = fixture.run_ms(&["--robot", "load", "derived-workflow", "--complete"]);
+        fixture.assert_success(&warmed, "warm composed disclosure and resolution cache");
+        assert!(warmed.stdout.contains("oldretirementnebula"));
+        let prior = Database::open(fixture.ms_root.join("ms.db"))?
+            .get_embedding("derived-workflow")?
+            .expect("indexed child embedding");
+        let alias = fixture.run_ms(&[
+            "--robot",
+            "alias",
+            "add",
+            "replacement-short",
+            "--target",
+            "replacement-base",
+        ]);
+        fixture.assert_success(&alias, "name replacement through an alias");
+
+        let retired = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "deprecate:retiring-base",
+            "--replacement",
+            "replacement-short",
+            "--reason",
+            "Use the current publication workflow",
+            "--approve",
+        ]);
+        fixture.assert_success(&retired, "retire and publish all affected views");
+        assert!(retired.json()["warnings"].is_array());
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        let original = db.get_skill("retiring-base")?.unwrap();
+        assert!(original.is_deprecated);
+        assert!(original.body.contains("oldretirementnebula"));
+        assert_eq!(
+            original.deprecation_reason.as_deref(),
+            Some("Use the current publication workflow")
+        );
+        let redirect = db.resolve_alias("retiring-base")?.unwrap();
+        assert_eq!(redirect.canonical_id, "replacement-base");
+        assert_eq!(redirect.alias_type, "deprecated");
+        let updated = db.get_embedding("derived-workflow")?.unwrap();
+        assert_ne!(
+            updated.content_hash, prior.content_hash,
+            "inherited content must invalidate semantic search"
+        );
+        drop(db);
+        assert!(TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+
+        let index = SearchIndex::open_readonly(fixture.ms_root.join("index"))?;
+        assert!(
+            index
+                .search("newretirementquasar", 20)?
+                .iter()
+                .any(|hit| hit.skill_id == "derived-workflow")
+        );
+        assert!(
+            !index
+                .search("oldretirementnebula", 20)?
+                .iter()
+                .any(|hit| hit.skill_id == "derived-workflow")
+        );
+        let loaded = fixture.run_ms(&["--robot", "load", "derived-workflow", "--complete"]);
+        fixture.assert_success(&loaded, "load dependent after retirement");
+        assert!(loaded.stdout.contains("newretirementquasar"));
+        assert!(!loaded.stdout.contains("oldretirementnebula"));
+        let redirected = fixture.run_ms(&["--robot", "load", "retiring-base", "--no-track"]);
+        fixture.assert_success(&redirected, "load the retired reference");
+        assert!(redirected.stdout.contains("replacement-base"));
+
+        let repeated = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "deprecate:retiring-base",
+            "--replacement",
+            "replacement-base",
+            "--approve",
+        ]);
+        fixture.assert_success(&repeated, "repeat retirement safely");
+        assert!(TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_refuses_writers_and_bad_redirects_before_committing_metadata() -> Result<()> {
+        let mut fixture = setup("retirement_writer_admission")?;
+        let writer = SearchIndex::open(fixture.ms_root.join("index"))?;
+        let preview = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "--dry-run",
+            "apply",
+            "deprecate:retiring-base",
+            "--replacement",
+            "replacement-base",
+        ]);
+        fixture.assert_success(
+            &preview,
+            "preview retirement while another writer is active",
+        );
+        assert_active(&fixture)?;
+        let refused = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "deprecate:retiring-base",
+            "--replacement",
+            "replacement-base",
+            "--approve",
+        ]);
+        assert!(
+            !refused.success,
+            "search writer refusal must precede registry mutation"
+        );
+        assert_active(&fixture)?;
+        assert!(TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+        drop(writer);
+
+        let alias = fixture.run_ms(&[
+            "--robot",
+            "alias",
+            "add",
+            "self-short",
+            "--target",
+            "retiring-base",
+        ]);
+        fixture.assert_success(&alias, "create an indirect self reference");
+        for target in ["missing-replacement", "retiring-base", "self-short"] {
+            let output = fixture.run_ms(&[
+                "--robot",
+                "prune",
+                "apply",
+                "deprecate:retiring-base",
+                "--replacement",
+                target,
+                "--approve",
+            ]);
+            assert!(!output.success, "invalid replacement {target} must fail");
+            assert_active(&fixture)?;
+        }
+
+        // A replacement that inherits the retired source would become a
+        // self-cycle. Reject it and roll back both metadata statements.
+        let cyclic = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "deprecate:retiring-base",
+            "--replacement",
+            "derived-workflow",
+            "--approve",
+        ]);
+        assert!(!cyclic.success);
+        assert_active(&fixture)?;
+        let recovered = fixture.run_ms(&["--robot", "doctor", "--check", "transactions", "--fix"]);
+        fixture.assert_success(
+            &recovered,
+            "recover the retained publication marker after rollback",
+        );
+        assert!(TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+        let loaded = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "derived-workflow",
+            "--complete",
+            "--no-track",
+        ]);
+        fixture.assert_success(
+            &loaded,
+            "original dependency graph survives refused retirement",
+        );
+        assert!(loaded.stdout.contains("oldretirementnebula"));
+        Ok(())
+    }
+}
+
 // Test skill definitions
 
 const SKILL_RUST_ERRORS: &str = r#"---

@@ -881,6 +881,7 @@ fn run_apply(ctx: &AppContext, args: &ApplyArgs, dry_run: bool) -> Result<()> {
             "action": outcome.action,
             "dry_run": outcome.dry_run,
             "message": outcome.message,
+            "warnings": outcome.warnings,
             "drafts": outcome
                 .drafts
                 .iter()
@@ -900,6 +901,7 @@ struct ApplyOutcome {
     dry_run: bool,
     message: String,
     drafts: Vec<PathBuf>,
+    warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -1055,39 +1057,69 @@ fn apply_deprecate(
     _approve: bool,
     dry_run: bool,
 ) -> Result<ApplyOutcome> {
+    // Retirement changes how every alias and composed dependent resolves.
+    // Admit the writer before changing either the retirement flag or mapping.
+    let _lock = if dry_run {
+        None
+    } else {
+        Some(super::alias::alias_write_lock(ctx)?)
+    };
     let Some(skill) = ctx.db.get_skill(skill_id)? else {
         return Err(MsError::SkillNotFound(format!(
             "skill not found: {skill_id}"
         )));
     };
-    if let Some(target) = replacement {
-        if ctx.db.get_skill(target)?.is_none() {
-            return Err(MsError::SkillNotFound(format!(
-                "replacement skill not found: {target}"
-            )));
-        }
-    }
+    let mut warnings = Vec::new();
+    let replacement = replacement
+        .map(|target| {
+            let resolved = crate::core::resolution::resolve_skill_reference(&ctx.db, target)?
+                .ok_or_else(|| {
+                    MsError::SkillNotFound(format!("replacement skill not found: {target}"))
+                })?;
+            if resolved.skill.id == skill.id || resolved.chain.iter().any(|id| id == &skill.id) {
+                return Err(MsError::ValidationFailed(
+                    "a deprecated skill cannot be its own replacement, including through aliases"
+                        .into(),
+                ));
+            }
+            if resolved.skill.is_deprecated {
+                return Err(MsError::ValidationFailed(format!(
+                    "replacement '{}' is deprecated without an active replacement",
+                    resolved.skill.id
+                )));
+            }
+            warnings.extend(resolved.warnings);
+            Ok(resolved.skill.id)
+        })
+        .transpose()?;
 
     let reason = reason
         .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| match replacement {
+        .unwrap_or_else(|| match replacement.as_deref() {
             Some(target) => format!("Deprecated; use {target}"),
             None => "Deprecated via prune".to_string(),
         });
 
     if !dry_run {
-        ctx.db
-            .update_skill_deprecation(&skill.id, true, Some(&reason))?;
-        if let Some(target) = replacement {
-            let created_at = chrono::Utc::now().to_rfc3339();
-            ctx.db
-                .upsert_alias(&skill.id, target, "deprecated", &created_at)?;
-        }
-        if let Some(record) = ctx.db.get_skill(&skill.id)? {
-            ctx.search.index_skill(&record)?;
-            ctx.search.commit()?;
-        }
+        warnings.extend(super::alias::publish_alias_change(ctx, &skill.id, || {
+            ctx.db.update_skill_deprecation(&skill.id, true, Some(&reason))?;
+            if let Some(target) = replacement.as_deref() {
+                let created_at = chrono::Utc::now().to_rfc3339();
+                ctx.db.upsert_alias(&skill.id, target, "deprecated", &created_at)?;
+                // Validate using the proposed redirect while the SQLite change
+                // is still reversible. A replacement cannot depend on itself
+                // through the skill it is retiring.
+                let inspection = super::deps::inspect(ctx, target)?;
+                if !inspection.plan.is_ok() {
+                    return Err(MsError::ValidationFailed(format!(
+                        "replacement '{target}' would have unresolved prerequisites after retirement: {}",
+                        inspection.to_json(true)["data"]
+                    )));
+                }
+            }
+            Ok(())
+        })?);
     }
 
     Ok(ApplyOutcome {
@@ -1103,6 +1135,7 @@ fn apply_deprecate(
             skill_id
         ),
         drafts: Vec::new(),
+        warnings,
     })
 }
 
@@ -1153,6 +1186,7 @@ fn apply_merge(
             format!("Created merge draft for {target_id}")
         },
         drafts: vec![draft_path],
+        warnings: Vec::new(),
     })
 }
 
@@ -1198,6 +1232,7 @@ fn apply_split(
             format!("Created {} split drafts", drafts.len())
         },
         drafts,
+        warnings: Vec::new(),
     })
 }
 
@@ -1279,6 +1314,9 @@ fn prompt_optional(prompt: &str) -> Result<Option<String>> {
 
 fn print_apply_outcome(outcome: &ApplyOutcome) {
     println!("{}", outcome.message);
+    for warning in &outcome.warnings {
+        println!("  Warning: {warning}");
+    }
     if !outcome.drafts.is_empty() {
         for path in &outcome.drafts {
             println!("  Draft: {}", path.display());

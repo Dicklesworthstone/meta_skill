@@ -800,6 +800,21 @@ ms mcp serve --tcp-port 9847          # Newline-delimited JSON-RPC over raw TCP
 ms mcp tools                         # Inspect available tool schemas
 ```
 
+Use `pack` to assemble several explicit skills under one shared token budget:
+
+```json
+{"skill_ids":["rust-error-handling","testing-workflow"],"budget_tokens":2000,"mode":"balanced"}
+```
+
+Roots receive the remaining budget in caller order. Aliases resolve to canonical
+IDs, duplicate roots are charged once, and shared prerequisite views are emitted
+and counted once. The response includes each request's outcome, packed root
+content, prerequisite content, and total token use. Failed or omitted roots keep
+their diagnostics while successful roots remain available; partial results set
+`isError: true`. Optional `cwd`, `deps`, and packing contracts use the same loading
+rules as `load`. Packing does not record usage, train suggestions, or write the
+resolution cache. Use `load` for meta-skills.
+
 Agents can inspect a skill before loading it with `deps` and `requirements`.
 Call `deps` with `{"skill":"my-skill","graph":true}` to get the canonical
 prerequisite order, missing capabilities, cycles, and dependency edges. Call
@@ -893,6 +908,14 @@ ms requirements --all --format json  # Diagnose the catalog; nonzero on unmet re
 ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
+
+Retire a skill with `ms prune apply deprecate:old-skill --replacement new-skill
+--approve`. Replacement aliases resolve to their canonical target. Retirement
+preserves the original package, publishes the retirement flag and redirect
+together, and refreshes affected composed skills in lexical search, semantic
+search, and resolution caches. Self-replacements, broken targets, and dependency
+cycles are rejected. Interrupted publication is recoverable through the normal
+transaction recovery path. Add `--dry-run` before `apply` to preview the action.
 
 Skill requirement checks resolve committed canonical packages, inheritance,
 includes, overlays, and aliases before evaluating prerequisites. An unusable or
