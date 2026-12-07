@@ -1355,7 +1355,7 @@ fn extract_workflow_pattern(
     // Extract triggers from first phase (usually user request)
     if let Some(first_msg) = session.messages.first() {
         if first_msg.role == "user" && !first_msg.content.is_empty() {
-            triggers.push(truncate(&first_msg.content, 200));
+            triggers.push(first_msg.content.clone());
             // A request-only segment may not contain any tool actions. Bind
             // its copied trigger to the original message so ACIP still sees it.
             evidence.push(EvidenceRef {
@@ -1370,7 +1370,15 @@ fn extract_workflow_pattern(
     // Extract outcomes from last phase (usually completion message)
     if let Some(last_segment) = segmented.segments.last() {
         if last_segment.phase == SessionPhase::WrapUp {
-            outcomes.push("Task completed successfully".to_string());
+            // A wrap-up phase can report unfinished work or failed checks.
+            // Preserve the actual report instead of inventing a success.
+            outcomes.extend(
+                session.messages[last_segment.start_idx..last_segment.end_idx]
+                    .iter()
+                    .filter(|message| message.role == "assistant")
+                    .filter(|message| !message.content.trim().is_empty())
+                    .map(|message| message.content.clone()),
+            );
             evidence.push(EvidenceRef {
                 session_id: session.id.clone(),
                 message_indices: session.messages[last_segment.start_idx..last_segment.end_idx]
@@ -1413,19 +1421,19 @@ fn collect_phase_actions(session: &Session, segment: &SessionSegment) -> Vec<Str
                 match tool.name.to_lowercase().as_str() {
                     name if super::client::is_shell_tool(name) => {
                         if let Some(cmd) = tool.shell_command() {
-                            actions.push(format!("Run: {}", truncate(cmd, 50)));
+                            actions.push(format!("Run: {cmd}"));
                         }
                     }
                     "edit" | "write" | "notebookedit" => {
                         if let Some(path) = tool.arguments.get("file_path").and_then(|v| v.as_str())
                         {
-                            actions.push(format!("Edit: {}", path_basename(path)));
+                            actions.push(format!("Edit: {path}"));
                         }
                     }
                     "read" => {
                         if let Some(path) = tool.arguments.get("file_path").and_then(|v| v.as_str())
                         {
-                            actions.push(format!("Read: {}", path_basename(path)));
+                            actions.push(format!("Read: {path}"));
                         }
                     }
                     "glob" | "list_directory" => {
@@ -1439,7 +1447,7 @@ fn collect_phase_actions(session: &Session, segment: &SessionSegment) -> Vec<Str
                         if let Some(pattern) =
                             tool.arguments.get("pattern").and_then(|v| v.as_str())
                         {
-                            actions.push(format!("Grep: {}", truncate(pattern, 30)));
+                            actions.push(format!("Grep: {pattern}"));
                         }
                     }
                     _ => {}
@@ -1457,24 +1465,9 @@ fn summarize_phase_actions(actions: &[String], phase: SessionPhase) -> String {
         return format!("{phase:?} phase");
     }
 
-    let prefix = match phase {
-        SessionPhase::Reconnaissance => "Explored",
-        SessionPhase::Change => "Modified",
-        SessionPhase::Validation => "Verified",
-        SessionPhase::WrapUp => "Finalized",
-    };
-
-    if actions.len() == 1 {
-        format!("{}: {}", prefix, actions[0])
-    } else {
-        format!("{} {} items: {}", prefix, actions.len(), actions[0])
-    }
-}
-
-/// Extract basename from a path
-fn path_basename(path: &str) -> &str {
-    // Split by both forward and backslash to handle cross-platform paths
-    path.rsplit(['/', '\\']).next().unwrap_or(path)
+    // Later actions can contain required setup, checks, or cleanup. Keep each
+    // observed action in order, without claiming that its execution succeeded.
+    actions.join("\n")
 }
 
 /// Extract error handling patterns from session
@@ -1494,7 +1487,7 @@ fn extract_error_patterns(session: &Session) -> Vec<ExtractedPattern> {
                 // Found an error - start tracking
                 current_error = Some(ErrorContext {
                     error_idx: idx,
-                    error_text: truncate(&result.content, 200),
+                    error_text: result.content.clone(),
                     symptoms: extract_error_symptoms(&result.content),
                     resolution_steps: Vec::new(),
                 });
@@ -1509,17 +1502,13 @@ fn extract_error_patterns(session: &Session) -> Vec<ExtractedPattern> {
                     "edit" | "write" | "notebookedit" => {
                         if let Some(path) = tool.arguments.get("file_path").and_then(|v| v.as_str())
                         {
-                            err_ctx
-                                .resolution_steps
-                                .push(format!("Fix in {}", path_basename(path)));
+                            err_ctx.resolution_steps.push(format!("Fix in {path}"));
                         }
                     }
                     name if super::client::is_shell_tool(name) => {
                         if let Some(cmd) = tool.shell_command() {
                             if !classify_bash_command(cmd).eq(&SessionPhase::Reconnaissance) {
-                                err_ctx
-                                    .resolution_steps
-                                    .push(format!("Run: {}", truncate(cmd, 50)));
+                                err_ctx.resolution_steps.push(format!("Run: {cmd}"));
                             }
                         }
                     }
@@ -1691,8 +1680,8 @@ fn extract_decision_patterns(session: &Session) -> Vec<ExtractedPattern> {
                 if let Some((cond, act)) = split_pair {
                     if !cond.is_empty() && !act.is_empty() {
                         branches.push(DecisionBranch {
-                            condition: truncate(cond, 120),
-                            action: truncate(act, 160),
+                            condition: cond.to_string(),
+                            action: act.to_string(),
                             rationale: None,
                         });
                     }
@@ -1702,7 +1691,7 @@ fn extract_decision_patterns(session: &Session) -> Vec<ExtractedPattern> {
                     .split_once([',', ':'])
                     .map_or(trimmed, |(_, rest)| rest.trim());
                 if !action.is_empty() {
-                    default_action = Some(truncate(action, 160));
+                    default_action = Some(action.to_string());
                 }
             }
         }
@@ -1770,7 +1759,7 @@ fn extract_refactor_patterns(session: &Session) -> Vec<ExtractedPattern> {
                         let rationale = if msg.content.trim().is_empty() {
                             "Code transformation applied via edit tool".to_string()
                         } else {
-                            truncate(msg.content.trim(), 120)
+                            msg.content.trim().to_string()
                         };
                         patterns.push(ExtractedPattern {
                             id: format!(
@@ -1780,8 +1769,8 @@ fn extract_refactor_patterns(session: &Session) -> Vec<ExtractedPattern> {
                                 patterns.len()
                             ),
                             pattern_type: PatternType::RefactorPattern {
-                                before_pattern: truncate(b_trim, 200),
-                                after_pattern: truncate(a_trim, 200),
+                                before_pattern: before_str.to_string(),
+                                after_pattern: after_str.to_string(),
                                 rationale,
                                 safety_checks: vec![
                                     "Verify compilation and tests pass".to_string(),
@@ -2972,14 +2961,6 @@ And more text.
     }
 
     #[test]
-    fn test_path_basename() {
-        assert_eq!(path_basename("/foo/bar/baz.rs"), "baz.rs");
-        assert_eq!(path_basename("simple.txt"), "simple.txt");
-        assert_eq!(path_basename("/"), "");
-        assert_eq!(path_basename("a/b/c"), "c");
-    }
-
-    #[test]
     fn test_semantic_identity_commands() {
         let p1 = ExtractedPattern {
             id: "1".to_string(),
@@ -3582,6 +3563,167 @@ And more text.
         );
     }
 
+    #[test]
+    fn extraction_keeps_complete_decisions_and_literal_refactor_code() {
+        use super::super::client::ToolCall;
+
+        let condition = format!(
+            "If {}the workspace is offline",
+            "the release has passed its recorded validation and ".repeat(4)
+        );
+        let action = format!(
+            "{}finish with cargo test --workspace --locked --offline",
+            "check the recorded results before proceeding and ".repeat(5)
+        );
+        let fallback = format!(
+            "{}keep the current deployment unchanged",
+            "record why validation is unavailable and ".repeat(5)
+        );
+        let rationale = format!(
+            "{condition}, {action}\nOtherwise: {fallback}\nPreserve indentation and the final return."
+        );
+        let before = format!(
+            "    {}    return original_value;\n",
+            "validate_input();\n    preserve_state();\n    ".repeat(6)
+        );
+        let after = format!(
+            "    {}    return validated_value;\n",
+            "validate_input()?;\n    preserve_state()?;\n    ".repeat(6)
+        );
+        let mut source = one_message(&rationale, None, None);
+        source.messages[0].tool_calls.push(ToolCall {
+            id: "whole-edit".into(),
+            name: "Edit".into(),
+            arguments: serde_json::json!({
+                "file_path": "src/service/validation.rs",
+                "old_string": before,
+                "new_string": after,
+            }),
+        });
+
+        let extracted = extract_from_session(&source).unwrap();
+        let decision = extracted
+            .iter()
+            .find(|pattern| matches!(pattern.pattern_type, PatternType::DecisionPattern { .. }))
+            .unwrap();
+        let PatternType::DecisionPattern {
+            branches,
+            default_action,
+            ..
+        } = &decision.pattern_type
+        else {
+            unreachable!()
+        };
+        assert_eq!(branches[0].condition, condition);
+        assert_eq!(branches[0].action, action);
+        assert_eq!(default_action.as_deref(), Some(fallback.as_str()));
+
+        let refactor = extracted
+            .iter()
+            .find(|pattern| matches!(pattern.pattern_type, PatternType::RefactorPattern { .. }))
+            .unwrap();
+        let PatternType::RefactorPattern {
+            before_pattern,
+            after_pattern,
+            rationale: recorded_rationale,
+            ..
+        } = &refactor.pattern_type
+        else {
+            unreachable!()
+        };
+        assert_eq!(before_pattern, &before);
+        assert_eq!(after_pattern, &after);
+        assert_eq!(recorded_rationale, &rationale);
+        let draft = super::super::synthesis::synthesize_skill(
+            &extracted
+                .iter()
+                .map(Pattern::from_extracted)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        for retained in [&action, &fallback, &before, &after] {
+            assert!(draft.content.contains(retained.as_str()), "{retained}");
+        }
+    }
+
+    #[test]
+    fn workflow_keeps_all_actions_and_the_actual_completion_report() {
+        use super::super::client::{SessionMessage, ToolCall};
+
+        let trigger = format!(
+            "{}preserve the offline requirement.",
+            "Repair the service without losing recorded validation details; ".repeat(5)
+        );
+        let first_check =
+            "cargo test --package service_validation --features extended_checks --locked --offline";
+        let second_check = "cargo test --package service_integration --features extended_checks --locked --offline";
+        let report = "The task is complete, but runtime verification remains unavailable.";
+        let mut source = workflow_source(&trigger);
+        source.messages[1].tool_calls[0].arguments =
+            serde_json::json!({"file_path": "src/service/validation/lib.rs"});
+        source.messages[2].tool_calls = [first_check, second_check]
+            .into_iter()
+            .enumerate()
+            .map(|(index, command)| ToolCall {
+                id: format!("validation-{index}"),
+                name: "Bash".into(),
+                arguments: serde_json::json!({"command": command}),
+            })
+            .collect();
+        source.messages.push(SessionMessage {
+            index: 99,
+            role: "assistant".into(),
+            content: report.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        });
+        let extracted = extract_from_session(&source).unwrap();
+        let workflow = extracted
+            .iter()
+            .find(|pattern| matches!(pattern.pattern_type, PatternType::WorkflowPattern { .. }))
+            .unwrap();
+        let PatternType::WorkflowPattern {
+            triggers, outcomes, ..
+        } = &workflow.pattern_type
+        else {
+            unreachable!()
+        };
+        assert_eq!(triggers, &[trigger]);
+        assert_eq!(outcomes, &[report.to_string()]);
+        let rendered = Pattern::from_extracted(workflow).content;
+        assert!(rendered.contains("src/service/validation/lib.rs"));
+        let first = rendered.find(first_check).expect("first full command");
+        let second = rendered.find(second_check).expect("second full command");
+        assert!(first < second, "execution order must survive synthesis");
+        assert!(!rendered.contains("Task completed successfully"));
+    }
+
+    #[test]
+    fn recovery_commands_retain_flags_beyond_the_old_summary_limit() {
+        use super::super::client::{SessionMessage, ToolCall};
+
+        let command =
+            "cargo test --package service_validation --features extended_checks --locked --offline";
+        let mut source = one_message("", None, Some("error: dependency not found"));
+        source.messages.push(SessionMessage {
+            index: 1,
+            role: "assistant".into(),
+            content: "The dependency issue is resolved.".into(),
+            tool_calls: vec![ToolCall {
+                id: "recovery".into(),
+                name: "Bash".into(),
+                arguments: serde_json::json!({"command": command}),
+            }],
+            tool_results: Vec::new(),
+        });
+        let extracted = extract_from_session(&source).unwrap();
+        let recovery = extracted
+            .iter()
+            .find(|pattern| matches!(pattern.pattern_type, PatternType::ErrorPattern { .. }))
+            .unwrap();
+        assert!(Pattern::from_extracted(recovery).content.contains(command));
+    }
+
     const TOKEN: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
 
     /// One assistant turn, which is enough for a command, a decision or an error pattern.
@@ -3852,9 +3994,9 @@ And more text.
         assert_field_is_redacted(&one_message("", Some(&command), None));
     }
 
-    /// A cut can land anywhere in a token, so this walks one across the 100-character cut of an
-    /// evidence snippet and the 50-character cut of a resolution step. Patterns are redacted
-    /// again when they're written, and that scan is the one a cut token gets past.
+    /// A cut can land anywhere in a token, so this walks one across the
+    /// 100-character evidence snippet boundary. Executable instructions remain
+    /// whole; redaction must still happen before even an evidence preview is cut.
     #[test]
     fn test_no_cut_leaves_part_of_a_token() {
         let mut past_the_final_scan = Vec::new();
@@ -3875,8 +4017,8 @@ And more text.
                 past_the_final_scan.push(offset);
             }
         }
-        let both_cuts: Vec<usize> = (16..=35).chain(66..=85).collect();
-        assert_eq!(past_the_final_scan, both_cuts);
+        let snippet_cut: Vec<usize> = (66..=85).collect();
+        assert_eq!(past_the_final_scan, snippet_cut);
     }
 
     /// Redacting `password=...` takes the word with it, so a scan of redacted text would find
