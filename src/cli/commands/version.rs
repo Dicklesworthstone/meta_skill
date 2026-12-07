@@ -836,7 +836,12 @@ fn resolve_revision<'repo>(
         })
 }
 
-pub(super) fn diff(archive: &GitArchive, skill_id: &str, from: &str, to: &str) -> Result<DiffReport> {
+pub(super) fn diff(
+    archive: &GitArchive,
+    skill_id: &str,
+    from: &str,
+    to: &str,
+) -> Result<DiffReport> {
     let path = package_path(archive, skill_id)?;
     let repo = archive.repo();
     let from_commit = resolve_revision(repo, &path, skill_id, from)?;
@@ -911,9 +916,41 @@ fn compare_values(
                 (_, None) => ChangeKind::Removed,
                 _ => ChangeKind::Modified,
             },
-            before: before.cloned(),
-            after: after.cloned(),
+            before: report_value(path, before),
+            after: report_value(path, after),
         }),
+    }
+}
+
+/// Compare the original archive bytes, but apply the same excerpt redaction as
+/// evidence inspection when rendering changes. A change can be a single JSON
+/// leaf, a reference, a rule, or an entire newly added or removed package.
+fn report_value(path: &str, value: Option<&Value>) -> Option<Value> {
+    let mut value = value?.clone();
+    if path.is_empty() {
+        if let Some(evidence) = value.get_mut("evidence") {
+            redact_archived_excerpts("evidence", evidence);
+        }
+    } else if path == "/evidence" || path.starts_with("/evidence/") {
+        redact_archived_excerpts(path.rsplit('/').next().unwrap_or_default(), &mut value);
+    }
+    Some(value)
+}
+
+fn redact_archived_excerpts(key: &str, value: &mut Value) {
+    match value {
+        Value::String(text) if key == "excerpt" => *text = crate::security::redact_secrets(text),
+        Value::Object(fields) => {
+            for (field, child) in fields {
+                redact_archived_excerpts(field, child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                redact_archived_excerpts("", child);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -937,6 +974,40 @@ mod tests {
             }],
         });
         spec
+    }
+
+    #[test]
+    fn diffs_preserve_changes_without_exposing_archived_evidence_secrets() {
+        let first = format!("ghp_{}", "A".repeat(36));
+        let second = format!("ghp_{}", "B".repeat(36));
+        let package = |secret: &str| {
+            json!({
+                "spec": {"metadata": {"id": "example"}},
+                "evidence": {"rules": {"rule/1": [{"excerpt": format!("Run with {secret}"), "session_id": "test"}]}}
+            })
+        };
+        let old = package(&first);
+        let new = package(&second);
+        let mut changes = Vec::new();
+        compare_values("", Some(&old), Some(&new), &mut changes);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "/evidence/rules/rule~11/0/excerpt");
+        assert_eq!(changes[0].kind, ChangeKind::Modified);
+        let redacted = crate::security::redact_secrets(&format!("Run with {first}"));
+        assert!(!redacted.contains(&first));
+        assert_eq!(changes[0].before, Some(json!(redacted)));
+        for (left, right) in [(None, Some(&old)), (Some(&old), None)] {
+            let mut changes = Vec::new();
+            compare_values("", left, right, &mut changes);
+            let rendered = serde_json::to_string(&changes).unwrap();
+            assert!(rendered.contains("session_id"));
+            assert!(!rendered.contains(&first));
+        }
+        let reference = &old["evidence"]["rules"]["rule/1"][0];
+        let added = report_value("/evidence/rules/rule~11/0", Some(reference)).unwrap();
+        assert_eq!(added["session_id"], "test");
+        assert_eq!(added["excerpt"], redacted);
+        assert_eq!(reference["excerpt"], format!("Run with {first}"));
     }
 
     fn snapshot(content: &str, executable: bool) -> AssetSnapshot {
