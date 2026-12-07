@@ -779,6 +779,15 @@ same rules as the CLI. Unresolved dependencies and unmet requirements retain
 their structured reports and set `isError: true`; optional block conditions do
 not make a skill unusable. These checks do not record usage or train suggestions.
 
+The `evidence` tool resolves aliases and returns the same provenance report as
+the CLI. Request `{"skill":"my-skill","excerpts":true}` to retrieve missing
+excerpts, or `{"skill":"my-skill","expand_context":3}` to read three messages
+on each side of the original evidence range. `rule_id` selects one rule; context
+is bounded to 0–50 messages per side. Cached excerpts remain available offline,
+while positive context expansion requires the current source and reports export
+or stale-range failures. Both cached and fresh excerpts are redacted, and these
+requests do not rewrite stored evidence or record skill usage.
+
 HTTP listens at `http://127.0.0.1:8080/mcp`. It binds to the loopback interface,
 validates Host and Origin, and bounds request sizes and connection admission.
 Each accepted request receives a JSON response; legacy notifications receive an

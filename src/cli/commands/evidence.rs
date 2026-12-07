@@ -10,6 +10,7 @@ use tracing::debug;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
+use crate::core::resolution::resolve_skill_reference;
 use crate::core::{EvidenceLevel, EvidenceRef};
 use crate::error::{MsError, Result};
 use crate::utils::format::truncate_string;
@@ -103,11 +104,11 @@ impl EvidenceHydrator {
         }
     }
 
-    fn hydrate(&mut self, refs: &mut [EvidenceRef], expand: bool) -> Result<()> {
+    fn hydrate(&mut self, refs: &mut [EvidenceRef], context_messages: usize) -> Result<()> {
         for reference in refs {
             // Cached excerpts remain useful offline. An explicit expansion
             // needs its source, so failure must not masquerade as success.
-            if !expand && reference.excerpt.is_some() {
+            if context_messages == 0 && reference.excerpt.is_some() {
                 continue;
             }
             if !self.sessions.contains_key(&reference.session_id) {
@@ -120,7 +121,7 @@ impl EvidenceHydrator {
             let selected = session.expand_messages(
                 reference.message_range.0 as usize,
                 reference.message_range.1 as usize,
-                if expand { 3 } else { 0 },
+                context_messages,
             )?;
             let text = selected
                 .context_before
@@ -138,7 +139,7 @@ impl EvidenceHydrator {
                 )));
             }
             reference.excerpt = Some(crate::security::redact_secrets(&text));
-            reference.level = if expand {
+            reference.level = if context_messages > 0 {
                 EvidenceLevel::Expanded
             } else {
                 EvidenceLevel::Excerpt
@@ -148,41 +149,130 @@ impl EvidenceHydrator {
     }
 }
 
-fn run_show(ctx: &AppContext, args: &ShowEvidenceArgs) -> Result<()> {
-    // Check if skill exists
-    let skill = ctx
-        .db
-        .get_skill(&args.skill_id)?
-        .ok_or_else(|| MsError::SkillNotFound(format!("skill not found: {}", args.skill_id)))?;
+/// Bound the additional messages requested on each side of an evidence range.
+pub(super) const MAX_EVIDENCE_CONTEXT_MESSAGES: usize = 50;
 
-    let show_excerpts = args.excerpts || args.expand;
+enum EvidenceSelection {
+    Rule {
+        rule_id: String,
+        evidence: Vec<EvidenceRef>,
+    },
+    Skill(crate::core::SkillEvidenceIndex),
+}
 
-    // Get evidence
-    if let Some(ref rule_id) = args.rule {
-        // Show evidence for specific rule
-        let mut evidence = ctx.db.get_rule_evidence(&args.skill_id, rule_id)?;
-        if show_excerpts {
-            EvidenceHydrator::new(crate::cass::CassClient::from_context(ctx))
-                .hydrate(&mut evidence, args.expand)?;
+pub(super) struct EvidenceInspection {
+    skill_id: String,
+    skill_name: String,
+    warnings: Vec<String>,
+    selection: EvidenceSelection,
+}
+
+impl EvidenceInspection {
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        match &self.selection {
+            EvidenceSelection::Rule { rule_id, evidence } => serde_json::json!({
+                "status": "ok",
+                "skill_id": self.skill_id,
+                "warnings": self.warnings,
+                "rule_id": rule_id,
+                "evidence_count": evidence.len(),
+                "evidence": evidence,
+            }),
+            EvidenceSelection::Skill(index) => serde_json::json!({
+                "status": "ok",
+                "skill_id": self.skill_id,
+                "warnings": self.warnings,
+                "coverage": index.coverage,
+                "rules": index.rules,
+            }),
         }
-        if ctx.output_format != OutputFormat::Human {
-            show_rule_evidence_robot(&skill.id, rule_id, &evidence)
-        } else {
-            show_rule_evidence_human(&skill.id, rule_id, &evidence, show_excerpts)
+    }
+}
+
+/// Build one canonical, redacted evidence report without printing or updating
+/// stored evidence. Source exports are shared by all selected rules in this call.
+pub(super) fn inspect(
+    ctx: &AppContext,
+    skill_ref: &str,
+    rule_id: Option<&str>,
+    excerpts: bool,
+    context_messages: usize,
+) -> Result<EvidenceInspection> {
+    if skill_ref.trim().is_empty() {
+        return Err(MsError::ValidationFailed("skill must not be empty".into()));
+    }
+    if rule_id.is_some_and(|rule| rule.trim().is_empty()) {
+        return Err(MsError::ValidationFailed(
+            "rule_id must not be empty".into(),
+        ));
+    }
+    if context_messages > MAX_EVIDENCE_CONTEXT_MESSAGES {
+        return Err(MsError::ValidationFailed(format!(
+            "expand_context must be between 0 and {MAX_EVIDENCE_CONTEXT_MESSAGES} messages"
+        )));
+    }
+    let resolved = resolve_skill_reference(&ctx.db, skill_ref)?
+        .ok_or_else(|| MsError::SkillNotFound(format!("skill not found: {skill_ref}")))?;
+    let mut selection = if let Some(rule_id) = rule_id {
+        EvidenceSelection::Rule {
+            rule_id: rule_id.to_string(),
+            evidence: ctx.db.get_rule_evidence(&resolved.skill.id, rule_id)?,
         }
     } else {
-        // Show all evidence for skill
-        let mut index = ctx.db.get_evidence(&args.skill_id)?;
-        if show_excerpts {
-            let mut hydrator = EvidenceHydrator::new(crate::cass::CassClient::from_context(ctx));
-            for refs in index.rules.values_mut() {
-                hydrator.hydrate(refs, args.expand)?;
+        EvidenceSelection::Skill(ctx.db.get_evidence(&resolved.skill.id)?)
+    };
+    let mut hydrator = (excerpts || context_messages > 0)
+        .then(|| EvidenceHydrator::new(crate::cass::CassClient::from_context(ctx)));
+    let mut prepare = |refs: &mut [EvidenceRef]| -> Result<()> {
+        // Old or imported cached excerpts need the same redaction as freshly
+        // exported source content, including in the default metadata response.
+        for reference in refs.iter_mut() {
+            if let Some(excerpt) = &mut reference.excerpt {
+                *excerpt = crate::security::redact_secrets(excerpt);
             }
         }
-        if ctx.output_format != OutputFormat::Human {
-            show_evidence_index_robot(&skill.id, &index)
-        } else {
-            show_evidence_index_human(&skill.id, &skill.name, &index, show_excerpts)
+        if let Some(hydrator) = &mut hydrator {
+            hydrator.hydrate(refs, context_messages)?;
+        }
+        Ok(())
+    };
+    match &mut selection {
+        EvidenceSelection::Rule { evidence, .. } => prepare(evidence)?,
+        EvidenceSelection::Skill(index) => {
+            for refs in index.rules.values_mut() {
+                prepare(refs)?;
+            }
+        }
+    }
+    Ok(EvidenceInspection {
+        skill_id: resolved.skill.id,
+        skill_name: resolved.skill.name,
+        warnings: resolved.warnings,
+        selection,
+    })
+}
+
+fn run_show(ctx: &AppContext, args: &ShowEvidenceArgs) -> Result<()> {
+    let report = inspect(
+        ctx,
+        &args.skill_id,
+        args.rule.as_deref(),
+        args.excerpts,
+        if args.expand { 3 } else { 0 },
+    )?;
+    if ctx.output_format != OutputFormat::Human {
+        return crate::cli::output::emit_json(&report.to_json());
+    }
+    for warning in &report.warnings {
+        eprintln!("Warning: {warning}");
+    }
+    let show_excerpts = args.excerpts || args.expand;
+    match &report.selection {
+        EvidenceSelection::Rule { rule_id, evidence } => {
+            show_rule_evidence_human(&report.skill_id, rule_id, evidence, show_excerpts)
+        }
+        EvidenceSelection::Skill(index) => {
+            show_evidence_index_human(&report.skill_id, &report.skill_name, index, show_excerpts)
         }
     }
 }
@@ -434,36 +524,6 @@ fn list_evidence_human(records: &[crate::storage::sqlite::EvidenceRecord]) -> Re
 // ROBOT OUTPUT
 // =============================================================================
 
-fn show_evidence_index_robot(
-    skill_id: &str,
-    index: &crate::core::SkillEvidenceIndex,
-) -> Result<()> {
-    let output = serde_json::json!({
-        "status": "ok",
-        "skill_id": skill_id,
-        "coverage": {
-            "total_rules": index.coverage.total_rules,
-            "rules_with_evidence": index.coverage.rules_with_evidence,
-            "avg_confidence": index.coverage.avg_confidence,
-        },
-        "rules": index.rules,
-    });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
-}
-
-fn show_rule_evidence_robot(skill_id: &str, rule_id: &str, evidence: &[EvidenceRef]) -> Result<()> {
-    let output = serde_json::json!({
-        "status": "ok",
-        "skill_id": skill_id,
-        "rule_id": rule_id,
-        "evidence_count": evidence.len(),
-        "evidence": evidence,
-    });
-    println!("{}", serde_json::to_string_pretty(&output)?);
-    Ok(())
-}
-
 fn list_evidence_robot(records: &[crate::storage::sqlite::EvidenceRecord]) -> Result<()> {
     let output = serde_json::json!({
         "status": "ok",
@@ -669,13 +729,13 @@ mod tests {
             directory.path().join("cass-unavailable"),
         ));
         let mut refs = vec![make_evidence_ref("session", 0.9)];
-        hydrator.hydrate(&mut refs, false).unwrap();
+        hydrator.hydrate(&mut refs, 0).unwrap();
         assert_eq!(refs[0].excerpt.as_deref(), Some("Example excerpt content"));
-        assert!(hydrator.hydrate(&mut refs, true).is_err());
+        assert!(hydrator.hydrate(&mut refs, 3).is_err());
         assert_eq!(refs[0].level, EvidenceLevel::Excerpt);
         refs[0].excerpt = None;
         refs[0].level = EvidenceLevel::Pointer;
-        assert!(hydrator.hydrate(&mut refs, false).is_err());
+        assert!(hydrator.hydrate(&mut refs, 0).is_err());
         assert!(refs[0].excerpt.is_none());
     }
 
@@ -721,7 +781,7 @@ mod tests {
         let mut second = first.clone();
         second.message_range = (2, 2);
         let mut refs = vec![first, second];
-        hydrator.hydrate(&mut refs, true).unwrap();
+        hydrator.hydrate(&mut refs, 3).unwrap();
         let expanded = refs[0].excerpt.as_deref().unwrap();
         assert_eq!(refs[0].level, EvidenceLevel::Expanded);
         assert!(expanded.contains("SOURCE_MESSAGE_1"));
@@ -737,7 +797,7 @@ mod tests {
         pointer.excerpt = None;
         pointer.level = EvidenceLevel::Pointer;
         hydrator
-            .hydrate(std::slice::from_mut(&mut pointer), false)
+            .hydrate(std::slice::from_mut(&mut pointer), 0)
             .unwrap();
         assert_eq!(pointer.level, EvidenceLevel::Excerpt);
         assert_eq!(pointer.excerpt.as_deref(), Some("SOURCE_MESSAGE_4"));
@@ -747,7 +807,7 @@ mod tests {
         let original = pointer.excerpt.clone();
         assert!(
             hydrator
-                .hydrate(std::slice::from_mut(&mut pointer), true)
+                .hydrate(std::slice::from_mut(&mut pointer), 3)
                 .is_err()
         );
         assert_eq!(pointer.excerpt, original);
@@ -794,7 +854,7 @@ mod tests {
         reference.excerpt = None;
         reference.level = EvidenceLevel::Pointer;
         hydrator
-            .hydrate(std::slice::from_mut(&mut reference), false)
+            .hydrate(std::slice::from_mut(&mut reference), 0)
             .unwrap();
         let excerpt = reference.excerpt.as_deref().unwrap();
         assert!(excerpt.contains("cargo test"));
@@ -803,7 +863,7 @@ mod tests {
         assert!(!excerpt.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(excerpt.contains("[REDACTED]"));
         hydrator
-            .hydrate(std::slice::from_mut(&mut reference), true)
+            .hydrate(std::slice::from_mut(&mut reference), 3)
             .unwrap();
         let expanded = reference.excerpt.as_deref().unwrap();
         assert!(expanded.contains("cargo test"));

@@ -575,17 +575,32 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "evidence".to_string(),
-            description: "View provenance evidence for skill rules".to_string(),
+            description: "Inspect canonical skill provenance, with optional redacted excerpts and bounded source context from CASS. Cached excerpts remain available offline; explicit expansion reports source failures.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "skill": {
                         "type": "string",
-                        "description": "Skill ID to query evidence for"
+                        "minLength": 1,
+                        "description": "Indexed skill ID or alias to inspect"
                     },
                     "rule_id": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "Specific rule ID to get evidence for"
+                    },
+                    "excerpts": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Retrieve missing excerpts from CASS; reuse redacted cached excerpts when available"
+                    },
+                    "expand_context": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": super::evidence::MAX_EVIDENCE_CONTEXT_MESSAGES,
+                        "default": 0,
+                        "description": "Messages before and after each evidence range; a positive value fetches current source even when an excerpt is cached"
                     }
                 },
                 "required": ["skill"]
@@ -1969,59 +1984,30 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceToolArgs {
+    skill: String,
+    rule_id: Option<String>,
+    #[serde(default)]
+    excerpts: bool,
+    #[serde(default)]
+    expand_context: usize,
+}
+
 fn handle_tool_evidence(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let skill_id = args.get("skill").and_then(|v| v.as_str()).ok_or_else(|| {
-        MsError::ValidationFailed("Missing required parameter: skill".to_string())
-    })?;
-
-    let rule_id = args.get("rule_id").and_then(|v| v.as_str());
-
-    // Query evidence from database
-    let output = if let Some(rid) = rule_id {
-        // Get evidence for specific rule
-        let evidence = ctx.db.get_rule_evidence(skill_id, rid)?;
-        serde_json::json!({
-            "skill_id": skill_id,
-            "rule_id": rid,
-            "evidence_count": evidence.len(),
-            "evidence": evidence.iter().map(|e| {
-                serde_json::json!({
-                    "session_id": e.session_id,
-                    "message_range": [e.message_range.0, e.message_range.1],
-                    "confidence": e.confidence,
-                    "excerpt": e.excerpt,
-                    "snippet_hash": e.snippet_hash,
-                })
-            }).collect::<Vec<_>>()
-        })
-    } else {
-        // Get all evidence for skill
-        let index = ctx.db.get_evidence(skill_id)?;
-        serde_json::json!({
-            "skill_id": skill_id,
-            "coverage": {
-                "total_rules": index.coverage.total_rules,
-                "rules_with_evidence": index.coverage.rules_with_evidence,
-                "avg_confidence": index.coverage.avg_confidence,
-            },
-            "rules": index.rules.iter().map(|(rule_id, refs)| {
-                serde_json::json!({
-                    "rule_id": rule_id,
-                    "evidence_count": refs.len(),
-                    "evidence": refs.iter().map(|e| {
-                        serde_json::json!({
-                            "session_id": e.session_id,
-                            "message_range": [e.message_range.0, e.message_range.1],
-                            "confidence": e.confidence,
-                            "excerpt": e.excerpt,
-                        })
-                    }).collect::<Vec<_>>()
-                })
-            }).collect::<Vec<_>>()
-        })
-    };
-
-    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+    let args: EvidenceToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid evidence parameters: {err}")))?;
+    let report = super::evidence::inspect(
+        ctx,
+        &args.skill,
+        args.rule_id.as_deref(),
+        args.excerpts,
+        args.expand_context,
+    )?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(
+        &report.to_json(),
+    )?))
 }
 
 fn handle_tool_list(ctx: &AppContext, args: &Value) -> Result<ToolResult> {

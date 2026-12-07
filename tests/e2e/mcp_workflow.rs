@@ -2179,6 +2179,294 @@ fn test_mcp_preflight_scopes_conditions_and_rejects_invalid_requests() -> Result
     Ok(())
 }
 
+#[cfg(unix)]
+mod evidence_inspection {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    const SECRET: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    const SOURCE: &str = "/sessions/evidence-session.jsonl";
+
+    fn evidence_cass(fixture: &E2EFixture) -> Result<PathBuf> {
+        let directory = fixture.root.join("evidence-cass");
+        fs::create_dir_all(&directory)?;
+        let messages: Vec<_> = (0..9)
+            .map(|index| {
+                let content = if index == 2 {
+                    format!("SOURCE_MESSAGE_{index} {SECRET}")
+                } else {
+                    format!("SOURCE_MESSAGE_{index}")
+                };
+                json!({"role": "assistant", "content": content})
+            })
+            .collect();
+        fs::write(
+            directory.join("session.json"),
+            serde_json::to_vec(&messages)?,
+        )?;
+        fs::write(directory.join("mode"), "ok")?;
+        let binary = directory.join("cass");
+        fs::write(
+            &binary,
+            format!(
+                r#"#!/bin/sh
+DATA='{directory}'
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  export)
+    printf '%s\n' "$2" >> "$DATA/exports.log"
+    if [ "$(cat "$DATA/mode")" = 'fail' ]; then
+      echo 'source export unavailable' >&2
+      exit 9
+    fi
+    [ "$2" = '{SOURCE}' ] || exit 8
+    cat "$DATA/session.json"
+    ;;
+  *) exit 8 ;;
+esac
+"#,
+                directory = directory.display(),
+            ),
+        )?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))?;
+        ms::cli::commands::config::set_config_key_value(
+            &fixture.config_path,
+            "cass.cass_path",
+            &serde_json::to_string(&binary)?,
+        )?;
+        Ok(directory)
+    }
+
+    fn record(
+        fixture: &E2EFixture,
+        rule: &str,
+        range: (u32, u32),
+        excerpt: Option<String>,
+    ) -> Result<()> {
+        let level = if excerpt.is_some() {
+            ms::core::EvidenceLevel::Excerpt
+        } else {
+            ms::core::EvidenceLevel::Pointer
+        };
+        let reference = ms::core::EvidenceRef {
+            session_id: SOURCE.to_string(),
+            message_range: range,
+            snippet_hash: format!("hash-{rule}"),
+            excerpt,
+            level,
+            confidence: 0.9,
+        };
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        db.upsert_evidence(
+            "rust-error-handling",
+            rule,
+            &[reference],
+            &ms::core::EvidenceCoverage::default(),
+        )
+    }
+
+    #[test]
+    fn test_mcp_evidence_matches_cli_expansion_and_reuses_redacted_sources() -> Result<()> {
+        let mut fixture = setup_mcp_fixture("mcp_evidence_source_context")?;
+        let directory = evidence_cass(&fixture)?;
+        let alias = fixture.run_ms(&[
+            "--robot",
+            "alias",
+            "add",
+            "proof",
+            "--target",
+            "rust-error-handling",
+        ]);
+        fixture.assert_success(&alias, "create evidence alias");
+        record(&fixture, "rule-a", (4, 4), None)?;
+        record(&fixture, "rule-b", (2, 2), None)?;
+
+        let cli = fixture.run_ms(&["--robot", "evidence", "show", "proof", "--expand"]);
+        fixture.assert_success(&cli, "expand canonical CLI evidence through alias");
+        assert_eq!(
+            fs::read_to_string(directory.join("exports.log"))?
+                .lines()
+                .count(),
+            1
+        );
+
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let tools = client.list_tools()?;
+        let schema = &tools.result().unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "evidence")
+            .unwrap()["inputSchema"];
+        assert_eq!(schema["properties"]["expand_context"]["maximum"], 50);
+        let response =
+            client.call_tool("evidence", json!({"skill": "proof", "expand_context": 3}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        assert!(!response.raw.contains(SECRET));
+        let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(report, cli.json());
+        assert_eq!(report["skill_id"], "rust-error-handling");
+        let expanded = report["rules"]["rule-a"][0]["excerpt"].as_str().unwrap();
+        for index in [1, 4, 7] {
+            assert!(
+                expanded.contains(&format!("SOURCE_MESSAGE_{index}")),
+                "{expanded}"
+            );
+        }
+        assert!(!expanded.contains("SOURCE_MESSAGE_0"), "{expanded}");
+        assert!(!expanded.contains("SOURCE_MESSAGE_8"), "{expanded}");
+        assert!(expanded.contains("REDACTED"), "{expanded}");
+        assert_eq!(report["rules"]["rule-a"][0]["level"], "expanded");
+        assert_eq!(
+            fs::read_to_string(directory.join("exports.log"))?
+                .lines()
+                .count(),
+            2
+        );
+
+        let narrow = client.call_tool(
+            "evidence",
+            json!({"skill": "proof", "rule_id": "rule-a", "expand_context": 1}),
+        )?;
+        assert!(!narrow.tool_is_error(), "{}", narrow.raw);
+        let narrow: Value = serde_json::from_str(narrow.tool_text().unwrap())?;
+        let excerpt = narrow["evidence"][0]["excerpt"].as_str().unwrap();
+        for index in [3, 4, 5] {
+            assert!(
+                excerpt.contains(&format!("SOURCE_MESSAGE_{index}")),
+                "{excerpt}"
+            );
+        }
+        assert!(!excerpt.contains("SOURCE_MESSAGE_2"));
+        assert!(!excerpt.contains("SOURCE_MESSAGE_6"));
+
+        let cli = fixture.run_ms(&[
+            "--robot",
+            "evidence",
+            "show",
+            "proof",
+            "--rule",
+            "rule-a",
+            "--excerpts",
+        ]);
+        fixture.assert_success(&cli, "retrieve one CLI source excerpt");
+        let response = client.call_tool(
+            "evidence",
+            json!({"skill": "proof", "rule_id": "rule-a", "excerpts": true}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(report, cli.json());
+        assert_eq!(report["evidence"][0]["excerpt"], "SOURCE_MESSAGE_4");
+        assert_eq!(report["evidence"][0]["level"], "excerpt");
+        client.kill();
+
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        let stored = db.get_evidence("rust-error-handling")?;
+        assert!(
+            stored
+                .rules
+                .values()
+                .flatten()
+                .all(|reference| reference.excerpt.is_none())
+        );
+        assert_eq!(db.count_skill_usage("rust-error-handling")?, 0);
+        assert_eq!(db.count_skill_feedback("rust-error-handling")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_mcp_evidence_preserves_offline_cache_and_reports_source_and_argument_errors()
+    -> Result<()> {
+        let fixture = setup_mcp_fixture("mcp_evidence_failure_semantics")?;
+        let directory = evidence_cass(&fixture)?;
+        fs::write(directory.join("mode"), "fail")?;
+        let cached = format!("Cached source excerpt {SECRET}");
+        record(&fixture, "cached", (4, 4), Some(cached.clone()))?;
+        record(&fixture, "pointer", (4, 4), None)?;
+        record(&fixture, "stale", (0, 99), None)?;
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+
+        for excerpts in [false, true] {
+            let response = client.call_tool(
+                "evidence",
+                json!({"skill": "rust-error-handling", "rule_id": "cached", "excerpts": excerpts}),
+            )?;
+            assert!(!response.tool_is_error(), "{}", response.raw);
+            assert!(!response.raw.contains(SECRET));
+            let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+            assert!(
+                report["evidence"][0]["excerpt"]
+                    .as_str()
+                    .unwrap()
+                    .contains("REDACTED")
+            );
+        }
+        assert!(
+            !directory.join("exports.log").exists(),
+            "cached excerpts must work offline"
+        );
+
+        let empty = client.call_tool("evidence", json!({"skill": "rust-testing"}))?;
+        assert!(!empty.tool_is_error(), "{}", empty.raw);
+        let empty: Value = serde_json::from_str(empty.tool_text().unwrap())?;
+        assert_eq!(empty["rules"], json!({}));
+        for args in [
+            json!({}),
+            json!({"skill": ""}),
+            json!({"skill": "missing-evidence-skill"}),
+            json!({"skill": "rust-error-handling", "rule_id": " "}),
+            json!({"skill": "rust-error-handling", "rule_id": 1}),
+            json!({"skill": "rust-error-handling", "excerpts": "true"}),
+            json!({"skill": "rust-error-handling", "expand_context": -1}),
+            json!({"skill": "rust-error-handling", "expand_context": 51}),
+            json!({"skill": "rust-error-handling", "unexpected": true}),
+        ] {
+            let response = client.call_tool("evidence", args)?;
+            assert!(response.tool_is_error(), "{}", response.raw);
+        }
+        assert!(
+            !directory.join("exports.log").exists(),
+            "invalid requests must not export sources"
+        );
+
+        for args in [
+            json!({"skill": "rust-error-handling", "rule_id": "pointer", "excerpts": true}),
+            json!({"skill": "rust-error-handling", "rule_id": "cached", "expand_context": 3}),
+        ] {
+            let response = client.call_tool("evidence", args)?;
+            assert!(response.tool_is_error(), "{}", response.raw);
+            assert!(
+                response
+                    .tool_text()
+                    .unwrap()
+                    .contains("source export unavailable"),
+                "{}",
+                response.raw
+            );
+        }
+        fs::write(directory.join("mode"), "ok")?;
+        let stale = client.call_tool(
+            "evidence",
+            json!({"skill": "rust-error-handling", "rule_id": "stale", "expand_context": 3}),
+        )?;
+        assert!(stale.tool_is_error(), "{}", stale.raw);
+        assert!(stale.tool_text().unwrap().contains("outside session"));
+        client.kill();
+
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        let stored = db.get_rule_evidence("rust-error-handling", "cached")?;
+        assert_eq!(stored[0].excerpt.as_deref(), Some(cached.as_str()));
+        assert_eq!(db.count_skill_usage("rust-error-handling")?, 0);
+        Ok(())
+    }
+}
+
 #[test]
 fn test_mcp_list_show_tools() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_list_show_tools")?;
