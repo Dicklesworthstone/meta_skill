@@ -672,6 +672,330 @@ fn test_preview_matches_packing_and_preserves_usage() -> Result<()> {
 }
 
 #[test]
+fn test_auto_load_reuses_shared_prerequisites_before_packing_and_tracking() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_shared_prerequisite_budget")?;
+    for (id, marker) in [
+        ("batch-a", "ROOT_A_GUIDANCE"),
+        ("batch-b", "ROOT_B_GUIDANCE"),
+    ] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {id}\ndescription: Batch root\n\
+                 requires: [batch-prerequisite]\n---\n\n## Rules\n\n- {marker}\n"
+            ),
+        )?;
+    }
+    fixture.create_skill(
+        "batch-prerequisite",
+        &format!(
+            "---\nid: batch-prerequisite\nname: batch-prerequisite\n\
+             description: Shared prerequisite\n---\n\n## Instructions\n\n{}",
+            "- SHARED_GUIDANCE: inspect the input and validate the resulting state.\n".repeat(80)
+        ),
+    )?;
+    index_skills(&mut fixture);
+    let config = fixture.run_ms(&["--robot", "config", "auto_load.bandit_blend", "0"]);
+    fixture.assert_success(&config, "keep automatic ranking deterministic");
+
+    // Measure each real disclosure independently. The batch allowance fits
+    // both roots and exactly one copy of their shared prerequisite.
+    let mut root_tokens = 0;
+    let mut prerequisite_tokens = 0;
+    for id in ["batch-a", "batch-b"] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "load",
+            id,
+            "--pack",
+            "100000",
+            "--deps",
+            "full",
+            "--no-track",
+        ]);
+        fixture.assert_success(&output, "measure standalone prerequisite disclosure");
+        let json = output.json();
+        root_tokens += json["data"]["root_token_count"].as_u64().unwrap();
+        prerequisite_tokens = json["data"]["dependencies"][0]["token_count"]
+            .as_u64()
+            .unwrap();
+    }
+    assert!(prerequisite_tokens > root_tokens);
+    let budget = (root_tokens + prerequisite_tokens).to_string();
+    let mut args = vec![
+        "--robot",
+        "load",
+        "--auto",
+        "--threshold",
+        "0",
+        "--max-skills",
+        "2",
+        "--deps",
+        "full",
+        "--pack",
+        &budget,
+        "--dry-run",
+    ];
+    let db_path = fixture.ms_root.join("ms.db");
+    let uses = |id: &str| -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM skill_usage WHERE skill_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let preview = fixture.run_ms(&args);
+    fixture.assert_success(&preview, "preview roots with one shared prerequisite");
+    let preview = preview.json();
+    assert_eq!(uses("batch-prerequisite"), 0);
+    assert_eq!(uses("batch-a"), 0);
+    assert_eq!(uses("batch-b"), 0);
+
+    args.pop();
+    let actual = fixture.run_ms(&args);
+    fixture.assert_success(&actual, "load both roots within the shared budget");
+    let actual = actual.json();
+    assert_eq!(auto_selected_ids(&actual, "loaded"), ["batch-a", "batch-b"]);
+    assert_eq!(
+        auto_selected_ids(&preview, "would_load"),
+        auto_selected_ids(&actual, "loaded")
+    );
+    let loaded = actual["data"]["loaded"].as_array().unwrap();
+    for (position, root) in loaded.iter().enumerate() {
+        assert_eq!(
+            root["dependencies_loaded"],
+            serde_json::json!(["batch-prerequisite"])
+        );
+        assert_eq!(
+            root["dependencies"].as_array().unwrap().len(),
+            usize::from(position == 0)
+        );
+        assert_eq!(
+            root["token_count"],
+            preview["data"]["would_load"][position]["token_count"]
+        );
+    }
+    assert!(
+        loaded[0]["dependencies"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("SHARED_GUIDANCE")
+    );
+    assert!(
+        loaded[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ROOT_A_GUIDANCE")
+    );
+    assert!(
+        loaded[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("ROOT_B_GUIDANCE")
+    );
+    let emitted_tokens: u64 = loaded
+        .iter()
+        .map(|root| {
+            root["root_token_count"].as_u64().unwrap()
+                + root["dependencies"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|dependency| dependency["token_count"].as_u64().unwrap())
+                    .sum::<u64>()
+        })
+        .sum();
+    assert_eq!(emitted_tokens, root_tokens + prerequisite_tokens);
+    assert_eq!(
+        actual["data"]["total_tokens"].as_u64().unwrap(),
+        emitted_tokens
+    );
+    assert_eq!(
+        preview["data"]["total_tokens"],
+        actual["data"]["total_tokens"]
+    );
+    assert_eq!(preview["data"]["skipped"], actual["data"]["skipped"]);
+    assert_eq!(uses("batch-prerequisite"), 1);
+    assert_eq!(uses("batch-a"), 1);
+    assert_eq!(uses("batch-b"), 1);
+
+    // Reuse belongs to one invocation; a fresh caller still needs the content.
+    args.push("--no-track");
+    let independent = fixture.run_ms(&args);
+    fixture.assert_success(&independent, "start an independent automatic load");
+    assert_eq!(
+        independent.json()["data"]["loaded"][0]["dependencies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(uses("batch-prerequisite"), 1);
+    Ok(())
+}
+
+#[test]
+fn test_auto_load_upgrades_prerequisite_disclosure_before_reusing_it() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_prerequisite_upgrade")?;
+    for id in ["upgrade-a", "upgrade-c"] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {id}\ndescription: Root guidance\n\
+                 requires: [upgrade-b]\n---\n\n## Rules\n\n- ROOT_GUIDANCE\n"
+            ),
+        )?;
+    }
+    fixture.create_skill(
+        "upgrade-b",
+        "---\nid: upgrade-b\nname: upgrade-b\ndescription: Prerequisite guidance\n\
+         ---\n\n## Procedure\n\nFirst inspect the inputs.\n\n\
+         ```bash\nprintf 'FULL_ONLY_COMMAND'\n```\n",
+    )?;
+    index_skills(&mut fixture);
+    let config = fixture.run_ms(&["--robot", "config", "auto_load.bandit_blend", "0"]);
+    fixture.assert_success(&config, "keep upgrade ranking deterministic");
+    let mut args = vec![
+        "--robot",
+        "load",
+        "--auto",
+        "--threshold",
+        "0",
+        "--max-skills",
+        "3",
+        "--full",
+        "--dry-run",
+    ];
+    let preview = fixture.run_ms(&args);
+    fixture.assert_success(&preview, "preview prerequisite upgrade");
+    let preview = preview.json();
+    args.pop();
+    args.push("--no-track");
+    let actual = fixture.run_ms(&args);
+    fixture.assert_success(&actual, "upgrade a prerequisite to a full selected root");
+    let actual = actual.json();
+    assert_eq!(
+        auto_selected_ids(&actual, "loaded"),
+        ["upgrade-a", "upgrade-b", "upgrade-c"]
+    );
+    let loaded = actual["data"]["loaded"].as_array().unwrap();
+    assert_eq!(loaded[0]["dependencies"][0]["disclosure_level"], "overview");
+    assert!(
+        !loaded[0]["dependencies"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("FULL_ONLY_COMMAND")
+    );
+    assert!(
+        loaded[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("FULL_ONLY_COMMAND")
+    );
+    assert_eq!(
+        loaded[2]["dependencies_loaded"],
+        serde_json::json!(["upgrade-b"])
+    );
+    assert_eq!(loaded[2]["dependencies"], serde_json::json!([]));
+    let emitted_tokens: u64 = loaded
+        .iter()
+        .map(|root| root["token_count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        actual["data"]["total_tokens"].as_u64().unwrap(),
+        emitted_tokens
+    );
+    assert_eq!(
+        preview["data"]["total_tokens"],
+        actual["data"]["total_tokens"]
+    );
+    assert_eq!(
+        auto_selected_ids(&preview, "would_load"),
+        auto_selected_ids(&actual, "loaded")
+    );
+    Ok(())
+}
+
+#[test]
+fn test_auto_load_does_not_reuse_a_large_partial_pack_as_full_prerequisite() -> Result<()> {
+    let mut fixture = setup_auto_load_fixture("auto_packed_prerequisite_safety")?;
+    let markers = [
+        "FIRST_RULE_MARKER",
+        "OTHER_RULE_MARKER",
+        "THIRD_RULE_MARKER",
+    ];
+    let paragraphs = markers.map(|marker| {
+        format!(
+            "{marker} {}",
+            "Inspect inputs, perform the operation, and validate the result. ".repeat(80)
+        )
+    });
+    fixture.create_skill(
+        "partial-a",
+        &format!(
+            "---\nid: partial-a\nname: partial-a\ndescription: Three independent rules\n\
+             ---\n\n## Rules\n\n{}\n",
+            paragraphs.join("\n\n")
+        ),
+    )?;
+    fixture.create_skill(
+        "partial-b",
+        "---\nid: partial-b\nname: partial-b\ndescription: Requires every source rule\n\
+         requires: [partial-a]\n---\n\n## Rules\n\nFollow the source instructions.\n",
+    )?;
+    index_skills(&mut fixture);
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "--auto",
+        "--threshold",
+        "0",
+        "--max-skills",
+        "2",
+        "--pack",
+        "100000",
+        "--max-per-group",
+        "2",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(
+        &output,
+        "preserve full prerequisites after a partial packed root",
+    );
+    let json = output.json();
+    assert_eq!(
+        auto_selected_ids(&json, "loaded"),
+        ["partial-a", "partial-b"]
+    );
+    let packed = &json["data"]["loaded"][0];
+    // This much packed content receives a size-derived full level, even
+    // though the per-group quota necessarily omits one of the three rules.
+    assert!(packed["root_token_count"].as_u64().unwrap() > 1600);
+    let packed_body = packed["content"].as_str().unwrap();
+    assert_eq!(
+        markers
+            .iter()
+            .filter(|marker| packed_body.contains(**marker))
+            .count(),
+        2
+    );
+    let prerequisites = json["data"]["loaded"][1]["dependencies"]
+        .as_array()
+        .unwrap();
+    assert_eq!(prerequisites.len(), 1);
+    assert_eq!(prerequisites[0]["skill_id"], "partial-a");
+    assert_eq!(prerequisites[0]["disclosure_level"], "full");
+    let full_body = prerequisites[0]["content"].as_str().unwrap();
+    assert!(markers.iter().all(|marker| full_body.contains(*marker)));
+    Ok(())
+}
+
+#[test]
 fn test_threshold_applies_to_diversified_scores() -> Result<()> {
     let mut fixture = setup_auto_load_fixture("auto_final_threshold")?;
     fixture.create_skill("rust-errors", RUST_SKILL)?;

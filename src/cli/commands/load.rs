@@ -195,6 +195,8 @@ pub struct LoadResult {
     pub skill_id: String,
     pub name: String,
     pub disclosed: DisclosedContent,
+    /// Prerequisites satisfied by this load, including content already emitted
+    /// by an earlier root in the same automatic batch.
     pub dependencies_loaded: Vec<String>,
     /// Prerequisite content in dependency order. Each entry is loaded once with
     /// dependency expansion disabled, so this vector is a flat load plan.
@@ -300,6 +302,38 @@ pub struct ContextSummary {
     pub project_types: Vec<(String, f32)>,
     pub recent_files_count: usize,
     pub tools: Vec<String>,
+}
+
+/// Fixed-level disclosures already emitted by one automatic invocation. Packed
+/// views are deliberately excluded: their size-derived level does not prove
+/// that all the instructions in a prerequisite's requested view were included.
+#[derive(Default)]
+struct AutoLoadBatch {
+    disclosed: HashMap<String, DisclosureLevel>,
+}
+
+impl AutoLoadBatch {
+    fn satisfies(&self, skill_id: &str, requested: DisclosureLevel) -> bool {
+        self.disclosed
+            .get(skill_id)
+            .is_some_and(|level| level.level_num() >= requested.level_num())
+    }
+
+    fn accept(&mut self, result: &LoadResult) {
+        for dependency in &result.dependencies {
+            self.accept(dependency);
+        }
+        if result.disclosed.slices_included.is_none() {
+            self.disclosed
+                .entry(result.skill_id.clone())
+                .and_modify(|level| {
+                    if result.disclosed.level.level_num() > level.level_num() {
+                        *level = result.disclosed.level;
+                    }
+                })
+                .or_insert(result.disclosed.level);
+        }
+    }
 }
 
 /// Run auto-load: detect context, score skills, load relevant ones
@@ -461,6 +495,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let mut preview = Vec::new();
     let mut skipped = Vec::new();
     let mut total_tokens = 0usize;
+    let mut batch = AutoLoadBatch::default();
     let ntm_budget = if args.for_ntm {
         Some(
             args.pack
@@ -508,16 +543,20 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         if let Some(budget) = ntm_budget {
             candidate_args.pack = Some(budget.saturating_sub(total_tokens));
         }
-        match load_skill_with_indexes(
+        match load_skill_with_batch(
             ctx,
             &candidate_args,
             &candidate.skill_id,
             &working_dir,
             Some(&indexes),
+            Some(&batch),
         ) {
             Ok(result) => {
                 let tokens = result.total_token_count();
                 total_tokens = total_tokens.saturating_add(tokens);
+                // Failed or declined candidates never make their prerequisites
+                // available to later roots. Preview uses this identical plan.
+                batch.accept(&result);
                 if args.dry_run {
                     preview.push((candidate, tokens));
                 } else {
@@ -1110,6 +1149,17 @@ pub(super) fn load_skill_with_indexes(
     working_dir: &Path,
     indexes: Option<&DependencyIndexes>,
 ) -> Result<LoadResult> {
+    load_skill_with_batch(ctx, args, skill_ref, working_dir, indexes, None)
+}
+
+fn load_skill_with_batch(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+    indexes: Option<&DependencyIndexes>,
+    batch: Option<&AutoLoadBatch>,
+) -> Result<LoadResult> {
     // Resolve skill by ID or alias
     let reference = resolve_skill(ctx, skill_ref)?;
     let skill = reference.skill;
@@ -1237,11 +1287,21 @@ pub(super) fn load_skill_with_indexes(
         indexes
     };
 
-    let (dependencies, dependency_warnings) = match indexes {
-        Some(indexes) if args.auto || !matches!(args.deps, DepsMode::Off) => {
-            load_dependencies(ctx, &skill, &spec.metadata, args, working_dir, indexes)?
-        }
-        _ => (vec![], vec![]),
+    let LoadedDependencies {
+        content: dependencies,
+        satisfied: dependencies_loaded,
+        warnings: dependency_warnings,
+    } = match indexes {
+        Some(indexes) if args.auto || !matches!(args.deps, DepsMode::Off) => load_dependencies(
+            ctx,
+            &skill,
+            &spec.metadata,
+            args,
+            working_dir,
+            indexes,
+            batch,
+        )?,
+        _ => LoadedDependencies::default(),
     };
     let dependency_tokens = dependencies.iter().fold(0usize, |total, dependency| {
         total.saturating_add(dependency.total_token_count())
@@ -1264,11 +1324,6 @@ pub(super) fn load_skill_with_indexes(
             MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
         })?;
     let slices_included = disclosed.slices_included;
-    let dependencies_loaded = dependencies
-        .iter()
-        .map(|dependency| dependency.skill_id.clone())
-        .collect();
-
     let mut warnings = reference.warnings;
     warnings.extend(
         resolved
@@ -1881,6 +1936,15 @@ fn record_usage(
     let _ = collector.save(&tracking_path);
 }
 
+#[derive(Default)]
+struct LoadedDependencies {
+    /// Newly disclosed prerequisites, in dependency order.
+    content: Vec<LoadResult>,
+    /// The full satisfied plan, including earlier disclosures in this batch.
+    satisfied: Vec<String>,
+    warnings: Vec<String>,
+}
+
 fn load_dependencies(
     ctx: &AppContext,
     skill: &SkillRecord,
@@ -1888,7 +1952,8 @@ fn load_dependencies(
     args: &LoadArgs,
     working_dir: &Path,
     indexes: &DependencyIndexes,
-) -> Result<(Vec<LoadResult>, Vec<String>)> {
+    batch: Option<&AutoLoadBatch>,
+) -> Result<LoadedDependencies> {
     let normalized = indexes.references.normalize_metadata(metadata)?;
     let mut requires: Vec<_> = normalized
         .requires
@@ -1899,7 +1964,7 @@ fn load_dependencies(
         .collect();
 
     if requires.is_empty() && !args.auto {
-        return Ok((vec![], vec![]));
+        return Ok(LoadedDependencies::default());
     }
     let DependencyIndexes {
         skills: skill_index,
@@ -1941,14 +2006,22 @@ fn load_dependencies(
         known.contains(requirement) || crate::core::skill::resolve_tool(requirement).is_none()
     });
     if requires.is_empty() || matches!(args.deps, DepsMode::Off) {
-        return Ok((vec![], indexes.references.warnings_for(metadata)));
+        return Ok(LoadedDependencies {
+            warnings: indexes.references.warnings_for(metadata),
+            ..LoadedDependencies::default()
+        });
     }
 
     let (graph, mut warnings) = build_load_dependency_graph(&skill.id, metadata, indexes)?;
     let dep_disclosure = match args.deps {
         DepsMode::Auto => DepDisclosure::Overview,
         DepsMode::Full => DepDisclosure::Full,
-        DepsMode::Off => return Ok((vec![], warnings)),
+        DepsMode::Off => {
+            return Ok(LoadedDependencies {
+                warnings,
+                ..LoadedDependencies::default()
+            });
+        }
     };
     let resolver = DependencyResolver::new(&graph);
     let plan = resolver.resolve(&skill.id, dep_disclosure, args.deps.into())?;
@@ -1990,7 +2063,19 @@ fn load_dependencies(
     }
 
     let mut dependencies = Vec::new();
+    let mut satisfied = Vec::new();
     for planned in plan.ordered.iter().filter(|p| p.skill_id != skill.id) {
+        let level = match planned.disclosure {
+            DepDisclosure::Minimal => DisclosureLevel::Minimal,
+            DepDisclosure::Overview => DisclosureLevel::Overview,
+            DepDisclosure::Standard => DisclosureLevel::Standard,
+            DepDisclosure::Full => DisclosureLevel::Full,
+            DepDisclosure::Complete => DisclosureLevel::Complete,
+        };
+        satisfied.push(planned.skill_id.clone());
+        if batch.is_some_and(|batch| batch.satisfies(&planned.skill_id, level)) {
+            continue;
+        }
         let mut dep_args = args.clone();
         dep_args.skill = Some(planned.skill_id.clone());
         dep_args.auto = args.auto;
@@ -2004,16 +2089,7 @@ fn load_dependencies(
         dep_args.for_ntm = false;
         dep_args.experiment_id = None;
         dep_args.variant_id = None;
-        dep_args.level = Some(
-            match planned.disclosure {
-                DepDisclosure::Minimal => "minimal",
-                DepDisclosure::Overview => "overview",
-                DepDisclosure::Standard => "standard",
-                DepDisclosure::Full => "full",
-                DepDisclosure::Complete => "complete",
-            }
-            .to_string(),
-        );
+        dep_args.level = Some(level.name().to_string());
         dependencies.push(load_skill_with_indexes(
             ctx,
             &dep_args,
@@ -2022,7 +2098,11 @@ fn load_dependencies(
             Some(indexes),
         )?);
     }
-    Ok((dependencies, warnings))
+    Ok(LoadedDependencies {
+        content: dependencies,
+        satisfied,
+        warnings,
+    })
 }
 
 /// A missing direct ID may still be a capability inherited by an indexed skill.
