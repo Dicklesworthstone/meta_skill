@@ -2904,10 +2904,7 @@ fn run_auto_session_inner(
                             }
                         };
                         let exemplary = candidate.mark.as_deref() == Some("exemplary");
-                        if exemplary {
-                            quality.score = (quality.score + 0.25).min(1.0);
-                        }
-                        if exemplary || quality.passes_threshold(&quality_config) {
+                        if quality.apply_build_policy(quality_config.min_score, exemplary) {
                             // Extract from the original input so redaction cannot erase taint.
                             let extracted = if args.no_redact {
                                 extract_from_session_unredacted_until(&source, deadline)
@@ -4442,7 +4439,10 @@ esac
         let quality = QualityScorer::with_defaults().score(&source);
         let mut wizard = context.seed_wizard(BrennerWizard::new(
             "recover writes",
-            BrennerConfig::default(),
+            BrennerConfig {
+                min_quality: 0.0,
+                ..BrennerConfig::default()
+            },
         ));
         wizard
             .confirm_sessions(vec![SelectedSession {

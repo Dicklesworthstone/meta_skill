@@ -634,6 +634,8 @@ fn guided_completion_keeps_deferred_candidates_after_checkpoint_removal() -> Res
         "--guided",
         "--from-cass",
         "guided uncertainty",
+        "--min-session-quality",
+        "0",
         "--name",
         "guided-accepted",
     ]);

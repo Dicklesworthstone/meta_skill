@@ -29,6 +29,19 @@ impl SessionQuality {
         self.score >= config.min_score
     }
 
+    /// Apply a build's explicit exemplary mark to a freshly scored session.
+    /// Call after caching the raw score so a retry cannot accumulate the bonus.
+    #[must_use]
+    pub(crate) fn apply_build_policy(&mut self, minimum: f32, exemplary: bool) -> bool {
+        if !(0.0..=1.0).contains(&minimum) {
+            return false;
+        }
+        if exemplary {
+            self.score = (self.score + 0.25).min(1.0);
+        }
+        exemplary || self.score >= minimum
+    }
+
     /// Get a human-readable summary of the quality assessment
     #[must_use]
     pub fn summary(&self) -> String {
@@ -653,6 +666,23 @@ mod tests {
             computed_at: Utc::now(),
         };
         assert!(!low_quality.passes_threshold(&config));
+    }
+
+    #[test]
+    fn build_quality_accepts_the_boundary_and_honors_exemplary_marks() {
+        let raw = QualityScorer::with_defaults()
+            .score(&make_session(vec![make_message("assistant", "Completed the fix.")]));
+        assert_eq!(raw.score, 0.25);
+        assert!(raw.clone().apply_build_policy(0.25, false));
+        assert!(!raw.clone().apply_build_policy(0.26, false));
+
+        let mut exemplary = raw.clone();
+        assert!(exemplary.apply_build_policy(0.99, true));
+        assert_eq!(exemplary.score, 0.5);
+        exemplary.score = 0.9;
+        assert!(exemplary.apply_build_policy(1.0, true));
+        assert_eq!(exemplary.score, 1.0);
+        assert!(!raw.clone().apply_build_policy(f32::NAN, true));
     }
 
     #[test]

@@ -2199,8 +2199,22 @@ mod marked_build_sources {
         // build would treat this session differently.
         let remarked = fixture.run_ms(&["--robot", "mark", "exemplary", "--anti-pattern"]);
         fixture.assert_success(&remarked, "change a live mark after starting");
+        let rejected = super::run_guided_with_input(
+            &fixture,
+            &["build", "--resume", id],
+            &env,
+            "0\n1\nc\nq\n",
+        )?;
+        assert!(rejected.status.success(), "{}", String::from_utf8_lossy(&rejected.stderr));
+        let screen = String::from_utf8_lossy(&rejected.stdout);
+        assert!(screen.contains("ordinary (0.00)"), "{screen}");
+        let checkpoint = ms::core::recovery::Checkpoint::load(&fixture.ms_root, id)?.unwrap();
+        let saved = ms::cass::brenner::PersistedWizard::load(&checkpoint)?;
+        assert!(matches!(saved.checkpoint.state, ms::cass::WizardState::SessionSelection { selected, .. } if selected.len() == 2));
+        // Deselect the low-quality source. The frozen exemplary mark still
+        // admits the other transcript, with the same bonus as automatic builds.
         let output =
-            super::run_guided_with_input(&fixture, &["build", "--resume", id], &env, "0\nc\nq\n")?;
+            super::run_guided_with_input(&fixture, &["build", "--resume", id], &env, "1\nc\nq\n")?;
         assert!(
             output.status.success(),
             "{}",
@@ -2212,7 +2226,7 @@ mod marked_build_sources {
         assert!(!screen.contains("failed-rollout"), "{screen}");
         assert_eq!(
             fs::read_to_string(fixture.root.join("export-log"))?.trim(),
-            "/sessions/exemplary.jsonl"
+            "/sessions/exemplary.jsonl\n/sessions/ordinary.jsonl\n/sessions/exemplary.jsonl"
         );
         let checkpoint = ms::core::recovery::Checkpoint::load(&fixture.ms_root, id)?.unwrap();
         let saved = ms::cass::brenner::PersistedWizard::load(&checkpoint)?;
@@ -2221,6 +2235,7 @@ mod marked_build_sources {
         };
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].session.id, "exemplary");
+        assert!((sessions[0].quality.score - 0.25).abs() < f32::EPSILON);
         Ok(())
     }
 

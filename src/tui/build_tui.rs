@@ -546,22 +546,30 @@ impl BuildTui {
             KeyCode::Char('n') => {
                 let result = self.wizard.load_selected_sessions(quality_scorer, |hit| {
                     client.get_session(&hit.path).or_else(|error| {
-                        if !hit.path.starts_with("/demo/") {
-                            return Err(error);
-                        }
+                        let resolution = match (hit.session_id.as_str(), hit.path.as_str()) {
+                            ("demo-1", "/demo/1") => "Fixed the parser for empty files. All tests pass.",
+                            ("demo-2", "/demo/2") => "Fixed the retry limit. All tests pass, including the exhausted-retry case.",
+                            _ => return Err(error),
+                        };
                         Ok(crate::cass::client::Session {
                             id: hit.session_id.clone(),
                             path: hit.path.clone(),
-                            messages: vec![crate::cass::client::SessionMessage {
-                                index: 0,
-                                role: "assistant".into(),
-                                content: hit
-                                    .snippet
-                                    .clone()
-                                    .unwrap_or_else(|| "Demo session message".into()),
-                                tool_calls: Vec::new(),
-                                tool_results: Vec::new(),
-                            }],
+                            messages: vec![
+                                crate::cass::client::SessionMessage {
+                                    index: 0,
+                                    role: "assistant".into(),
+                                    content: resolution.into(),
+                                    tool_calls: Vec::new(),
+                                    tool_results: Vec::new(),
+                                },
+                                crate::cass::client::SessionMessage {
+                                    index: 1,
+                                    role: "user".into(),
+                                    content: "Looks good. I verified the fix.".into(),
+                                    tool_calls: Vec::new(),
+                                    tool_results: Vec::new(),
+                                },
+                            ],
                             metadata: crate::cass::client::SessionMetadata::default(),
                             content_hash: format!("demo-hash-{}", hit.session_id),
                         })
@@ -1048,9 +1056,13 @@ mod tests {
             path: format!("/tmp/{id}.jsonl"),
             messages: vec![crate::cass::client::SessionMessage {
                 index: 0,
-                role: "user".to_string(),
-                content: "Hello".to_string(),
-                tool_calls: Vec::new(),
+                role: "assistant".to_string(),
+                content: "Completed the fix. All tests pass.".to_string(),
+                tool_calls: vec![crate::cass::client::ToolCall {
+                    id: "fix".into(),
+                    name: "Edit".into(),
+                    arguments: serde_json::json!({"file_path": "lib.rs"}),
+                }],
                 tool_results: Vec::new(),
             }],
             metadata: crate::cass::client::SessionMetadata::default(),

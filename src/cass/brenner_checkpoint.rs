@@ -216,7 +216,7 @@ mod tests {
             messages: vec![SessionMessage {
                 index: 0,
                 role: "assistant".into(),
-                content: "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 for authentication.".into(),
+                content: "Completed authentication using ghp_abcdefghijklmnopqrstuvwxyz0123456789.".into(),
                 tool_calls: Vec::new(),
                 tool_results: Vec::new(),
             }],

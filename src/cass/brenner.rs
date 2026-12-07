@@ -1152,13 +1152,15 @@ impl BrennerWizard {
             return Err(MsError::Config("No sessions selected".into()));
         }
 
+        let mut below_minimum = Vec::new();
         for selected in &mut sessions {
             let hit = &selected.match_data;
-            if hit
+            let mut aliases = hit
                 .source_keys()
-                .iter()
-                .copied()
-                .chain([selected.session.id.as_str(), selected.session.path.as_str()])
+                .into_iter()
+                .chain([selected.session.id.as_str(), selected.session.path.as_str()]);
+            if aliases
+                .clone()
                 .any(|key| self.source_marks.excluded.contains(key))
             {
                 return Err(MsError::ValidationFailed(format!(
@@ -1166,6 +1168,23 @@ impl BrennerWizard {
                     hit.session_id
                 )));
             }
+            let exemplary = aliases.any(|key| self.source_marks.exemplary.contains(key));
+            if !selected
+                .quality
+                .apply_build_policy(self.config.min_quality, exemplary)
+            {
+                below_minimum.push(format!("{} ({:.2})", hit.session_id, selected.quality.score));
+            }
+        }
+        if !below_minimum.is_empty() {
+            return Err(MsError::ValidationFailed(format!(
+                "Below minimum session quality {:.2}: {}. Uncheck these sessions and confirm again.",
+                self.config.min_quality,
+                below_minimum.join(", ")
+            )));
+        }
+
+        for selected in &mut sessions {
             selected.session =
                 super::mining::without_tainted_messages(&selected.session, !self.filter_injections);
             if self.redact {
@@ -2686,7 +2705,13 @@ mod tests {
 
     #[test]
     fn test_review_move_needs_evidence_enqueues_uncertainty() {
-        let mut wizard = BrennerWizard::new("test", BrennerConfig::default());
+        let mut wizard = BrennerWizard::new(
+            "test",
+            BrennerConfig {
+                min_quality: 0.0,
+                ..BrennerConfig::default()
+            },
+        );
         let session = super::super::client::Session {
             id: "s1".to_string(),
             path: "/tmp/s1.jsonl".to_string(),
