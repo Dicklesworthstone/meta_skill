@@ -2,7 +2,7 @@
 //!
 //! Provides lightweight summaries across projects using CASS session metadata.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::app::AppContext;
 use crate::cass::CassClient;
+use crate::cass::client::SourceScan;
 use crate::cass::mining::{ExtractedPattern, PatternType, extract_from_session};
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
@@ -154,8 +155,9 @@ fn run_summary(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<()> {
         ));
     }
 
-    let matches = cass.search(&args.query, args.limit)?;
-    if matches.is_empty() {
+    let marks = load_session_marks(&ctx.ms_root)?;
+    let sources = collect_sources(&cass, &args.query, args.limit, &marks)?;
+    if sources.is_empty() {
         if ctx.output_format != OutputFormat::Human {
             let report = CrossProjectReport {
                 query: args.query.clone(),
@@ -171,15 +173,18 @@ fn run_summary(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<()> {
     }
 
     let mut aggregates: HashMap<String, ProjectAggregate> = HashMap::new();
-    for m in matches {
-        let project = m.project.clone().unwrap_or_else(|| "unknown".to_string());
+    for source in sources {
+        if source.is_ignored(&marks) {
+            continue;
+        }
+        let project = source.project().to_string();
         if project == "unknown" && !args.include_unknown {
             continue;
         }
 
         let entry = aggregates.entry(project).or_default();
         entry.session_count += 1;
-        if let Some(ts) = m.timestamp.as_deref() {
+        for ts in &source.timestamps {
             update_timestamp(entry, ts);
         }
     }
@@ -196,7 +201,11 @@ fn run_summary(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<()> {
         })
         .collect();
 
-    projects.sort_by(|a, b| b.sessions.cmp(&a.sessions));
+    projects.sort_by(|a, b| {
+        b.sessions
+            .cmp(&a.sessions)
+            .then_with(|| a.project.cmp(&b.project))
+    });
 
     let total_sessions: usize = projects.iter().map(|p| p.sessions).sum();
     for project in &mut projects {
@@ -412,9 +421,7 @@ fn update_timestamp(agg: &mut ProjectAggregate, raw: &str) {
 }
 
 fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+    crate::cass::client::parse_session_timestamp(raw)
 }
 
 fn format_date(raw: Option<&str>) -> String {
@@ -455,6 +462,104 @@ fn cass_client(ctx: &AppContext, override_path: &Option<PathBuf>) -> CassClient 
     }
 }
 
+/// A transcript is the unit of evidence, even when CASS returns many matching
+/// messages or names that transcript with more than one session ID.
+#[derive(Debug)]
+pub(super) struct MatchedSource {
+    pub(super) matched: crate::cass::SessionMatch,
+    mark_indices: HashSet<usize>,
+    timestamps: Vec<String>,
+}
+
+impl MatchedSource {
+    fn project(&self) -> &str {
+        self.matched
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|project| !project.is_empty())
+            .unwrap_or("unknown")
+    }
+
+    fn is_ignored(&self, marks: &[SessionMarkRecord]) -> bool {
+        self.mark_indices
+            .iter()
+            .any(|&index| marks[index].mark_type == "ignore")
+    }
+
+    pub(super) fn excludes_positive_evidence(&self, marks: &[SessionMarkRecord]) -> bool {
+        self.mark_indices
+            .iter()
+            .any(|&index| marks[index].excludes_positive_evidence())
+    }
+}
+
+pub(super) fn collect_sources(
+    cass: &CassClient,
+    query: &str,
+    limit: usize,
+    marks: &[SessionMarkRecord],
+) -> Result<Vec<MatchedSource>> {
+    // The common source scanner follows CASS cursors until it has distinct
+    // paths, and detects truncated or cyclic pagination. This is metadata-only:
+    // ignored sources must never be exported just to count them.
+    let batch = cass.source_matches(query, limit, &HashSet::new(), SourceScan::Topic)?;
+    let sources = group_sources(batch.matches, limit, marks)?;
+    if sources.len() < limit && batch.may_have_more {
+        return Err(MsError::CassUnavailable(
+            "CASS search was truncated before the requested distinct sessions could be scanned"
+                .into(),
+        ));
+    }
+    Ok(sources)
+}
+
+fn group_sources(
+    matches: Vec<crate::cass::SessionMatch>,
+    limit: usize,
+    marks: &[SessionMarkRecord],
+) -> Result<Vec<MatchedSource>> {
+    let mut sources: Vec<MatchedSource> = Vec::new();
+    let mut by_path = HashMap::new();
+    for matched in matches {
+        if matched.path.trim().is_empty() {
+            return Err(MsError::CassUnavailable(
+                "CASS search returned a session without a source path".into(),
+            ));
+        }
+        let mark_indices: HashSet<_> = marks
+            .iter()
+            .enumerate()
+            .filter(|(_, mark)| matched.source_keys().contains(&mark.session_id.as_str()))
+            .map(|(index, _)| index)
+            .collect();
+        let timestamp = matched.timestamp.clone();
+        let source = if let Some(&index) = by_path.get(&matched.path) {
+            let source: &mut MatchedSource = &mut sources[index];
+            if source.project() == "unknown" {
+                source.matched.project = matched.project;
+            }
+            source.mark_indices.extend(mark_indices);
+            source
+        } else {
+            by_path.insert(matched.path.clone(), sources.len());
+            sources.push(MatchedSource {
+                matched,
+                mark_indices,
+                timestamps: Vec::new(),
+            });
+            sources.last_mut().expect("just inserted source")
+        };
+        if let Some(timestamp) = timestamp {
+            source.timestamps.push(timestamp);
+        }
+    }
+    // Finish grouping the entire final page before choosing sources, so a
+    // marked alias later in that page cannot bypass the exclusion policy.
+    sources.truncate(limit);
+    Ok(sources)
+}
+
 fn collect_pattern_aggregates(
     ctx: &AppContext,
     cass: &CassClient,
@@ -462,40 +567,37 @@ fn collect_pattern_aggregates(
     limit: usize,
     include_unknown: bool,
 ) -> Result<(HashMap<String, PatternAggregate>, usize)> {
-    let matches = cass.search(query, limit)?;
-    if matches.is_empty() {
+    let marks = load_session_marks(&ctx.ms_root)?;
+    let sources = collect_sources(cass, query, limit, &marks)?;
+    if sources.is_empty() {
         return Ok((HashMap::new(), 0));
     }
 
     let mut aggregates: HashMap<String, PatternAggregate> = HashMap::new();
     let mut scanned = 0usize;
 
-    for m in matches {
-        let project = m.project.clone().unwrap_or_else(|| "unknown".to_string());
+    for source in sources {
+        if source.excludes_positive_evidence(&marks) {
+            continue;
+        }
+        let project = source.project().to_string();
         if project == "unknown" && !include_unknown {
             continue;
         }
 
-        let session = match cass.get_session(&m.path) {
-            Ok(session) => session,
-            Err(err) => {
-                if ctx.output_format == OutputFormat::Human {
-                    eprintln!(
-                        "{}: failed to load {}: {}",
-                        "warning".yellow(),
-                        m.session_id,
-                        err
-                    );
-                }
-                continue;
-            }
-        };
+        let session = cass.get_session(&source.matched.path)?;
+        if marks.iter().any(|mark| {
+            mark.excludes_positive_evidence()
+                && (mark.session_id == session.id || mark.session_id == session.path)
+        }) {
+            continue;
+        }
 
         scanned += 1;
         let patterns = extract_from_session(&session)
             .map_err(|err| MsError::MiningFailed(format!("extract patterns: {err}")))?;
 
-        for pattern in patterns {
+        for pattern in patterns.into_iter().filter(|p| p.taint_label.is_none()) {
             let label = pattern_label(&pattern);
             let key = label.to_lowercase();
             let entry = aggregates
@@ -1037,6 +1139,104 @@ struct CoverageReport {
     topics: Vec<TopicCoverageItem>,
 }
 
+#[derive(Debug, Clone, Eq, Hash, PartialEq)]
+enum CoverageSource {
+    Path(String),
+    UnresolvedMark(String),
+}
+
+#[derive(Default)]
+struct TopicEvidence {
+    sessions: HashSet<CoverageSource>,
+    exemplary: HashSet<CoverageSource>,
+    anti_pattern: HashSet<CoverageSource>,
+}
+
+fn add_marked_topics(
+    topics: &mut HashMap<String, TopicEvidence>,
+    source: CoverageSource,
+    source_marks: &[&SessionMarkRecord],
+) {
+    // Multiple aliases can carry conflicting marks. Ignore wins everywhere;
+    // counterexamples must not also become exemplary positive evidence.
+    if source_marks.iter().any(|mark| mark.mark_type == "ignore") {
+        return;
+    }
+    let anti_pattern = source_marks
+        .iter()
+        .any(|mark| mark.mark_type == "anti_pattern");
+    for mark in source_marks {
+        for topic in &mark.topics {
+            let topic = topic.trim().to_lowercase();
+            if topic.is_empty() {
+                continue;
+            }
+            let evidence = topics.entry(topic).or_default();
+            evidence.sessions.insert(source.clone());
+            if anti_pattern {
+                evidence.anti_pattern.insert(source.clone());
+            } else if mark.mark_type == "exemplary" {
+                evidence.exemplary.insert(source.clone());
+            }
+        }
+    }
+}
+
+fn collect_topic_evidence(
+    sources: &[MatchedSource],
+    marks: &[SessionMarkRecord],
+) -> HashMap<String, TopicEvidence> {
+    let mut topics: HashMap<String, TopicEvidence> = HashMap::new();
+    let mut resolved_marks = HashSet::new();
+    for source in sources {
+        resolved_marks.extend(source.mark_indices.iter().copied());
+        if source.is_ignored(marks) {
+            continue;
+        }
+        let identity = CoverageSource::Path(source.matched.path.clone());
+        if source.project() != "unknown" {
+            let topic = source
+                .project()
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default()
+                .to_lowercase();
+            if !topic.is_empty() {
+                topics
+                    .entry(topic)
+                    .or_default()
+                    .sessions
+                    .insert(identity.clone());
+            }
+        }
+        let source_marks: Vec<_> = source
+            .mark_indices
+            .iter()
+            .map(|&index| &marks[index])
+            .collect();
+        add_marked_topics(&mut topics, identity, &source_marks);
+    }
+
+    // Offline marks still contribute, including marks outside the selected CASS
+    // window. Within that window aliases and project topics share the path key,
+    // so one marked transcript cannot count twice as independent evidence.
+    let mut unresolved: HashMap<&str, Vec<&SessionMarkRecord>> = HashMap::new();
+    for (index, mark) in marks.iter().enumerate() {
+        if !resolved_marks.contains(&index) {
+            unresolved.entry(&mark.session_id).or_default().push(mark);
+        }
+    }
+    for (reference, source_marks) in unresolved {
+        add_marked_topics(
+            &mut topics,
+            CoverageSource::UnresolvedMark(reference.to_string()),
+            &source_marks,
+        );
+    }
+    topics
+}
+
 pub fn load_session_marks(ms_root: &std::path::Path) -> Result<Vec<SessionMarkRecord>> {
     let path = ms_root.join("session_marks.json");
     if !path.exists() {
@@ -1135,53 +1335,22 @@ pub fn run_mark(ctx: &AppContext, args: &MarkArgs) -> Result<()> {
 
 /// Execute `ms coverage`
 pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
-    let mut topic_sessions: HashMap<String, usize> = HashMap::new();
-    let mut topic_exemplary: HashMap<String, usize> = HashMap::new();
-    let mut topic_antipattern: HashMap<String, usize> = HashMap::new();
+    if args.limit == 0 {
+        return Err(MsError::ValidationFailed(
+            "limit must be greater than 0".to_string(),
+        ));
+    }
     let mut topic_skills: HashMap<String, usize> = HashMap::new();
 
-    // 1. Fold in marked sessions from session_marks.json
     let marks = load_session_marks(&ctx.ms_root)?;
-    for mark in &marks {
-        if mark.mark_type == "ignore" {
-            continue;
-        }
-        for topic in &mark.topics {
-            *topic_sessions.entry(topic.clone()).or_insert(0) += 1;
-            if mark.mark_type == "anti_pattern" {
-                *topic_antipattern.entry(topic.clone()).or_insert(0) += 1;
-            } else {
-                *topic_exemplary.entry(topic.clone()).or_insert(0) += 1;
-            }
-        }
-    }
 
-    // 2. Fold in CASS sessions; never hide CASS failures
+    // Resolve CASS sources and marks together before counting topic coverage.
     let configured_cass_path = explicit_cass_path(ctx, &args.cass_path);
     let client = cass_client(ctx, &args.cass_path);
     let cass_available = client.is_available();
+    let mut sources = Vec::new();
     let cass_error = if cass_available {
-        let matches = client.search(&args.query, args.limit)?;
-        for m in matches {
-            if marks.iter().any(|mark| {
-                mark.mark_type == "ignore" && m.source_keys().contains(&mark.session_id.as_str())
-            }) {
-                continue;
-            }
-            if let Some(proj) = m
-                .project
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let topic = proj
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(proj)
-                    .to_lowercase();
-                *topic_sessions.entry(topic).or_insert(0) += 1;
-            }
-        }
+        sources = collect_sources(&client, &args.query, args.limit, &marks)?;
         None
     } else if let Some(configured_path) = configured_cass_path {
         return Err(MsError::CassUnavailable(format!(
@@ -1191,8 +1360,9 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
     } else {
         Some("cass binary not found or not executable".to_string())
     };
+    let mut topic_evidence = collect_topic_evidence(&sources, &marks);
 
-    // 3. Fold in indexed skills and their tags from SQLite
+    // Fold in indexed skills and their tags from SQLite.
     const SKILL_PAGE_SIZE: usize = 1000;
     let mut offset = 0usize;
     loop {
@@ -1208,11 +1378,12 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
                         ))
                     })?;
                 if let Some(tags) = meta.get("tags").and_then(|v| v.as_array()) {
+                    let mut seen_tags = HashSet::new();
                     for tag in tags.iter().filter_map(|v| v.as_str()) {
                         let t = tag.trim().to_lowercase();
-                        if !t.is_empty() {
+                        if !t.is_empty() && seen_tags.insert(t.clone()) {
                             *topic_skills.entry(t.clone()).or_insert(0) += 1;
-                            topic_sessions.entry(t).or_insert(0);
+                            topic_evidence.entry(t).or_default();
                         }
                     }
                 }
@@ -1224,15 +1395,15 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
         offset += count;
     }
 
-    let mut topics: Vec<TopicCoverageItem> = topic_sessions
+    let mut topics: Vec<TopicCoverageItem> = topic_evidence
         .into_iter()
-        .filter(|(_, sessions)| *sessions >= args.min_sessions)
-        .map(|(topic, sessions)| TopicCoverageItem {
-            exemplary_marks: topic_exemplary.get(&topic).copied().unwrap_or(0),
-            anti_pattern_marks: topic_antipattern.get(&topic).copied().unwrap_or(0),
+        .filter(|(_, evidence)| evidence.sessions.len() >= args.min_sessions)
+        .map(|(topic, evidence)| TopicCoverageItem {
+            exemplary_marks: evidence.exemplary.len(),
+            anti_pattern_marks: evidence.anti_pattern.len(),
             indexed_skills: topic_skills.get(&topic).copied().unwrap_or(0),
             topic,
-            sessions,
+            sessions: evidence.sessions.len(),
         })
         .collect();
 
