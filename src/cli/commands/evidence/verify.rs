@@ -42,14 +42,14 @@ impl CitationStatus {
 }
 
 #[derive(Serialize)]
-struct CitationCheck<'a> {
-    rule_id: &'a str,
-    session_id: &'a str,
+struct CitationCheck {
+    rule_id: String,
+    session_id: String,
     message_range: (u32, u32),
     status: CitationStatus,
 }
 
-fn check_sources<'a>(index: &'a SkillEvidenceIndex, client: &CassClient) -> Vec<CitationCheck<'a>> {
+fn check_sources(index: &SkillEvidenceIndex, client: &CassClient) -> Vec<CitationCheck> {
     let mut checks = Vec::new();
     let mut groups = BTreeMap::<&str, Vec<usize>>::new();
     for (rule, references) in &index.rules {
@@ -66,8 +66,8 @@ fn check_sources<'a>(index: &'a SkillEvidenceIndex, client: &CassClient) -> Vec<
                 CitationStatus::SourceUnavailable
             };
             checks.push(CitationCheck {
-                rule_id: rule,
-                session_id: &reference.session_id,
+                rule_id: rule.clone(),
+                session_id: reference.session_id.clone(),
                 message_range: reference.message_range,
                 status,
             });
@@ -129,7 +129,31 @@ fn check_sources<'a>(index: &'a SkillEvidenceIndex, client: &CassClient) -> Vec<
     checks
 }
 
-pub(super) fn run(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result<()> {
+#[derive(Serialize)]
+pub(crate) struct EvidenceAudit {
+    status: &'static str,
+    skill_id: String,
+    rule_id: Option<String>,
+    warnings: Vec<String>,
+    checked: usize,
+    reachable: usize,
+    failed: usize,
+    citations: Vec<CitationCheck>,
+}
+
+impl EvidenceAudit {
+    pub(crate) fn passed(&self) -> bool {
+        self.status == "ok"
+    }
+}
+
+pub(crate) fn audit(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result<EvidenceAudit> {
+    if skill.trim().is_empty() || rule.is_some_and(|id| id.trim().is_empty()) {
+        return Err(MsError::ValidationFailed(
+            "skill and supplied rule_id must not be empty".into(),
+        ));
+    }
+
     let resolved = resolve_skill_reference(&ctx.db, skill)?
         .ok_or_else(|| MsError::SkillNotFound(skill.to_owned()))?;
     let skill_id = resolved.skill.id;
@@ -155,18 +179,35 @@ pub(super) fn run(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result<(
     } else {
         "failed"
     };
+    Ok(EvidenceAudit {
+        status,
+        skill_id,
+        rule_id: rule.map(str::to_owned),
+        warnings: resolved.warnings,
+        checked: checks.len(),
+        reachable,
+        failed: checks.len() - reachable,
+        citations: checks,
+    })
+}
+
+pub(super) fn run(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result<()> {
+    let report = audit(ctx, skill, rule)?;
     if ctx.output_format == OutputFormat::Human {
-        for warning in &resolved.warnings {
+        for warning in &report.warnings {
             eprintln!("Warning: {warning}");
         }
-        if checks.is_empty() {
-            println!("No CASS citations recorded for this selection in {skill_id}.");
+        if report.citations.is_empty() {
+            println!(
+                "No CASS citations recorded for this selection in {}.",
+                report.skill_id
+            );
         } else {
             println!(
-                "{skill_id}: {reachable}/{} live CASS citations reachable",
-                checks.len()
+                "{}: {}/{} live CASS citations reachable",
+                report.skill_id, report.reachable, report.checked
             );
-            for check in &checks {
+            for check in &report.citations {
                 println!(
                     "  {}  {}  messages {}–{}  {}",
                     check.rule_id,
@@ -178,22 +219,14 @@ pub(super) fn run(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result<(
             }
         }
     } else {
-        crate::cli::output::emit_json(&serde_json::json!({
-            "status": status,
-            "skill_id": skill_id,
-            "rule_id": rule,
-            "warnings": resolved.warnings,
-            "checked": checks.len(),
-            "reachable": reachable,
-            "failed": checks.len() - reachable,
-            "citations": checks,
-        }))?;
+        crate::cli::output::emit_json(&report)?;
     }
-    if status == "ok" {
+    if report.passed() {
         Ok(())
     } else {
         Err(MsError::ReportedValidationFailed(format!(
-            "CASS citation verification for {skill_id}: {status}"
+            "CASS citation verification for {}: {}",
+            report.skill_id, report.status
         )))
     }
 }

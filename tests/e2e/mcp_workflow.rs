@@ -2751,6 +2751,66 @@ esac
     }
 
     #[test]
+    fn mcp_evidence_verify_keeps_structured_failures_without_excerpts() -> Result<()> {
+        let mut fixture = setup_mcp_fixture("mcp_evidence_verify")?;
+        let directory = evidence_cass(&fixture)?;
+        record(&fixture, "reachable", (2, 2), Some(SECRET.into()))?;
+        record(&fixture, "stale", (31, 34), Some("obsolete transcript".into()))?;
+        let cli = fixture.run_ms(&["--robot", "evidence", "verify", "rust-error-handling"]);
+        assert_ne!(cli.exit_code, 0);
+
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let response = client.call_tool(
+            "evidence",
+            json!({"action":"verify", "skill":"rust-error-handling"}),
+        )?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+        let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(report, cli.json());
+        assert_eq!(report["citations"][1]["status"], "invalid_range");
+        assert!(!response.raw.contains(SECRET));
+        assert!(!response.raw.contains("obsolete transcript"));
+        assert!(!response.raw.contains("SOURCE_MESSAGE"));
+        assert_eq!(
+            fs::read_to_string(directory.join("exports.log"))?.lines().count(),
+            2
+        );
+
+        let good = client.call_tool(
+            "evidence",
+            json!({"action":"verify", "skill":"rust-error-handling", "rule_id":"reachable"}),
+        )?;
+        assert!(!good.tool_is_error(), "{}", good.raw);
+        let good: Value = serde_json::from_str(good.tool_text().unwrap())?;
+        assert_eq!(good["status"], "ok");
+        assert_eq!(good["checked"], 1);
+        assert_eq!(good["rule_id"], "reachable");
+        let empty = client.call_tool(
+            "evidence",
+            json!({"action":"verify", "skill":"rust-testing"}),
+        )?;
+        assert!(empty.tool_is_error());
+        let empty: Value = serde_json::from_str(empty.tool_text().unwrap())?;
+        assert_eq!(empty["status"], "no_evidence");
+
+        for args in [
+            json!({"action":"verify", "skill":"rust-error-handling", "excerpts":true}),
+            json!({"action":"verify", "skill":"rust-error-handling", "expand_context":1}),
+            json!({"action":"verify", "skill":"rust-error-handling", "rule_id":" "}),
+            json!({"action":"unknown", "skill":"rust-error-handling"}),
+        ] {
+            assert!(client.call_tool("evidence", args)?.tool_is_error());
+        }
+        assert_eq!(
+            fs::read_to_string(directory.join("exports.log"))?.lines().count(),
+            3
+        );
+        client.kill();
+        Ok(())
+    }
+
+    #[test]
     fn test_mcp_evidence_matches_cli_expansion_and_reuses_redacted_sources() -> Result<()> {
         let mut fixture = setup_mcp_fixture("mcp_evidence_source_context")?;
         let directory = evidence_cass(&fixture)?;
@@ -2784,6 +2844,11 @@ esac
             .iter()
             .find(|tool| tool["name"] == "evidence")
             .unwrap()["inputSchema"];
+        assert_eq!(
+            schema["properties"]["action"]["enum"],
+            json!(["show", "verify"])
+        );
+        assert_eq!(schema["properties"]["action"]["default"], "show");
         assert_eq!(schema["properties"]["expand_context"]["maximum"], 50);
         let response =
             client.call_tool("evidence", json!({"skill": "proof", "expand_context": 3}))?;

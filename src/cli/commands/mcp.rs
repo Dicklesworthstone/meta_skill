@@ -635,11 +635,17 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "evidence".to_string(),
-            description: "Inspect canonical skill provenance, with optional redacted excerpts and bounded source context from CASS. Cached excerpts remain available offline; explicit expansion reports source failures.".to_string(),
+            description: "Inspect skill provenance and redacted excerpts, or verify live CASS source locations and return per-citation diagnostics.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["show", "verify"],
+                        "default": "show",
+                        "description": "Show provenance or verify current source locations. Verify reports citation statuses and excludes transcript text."
+                    },
                     "skill": {
                         "type": "string",
                         "minLength": 1,
@@ -663,7 +669,11 @@ fn define_tools() -> Vec<Tool> {
                         "description": "Messages before and after each evidence range; a positive value fetches current source even when an excerpt is cached"
                     }
                 },
-                "required": ["skill"]
+                "required": ["skill"],
+                "allOf": [{
+                    "if": {"required": ["action"], "properties": {"action": {"const": "verify"}}},
+                    "then": {"properties": {"excerpts": {"const": false}, "expand_context": {"const": 0}}}
+                }]
             }),
         },
         Tool {
@@ -2194,9 +2204,19 @@ fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     )
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EvidenceAction {
+    #[default]
+    Show,
+    Verify,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EvidenceToolArgs {
+    #[serde(default)]
+    action: EvidenceAction,
     skill: String,
     rule_id: Option<String>,
     #[serde(default)]
@@ -2208,6 +2228,15 @@ struct EvidenceToolArgs {
 fn handle_tool_evidence(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let args: EvidenceToolArgs = serde_json::from_value(args.clone())
         .map_err(|err| MsError::ValidationFailed(format!("Invalid evidence parameters: {err}")))?;
+    if matches!(args.action, EvidenceAction::Verify) {
+        if args.excerpts || args.expand_context != 0 {
+            return Err(MsError::ValidationFailed(
+                "evidence verify accepts skill and rule_id; excerpt and context retrieval require action=show".into(),
+            ));
+        }
+        let report = super::evidence::audit(ctx, &args.skill, args.rule_id.as_deref())?;
+        return ToolResult::diagnostic(&report, report.passed());
+    }
     let report = super::evidence::inspect(
         ctx,
         &args.skill,

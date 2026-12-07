@@ -834,6 +834,8 @@ while positive context expansion requires the current source and reports export
 or stale-range failures. Both cached and fresh excerpts are redacted, and these
 requests do not rewrite stored evidence or record skill usage.
 
+Use `{"action":"verify","skill":"my-skill"}` to audit live citation locations, or add `rule_id` to check one rule. The result contains per-citation statuses and counts. Broken citations and empty selections set the MCP tool error flag and include the complete diagnostic report. Use the default `show` action to request excerpts.
+
 The `doctor` tool runs the same detailed checks and repairs as the CLI. Use
 `{"check":"recovery"}` to diagnose interrupted publications, missing SQLite
 projections of committed packages, empty search indexes, and stale temporary

@@ -5,6 +5,8 @@
 
 mod verify;
 
+pub(super) use verify::audit;
+
 use std::collections::HashMap;
 
 use clap::{Args, Subcommand};
