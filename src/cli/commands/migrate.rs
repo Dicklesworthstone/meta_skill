@@ -7,7 +7,7 @@ use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
 use crate::core::{SkillLayer, migrate_spec};
 use crate::error::{MsError, Result};
-use crate::storage::tx::TxManager;
+use crate::storage::{GlobalLock, TxManager};
 
 #[derive(Args, Debug)]
 pub struct MigrateArgs {
@@ -28,11 +28,20 @@ struct MigrationItem {
 }
 
 pub fn run(ctx: &AppContext, args: &MigrateArgs) -> Result<()> {
+    let _lock = (!args.check)
+        .then(|| GlobalLock::acquire(&ctx.ms_root))
+        .transpose()?;
+    let tx = if args.check {
+        None
+    } else {
+        let tx = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
+        tx.recover()?;
+        Some(tx)
+    };
     let skill_ids = resolve_targets(ctx, &args.skills)?;
-    let tx_mgr = TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?;
 
     let mut items = Vec::new();
-    let mut changed_count = 0usize;
+    let mut changes = Vec::new();
 
     for skill_id in skill_ids {
         let spec = ctx
@@ -43,12 +52,14 @@ pub fn run(ctx: &AppContext, args: &MigrateArgs) -> Result<()> {
         let (migrated, changed) = migrate_spec(spec)?;
         let to_version = migrated.format_version.clone();
 
+        if migrated.metadata.id != skill_id {
+            return Err(MsError::ValidationFailed(format!(
+                "migrated package '{}' does not match its archived ID '{skill_id}'",
+                migrated.metadata.id
+            )));
+        }
         if changed {
-            changed_count += 1;
-            if !args.check {
-                let layer = resolve_layer(ctx, &skill_id);
-                tx_mgr.write_skill_with_layer(&migrated, layer)?;
-            }
+            changes.push((migrated, resolve_layer(ctx, &skill_id)?));
         }
 
         items.push(MigrationItem {
@@ -57,6 +68,18 @@ pub fn run(ctx: &AppContext, args: &MigrateArgs) -> Result<()> {
             to_version,
             changed,
         });
+    }
+
+    let changed_count = changes.len();
+    if let Some(tx) = tx.filter(|_| changed_count > 0) {
+        ctx.require_writable_search()?;
+        let batch: Vec<_> = changes.iter().map(|(spec, layer)| (spec, *layer)).collect();
+        let ids: Vec<_> = changes
+            .iter()
+            .map(|(spec, _)| spec.metadata.id.clone())
+            .collect();
+        tx.write_skills_batch_with_layers(&batch)?;
+        super::index::refresh_published_skill(ctx, &ids)?;
     }
 
     if ctx.output_format != OutputFormat::Human {
@@ -76,7 +99,11 @@ pub fn run(ctx: &AppContext, args: &MigrateArgs) -> Result<()> {
     layout.blank();
 
     for item in items {
-        let status = if item.changed { "migrated" } else { "current" };
+        let status = match (item.changed, args.check) {
+            (false, _) => "current",
+            (true, true) => "migration required",
+            (true, false) => "migrated",
+        };
         layout
             .section(&item.skill_id)
             .kv("From", &item.from_version)
@@ -95,28 +122,37 @@ fn resolve_targets(ctx: &AppContext, inputs: &[String]) -> Result<Vec<String>> {
     }
 
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for input in inputs {
-        if let Some(skill) = ctx.db.get_skill(input)? {
-            out.push(skill.id);
-            continue;
+        // Exact IDs include retired packages. An alias-only input follows the
+        // same chain used to load a skill and must not swallow a broken link.
+        let id = if let Some(skill) = ctx.db.get_skill(input)? {
+            skill.id
+        } else if let Some(reference) =
+            crate::core::resolution::resolve_skill_reference(&ctx.db, input)?
+        {
+            reference.skill.id
+        } else {
+            input.clone()
+        };
+        if seen.insert(id.clone()) {
+            out.push(id);
         }
-        if let Ok(Some(alias)) = ctx.db.resolve_alias(input) {
-            out.push(alias.canonical_id);
-            continue;
-        }
-        out.push(input.clone());
     }
     Ok(out)
 }
 
-fn resolve_layer(ctx: &AppContext, skill_id: &str) -> SkillLayer {
-    if let Ok(Some(skill)) = ctx.db.get_skill(skill_id) {
-        return match skill.source_layer.to_lowercase().as_str() {
-            "base" | "system" => SkillLayer::Base,
-            "org" | "global" => SkillLayer::Org,
-            "user" | "local" => SkillLayer::User,
-            _ => SkillLayer::Project,
-        };
+fn resolve_layer(ctx: &AppContext, skill_id: &str) -> Result<SkillLayer> {
+    let Some(skill) = ctx.db.get_skill(skill_id)? else {
+        return Ok(SkillLayer::Project);
+    };
+    match skill.source_layer.to_ascii_lowercase().as_str() {
+        "base" | "system" => Ok(SkillLayer::Base),
+        "org" | "global" => Ok(SkillLayer::Org),
+        "user" | "local" | "session" => Ok(SkillLayer::User),
+        "project" => Ok(SkillLayer::Project),
+        layer => Err(MsError::ValidationFailed(format!(
+            "cannot migrate '{skill_id}' with unknown source layer '{layer}'"
+        ))),
     }
-    SkillLayer::Project
 }
