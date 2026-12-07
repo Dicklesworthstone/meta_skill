@@ -11,7 +11,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::core::resolution::{resolve_skill_reference, validate_skill_alias};
 use crate::error::{MsError, Result};
-use crate::storage::GlobalLock;
+use crate::storage::{GlobalLock, TxManager};
 
 #[derive(Args, Debug)]
 pub struct AliasArgs {
@@ -112,7 +112,7 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
         )));
     }
 
-    let _lock = GlobalLock::acquire(&ctx.ms_root)?;
+    let _lock = alias_write_lock(ctx)?;
     let resolved = validate_skill_alias(&ctx.db, alias, target)?;
     let target = &resolved.skill.id;
     let kind = if ctx
@@ -127,7 +127,10 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
 
     // Add the alias
     let created_at = chrono::Utc::now().to_rfc3339();
-    ctx.db.upsert_alias(alias, target, kind, &created_at)?;
+    let mut warnings = resolved.warnings;
+    warnings.extend(publish_alias_change(ctx, alias, || {
+        ctx.db.upsert_alias(alias, target, kind, &created_at)
+    })?);
 
     if ctx.output_format != OutputFormat::Human {
         println!(
@@ -137,7 +140,7 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
                 "alias": alias,
                 "target": target,
                 "type": kind,
-                "warnings": resolved.warnings,
+                "warnings": warnings,
             })
         );
     } else {
@@ -148,7 +151,7 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
             target.cyan(),
             kind
         );
-        for warning in &resolved.warnings {
+        for warning in &warnings {
             eprintln!("warning: {warning}");
         }
     }
@@ -157,8 +160,13 @@ fn add_alias(ctx: &AppContext, alias: &str, target: &str, kind: &str) -> Result<
 }
 
 fn remove_alias(ctx: &AppContext, alias: &str) -> Result<()> {
-    let _lock = GlobalLock::acquire(&ctx.ms_root)?;
-    let removed = ctx.db.delete_alias(alias)?;
+    let _lock = alias_write_lock(ctx)?;
+    let removed = ctx.db.resolve_alias(alias)?.is_some();
+    let warnings = if removed {
+        publish_alias_change(ctx, alias, || ctx.db.delete_alias(alias).map(|_| ()))?
+    } else {
+        Vec::new()
+    };
 
     if ctx.output_format != OutputFormat::Human {
         println!(
@@ -166,16 +174,50 @@ fn remove_alias(ctx: &AppContext, alias: &str) -> Result<()> {
             serde_json::json!({
                 "status": if removed { "ok" } else { "not_found" },
                 "alias": alias,
-                "removed": removed
+                "removed": removed,
+                "warnings": warnings,
             })
         );
     } else if removed {
         println!("{} Removed alias '{}'", "✓".green().bold(), alias.cyan());
+        for warning in &warnings {
+            eprintln!("warning: {warning}");
+        }
     } else {
         println!("{} Alias '{}' not found", "!".yellow(), alias);
     }
 
     Ok(())
+}
+
+fn alias_write_lock(ctx: &AppContext) -> Result<GlobalLock> {
+    let lock = GlobalLock::acquire(&ctx.ms_root)?;
+    ctx.require_writable_search()?;
+    // Another publisher may have failed since this command opened its stores.
+    // Finish its work before taking ownership of a fresh refresh journal.
+    if AppContext::has_pending_write_recovery(&ctx.ms_root)? {
+        ctx.recover_pending_writes()?;
+    }
+    Ok(lock)
+}
+
+fn publish_alias_change(
+    ctx: &AppContext,
+    alias: &str,
+    change: impl FnOnce() -> Result<()>,
+) -> Result<Vec<String>> {
+    // Aliases can contain characters that are invalid in skill IDs. A crash
+    // must be recoverable even when the mapping was removed and the in-memory
+    // set of dependent IDs was lost. Readers observe the journal's replacement
+    // after both the mapping and the derived search views are committed.
+    let pending = [String::from("*")];
+    TxManager::mark_search_pending(&ctx.ms_root, &pending)?;
+    change()?;
+    let invalid = super::index::refresh_journaled_search(ctx, &[alias.to_owned()], &pending)?;
+    Ok(invalid
+        .into_iter()
+        .map(|(id, reason)| format!("Removed '{id}' from search: {reason}"))
+        .collect())
 }
 
 fn resolve_alias(ctx: &AppContext, alias: &str) -> Result<()> {

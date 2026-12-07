@@ -916,6 +916,83 @@ fn test_mcp_search_tool() -> Result<()> {
 }
 
 #[test]
+fn alias_changes_republish_composite_search_for_a_running_mcp_reader() -> Result<()> {
+    use ms::storage::{Database, GlobalLock, TxManager};
+
+    let mut fixture = E2EFixture::new("mcp_alias_publication");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    for (id, word) in [("source-one", "firstcanary"), ("source-two", "secondcanary")] {
+        fixture.create_skill(
+            id,
+            &format!("---\nid: {id}\nname: {id}\ndescription: Source guidance\n---\n\n# {id}\n\n## Rules\n\n- Apply {word}.\n"),
+        )?;
+    }
+    fixture.create_skill(
+        "composite",
+        "---\nid: composite\nname: Composite\ndescription: Current source\nincludes:\n  - skill: current-source\n    into: rules\n---\n\n# Composite\n\n## Rules\n\n- Always check output.\n",
+    )?;
+    fixture.create_skill(
+        "nested",
+        "---\nid: nested\nname: Nested\ndescription: Consumer\nextends: composite\n---\n\n# Nested\n",
+    )?;
+    let index = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&index, "index optional include and transitive consumer");
+    let db_path = fixture.ms_root.join("ms.db");
+    let vector = || -> Result<Vec<f32>> {
+        Ok(Database::open(&db_path)?
+            .get_embedding("nested")?
+            .expect("nested embedding")
+            .embedding)
+    };
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut check = |query: &str, expected: bool| -> Result<()> {
+        let response = client.call_tool("search", json!({"query": query, "search_type": "bm25"}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        let matches = payload["results"].as_array().expect("search results");
+        for id in ["composite", "nested"] {
+            assert_eq!(matches.iter().any(|item| item["id"] == id), expected, "{payload}");
+        }
+        Ok(())
+    };
+    check("firstcanary", false)?;
+    let empty = vector()?;
+    let add = fixture.run_ms(&["--robot", "alias", "add", "current-source", "--target", "source-one"]);
+    fixture.assert_success(&add, "introduce previously missing alias");
+    check("firstcanary", true)?;
+    let first = vector()?;
+    assert_ne!(first, empty);
+
+    let retarget = fixture.run_ms(&["--robot", "alias", "add", "current-source", "--target", "source-two"]);
+    fixture.assert_success(&retarget, "retarget alias");
+    check("firstcanary", false)?;
+    check("secondcanary", true)?;
+    assert_ne!(first, vector()?);
+
+    let remove = fixture.run_ms(&["--robot", "alias", "remove", "current-source"]);
+    fixture.assert_success(&remove, "remove alias");
+    check("secondcanary", false)?;
+    assert_eq!(empty, vector()?);
+
+    // Reproduce the durable state after the mapping committed but before
+    // either the lexical documents or vectors were published. The same
+    // already-open reader must complete recovery before answering.
+    {
+        let _lock = GlobalLock::acquire(&fixture.ms_root)?;
+        TxManager::mark_search_pending(&fixture.ms_root, &[String::from("*")])?;
+        Database::open(&db_path)?.upsert_alias("current-source", "source-one", "short", "2025-01-01")?;
+    }
+    check("firstcanary", true)?;
+    assert_eq!(first, vector()?);
+    assert!(TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_search_matches_cli_ranking_and_filters_across_requests() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_search_parity")?;
     std::fs::write(

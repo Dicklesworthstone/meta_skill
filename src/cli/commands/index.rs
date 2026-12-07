@@ -1441,19 +1441,19 @@ pub(crate) fn refresh_registry_search_locked(ctx: &AppContext) -> Result<usize> 
         }
         offset += stored.len();
         for record in stored {
-            let resolved = repository.get(&record.id).and_then(|spec| match spec {
-                Some(spec) => search_record_for(ctx, &cache, &repository, &spec),
-                None => Err(MsError::SkillNotFound(record.id.clone())),
-            });
+            let skill_id = record.id.clone();
+            let resolved = repository
+                .load_indexed_spec(record)
+                .and_then(|spec| search_record_for(ctx, &cache, &repository, &spec));
             match resolved {
                 Ok(Some(record)) => records.push(record),
                 Ok(None) => {
-                    errors.push(format!("{}: skill disappeared during refresh", record.id));
-                    invalid_ids.push(record.id);
+                    errors.push(format!("{skill_id}: skill disappeared during refresh"));
+                    invalid_ids.push(skill_id);
                 }
                 Err(error) => {
-                    errors.push(format!("{}: {error}", record.id));
-                    invalid_ids.push(record.id);
+                    errors.push(format!("{skill_id}: {error}"));
+                    invalid_ids.push(skill_id);
                 }
             }
         }
@@ -1504,20 +1504,31 @@ pub(crate) fn refresh_registry_search_locked(ctx: &AppContext) -> Result<usize> 
 pub(super) fn refresh_published_skill(ctx: &AppContext, changed_ids: &[String]) -> Result<()> {
     ctx.require_writable_search()?;
     TxManager::mark_search_pending(&ctx.ms_root, changed_ids)?;
+    let errors = refresh_journaled_search(ctx, changed_ids, changed_ids)?;
+    if let Some((failed, reason)) = errors.first() {
+        return Err(MsError::ValidationFailed(format!(
+            "search refresh for {failed}: {reason}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refresh a dependency closure and acknowledge the durable work recorded by
+/// the publisher. Alias names need not be legal skill IDs in the journal.
+pub(super) fn refresh_journaled_search(
+    ctx: &AppContext,
+    changed_ids: &[String],
+    pending: &[String],
+) -> Result<Vec<(String, String)>> {
     let cache = ResolutionCache::new();
     cache.load_from_db(ctx.db.conn())?;
     let embedder = build_index_embedder(ctx);
     let refreshed = refresh_search_records(ctx, &cache, changed_ids, embedder.as_deref())?;
     cache.save_graph_to_db(ctx.db.conn())?;
     ctx.search.commit()?;
-    TxManager::acknowledge_search_updates(&ctx.ms_root, changed_ids)?;
+    TxManager::acknowledge_search_updates(&ctx.ms_root, pending)?;
     ctx.cache.clear();
-    if let Some((failed, reason)) = refreshed.errors.first() {
-        return Err(MsError::ValidationFailed(format!(
-            "search refresh for {failed}: {reason}"
-        )));
-    }
-    Ok(())
+    Ok(refreshed.errors)
 }
 
 struct SearchRefreshSummary {
@@ -1622,10 +1633,15 @@ fn refresh_search_records(
     };
     for id in ids {
         resolution_cache.invalidate_from_db(ctx.db.conn(), &id)?;
-        let record = source.get(&id).and_then(|spec| match spec {
-            Some(spec) => search_record_for(ctx, resolution_cache, &source, &spec),
+        // An alias can invalidate dependents but owns no document. Publish
+        // each indexed row under its own ID, including retired rows. Only
+        // references inside its composition follow aliases to their targets.
+        let record = match ctx.db.get_skill(&id)? {
+            Some(row) => source
+                .load_indexed_spec(row)
+                .and_then(|spec| search_record_for(ctx, resolution_cache, &source, &spec)),
             None => Ok(None),
-        });
+        };
         match record {
             Ok(Some(record)) => {
                 ctx.search.index_skill(&record)?;

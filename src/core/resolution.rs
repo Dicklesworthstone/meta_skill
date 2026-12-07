@@ -261,7 +261,10 @@ impl<'a> DbSkillRepository<'a> {
 }
 
 impl<'a> DbSkillRepository<'a> {
-    fn load_indexed_spec(&self, record: crate::storage::sqlite::SkillRecord) -> Result<SkillSpec> {
+    pub(crate) fn load_indexed_spec(
+        &self,
+        record: crate::storage::sqlite::SkillRecord,
+    ) -> Result<SkillSpec> {
         let skill_id = record.id.clone();
         if record.content_hash == "pending" || record.source_path == "pending" {
             return Err(MsError::ValidationFailed(format!(
