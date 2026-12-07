@@ -625,3 +625,39 @@ fn test_version_restore_requires_historical_include_sections_to_still_exist() ->
     }
     Ok(())
 }
+
+#[test]
+fn diff_working_skill_uses_its_committed_baseline() -> Result<()> {
+    let mut fixture = E2EFixture::new("diff_working_baseline");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    let mut skill = source("reviewable", "1.0.0", "Run the original check.");
+    let dir = write_source(&fixture, &skill, "local")?;
+    let index = fixture.run_ms(&["index"]);
+    fixture.assert_success(&index, "index baseline");
+
+    let before = archive_head(&fixture)?;
+    let same = fixture.run_ms(&["--robot", "diff", "reviewable", "--semantic"]);
+    fixture.assert_success(&same, "compare unchanged source");
+    assert_eq!(same.json()["same"], true);
+
+    skill.sections[0].blocks[0].content = "Run the revised check.".into();
+    write_source(&fixture, &skill, "local")?;
+    let diff = fixture.run_ms(&["--robot", "diff", "reviewable"]);
+    fixture.assert_success(&diff, "review unindexed edits by ID");
+    assert_eq!(diff.json()["skill_a"], "HEAD:reviewable");
+    assert_eq!(
+        diff.json()["differences"],
+        json!(["sections[0].blocks[0].content differs"])
+    );
+    let structured = fixture.run_ms(&[
+        "--robot",
+        "diff",
+        dir.join("skill.spec.json").to_str().unwrap(),
+        "--structure-only",
+    ]);
+    fixture.assert_success(&structured, "ignore content-only edits");
+    assert_eq!(structured.json()["same"], true);
+    assert_eq!(archive_head(&fixture)?, before);
+    Ok(())
+}

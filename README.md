@@ -764,7 +764,9 @@ ms backup recover --approve          # Complete the recorded restore or rollback
 ms compile skill.spec.json --out SKILL.md  # Render a canonical spec without a workspace
 ms edit ./skills/my-skill --import-markdown  # Adopt edits to a generated SKILL.md
 ms fmt                               # Normalize skill formatting
-ms diff skill-a skill-b              # Semantic diff
+ms diff my-skill --semantic          # Compare the working skill with its last archived spec
+ms diff old.json new.json            # Compare canonical specs without opening a workspace
+ms diff skill-a skill-b              # Compare two skills by ID, file, or package directory
 ms version history rust-error-handling --limit 10  # Inspect archived package revisions
 ms version diff rust-error-handling <revision>     # Compare an archived revision with HEAD
 ms version restore rust-error-handling <revision> # Preview one package's historical restoration

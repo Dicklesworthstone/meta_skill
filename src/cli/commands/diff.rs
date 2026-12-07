@@ -1,5 +1,7 @@
 //! ms diff - Semantic diff between skills
 
+use std::path::{Path, PathBuf};
+
 use clap::Args;
 
 use crate::app::AppContext;
@@ -7,16 +9,20 @@ use crate::cli::commands::resolve_skill_markdown;
 use crate::cli::output;
 use crate::cli::output::OutputFormat;
 use crate::core::SkillSpec;
-use crate::core::validation::read_skill_package;
-use crate::error::Result;
+use crate::core::validation::{parse_canonical_spec, read_skill_package};
+use crate::error::{MsError, Result};
 
 #[derive(Args, Debug)]
 pub struct DiffArgs {
     /// First skill
     pub skill_a: String,
 
-    /// Second skill
-    pub skill_b: String,
+    /// Second skill or path. Omit to compare the working skill with its archived spec.
+    pub skill_b: Option<String>,
+
+    /// Compare skill specifications semantically (the default).
+    #[arg(long)]
+    pub semantic: bool,
 
     /// Show only structural differences
     #[arg(long)]
@@ -27,22 +33,84 @@ pub struct DiffArgs {
     pub format: String,
 }
 
-pub fn run(_ctx: &AppContext, _args: &DiffArgs) -> Result<()> {
-    let ctx = _ctx;
-    let args = _args;
+fn direct_input(input: &str) -> Option<PathBuf> {
+    let path = super::expand_path(input);
+    if path.is_file() {
+        return Some(path);
+    }
+    let markdown = path.join("SKILL.md");
+    markdown.is_file().then_some(markdown)
+}
 
-    let path_a = resolve_skill_markdown(ctx, &args.skill_a)?;
-    let path_b = resolve_skill_markdown(ctx, &args.skill_b)?;
+/// A comparison of two local inputs needs no index, configuration, or archive.
+pub fn run_local(format: OutputFormat, args: &DiffArgs) -> Option<Result<()>> {
+    let left = direct_input(&args.skill_a)?;
+    let right = direct_input(args.skill_b.as_deref()?)?;
+    Some(compare_files(format, args, &left, &right))
+}
 
-    let spec_a = read_diff_input(&path_a)?;
-    let spec_b = read_diff_input(&path_b)?;
-    let diffs = diff_specs(&spec_a, &spec_b, args.structure_only)?;
+pub fn run(ctx: &AppContext, args: &DiffArgs) -> Result<()> {
+    let mut path = resolve_skill_markdown(ctx, &args.skill_a)?;
+    if let Some(second) = &args.skill_b {
+        let right = resolve_skill_markdown(ctx, second)?;
+        return compare_files(ctx.output_format, args, &path, &right);
+    }
+
+    // For an indexed ID, find its authoring source even when ID lookup
+    // returned the archive's generated Markdown.
+    if direct_input(&args.skill_a).is_none()
+        && let Some(dir) = path.parent()
+        && let Some(id) = dir.file_name().and_then(|name| name.to_str())
+        && ctx.git.skill_path(id).as_deref() == Some(dir)
+        && let Some((origin, _)) = ctx.db.get_skill_origin(id)?
+    {
+        path = PathBuf::from(origin);
+    }
+    let current = read_diff_input(&path)?;
+    let id = &current.metadata.id;
+    let baseline = ctx.git.read_committed_skill(id)?.ok_or_else(|| {
+        MsError::SkillNotFound(format!(
+            "no committed baseline for '{id}'; supply a second skill or path"
+        ))
+    })?;
+    report(
+        ctx.output_format,
+        args,
+        format!("HEAD:{id}"),
+        path.display().to_string(),
+        &baseline,
+        &current,
+    )
+}
+
+fn compare_files(format: OutputFormat, args: &DiffArgs, left: &Path, right: &Path) -> Result<()> {
+    report(
+        format,
+        args,
+        left.display().to_string(),
+        right.display().to_string(),
+        &read_diff_input(left)?,
+        &read_diff_input(right)?,
+    )
+}
+
+fn report(
+    format: OutputFormat,
+    args: &DiffArgs,
+    skill_a: String,
+    skill_b: String,
+    spec_a: &SkillSpec,
+    spec_b: &SkillSpec,
+) -> Result<()> {
+    let diffs = diff_specs(spec_a, spec_b, args.structure_only)?;
     let same = diffs.is_empty();
 
-    if ctx.output_format != OutputFormat::Human || args.format == "json" {
+    if format != OutputFormat::Human
+        || matches!(args.format.as_str(), "json" | "tsv" | "formatted")
+    {
         let payload = DiffReport {
-            skill_a: path_a.display().to_string(),
-            skill_b: path_b.display().to_string(),
+            skill_a,
+            skill_b,
             same,
             differences: diffs,
         };
@@ -55,7 +123,7 @@ pub fn run(_ctx: &AppContext, _args: &DiffArgs) -> Result<()> {
         if args.format == "formatted" {
             return output::emit_formatted(
                 &payload,
-                ctx.output_format,
+                format,
                 |r| r.differences.join("\n"),
                 |r| r.differences.join("\n"),
                 |r| r.differences.join("\t"),
@@ -103,8 +171,14 @@ struct DiffReport {
     differences: Vec<String>,
 }
 
-fn read_diff_input(path: &std::path::Path) -> Result<SkillSpec> {
+fn read_diff_input(path: &Path) -> Result<SkillSpec> {
     let markdown = std::fs::read_to_string(path)?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        return parse_canonical_spec(path, &markdown);
+    }
     if path.file_name().is_some_and(|name| name == "SKILL.md") {
         return Ok(read_skill_package(path, &markdown)?.0);
     }

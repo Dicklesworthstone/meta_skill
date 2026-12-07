@@ -73,6 +73,11 @@ fn run(cli: &Cli) -> Result<()> {
     if let Commands::Compile(args) = &cli.command {
         return ms::cli::commands::compile::run(cli.output_format(), args);
     }
+    if let Commands::Diff(args) = &cli.command
+        && let Some(result) = ms::cli::commands::diff::run_local(cli.output_format(), args)
+    {
+        return result;
+    }
     if let Commands::Backup(args) = &cli.command {
         use ms::cli::commands::backup::{BackupCommand, run_without_context};
 

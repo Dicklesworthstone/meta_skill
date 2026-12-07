@@ -244,6 +244,7 @@ impl AppContext {
                 crate::cli::Commands::List(_)
                     | crate::cli::Commands::Show(_)
                     | crate::cli::Commands::Deps(_)
+                    | crate::cli::Commands::Diff(_)
                     | crate::cli::Commands::Search(_)
             )
             || matches!(
