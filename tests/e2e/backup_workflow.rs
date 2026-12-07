@@ -778,3 +778,40 @@ fn backup_restores_authoring_state_and_respects_legacy_snapshot_scope() -> Resul
     assert_eq!(fs::read(&late)?, b"preserve this checkpoint");
     Ok(())
 }
+
+#[test]
+fn backup_diff_reports_package_restore_actions_without_opening_live_stores() -> Result<()> {
+    let mut fixture = setup_workspace("backup_diff_packages")?;
+    let backup = fixture.run_ms(&["--robot", "backup", "create", "--id", "before"]);
+    fixture.assert_success(&backup, "capture both packages");
+    let args = ["--robot", "backup", "diff", "before"];
+    let matched = fixture.run_ms(&args);
+    fixture.assert_success(&matched, "compare identical packages");
+    assert_eq!(matched.json()["changes"], serde_json::json!([]));
+
+    let packages = fixture.ms_root.join("archive/skills/by-id");
+    fs::write(packages.join("alpha-skill/assets.json"), "local companion edit")?;
+    fs::rename(packages.join("beta-skill"), packages.join("local-only"))?;
+    fs::write(&fixture.config_path, "[malformed")?;
+    let db = fixture.ms_root.join("ms.db");
+    let db_before = fs::read(&db)?;
+    let compared = fixture.run_ms(&args);
+    fixture.assert_success(&compared, "compare packages while config is corrupt");
+    assert_eq!(compared.json()["changes"], serde_json::json!([
+        {"skill_id": "alpha-skill", "action": "replace"},
+        {"skill_id": "beta-skill", "action": "add"},
+        {"skill_id": "local-only", "action": "remove"}
+    ]));
+    assert_eq!(fs::read(db)?, db_before);
+    assert_eq!(fs::read(&fixture.config_path)?, b"[malformed");
+    assert!(!fixture.ms_root.join("restore.pending.json").exists());
+
+    let saved = fixture.ms_root.join("backups/before/archive/skills/by-id/alpha-skill/SKILL.md");
+    let mut bytes = fs::read(&saved)?;
+    bytes[0] ^= 1;
+    fs::write(saved, bytes)?;
+    let invalid = fixture.run_ms(&args);
+    assert!(!invalid.success);
+    assert!(invalid.stdout.contains("checksum mismatch"), "{}", invalid.stdout);
+    Ok(())
+}

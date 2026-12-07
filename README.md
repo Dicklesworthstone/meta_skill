@@ -758,6 +758,7 @@ ms doctor                            # Health checks
 ms doctor --fix                      # Auto-repair issues
 ms backup create                     # Snapshot ms state
 ms backup list                       # List backups
+ms backup diff before                # Preview archived packages a restore would add, replace, or remove
 ms backup restore --latest --approve # Restore latest snapshot
 ms backup recover                    # Preview an interrupted restore's recovery
 ms backup recover --approve          # Complete the recorded restore or rollback

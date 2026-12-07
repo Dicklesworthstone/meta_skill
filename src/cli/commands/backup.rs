@@ -25,6 +25,8 @@ pub enum BackupCommand {
     Create(BackupCreateArgs),
     /// List available backups
     List(BackupListArgs),
+    /// Show which archived skill packages a restore would add, replace, or remove
+    Diff(BackupDiffArgs),
     /// Restore from a backup snapshot
     Restore(BackupRestoreArgs),
     /// Inspect or finish an interrupted restore (preview unless --approve)
@@ -43,6 +45,12 @@ pub struct BackupListArgs {
     /// Maximum number of backups to show
     #[arg(long, default_value = "20")]
     pub limit: usize,
+}
+
+#[derive(Args, Debug)]
+pub struct BackupDiffArgs {
+    /// Backup ID to compare with the live skill archive
+    pub id: String,
 }
 
 #[derive(Args, Debug)]
@@ -141,6 +149,7 @@ pub fn run(ctx: &AppContext, args: &BackupArgs) -> Result<()> {
     match &args.command {
         BackupCommand::Create(create) => run_create(ctx, create),
         BackupCommand::List(list) => run_list(&paths, list),
+        BackupCommand::Diff(diff) => run_diff(&paths, diff),
         BackupCommand::Restore(_) | BackupCommand::Recover(_) => Err(MsError::TransactionFailed(
             "cannot restore through an open application context; close its database handles \
              before restoring"
@@ -164,6 +173,7 @@ pub fn run_without_context(
     };
     match &args.command {
         BackupCommand::List(list) => run_list(&paths, list),
+        BackupCommand::Diff(diff) => run_diff(&paths, diff),
         BackupCommand::Restore(restore) => run_restore(&paths, restore),
         BackupCommand::Recover(recover) => run_recover(&paths, recover),
         BackupCommand::Create(_) => Err(MsError::Config(
@@ -385,6 +395,98 @@ fn run_list(ctx: &BackupPaths<'_>, args: &BackupListArgs) -> Result<()> {
     Ok(())
 }
 
+fn read_backup_manifest(backup_dir: &Path, backup_id: &str) -> Result<BackupManifest> {
+    let manifest_path = backup_dir.join("manifest.json");
+    if !path_present(backup_dir, true)? || !path_present(&manifest_path, false)? {
+        return Err(MsError::NotFound(format!("backup {backup_id} missing manifest")));
+    }
+    let bytes = std::fs::read(&manifest_path)
+        .map_err(|err| MsError::Config(format!("read {}: {err}", manifest_path.display())))?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+/// Digest package contents, including companions and uncommitted archive edits
+/// that would be displaced by a restore. Never descend through a symlink.
+fn archived_packages(archive: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    let skills = archive.join("skills");
+    let packages = skills.join("by-id");
+    let mut hashes = std::collections::BTreeMap::new();
+    for path in [archive, skills.as_path(), packages.as_path()] {
+        if !path_present(path, true)? {
+            return Ok(hashes);
+        }
+    }
+    for entry in std::fs::read_dir(packages)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            continue;
+        }
+        if !kind.is_dir() {
+            return Err(MsError::ValidationFailed(format!(
+                "unexpected entry in the skill archive: {}", entry.path().display()
+            )));
+        }
+        let id = entry.file_name().into_string().map_err(|_| {
+            MsError::ValidationFailed("skill archive contains a non-UTF-8 package name".into())
+        })?;
+        hashes.insert(id, digest_path(&entry.path())?);
+    }
+    Ok(hashes)
+}
+
+#[derive(Serialize)]
+struct PackageRestoreChange<'a> {
+    skill_id: &'a str,
+    action: &'static str,
+}
+
+fn run_diff(ctx: &BackupPaths<'_>, args: &BackupDiffArgs) -> Result<()> {
+    validate_backup_id(&args.id)?;
+    ensure_no_pending_restore(ctx.ms_root)?;
+    let backup_dir = ctx.ms_root.join("backups").join(&args.id);
+    let manifest = read_backup_manifest(&backup_dir, &args.id)?;
+    let plan = prepare_restore_plan(&manifest, &args.id, &backup_dir, ctx.ms_root, ctx.config_path)?;
+    validate_restore_destinations(ctx, &plan, manifest.format_version >= 3)?;
+    // Unlisted files in the snapshot directory do not participate in a restore.
+    let snapshot = if manifest.entries.iter().any(|entry| entry.name == "archive") {
+        archived_packages(&backup_dir.join("archive"))?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let live = archived_packages(&ctx.ms_root.join("archive"))?;
+    let ids: std::collections::BTreeSet<_> = snapshot.keys().chain(live.keys()).collect();
+    let mut changes = Vec::new();
+    for id in ids {
+        let action = match (live.get(id), snapshot.get(id)) {
+            (None, Some(_)) => "add",
+            (Some(_), None) => "remove",
+            (Some(current), Some(saved)) if current != saved => "replace",
+            _ => continue,
+        };
+        changes.push(PackageRestoreChange { skill_id: id, action });
+    }
+    if ctx.output_format != OutputFormat::Human {
+        return crate::cli::output::emit_json_for_format(
+            &serde_json::json!({
+                "status": "ok", "backup_id": args.id, "scope": "archived_skills",
+                "live_packages": live.len(), "snapshot_packages": snapshot.len(),
+                "changes": changes
+            }),
+            ctx.output_format,
+        );
+    }
+    if changes.is_empty() {
+        println!("Archived skill packages match backup {}.", args.id);
+    } else {
+        println!("Restoring {} would change these archived skill packages:", args.id);
+        for change in changes {
+            println!("  {} {}", change.action, change.skill_id);
+        }
+    }
+    Ok(())
+}
+
 fn run_restore(ctx: &BackupPaths<'_>, args: &BackupRestoreArgs) -> Result<()> {
     if !args.approve {
         return Err(MsError::ApprovalRequired(
@@ -415,15 +517,7 @@ fn run_restore(ctx: &BackupPaths<'_>, args: &BackupRestoreArgs) -> Result<()> {
     validate_backup_id(&backup_id)?;
 
     let backup_dir = backup_root.join(&backup_id);
-    let manifest_path = backup_dir.join("manifest.json");
-    if !manifest_path.exists() {
-        return Err(MsError::NotFound(format!(
-            "backup {backup_id} missing manifest"
-        )));
-    }
-    let manifest_content = std::fs::read_to_string(&manifest_path)
-        .map_err(|err| MsError::Config(format!("read {}: {err}", manifest_path.display())))?;
-    let manifest: BackupManifest = serde_json::from_str(&manifest_content)?;
+    let manifest = read_backup_manifest(&backup_dir, &backup_id)?;
 
     // Validate the *entire* snapshot before touching any live file. Previously
     // a missing or malformed entry late in the manifest silently produced a
