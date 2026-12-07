@@ -625,6 +625,11 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "description": "Existing working directory for context detection"
                     },
+                    "file": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Active file for matching skill file patterns, absolute or relative to cwd"
+                    },
                     "limit": {
                         "type": "integer",
                         "minimum": 0,
@@ -2088,6 +2093,7 @@ fn handle_tool_lint(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[serde(deny_unknown_fields)]
 struct SuggestToolArgs {
     cwd: Option<String>,
+    file: Option<std::path::PathBuf>,
     query: Option<String>,
     limit: Option<usize>,
     #[serde(default)]
@@ -2141,6 +2147,7 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         load: args.load,
         top: args.top.unwrap_or(3),
         cwd: args.cwd,
+        file: args.file,
         budget: args.budget,
         ignore_cooldowns: args.ignore_cooldowns,
         reset_cooldowns: false,

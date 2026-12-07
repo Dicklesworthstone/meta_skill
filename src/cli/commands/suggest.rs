@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use tracing::debug;
@@ -66,6 +66,10 @@ pub struct SuggestArgs {
     /// Working directory context
     #[arg(long)]
     pub cwd: Option<String>,
+
+    /// Active file for matching skill file patterns (relative to --cwd or absolute)
+    #[arg(long)]
+    pub file: Option<PathBuf>,
 
     /// Budget for packed output
     #[arg(long)]
@@ -162,9 +166,37 @@ pub(crate) fn recommend(
         ));
     }
     // 1. Capture working context and update in-memory session fingerprint cache
-    let cwd_path: Option<PathBuf> = args.cwd.as_ref().map(PathBuf::from);
-    let capture = ContextCapture::capture_current(cwd_path.clone())?;
-    let fingerprint = task_fingerprint(ContextFingerprint::capture(&capture).as_u64(), query);
+    let working_dir = match &args.cwd {
+        Some(cwd) => PathBuf::from(cwd),
+        None => std::env::current_dir()?,
+    };
+    let mut capture = ContextCapture::capture_current(Some(working_dir.clone()))?;
+    let mut context_fingerprint = ContextFingerprint::capture(&capture);
+    let mut active_file = None;
+    if let Some(file) = &args.file {
+        if file.file_name().is_none() || file.as_os_str().to_string_lossy().trim().is_empty() {
+            return Err(MsError::ValidationFailed(
+                "file must name an active file".to_string(),
+            ));
+        }
+        // Editors can request recommendations for an unsaved buffer. Resolve
+        // its name lexically, without reading or canonicalizing the file.
+        let cwd = std::path::absolute(&working_dir)?;
+        let absolute_file = std::path::absolute(cwd.join(file))?;
+        active_file = Some(
+            absolute_file
+                .strip_prefix(&cwd)
+                .unwrap_or(&absolute_file)
+                .to_path_buf(),
+        );
+        capture.open_files = vec![absolute_file];
+        // Keep a focused request distinct even if the same file happened to
+        // be the only dirty file during a previous ambient recommendation.
+        let mut hasher = DefaultHasher::new();
+        ("active_file", &capture.open_files).hash(&mut hasher);
+        context_fingerprint.open_files_hash = hasher.finish();
+    }
+    let fingerprint = task_fingerprint(context_fingerprint.as_u64(), query);
     let session_key = capture.repo_root.display().to_string();
     let _previous_fp = ctx.cache.get_fingerprint(&session_key);
     ctx.cache.put_fingerprint(
@@ -282,7 +314,6 @@ pub(crate) fn recommend(
     // 4. Collect context for feature extraction
     let collector_config = ContextCollectorConfig::default();
     let collector = ContextCollector::new(collector_config);
-    let working_dir = cwd_path.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let collected_context = collector.collect(&working_dir)?;
 
     // 5. Extract context features
@@ -290,12 +321,19 @@ pub(crate) fn recommend(
     let user_history = UserHistory::from_database(&ctx.db)?;
     let context_features =
         feature_extractor.extract_from_collected(&collected_context, &user_history);
+    let mut signals = crate::suggestions::bandit::SuggestionContext::from_collected(
+        &collected_context,
+        chrono::Utc::now(),
+    );
+    if let Some(extension) = active_file.as_deref().and_then(Path::extension) {
+        signals.activity_pattern = Some(format!(
+            "file:{}",
+            extension.to_string_lossy().to_lowercase()
+        ));
+    }
     let feedback_context = FeedbackContext {
         features: context_features.clone(),
-        signals: crate::suggestions::bandit::SuggestionContext::from_collected(
-            &collected_context,
-            chrono::Utc::now(),
-        ),
+        signals,
     };
 
     if all_skills.is_empty() {
@@ -314,7 +352,10 @@ pub(crate) fn recommend(
     let catalog = super::load::prepare_requirement_catalog(ctx, all_skills, &hidden)?;
     let all_skills = &catalog.skills;
     let requirement_reports = &catalog.reports;
-    let scoring_context = suggestion_context(&collected_context, &capture, &user_history);
+    let mut scoring_context = suggestion_context(&collected_context, &capture, &user_history);
+    if let Some(file) = active_file {
+        scoring_context.recent_files = vec![file.to_string_lossy().into_owned()];
+    }
 
     // Register all skills with the bandit
     let skill_ids: Vec<String> = all_skills.iter().map(|s| s.id.clone()).collect();
@@ -440,6 +481,7 @@ pub(crate) fn recommend(
     // only surface high-confidence or favorite suggestions.
     if !ctx.config.disclosure.auto_suggest
         && query.is_none()
+        && args.file.is_none()
         && !args.load
         && !args.discover
         && !args.ignore_cooldowns
@@ -920,6 +962,7 @@ fn build_recommendation(
     // Build context
     let suggestion_context = SuggestionContext {
         cwd: Some(context.cwd.display().to_string()),
+        active_file: args.file.as_ref().map(|file| file.display().to_string()),
         git_branch: context.git_context.as_ref().map(|g| g.branch.clone()),
         recent_files: context
             .recent_files
@@ -1483,6 +1526,7 @@ mod tests {
     fn test_suggest_context_panel() {
         let ctx = SuggestionContext {
             cwd: Some("/home/user/project".to_string()),
+            active_file: None,
             git_branch: Some("main".to_string()),
             recent_files: vec!["src/main.rs".to_string()],
             fingerprint: Some(12345),

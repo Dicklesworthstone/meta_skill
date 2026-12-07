@@ -2309,6 +2309,8 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
         "suggest",
         "--cwd",
         &cwd,
+        "--file",
+        "src/main.rs",
         "--limit",
         "2",
         "--explain",
@@ -2324,6 +2326,7 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
         "suggest",
         json!({
             "cwd": cwd,
+            "file": "src/main.rs",
             "limit": 2,
             "explain": true,
             "threshold": 0.0,
@@ -2341,6 +2344,7 @@ fn test_mcp_suggest_tool_matches_cli_contextual_ranking() -> Result<()> {
         payload["context"]["fingerprint"],
         cli["context"]["fingerprint"]
     );
+    assert_eq!(payload["context"]["active_file"], "src/main.rs");
     assert_eq!(payload["count"], 2);
     assert!(
         payload["detected_contexts"]
@@ -2723,6 +2727,7 @@ fn test_mcp_suggest_validates_parameters_and_preserves_empty_context() -> Result
         json!({"discover": 1}),
         json!({"no_bandit": "false"}),
         json!({"domain": " "}),
+        json!({"file": " "}),
         json!({"cwd": ""}),
         json!({"cwd": fixture.root.join("missing-directory")}),
         json!({"unknown_filter": true}),

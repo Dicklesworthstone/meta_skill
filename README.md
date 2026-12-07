@@ -369,6 +369,7 @@ ms load rust-error-handling --pack 2000       # Token-constrained packing
 ms load rust-error-handling --pack 800 --contract debug   # Contracted packing (debug/refactor/learn/quickref/codegen)
 ms suggest                           # Context-aware recommendations
 ms suggest --cwd /path/to/project    # Explicit context
+ms suggest --file ui/new.tsx         # Rank skills for the active file, including unsaved files
 ms suggest --query "review the database migration" --explain
 ```
 

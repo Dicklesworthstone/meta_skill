@@ -97,6 +97,9 @@ pub struct SuggestionContext {
     /// Current working directory
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Active file supplied by the caller for file-pattern matching
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_file: Option<String>,
     /// Current git branch
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_branch: Option<String>,
@@ -549,6 +552,7 @@ mod tests {
 
         let context = SuggestionContext {
             cwd: Some("/home/user/project".to_string()),
+            active_file: None,
             git_branch: Some("main".to_string()),
             recent_files: vec!["src/main.rs".to_string()],
             fingerprint: Some(12345),

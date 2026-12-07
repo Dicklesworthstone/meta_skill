@@ -604,56 +604,21 @@ impl ContextSignal {
     }
 }
 
-/// Simple glob pattern matching for file patterns.
+/// Match a context glob against the caller's path, including unsaved files.
 fn pattern_matches(pattern: &str, filename: &str) -> bool {
-    // Handle exact matches
     if pattern == filename {
         return true;
     }
-
-    // Handle ** glob (match any directory structure) - check this FIRST
-    // because ** patterns also contain single *
-    if pattern.contains("**") {
-        let parts: Vec<&str> = pattern.split("**").collect();
-        if parts.len() == 2 {
-            let prefix = parts[0];
-            let suffix = parts[1];
-
-            // Check prefix (empty prefix means match from start)
-            let prefix_ok = prefix.is_empty() || filename.starts_with(prefix);
-            if !prefix_ok {
-                return false;
-            }
-
-            // Handle suffix patterns like "/*.rs" or "*.rs"
-            let suffix = suffix.strip_prefix('/').unwrap_or(suffix);
-            if suffix.is_empty() {
-                return true;
-            }
-
-            // If suffix starts with *, check extension match
-            if let Some(ext) = suffix.strip_prefix('*') {
-                return filename.ends_with(ext);
-            }
-
-            // Otherwise check exact suffix match
-            return filename.ends_with(suffix);
-        }
-    }
-
-    // Handle simple wildcards at start (e.g., "*.rs")
-    if let Some(suffix) = pattern.strip_prefix('*') {
-        // Skip leading / if present (e.g., "/*.rs" should match ".rs")
-        let suffix = suffix.strip_prefix('/').unwrap_or(suffix);
-        return filename.ends_with(suffix);
-    }
-
-    // Handle simple wildcards at end (e.g., "Cargo*")
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return filename.starts_with(prefix);
-    }
-
-    false
+    let Ok(glob) = glob::Pattern::new(pattern) else {
+        return false;
+    };
+    let options = glob::MatchOptions {
+        // Bare patterns such as "*.rs" also match files in subdirectories.
+        // In path-scoped patterns, ** can span directories, while * cannot.
+        require_literal_separator: pattern.contains('/'),
+        ..glob::MatchOptions::new()
+    };
+    glob.matches_with(filename, options)
 }
 
 // =============================================================================
@@ -1473,6 +1438,12 @@ context:
         // Double star glob
         assert!(pattern_matches("**/*.rs", "src/main.rs"));
         assert!(pattern_matches("src/**", "src/lib.rs"));
+
+        // Path-scoped globs distinguish direct children from descendants.
+        assert!(pattern_matches("ui/*.tsx", "ui/button.tsx"));
+        assert!(!pattern_matches("ui/*.tsx", "ui/components/button.tsx"));
+        assert!(pattern_matches("ui/**/*.tsx", "ui/components/button.tsx"));
+        assert!(pattern_matches("*.tsx", "ui/components/button.tsx"));
 
         // Exact match
         assert!(pattern_matches("Cargo.toml", "Cargo.toml"));

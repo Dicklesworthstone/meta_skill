@@ -248,6 +248,65 @@ edition = "2021"
 }
 
 #[test]
+fn active_file_scopes_pattern_ranking_and_cooldowns() -> Result<()> {
+    let mut fixture = E2EFixture::new("suggest_active_file");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    for (id, pattern) in [("db-guide", "db/*.sql"), ("ui-guide", "ui/*.tsx")] {
+        fixture.create_skill(
+            id,
+            &format!("---\nid: {id}\nname: {id}\ndescription: Editing conventions\ncontext:\n  file_patterns: ['{pattern}']\n---\n\n# Editing conventions\n\n## Rules\n\n- Check the result.\n"),
+        )?;
+    }
+    let index = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&index, "index file-specific skills");
+    let project = fixture.root.join("workspace");
+    std::fs::create_dir_all(project.join("db"))?;
+    std::fs::write(project.join("db/current.sql"), "SELECT 1;")?;
+    let cwd = project.to_str().unwrap();
+    let mut suggest = |file: &str| {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--cwd",
+            cwd,
+            "--file",
+            file,
+            "--no-bandit",
+            "--limit",
+            "1",
+        ]);
+        fixture.assert_success(&output, "suggest for active file");
+        output.json()
+    };
+    // The editor's new file is unsaved. The recently touched SQL file must
+    // not overwhelm its file-pattern match, even on a cold start.
+    let first = suggest("ui/new.tsx");
+    assert_eq!(first["context"]["active_file"], "ui/new.tsx");
+    assert_eq!(first["suggestions"][0]["skill_id"], "ui-guide", "{first}");
+    let switched = suggest("db/current.sql");
+    assert_eq!(
+        switched["suggestions"][0]["skill_id"], "db-guide",
+        "{switched}"
+    );
+    assert_ne!(
+        first["context"]["fingerprint"],
+        switched["context"]["fingerprint"]
+    );
+
+    let repeated = suggest(project.join("ui/new.tsx").to_str().unwrap());
+    assert_eq!(
+        first["context"]["fingerprint"],
+        repeated["context"]["fingerprint"]
+    );
+    assert_ne!(
+        repeated["suggestions"][0]["skill_id"], "ui-guide",
+        "{repeated}"
+    );
+    Ok(())
+}
+
+#[test]
 fn test_suggest_changes_with_project_context_without_history() -> Result<()> {
     let mut fixture = setup_suggest_fixture("suggest_project_context_switch")?;
     // A plain language tag must also be useful before explicit context tags or
