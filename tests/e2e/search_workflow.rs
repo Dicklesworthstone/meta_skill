@@ -487,6 +487,73 @@ fn exact_alias_lookup_tracks_registry_and_respects_filters() -> Result<()> {
 }
 
 #[test]
+fn search_and_task_suggestions_follow_replacements_to_the_loadable_skill() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_replacement_chain")?;
+    let db_path = fixture.ms_root.join("ms.db");
+    let db = Database::open(&db_path)?;
+    // A previously valid shortcut and two successive retirements. Each
+    // intermediate row still exists so past usage and evidence are preserved.
+    db.upsert_alias("original-shortcut", "alpha-search", "short", "2025-01-01")?;
+    for (old, new) in [
+        ("alpha-search", "beta-search"),
+        ("beta-search", "gamma-search"),
+    ] {
+        db.update_skill_deprecation(old, true, None)?;
+        db.upsert_alias(old, new, "deprecated", "2025-01-01")?;
+    }
+    drop(db);
+
+    for query in ["original-shortcut", "alpha-search", "beta-search"] {
+        let search = fixture.run_ms(&["--robot", "search", query, "--explain"]);
+        fixture.assert_success(&search, "search a retired reference");
+        let json = search.json();
+        assert_eq!(json["search_type"], "exact_alias", "{json}");
+        assert_eq!(json["count"], 1, "{json}");
+        assert_eq!(json["results"][0]["id"], "gamma-search", "{json}");
+
+        let suggestion = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--query",
+            query,
+            "--no-bandit",
+            "--ignore-cooldowns",
+        ]);
+        fixture.assert_success(&suggestion, "suggest for a retired reference");
+        let json = suggestion.json();
+        let items = json["suggestions"].as_array().expect("suggestions");
+        assert_eq!(items.len(), 1, "{json}");
+        assert_eq!(items[0]["skill_id"], "gamma-search", "{json}");
+    }
+    let filtered = fixture.run_ms(&["--robot", "search", "original-shortcut", "--tags", "beta"]);
+    fixture.assert_success(&filtered, "filter the replacement");
+    assert_eq!(filtered.json()["count"], 0);
+
+    let db = Database::open(&db_path)?;
+    // An active ID takes precedence over a colliding mapping from an old
+    // store. A cycle among retired records must surface as an error.
+    db.upsert_alias("gamma-search", "beta-search", "short", "2025-01-01")?;
+    db.upsert_alias("beta-search", "alpha-search", "deprecated", "2025-01-01")?;
+    drop(db);
+    let collision = fixture.run_ms(&["--robot", "search", "gamma-search", "--explain"]);
+    fixture.assert_success(&collision, "search active skill with colliding alias");
+    assert_eq!(collision.json()["results"][0]["id"], "gamma-search");
+
+    for command in [
+        vec!["--robot", "search", "original-shortcut"],
+        vec!["--robot", "suggest", "--query", "original-shortcut"],
+    ] {
+        let invalid = fixture.run_ms(&command);
+        assert!(!invalid.success, "cyclic references must fail");
+        assert!(
+            format!("{} {}", invalid.stdout, invalid.stderr).contains("cyclic skill alias chain"),
+            "stdout={} stderr={}", invalid.stdout, invalid.stderr
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn hybrid_search_applies_context_before_truncating() -> Result<()> {
     let mut fixture = setup_search_fixture("search_context_before_limit")?;
     // Keep lexical ranks distinct and close enough that a recent load changes

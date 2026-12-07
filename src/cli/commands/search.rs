@@ -11,6 +11,7 @@ use crate::storage::sqlite::SkillRecord;
 use crate::app::AppContext;
 use crate::cli::formatters::SearchResults;
 use crate::cli::output::{Formattable, OutputFormat};
+use crate::core::resolution::resolve_skill_reference;
 use crate::error::{MsError, Result};
 use crate::search::hybrid::TaskMatch;
 use crate::search::{
@@ -142,7 +143,7 @@ fn execute_search(
 
     // Aliases are registry references. Resolve them before textual retrieval so an
     // alias can be added or removed without rewriting the search index.
-    if let Some(skill) = exact_alias(ctx, &args.query)? {
+    if let Some((skill, search_type)) = exact_alias(ctx, &args.query)? {
         let mut audit = FilterResult::new(1, filters);
         let mut results = Vec::new();
         let mut explanations = Vec::new();
@@ -169,7 +170,7 @@ fn execute_search(
             config: RrfConfig::with_weights(0.0, 0.0),
             filter_audit: audit,
             search_ctx: SearchContext::default(),
-            search_type: "exact_alias",
+            search_type,
         });
     }
 
@@ -196,12 +197,22 @@ fn execute_search(
     }
 }
 
-/// User-managed aliases live in SQLite independently of indexed skill metadata.
-fn exact_alias(ctx: &AppContext, query: &str) -> Result<Option<SkillRecord>> {
-    if let Some(alias) = ctx.db.resolve_alias(query)? {
-        return ctx.db.get_skill(&alias.canonical_id);
+/// Only an alias lookup bypasses free-text search. An active skill whose ID
+/// happens to be a common search word must still allow ordinary keyword hits.
+fn exact_alias(ctx: &AppContext, query: &str) -> Result<Option<(SkillRecord, &'static str)>> {
+    if ctx.db.resolve_alias(query)?.is_none() {
+        return Ok(None);
     }
-    Ok(None)
+    // Historical stores can contain aliases shadowed by active IDs, or chains
+    // crossing several retired IDs. Follow the same rules as a subsequent load.
+    Ok(resolve_skill_reference(&ctx.db, query)?.map(|reference| {
+        let search_type = if reference.chain.len() > 1 {
+            "exact_alias"
+        } else {
+            "exact_id"
+        };
+        (reference.skill, search_type)
+    }))
 }
 
 /// Ranked lexical (BM25) candidates for the CLI search path.
@@ -269,13 +280,9 @@ pub(super) fn task_matches(
     if catalog_size == 0 {
         return Ok(HashMap::new());
     }
-    let exact = match ctx.db.get_skill_candidate(query)? {
-        Some(skill) => Some(skill.id),
-        None => ctx.db.resolve_alias(query)?.map(|alias| alias.canonical_id),
-    };
-    if let Some(id) = exact {
+    if let Some(reference) = resolve_skill_reference(&ctx.db, query)? {
         return Ok(HashMap::from([(
-            id,
+            reference.skill.id,
             TaskMatch {
                 exact: true,
                 ..TaskMatch::default()
