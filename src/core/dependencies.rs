@@ -50,7 +50,7 @@ pub struct DependencyNode {
 }
 
 /// An edge in the dependency graph (from -> to means "from depends on to")
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct DependencyEdge {
     /// The skill that has the dependency
     pub from: String,
@@ -109,14 +109,18 @@ impl DependencyGraph {
         for node in sorted_nodes {
             let mut requires = node.requires.clone();
             requires.sort(); // Deterministic capability processing
+            requires.dedup();
 
             for required_cap in &requires {
                 if let Some(providers) = self.capability_providers.get(required_cap) {
                     let mut sorted_providers = providers.clone();
                     sorted_providers.sort(); // Deterministic provider order
+                    sorted_providers.dedup();
 
                     for provider in sorted_providers {
-                        if provider != node.skill_id {
+                        // Providing a capability can satisfy it locally. Requiring
+                        // one's own exact skill ID is an explicit dependency cycle.
+                        if provider != node.skill_id || required_cap == &node.skill_id {
                             self.edges.push(DependencyEdge {
                                 from: node.skill_id.clone(),
                                 to: provider,
@@ -341,7 +345,10 @@ impl<'a> DependencyResolver<'a> {
         let mut rec_stack = HashSet::new();
         let mut path = Vec::new();
 
-        for skill_id in closure {
+        // Keep cycle witnesses reproducible across processes and insertion orders.
+        let mut nodes: Vec<_> = closure.iter().collect();
+        nodes.sort_unstable();
+        for skill_id in nodes {
             if !visited.contains(skill_id) {
                 self.dfs_detect_cycles(
                     skill_id,
@@ -495,6 +502,24 @@ impl<'a> DependencyResolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_reference_is_a_cycle_but_local_capabilities_are_satisfied() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill(
+            "root".into(),
+            vec!["local-capability".into(), "root".into(), "root".into()],
+            vec!["root".into(), "local-capability".into(), "root".into()],
+        );
+        graph.build_edges();
+        let plan = DependencyResolver::new(&graph)
+            .resolve("root", DisclosureLevel::Standard, DependencyLoadMode::Auto)
+            .unwrap();
+        assert_eq!(plan.cycles, vec![vec!["root".to_string()]]);
+        assert!(plan.missing.is_empty());
+        assert_eq!(graph.edges().len(), 1);
+        assert_eq!(graph.edges()[0].capability, "root");
+    }
 
     #[test]
     fn depth_limit_never_returns_a_truncated_plan() {

@@ -2345,6 +2345,30 @@ fn effective_dependency_metadata(
     Ok(spec.metadata)
 }
 
+/// Inspect the same effective prerequisites as a manual load, without disclosing
+/// skill bodies, probing tool versions, or recording usage.
+pub(super) fn inspect_dependency_graph(
+    ctx: &AppContext,
+    skill_ref: &str,
+) -> Result<(String, DependencyGraph, Vec<String>)> {
+    let reference = resolve_skill(ctx, skill_ref)?;
+    let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let metadata = effective_dependency_metadata(ctx, &repo, &reference.skill)?;
+    let id = reference.skill.id;
+    let mut warnings = reference.warnings;
+    if metadata.requires.iter().all(|requirement| {
+        requirement.trim().is_empty() || is_environment_requirement(requirement.trim())
+    }) {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill(id.clone(), Vec::new(), vec![id.clone()]);
+        return Ok((id, graph, warnings));
+    }
+    let indexes = build_dependency_indexes(ctx, false)?;
+    let (graph, dependency_warnings) = build_load_dependency_graph(&id, &metadata, &indexes)?;
+    warnings.extend(dependency_warnings);
+    Ok((id, graph, warnings))
+}
+
 fn build_load_dependency_graph(
     root_id: &str,
     metadata: &SkillMetadata,

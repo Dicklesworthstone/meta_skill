@@ -173,6 +173,9 @@ pub enum Commands {
     /// Load a skill with progressive disclosure
     Load(commands::load::LoadArgs),
 
+    /// Inspect prerequisite load order and dependency issues for an indexed skill
+    Deps(commands::deps::DepsArgs),
+
     /// Install a bundle from URL or path (alias for bundle install)
     Install(commands::install::InstallArgs),
 

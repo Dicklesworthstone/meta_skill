@@ -28,6 +28,7 @@ pub mod conflicts;
 pub mod contract;
 pub mod cross_project;
 pub mod dedup;
+pub mod deps;
 pub mod diff;
 pub mod doctor;
 pub mod edit;
@@ -87,6 +88,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Import(args) => import::run(ctx, args),
         Commands::Index(args) => index::run(ctx, args),
         Commands::Search(args) => search::run(ctx, args),
+        Commands::Deps(args) => deps::run(ctx, args),
         Commands::Load(args) => load::run(ctx, args),
         Commands::Install(args) => install::run(ctx, args),
         Commands::Suggest(args) => suggest::run(ctx, args),

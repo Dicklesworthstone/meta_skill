@@ -362,6 +362,8 @@ ms search "async" --search-type semantic  # Semantic only
 ### Loading and Suggestions
 
 ```bash
+ms deps rust-error-handling                  # Inspect prerequisite load order
+ms deps rust-error-handling --graph --format json  # Include providers and capability edges
 ms load rust-error-handling --level overview  # Progressive disclosure
 ms load rust-error-handling --pack 2000       # Token-constrained packing
 ms load rust-error-handling --pack 800 --contract debug   # Contracted packing (debug/refactor/learn/quickref/codegen)

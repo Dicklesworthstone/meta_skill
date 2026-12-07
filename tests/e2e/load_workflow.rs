@@ -1276,6 +1276,48 @@ fn setup_dependency_content_fixture(scenario: &str) -> Result<E2EFixture> {
 }
 
 #[test]
+fn deps_reports_the_effective_load_plan_without_tracking() -> Result<()> {
+    let mut fixture = setup_dependency_content_fixture("deps_effective_plan")?;
+    fixture.create_skill(
+        "release-template",
+        "---\nid: release-template\nname: Release template\ndescription: Prepare a release\nrequires: [procedure-capability]\n---\n\n# Release template\n",
+    )?;
+    fixture.create_skill(
+        "release",
+        "---\nid: release\nname: Release\ndescription: Prepare a release\nextends: release-template\n---\n\n# Release\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index derived skill");
+    let output = fixture.run_ms(&["alias", "add", "ship", "--target", "release"]);
+    fixture.assert_success(&output, "alias the derived skill");
+    let db_path = fixture.ms_root.join("ms.db");
+    let count_loads = || -> i64 {
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM skill_usage", [], |row| row.get(0))
+            .unwrap()
+    };
+    let before = count_loads();
+    let output = fixture.run_ms(&["deps", "ship", "--graph", "--format", "json"]);
+    fixture.assert_success(&output, "inspect aliased inherited dependencies");
+    let report = output.json();
+    let data = &report["data"];
+    assert_eq!(data["root"], "release");
+    assert_eq!(data["resolved"], true);
+    assert_eq!(
+        data["load_order"],
+        serde_json::json!(["foundation", "procedure", "release"])
+    );
+    assert_eq!(data["graph"]["nodes"], data["load_order"]);
+    let edges = data["graph"]["edges"].as_array().unwrap();
+    assert!(edges.contains(&serde_json::json!({
+        "from": "release", "to": "procedure", "capability": "procedure-capability"
+    })));
+    assert_eq!(count_loads(), before, "planning must not record a load");
+    Ok(())
+}
+
+#[test]
 fn test_dependency_content_respects_modes_and_topological_order() -> Result<()> {
     let mut fixture = setup_dependency_content_fixture("dependency_content_modes")?;
     let output = fixture.run_ms(&[
@@ -1443,6 +1485,19 @@ fn test_dependency_content_surfaces_missing_and_cycle_diagnostics() -> Result<()
     }
     let output = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&output, "index cycle");
+    let output = fixture.run_ms(&["--robot", "deps", "alpha"]);
+    fixture.assert_success(&output, "inspect incomplete closure");
+    let report = output.json();
+    assert_eq!(report["data"]["resolved"], false);
+    assert_eq!(report["data"]["load_order"], serde_json::json!([]));
+    assert_eq!(
+        report["data"]["cycles"],
+        serde_json::json!([["alpha", "beta"]])
+    );
+    assert_eq!(
+        report["data"]["missing"],
+        serde_json::json!([{"required_by": "alpha", "capability": "absent-capability"}])
+    );
     let output = fixture.run_ms(&["--robot", "load", "alpha", "--deps", "full", "--no-track"]);
     fixture.assert_success(&output, "load cycle with diagnostics");
     let result = output.json();
