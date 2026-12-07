@@ -2216,6 +2216,11 @@ mod evidence_inspection {
 DATA='{directory}'
 case "$1" in
   --version) echo 'cass 0.6.0' ;;
+  search)
+    echo search >> "$DATA/searches.log"
+    if [ "$(cat "$DATA/mode")" = no-index ]; then exit 9; fi
+    echo '{{"hits":[{{"source_path":"{SOURCE}"}},{{"source_path":"/one/ambiguous.jsonl"}},{{"source_path":"/two/ambiguous.jsonl"}}]}}'
+    ;;
   export)
     printf '%s\n' "$2" >> "$DATA/exports.log"
     if [ "$(cat "$DATA/mode")" = 'fail' ]; then
@@ -2246,13 +2251,23 @@ esac
         range: (u32, u32),
         excerpt: Option<String>,
     ) -> Result<()> {
+        record_at(fixture, rule, SOURCE, range, excerpt)
+    }
+
+    fn record_at(
+        fixture: &E2EFixture,
+        rule: &str,
+        source: &str,
+        range: (u32, u32),
+        excerpt: Option<String>,
+    ) -> Result<()> {
         let level = if excerpt.is_some() {
             ms::core::EvidenceLevel::Excerpt
         } else {
             ms::core::EvidenceLevel::Pointer
         };
         let reference = ms::core::EvidenceRef {
-            session_id: SOURCE.to_string(),
+            session_id: source.to_string(),
             message_range: range,
             snippet_hash: format!("hash-{rule}"),
             excerpt,
@@ -2266,6 +2281,50 @@ esac
             &[reference],
             &ms::core::EvidenceCoverage::default(),
         )
+    }
+
+    #[test]
+    fn verify_live_citations_reports_all_problems_and_checks_each_source_once() -> Result<()> {
+        let mut fixture = setup_mcp_fixture("verify_live_citations")?;
+        let directory = evidence_cass(&fixture)?;
+        record(&fixture, "cached", (2, 2), Some(SECRET.into()))?;
+        record_at(&fixture, "legacy", "evidence-session", (0, 0), None)?;
+        record(&fixture, "stale", (7, 30), Some("obsolete source".into()))?;
+        record_at(&fixture, "missing", "gone", (0, 0), None)?;
+        record_at(&fixture, "ambiguous", "ambiguous", (0, 0), None)?;
+        let args = ["--robot", "evidence", "verify", "rust-error-handling"];
+        let result = fixture.run_ms(&args);
+        assert_ne!(result.exit_code, 0);
+        let report: Value = serde_json::from_str(&result.stdout)?;
+        assert_eq!(report["checked"], 5);
+        assert_eq!(report["reachable"], 2);
+        assert_eq!(report["failed"], 3);
+        let statuses = report["citations"].as_array().unwrap().iter().map(|row|
+            (row["rule_id"].as_str().unwrap(), row["status"].as_str().unwrap())
+        ).collect::<std::collections::BTreeMap<_,_>>();
+        assert_eq!(statuses["ambiguous"], "ambiguous_session");
+        assert_eq!(statuses["missing"], "session_not_found");
+        assert_eq!(statuses["stale"], "invalid_range");
+        assert_eq!(statuses["cached"], "reachable");
+        assert_eq!(statuses["legacy"], "reachable");
+        assert!(!result.stdout.contains(SECRET));
+        assert!(!result.stdout.contains("SOURCE_MESSAGE"));
+        assert_eq!(fs::read_to_string(directory.join("exports.log"))?.lines().count(), 1);
+        assert_eq!(fs::read_to_string(directory.join("searches.log"))?.lines().count(), 1);
+
+        let filtered = fixture.run_ms(&["--robot", "evidence", "validate", "rust-error-handling", "--rule", "cached"]);
+        fixture.assert_success(&filtered, "check just the selected rule");
+        assert_eq!(filtered.json()["checked"], 1);
+        fs::write(directory.join("mode"), "no-index")?;
+        let partial = fixture.run_ms(&args);
+        assert_ne!(partial.exit_code, 0);
+        let report: Value = serde_json::from_str(&partial.stdout)?;
+        assert_eq!(report["reachable"], 1);
+        assert!(report["citations"].as_array().unwrap().iter().any(|row| row["rule_id"] == "legacy" && row["status"] == "index_unavailable"));
+        let empty = fixture.run_ms(&["--robot", "evidence", "verify", "rust-testing"]);
+        assert_ne!(empty.exit_code, 0);
+        assert_eq!(empty.json()["status"], "no_evidence");
+        Ok(())
     }
 
     #[test]

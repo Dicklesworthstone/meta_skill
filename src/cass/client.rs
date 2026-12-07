@@ -3,6 +3,7 @@
 //! Wraps the CASS CLI for programmatic access using robot mode.
 //! Never runs bare cass - always uses --robot/--json for automation.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::time::Instant;
@@ -29,6 +30,20 @@ pub(crate) enum SourceScan {
 pub(crate) struct SourceBatch {
     pub matches: Vec<SessionMatch>,
     pub may_have_more: bool,
+}
+
+/// An indexed legacy session ID can match one path or several.
+pub(crate) enum EvidencePath {
+    Found(String),
+    Ambiguous,
+}
+
+pub(crate) fn direct_evidence_path(reference: &str) -> bool {
+    reference.contains('/')
+        || reference.contains('\\')
+        || reference.ends_with(".jsonl")
+        || reference.ends_with(".json")
+        || std::path::Path::new(reference).exists()
 }
 
 /// Client for interacting with CASS (Coding Agent Session Search)
@@ -296,18 +311,33 @@ impl CassClient {
     /// requires the full source path. Search all pages and reject ambiguous
     /// stems rather than quietly attributing a rule to the wrong conversation.
     pub fn resolve_session_reference(&self, session_ref: &str) -> Result<Session> {
-        if session_ref.contains('/')
-            || session_ref.contains('\\')
-            || session_ref.ends_with(".jsonl")
-            || session_ref.ends_with(".json")
-            || std::path::Path::new(session_ref).exists()
-        {
+        if direct_evidence_path(session_ref) {
             return self.get_session(session_ref);
         }
+        let matches = self.find_evidence_paths(&HashSet::from([session_ref]))?;
+        match matches.get(session_ref) {
+            Some(EvidencePath::Found(path)) => self.get_session(path),
+            Some(EvidencePath::Ambiguous) => Err(MsError::CassUnavailable(format!(
+                "Evidence session ID {session_ref:?} matches multiple source paths; use an exact session path"
+            ))),
+            None => Err(MsError::CassUnavailable(format!(
+                "Evidence session {session_ref:?} was not found in the CASS index"
+            ))),
+        }
+    }
 
+    /// Scan the catalog once for all requested IDs. Only a complete scan can
+    /// establish that a bare ID is unique or missing.
+    pub(crate) fn find_evidence_paths(
+        &self,
+        ids: &HashSet<&str>,
+    ) -> Result<HashMap<String, EvidencePath>> {
+        let mut matches = HashMap::new();
+        if ids.is_empty() {
+            return Ok(matches);
+        }
         let mut cursor = None::<String>;
         let mut seen_cursors = std::collections::HashSet::new();
-        let mut source_path = None::<String>;
         let mut hits_seen = 0usize;
         loop {
             let mut args = vec!["search", "*", "--robot", "--robot-meta", "--limit", "100"];
@@ -322,15 +352,17 @@ impl CassClient {
             hits_seen = hits_seen.saturating_add(returned);
             for hit in results.hits.into_iter().map(normalize_match) {
                 self.check_deadline()?;
-                if hit.session_id != session_ref && session_id_from_path(&hit.path) != session_ref {
-                    continue;
+                for key in [hit.session_id.as_str(), session_stem(&hit.path)] {
+                    if ids.contains(key) {
+                        matches.entry(key.to_owned())
+                            .and_modify(|prior| {
+                                if matches!(prior, EvidencePath::Found(path) if *path != hit.path) {
+                                    *prior = EvidencePath::Ambiguous;
+                                }
+                            })
+                            .or_insert_with(|| EvidencePath::Found(hit.path.clone()));
+                    }
                 }
-                if source_path.as_ref().is_some_and(|path| path != &hit.path) {
-                    return Err(MsError::CassUnavailable(format!(
-                        "Evidence session ID {session_ref:?} matches multiple source paths; use an exact session path"
-                    )));
-                }
-                source_path = Some(hit.path);
             }
             self.check_deadline()?;
             let has_cursor_metadata = results
@@ -362,12 +394,7 @@ impl CassClient {
                 None => break,
             }
         }
-        let path = source_path.ok_or_else(|| {
-            MsError::CassUnavailable(format!(
-                "Evidence session {session_ref:?} was not found in the CASS index"
-            ))
-        })?;
-        self.get_session(&path)
+        Ok(matches)
     }
 
     /// Expand an inclusive, zero-based normalized message range with context.

@@ -3,6 +3,8 @@
 //! Provides commands to view evidence linking skills to CASS sessions,
 //! export provenance graphs, and navigate to source sessions.
 
+mod verify;
+
 use std::collections::HashMap;
 
 use clap::{Args, Subcommand};
@@ -25,6 +27,10 @@ pub struct EvidenceArgs {
 pub enum EvidenceCommand {
     /// Show evidence for a skill
     Show(ShowEvidenceArgs),
+
+    /// Verify that citations still resolve to live CASS messages
+    #[command(visible_alias = "validate")]
+    Verify(VerifyEvidenceArgs),
 
     /// List all evidence records
     List(ListEvidenceArgs),
@@ -49,6 +55,16 @@ pub struct ShowEvidenceArgs {
     /// Show three surrounding messages of source context via CASS
     #[arg(long)]
     pub expand: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct VerifyEvidenceArgs {
+    /// Skill ID or alias whose live evidence to check
+    pub skill_id: String,
+
+    /// Check only the citations for this rule
+    #[arg(long)]
+    pub rule: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -82,6 +98,7 @@ pub fn run(ctx: &AppContext, args: &EvidenceArgs) -> Result<()> {
 
     let result = match &args.command {
         EvidenceCommand::Show(show_args) => run_show(ctx, show_args),
+        EvidenceCommand::Verify(args) => verify::run(ctx, &args.skill_id, args.rule.as_deref()),
         EvidenceCommand::List(list_args) => run_list(ctx, list_args),
         EvidenceCommand::Export(export_args) => run_export(ctx, export_args),
     };

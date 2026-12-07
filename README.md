@@ -611,9 +611,13 @@ ms bandit reset                      # Reset learning
 ```bash
 ms evidence show rust-error-handling           # All evidence for skill
 ms evidence show rust-error-handling --rule overview --excerpts
+ms evidence verify rust-error-handling        # Check live CASS source locations
+ms evidence verify rust-error-handling --rule overview
 ms evidence list --limit 100
 ms evidence export --format dot --output graph.dot
 ```
+
+Verification checks cached and pointer-only citations against live CASS sources. A nonzero exit status identifies a failed check or an empty selection. Use `--robot` to see the status of each citation, including missing sessions, ambiguous IDs, and invalid message ranges.
 
 ### Anti-Patterns
 
