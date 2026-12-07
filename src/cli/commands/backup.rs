@@ -1,6 +1,6 @@
 //! ms backup - snapshot and restore ms state.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
@@ -1342,6 +1342,17 @@ fn recover_restore(_ctx: &BackupPaths<'_>, _staged: &mut StagedRestore) -> Resul
 }
 
 #[cfg(any(unix, windows))]
+fn create_restore_journal(ms_root: &Path, staged: &impl Serialize) -> Result<()> {
+    let mut pending = tempfile::NamedTempFile::new_in(ms_root)?;
+    serde_json::to_writer_pretty(pending.as_file_mut(), staged)?;
+    pending.as_file().sync_all()?;
+    pending
+        .persist_noclobber(ms_root.join("restore.pending.json"))
+        .map_err(|error| error.error)?;
+    sync_directory(ms_root)
+}
+
+#[cfg(any(unix, windows))]
 fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
     let root = ms_root.canonicalize()?;
     let ms_root = root.as_path();
@@ -1358,15 +1369,7 @@ fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
     let (original_file, original_identity) = open_file_identity(&database)?;
     let (replacement_file, replacement_identity) = open_file_identity(&staged.database)?;
 
-    let journal = ms_root.join("restore.pending.json");
-    let mut journal_file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&journal)?;
-    journal_file.write_all(&serde_json::to_vec_pretty(staged)?)?;
-    journal_file.sync_all()?;
-    drop(journal_file);
-    sync_directory(ms_root)?;
+    create_restore_journal(ms_root, staged)?;
 
     // Unlike the app's writer lock, this namespace lease excludes every live
     // FrankenSQLite connection across processes, including read-only clients.
@@ -2023,6 +2026,45 @@ fn hash_tree(path: &Path, hasher: &mut Sha256) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn initial_journal_is_complete_private_and_never_clobbers_an_existing_plan() {
+        struct InterruptedJournal;
+
+        impl Serialize for InterruptedJournal {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                use serde::ser::SerializeSeq;
+
+                let mut sequence = serializer.serialize_seq(None)?;
+                sequence.serialize_element("first move")?;
+                Err(serde::ser::Error::custom("interrupted journal"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("restore.pending.json");
+        create_restore_journal(dir.path(), &InterruptedJournal).unwrap_err();
+        ensure_no_pending_restore(dir.path()).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let plan = serde_json::json!({"id": "original"});
+        create_restore_journal(dir.path(), &plan).unwrap();
+        let original = std::fs::read(&journal).unwrap();
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&original).unwrap(), plan);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&journal).unwrap().permissions().mode() & 0o077, 0);
+        }
+
+        create_restore_journal(dir.path(), &serde_json::json!({"id": "new"})).unwrap_err();
+        assert_eq!(std::fs::read(&journal).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[cfg(any(unix, windows))]
     struct RecoveryFixture {
