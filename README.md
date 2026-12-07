@@ -935,6 +935,14 @@ Journals created before this recovery format lack the required integrity
 fingerprints and still require manual recovery. Starting a new restore currently
 requires the live `ms.db` file to exist (it may be corrupt).
 
+`ms version bump <id> --minor --message "Add recovery examples"` publishes the
+active authoring source and its companions as a new skill version. Choose one of
+`--major`, `--minor`, `--patch`, or `--to 2.0.0-rc.1`. An unversioned package
+starts from `0.0.0`. Use `--dry-run` to preview the release, `--from 1.2.0` to
+guard a retry, and repeated `--breaking` flags to record changes in history.
+The command updates the source used by the next index and rejects reuse of an
+already published version of the same skill.
+
 `ms version history` reports changes to the exact skill ID along the archive's
 first-parent history, including provenance, companion-only updates, and deleted
 packages. Use its revision IDs with `ms version diff <skill-id> <from> [to]`;

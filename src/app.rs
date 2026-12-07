@@ -261,11 +261,11 @@ impl AppContext {
             || matches!(
                 &cli.command,
                 crate::cli::Commands::Version(args)
-                    if !matches!(
-                        &args.command,
-                        crate::cli::commands::version::VersionCommand::Restore(restore)
-                            if restore.approve
-                    )
+                    if match &args.command {
+                        crate::cli::commands::version::VersionCommand::Restore(args) => !args.approve,
+                        crate::cli::commands::version::VersionCommand::Bump(args) => args.dry_run,
+                        _ => true,
+                    }
             )
             || matches!(
                 &cli.command,

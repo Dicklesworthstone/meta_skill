@@ -674,7 +674,7 @@ mod tests {
         let first = skill("first", "2.0.0");
         let second = skill("second", "2.0.0");
         archive
-            .prepare_skill_packages(&[(&first, None, None), (&second, None, None)])
+            .prepare_skill_packages(&[(&first, None, None), (&second, None, None)], None)
             .unwrap()
             .0
     }
@@ -883,7 +883,7 @@ mod tests {
         let archive = GitArchive::open(temporary.path().join("archive")).unwrap();
         let new_skill = skill("new", "1.0.0");
         let (publication, _) = archive
-            .prepare_skill_packages(&[(&new_skill, None, None)])
+            .prepare_skill_packages(&[(&new_skill, None, None)], None)
             .unwrap();
         let completed = archive
             .root()

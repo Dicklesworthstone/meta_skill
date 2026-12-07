@@ -21,6 +21,9 @@ use crate::core::{SkillEvidenceIndex, SkillLayer, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::storage::{GitArchive, GlobalLock, TxManager};
 
+mod bump;
+pub use bump::VersionBumpArgs;
+
 const ARTIFACTS: [&str; 3] = ["skill.spec.json", "evidence.json", "assets.json"];
 
 #[derive(Args, Debug)]
@@ -31,6 +34,8 @@ pub struct VersionArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum VersionCommand {
+    /// Publish a new semantic version with release notes
+    Bump(VersionBumpArgs),
     /// List package changes along the archive's first-parent history
     History(VersionHistoryArgs),
     /// Compare canonical content, provenance, and companions at two revisions
@@ -90,6 +95,8 @@ struct HistoryEntry {
     version: Option<String>,
     timestamp: String,
     message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    breaking_changes: Vec<String>,
     present: bool,
     current: bool,
     changed_artifacts: Vec<&'static str>,
@@ -158,6 +165,7 @@ struct RestorePackage {
 
 pub fn run(ctx: &AppContext, args: &VersionArgs) -> Result<()> {
     match &args.command {
+        VersionCommand::Bump(args) => bump::run(ctx, args),
         VersionCommand::History(args) => {
             let report = history(&ctx.git, &args.skill, args.limit)?;
             if !matches!(ctx.output_format, OutputFormat::Human | OutputFormat::Plain) {
@@ -173,6 +181,9 @@ pub fn run(ctx: &AppContext, args: &VersionArgs) -> Result<()> {
                     entry.revision, entry.timestamp, state, current
                 );
                 println!("  {}", entry.message);
+                for change in &entry.breaking_changes {
+                    println!("  Breaking change: {change}");
+                }
                 println!("  Changed: {}", entry.changed_artifacts.join(", "));
             }
             Ok(())
@@ -715,6 +726,12 @@ fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Result<HistoryRe
                     .flatten()
                     .unwrap_or_default()
                     .to_string(),
+                breaking_changes: String::from_utf8_lossy(commit.message_bytes())
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.strip_prefix("Breaking change: "))
+                    .map(str::to_owned)
+                    .collect(),
                 present: spec.is_some(),
                 current: entries.is_empty(),
                 changed_artifacts,

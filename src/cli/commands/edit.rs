@@ -86,7 +86,7 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
         serde_yaml::from_str(&updated_yaml)
             .map_err(|err| crate::error::MsError::ValidationFailed(format!("spec parse: {err}")))?
     };
-    publish_skill_change(ctx, &skill_md, &spec, &updated_spec, evidence)?;
+    publish_skill_change(ctx, &skill_md, &spec, &updated_spec, evidence, None)?;
     record_field_history(skill_dir, &spec, &updated_spec, false)?;
     Ok(())
 }
@@ -107,14 +107,7 @@ fn resolve_edit_source(ctx: &AppContext, input: &str) -> Result<(PathBuf, Option
             matches.pop()
         };
         if let Some(skill) = record {
-            let path = if let Some((origin, _)) = ctx.db.get_skill_origin(&skill.id)? {
-                PathBuf::from(origin)
-            } else {
-                ctx.git
-                    .skill_path(&skill.id)
-                    .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?
-                    .join("SKILL.md")
-            };
+            let path = indexed_authoring_path(ctx, &skill.id)?;
             return Ok((std::path::absolute(path)?, Some(skill.id)));
         }
     }
@@ -122,6 +115,16 @@ fn resolve_edit_source(ctx: &AppContext, input: &str) -> Result<(PathBuf, Option
         std::path::absolute(resolve_skill_markdown(ctx, input)?)?,
         None,
     ))
+}
+
+pub(super) fn indexed_authoring_path(ctx: &AppContext, id: &str) -> Result<PathBuf> {
+    if let Some((origin, _)) = ctx.db.get_skill_origin(id)? {
+        return Ok(PathBuf::from(origin));
+    }
+    ctx.git
+        .skill_path(id)
+        .map(|dir| dir.join("SKILL.md"))
+        .ok_or_else(|| MsError::SkillNotFound(id.to_owned()))
 }
 
 fn check_source_identity(expected: Option<&str>, spec: &SkillSpec) -> Result<()> {
@@ -170,7 +173,7 @@ fn import_markdown(ctx: &AppContext, path: &Path, indexed_id: Option<&str>) -> R
     let changed = serde_json::to_value(&before)? != serde_json::to_value(&updated)?;
     // Also publish on a retry after the local source write succeeded and the
     // archive/search update failed.
-    publish_skill_change(ctx, path, &before, &updated, evidence)?;
+    publish_skill_change(ctx, path, &before, &updated, evidence, None)?;
     record_field_history(dir, &before, &updated, true)?;
     if ctx.output_format == OutputFormat::Human {
         println!(
@@ -207,6 +210,7 @@ pub(super) fn publish_skill_change(
     spec: &SkillSpec,
     updated_spec: &SkillSpec,
     evidence: Option<SkillEvidenceIndex>,
+    message: Option<&str>,
 ) -> Result<()> {
     let package = skill_md.file_name().is_some_and(|name| name == "SKILL.md");
     let skill_dir = skill_md
@@ -252,19 +256,26 @@ pub(super) fn publish_skill_change(
             "edited ID already belongs to an indexed skill".into(),
         ));
     }
-    publish_with_source(ctx, skill_md, updated_spec, next_evidence.as_ref(), || {
-        let mut files = vec![(skill_md.to_path_buf(), formatted.as_bytes())];
-        if package {
-            files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
-            if let Some(json) = &lens_json {
-                files.push((lens_path, json.as_bytes()));
+    publish_with_source(
+        ctx,
+        skill_md,
+        updated_spec,
+        next_evidence.as_ref(),
+        message,
+        || {
+            let mut files = vec![(skill_md.to_path_buf(), formatted.as_bytes())];
+            if package {
+                files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
+                if let Some(json) = &lens_json {
+                    files.push((lens_path, json.as_bytes()));
+                }
+                if let Some(json) = &evidence_json {
+                    files.push((skill_dir.join("evidence.json"), json.as_bytes()));
+                }
             }
-            if let Some(json) = &evidence_json {
-                files.push((skill_dir.join("evidence.json"), json.as_bytes()));
-            }
-        }
-        write_source_files(&files)
-    })?;
+            write_source_files(&files)
+        },
+    )?;
     Ok(())
 }
 
@@ -276,7 +287,7 @@ pub(super) fn publish_indexed_skill(
     spec: &SkillSpec,
     source_evidence: Option<&SkillEvidenceIndex>,
 ) -> Result<bool> {
-    publish_with_source(ctx, markdown, spec, source_evidence, || Ok(()))
+    publish_with_source(ctx, markdown, spec, source_evidence, None, || Ok(()))
 }
 
 fn publish_with_source(
@@ -284,6 +295,7 @@ fn publish_with_source(
     markdown: &Path,
     spec: &SkillSpec,
     source_evidence: Option<&SkillEvidenceIndex>,
+    message: Option<&str>,
     write_source: impl FnOnce() -> Result<()>,
 ) -> Result<bool> {
     let id = &spec.metadata.id;
@@ -337,20 +349,27 @@ fn publish_with_source(
         write_source()?;
     }
     let publication = tx_mgr
-        .write_skill_packages(&[(
-            spec,
-            layer,
-            source_evidence.or(archived.as_ref()),
-            assets.as_ref(),
-        )])
+        .write_skill_packages_with_message(
+            &[(
+                spec,
+                layer,
+                source_evidence.or(archived.as_ref()),
+                assets.as_ref(),
+            )],
+            message,
+        )
         .and_then(|()| super::index::refresh_published_skill(ctx, std::slice::from_ref(id)));
     if editing_archive {
         publication?;
     } else {
-        publication.map_err(|error| MsError::TransactionFailed(format!(
-            "could not finish publishing {}: {error}. After correcting the cause, run ms edit on {} and save the source unchanged to retry the archive and search updates.",
-            id, markdown.display()
-        )))?;
+        publication.map_err(|error| {
+            let recovery = if message.is_some() {
+                format!("Check ms version history {id}. If the release is absent, retry ms version bump {id} --to {} with the original release notes.", spec.metadata.version)
+            } else {
+                format!("After correcting the cause, run ms edit on {} and save the source unchanged to retry the archive and search updates.", markdown.display())
+            };
+            MsError::TransactionFailed(format!("could not finish publishing {id}: {error}. {recovery}"))
+        })?;
     }
     Ok(editing_archive)
 }

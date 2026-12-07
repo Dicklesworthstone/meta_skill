@@ -662,3 +662,69 @@ fn diff_working_skill_uses_its_committed_baseline() -> Result<()> {
     assert_eq!(archive_head(&fixture)?, before);
     Ok(())
 }
+
+#[test]
+fn bump_publishes_source_notes_and_companions_as_one_package_revision() -> Result<()> {
+    let mut fixture = E2EFixture::new("version_bump");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    let original = source("release-me", "1.4.7", "Release instructions.");
+    let path = write_source(&fixture, &original, "local")?;
+    write_evidence(&path, &original, "original-session")?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index authoring source");
+    let before = archive_head(&fixture)?;
+    let source_before = fs::read(path.join("skill.spec.json"))?;
+    fs::create_dir_all(path.join("scripts"))?;
+    fs::write(path.join("scripts/check.sh"), "echo release-check")?;
+    let mut args = vec![
+        "--robot",
+        "version",
+        "bump",
+        "release-me",
+        "--minor",
+        "--from",
+        "1.4.7",
+        "--message",
+        "Publish recovery examples",
+        "--breaking",
+        "Remove retired option",
+    ];
+    args.push("--dry-run");
+    let preview = fixture.run_ms(&args);
+    fixture.assert_success(&preview, "preview release");
+    assert_eq!(preview.json()["to_version"], "1.5.0");
+    assert_eq!(preview.json()["published"], false);
+    assert_eq!(fs::read(path.join("skill.spec.json"))?, source_before);
+    assert_eq!(archive_head(&fixture)?, before);
+
+    args.pop();
+    let release = fixture.run_ms(&args);
+    fixture.assert_success(&release, "publish release");
+    let revision = archive_head(&fixture)?;
+    assert_eq!(release.json()["revision"], revision);
+    assert_eq!(record(&fixture, "release-me")?["layer"], "user");
+    let stored = package(&fixture, "release-me")?;
+    assert_eq!(stored[0]["metadata"]["version"], "1.5.0");
+    assert_eq!(stored[2]["files"][0]["path"], "scripts/check.sh");
+    let source_after: Value = serde_json::from_slice(&fs::read(path.join("skill.spec.json"))?)?;
+    assert_eq!(source_after, stored[0]);
+    let history = fixture.run_ms(&["--robot", "version", "history", "release-me"]);
+    fixture.assert_success(&history, "release history");
+    let history = history.json();
+    assert_eq!(
+        history["entries"][0]["message"],
+        "Release release-me 1.5.0: Publish recovery examples"
+    );
+    assert_eq!(
+        history["entries"][0]["breaking_changes"],
+        json!(["Remove retired option"])
+    );
+    let retry = fixture.run_ms(&args);
+    assert!(!retry.status.success());
+    assert_eq!(archive_head(&fixture)?, revision);
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "reindex released source");
+    assert_eq!(package(&fixture, "release-me")?, stored);
+    Ok(())
+}

@@ -486,8 +486,20 @@ impl GitArchive {
             Option<&AssetSnapshot>,
         )],
     ) -> Result<SkillCommit> {
+        self.write_skill_packages_with_message(skills, None)
+    }
+
+    pub(crate) fn write_skill_packages_with_message(
+        &self,
+        skills: &[(
+            &SkillSpec,
+            Option<&crate::core::SkillEvidenceIndex>,
+            Option<&AssetSnapshot>,
+        )],
+        message: Option<&str>,
+    ) -> Result<SkillCommit> {
         self.recover_publications()?;
-        let (publication, commit) = self.prepare_skill_packages(skills)?;
+        let (publication, commit) = self.prepare_skill_packages(skills, message)?;
         publication.publish()?;
         publication.commit(&self.repo)?;
         publication.finish(&self.repo)?;
@@ -501,6 +513,7 @@ impl GitArchive {
             Option<&crate::core::SkillEvidenceIndex>,
             Option<&AssetSnapshot>,
         )],
+        message: Option<&str>,
     ) -> Result<(publication::CanonicalPublication, SkillCommit)> {
         self.require_durable_writes()?;
         if skills.is_empty() {
@@ -637,7 +650,9 @@ impl GitArchive {
         index.write()?;
         let tree_id = index.write_tree_to(&self.repo)?;
         let tree = self.repo.find_tree(tree_id)?;
-        let message = if skills.len() == 1 {
+        let message = if let Some(message) = message {
+            message.to_owned()
+        } else if skills.len() == 1 {
             format!("Update skill {}", skills[0].0.metadata.id)
         } else {
             format!("Update {} skills", skills.len())

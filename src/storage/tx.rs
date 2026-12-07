@@ -768,6 +768,19 @@ impl TxManager {
             Option<&AssetSnapshot>,
         )],
     ) -> Result<()> {
+        self.write_skill_packages_with_message(skills, None)
+    }
+
+    pub(crate) fn write_skill_packages_with_message(
+        &self,
+        skills: &[(
+            &SkillSpec,
+            SkillLayer,
+            Option<&crate::core::SkillEvidenceIndex>,
+            Option<&AssetSnapshot>,
+        )],
+        message: Option<&str>,
+    ) -> Result<()> {
         if skills.is_empty() {
             return Ok(());
         }
@@ -807,7 +820,7 @@ impl TxManager {
         let tx = self.db_write_pending_batch(&tx, &entries)?;
 
         // Phase 3: Commit - write all skills to Git in one commit
-        let tx = self.git_commit_batch(&tx, &entries)?;
+        let tx = self.git_commit_batch(&tx, &entries, message)?;
 
         // Phase 4: Complete - finalize all skills in SQLite in one transaction
         let tx = self.db_mark_committed_batch(&tx, &entries)?;
@@ -925,7 +938,7 @@ impl TxManager {
         let tx = TxRecord::prepare("skill_merge", primary_id, &payload)?;
         self.write_tx_record(&tx)?;
         let tx = self.db_write_pending_batch(&tx, &payload.entries)?;
-        let tx = self.git_commit_batch(&tx, &payload.entries)?;
+        let tx = self.git_commit_batch(&tx, &payload.entries, None)?;
         let tx = self.db_mark_committed_batch(&tx, &payload.entries)?;
         self.cleanup_tx(&tx)
     }
@@ -1200,7 +1213,12 @@ impl TxManager {
         Ok(tx)
     }
 
-    fn git_commit_batch(&self, tx: &TxRecord, entries: &[BatchSkillEntry]) -> Result<TxRecord> {
+    fn git_commit_batch(
+        &self,
+        tx: &TxRecord,
+        entries: &[BatchSkillEntry],
+        message: Option<&str>,
+    ) -> Result<TxRecord> {
         debug!(
             "Phase: committed batch (tx={}, count={})",
             tx.id,
@@ -1211,7 +1229,8 @@ impl TxManager {
             .iter()
             .map(|entry| (&entry.skill, entry.evidence.as_ref(), entry.assets.as_ref()))
             .collect();
-        self.git.write_skill_packages(&items)?;
+        self.git
+            .write_skill_packages_with_message(&items, message)?;
 
         let mut tx = tx.clone();
         tx.phase = TxPhase::Committed;
@@ -2110,7 +2129,7 @@ mod tests {
                     .unwrap();
                 if commit_git {
                     manager
-                        .git_commit_batch(&pending, &payload.entries)
+                        .git_commit_batch(&pending, &payload.entries, None)
                         .unwrap();
                 }
                 assert!(
@@ -2215,7 +2234,7 @@ mod tests {
             .db_write_pending_batch(&tx, &payload.entries)
             .unwrap();
         manager
-            .git_commit_batch(&pending, &payload.entries)
+            .git_commit_batch(&pending, &payload.entries, None)
             .unwrap();
         db.upsert_alias(
             "existing-shortcut",
@@ -2379,7 +2398,7 @@ mod tests {
         let tx = TxRecord::prepare("skill_batch", "batch:1", &entries).unwrap();
         manager.write_tx_record(&tx).unwrap();
         let pending = manager.db_write_pending_batch(&tx, &entries).unwrap();
-        let committed = manager.git_commit_batch(&pending, &entries).unwrap();
+        let committed = manager.git_commit_batch(&pending, &entries, None).unwrap();
         manager
             .db_mark_committed_batch(&committed, &entries)
             .unwrap();

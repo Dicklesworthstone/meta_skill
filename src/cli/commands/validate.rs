@@ -100,7 +100,7 @@ fn validate_source(ctx: &AppContext, path: &Path, args: &ValidateArgs) -> Result
     let (lint_res, fix_info) = run_lint_engine(ctx, &mut spec, &raw, &path, args.fix, args.lint)?;
     let mut warnings = validate(&spec)?;
     if fix_info.is_some_and(|(count, _)| count > 0) {
-        super::edit::publish_skill_change(ctx, &path, &original, &spec, evidence)?;
+        super::edit::publish_skill_change(ctx, &path, &original, &spec, evidence, None)?;
     }
     // Reading (or publishing) a canonical package already verified its Markdown
     // projection. Arbitrary stable block IDs are only represented in the sidecar.
