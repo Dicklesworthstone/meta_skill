@@ -1,6 +1,6 @@
 //! ms bundle - Manage skill bundles
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -56,7 +56,7 @@ pub struct BundleCreateArgs {
     /// Bundle name
     pub name: String,
 
-    /// Skills to include (by ID)
+    /// Skills to include (IDs or aliases), with their composition and skill prerequisites
     #[arg(long)]
     pub skills: Vec<String>,
 
@@ -124,7 +124,7 @@ pub struct BundleInstallArgs {
     /// Bundle source (path or URL)
     pub source: String,
 
-    /// Skills to install (defaults to all)
+    /// Skills to install, including their prerequisites from this bundle (defaults to all)
     #[arg(long)]
     pub skills: Vec<String>,
 
@@ -273,6 +273,13 @@ pub fn run(_ctx: &AppContext, _args: &BundleArgs) -> Result<()> {
 }
 
 fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
+    // Keep all canonical specs and companion snapshots on one published
+    // generation while computing and materializing the portable closure.
+    let _snapshot_lock = args
+        .from_dir
+        .is_none()
+        .then(|| GlobalLock::acquire(&ctx.ms_root))
+        .transpose()?;
     // Discover skills from --skills list or --from-dir directory
     let skills = if let Some(ref from_dir) = args.from_dir {
         discover_skills_in_dir(from_dir)?
@@ -285,6 +292,18 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
             "bundle create requires --skills or --from-dir".to_string(),
         ));
     }
+
+    let export = if args.from_dir.is_none() {
+        indexed_bundle_selection(ctx, &skills)?
+    } else {
+        BundleSkillSelection::default()
+    };
+    let skills = if args.from_dir.is_some() {
+        skills
+    } else {
+        export.specs.keys().cloned().collect()
+    };
+    let bundled_ids = skills.clone();
 
     let bundle_id = args.id.clone().unwrap_or_else(|| slugify(&args.name));
     let root = if let Some(ref dir) = args.from_dir {
@@ -314,11 +333,12 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
             }
             (PathBuf::from(&skill_id), Some(spec.metadata.version))
         } else {
-            let (spec, files) = committed_bundle_files(ctx, &skill_id)?;
+            let spec = &export.specs[&skill_id];
+            let files = committed_bundle_files(ctx, spec)?;
             captured_files.insert(skill_id.clone(), files);
             (
                 PathBuf::from("skills/by-id").join(&skill_id),
-                Some(spec.metadata.version),
+                Some(spec.metadata.version.clone()),
             )
         };
         entries.push(BundledSkill {
@@ -470,11 +490,23 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
             output: output.display().to_string(),
             manifest_path: manifest_path.map(|p| p.display().to_string()),
             checksum: package.manifest.checksum.clone(),
+            skills: bundled_ids,
+            included_dependencies: export.included_dependencies,
+            warnings: export.warnings,
         };
         return emit_json(&report);
     }
 
     println!("Bundle created: {}", output.display());
+    if !export.included_dependencies.is_empty() {
+        println!(
+            "Included prerequisite skills: {}",
+            export.included_dependencies.join(", ")
+        );
+    }
+    for warning in &export.warnings {
+        eprintln!("Warning: {warning}");
+    }
     if let Some(path) = manifest_path {
         println!("Manifest written: {}", path.display());
     }
@@ -482,21 +514,136 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct BundleSkillSelection {
+    specs: BTreeMap<String, crate::core::SkillSpec>,
+    included_dependencies: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Export a portable closure using the same canonical references, effective
+/// metadata and all-provider policy as ordinary loads. SQLite-only aliases must
+/// become canonical references in the package: the recipient does not have the
+/// author's alias table.
+fn indexed_bundle_selection(
+    ctx: &AppContext,
+    requested: &[String],
+) -> Result<BundleSkillSelection> {
+    use crate::core::dependencies::{DependencyLoadMode, DependencyResolver, DisclosureLevel};
+    use crate::core::requirements::is_environment_requirement;
+    use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+
+    let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut result = BundleSkillSelection::default();
+    let mut roots = BTreeSet::new();
+    for name in requested {
+        let reference = repository.resolve_reference(name)?.ok_or_else(|| {
+            MsError::SkillNotFound(format!("bundle source '{name}' is not indexed"))
+        })?;
+        roots.insert(reference.canonical_id);
+        result.warnings.extend(reference.warnings);
+    }
+    let mut pending = roots.clone();
+    let mut indexes = None;
+    while let Some(id) = pending.pop_first() {
+        if result.specs.contains_key(&id) {
+            continue;
+        }
+        let mut spec = repository
+            .get(&id)?
+            .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
+        // A database-only row cannot supply a portable package or companion
+        // snapshot. Do not accidentally export an unrelated working directory.
+        if ctx.git.read_committed_skill(&id)?.is_none() {
+            return Err(MsError::ValidationFailed(format!(
+                "skill '{id}' has no committed package; run ms index before bundling it"
+            )));
+        }
+        let resolved = resolve_full(&spec, &repository).map_err(|error| {
+            MsError::ValidationFailed(format!("cannot bundle skill '{id}': {error}"))
+        })?;
+        pending.extend(resolved.inheritance_chain);
+        pending.extend(resolved.included_from);
+        result.warnings.extend(
+            resolved
+                .warnings
+                .into_iter()
+                .map(|warning| format!("{warning:?}")),
+        );
+
+        if resolved.spec.metadata.requires.iter().any(|requirement| {
+            !requirement.trim().is_empty() && !is_environment_requirement(requirement)
+        }) {
+            if indexes.is_none() {
+                indexes = Some(super::load::build_archive_dependency_indexes(ctx)?);
+            }
+            let (graph, warnings) = super::load::build_load_dependency_graph(
+                &id,
+                &resolved.spec.metadata,
+                indexes.as_ref().expect("dependency indexes initialized"),
+            )?;
+            let plan = DependencyResolver::new(&graph).resolve(
+                &id,
+                DisclosureLevel::Full,
+                DependencyLoadMode::Full,
+            )?;
+            if plan.has_issues() {
+                let mut failures: Vec<_> = plan
+                    .missing
+                    .iter()
+                    .map(|missing| {
+                        format!("{} requires {}", missing.required_by, missing.capability)
+                    })
+                    .collect();
+                failures.extend(
+                    plan.cycles
+                        .iter()
+                        .map(|cycle| format!("dependency cycle: {}", cycle.join(" -> "))),
+                );
+                failures.sort();
+                failures.dedup();
+                return Err(MsError::ValidationFailed(format!(
+                    "cannot bundle a complete dependency closure for '{id}': {}. Index the required skills; use bin:, tool: or env: for environment requirements",
+                    failures.join("; ")
+                )));
+            }
+            pending.extend(plan.ordered.into_iter().map(|entry| entry.skill_id));
+            result.warnings.extend(warnings);
+        }
+
+        let references = spec
+            .extends
+            .iter_mut()
+            .chain(spec.includes.iter_mut().map(|include| &mut include.skill))
+            .chain(spec.metadata.requires.iter_mut());
+        for name in references {
+            if !is_environment_requirement(name)
+                && let Some(reference) = repository.resolve_reference(name.trim())?
+            {
+                *name = reference.canonical_id;
+            }
+        }
+        result.specs.insert(id, spec);
+    }
+    result.included_dependencies = result
+        .specs
+        .keys()
+        .filter(|id| !roots.contains(*id))
+        .cloned()
+        .collect();
+    result.warnings.sort();
+    result.warnings.dedup();
+    Ok(result)
+}
+
 /// Export the indexed generation, including exact companion bytes, even when
 /// source directories have moved or archive working files contain an unfinished write.
 fn committed_bundle_files(
     ctx: &AppContext,
-    skill_id: &str,
-) -> Result<(crate::core::SkillSpec, Vec<(PathBuf, Vec<u8>)>)> {
-    let spec = ctx.git.read_committed_skill(skill_id)?.ok_or_else(|| {
-        MsError::SkillNotFound(format!("skill not found in committed archive: {skill_id}"))
-    })?;
-    crate::core::validation::validate(&spec)?;
-    if spec.metadata.id != skill_id {
-        return Err(MsError::ValidationFailed(format!(
-            "committed skill identity does not match {skill_id}"
-        )));
-    }
+    spec: &crate::core::SkillSpec,
+) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    let skill_id = &spec.metadata.id;
+    crate::core::validation::validate(spec)?;
     let assets = if let Some(snapshot) = ctx.git.read_committed_assets(skill_id)? {
         snapshot
     } else {
@@ -518,11 +665,11 @@ fn committed_bundle_files(
     let mut files = vec![
         (
             PathBuf::from("SKILL.md"),
-            crate::core::spec_lens::compile_markdown(&spec).into_bytes(),
+            crate::core::spec_lens::compile_markdown(spec).into_bytes(),
         ),
         (
             PathBuf::from("skill.spec.json"),
-            serde_json::to_vec_pretty(&spec)?,
+            serde_json::to_vec_pretty(spec)?,
         ),
         (
             PathBuf::from("metadata.yaml"),
@@ -540,7 +687,7 @@ fn committed_bundle_files(
         ));
     }
     files.extend(assets.decoded_files()?);
-    Ok((spec, files))
+    Ok(files)
 }
 
 fn parse_install_layer(layer: &str) -> Result<crate::core::SkillLayer> {
@@ -580,7 +727,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
     };
     let candidate = fetch_bundle_candidate(source, args.token.clone())?;
     verify_candidate(ctx, args.no_verify, &candidate.package)?;
-    let only = normalize_skill_list(&args.skills);
+    let mut only = normalize_skill_list(&args.skills);
     validate_selected_skills(&candidate.package, &only)?;
     validate_candidate_skills(&candidate.package, &only)?;
 
@@ -603,6 +750,7 @@ fn run_install(ctx: &AppContext, args: &BundleInstallArgs) -> Result<()> {
         args.token.clone(),
         args.no_verify,
     )?;
+    only = expand_bundle_skill_selection(ctx, &candidate, &dependencies, &only)?;
     preflight_bundle_plan(
         ctx,
         &registry,
@@ -1320,15 +1468,211 @@ fn print_dependency_report(reports: &[DependencyReport]) {
 
 struct BundleSkillOverlay<'a> {
     incoming: HashMap<String, crate::core::SkillSpec>,
+    invalid: HashMap<String, String>,
     committed: crate::core::resolution::DbSkillRepository<'a>,
 }
 
 impl crate::core::resolution::SkillRepository for BundleSkillOverlay<'_> {
     fn get(&self, id: &str) -> Result<Option<crate::core::SkillSpec>> {
-        match self.incoming.get(id) {
-            Some(spec) => Ok(Some(spec.clone())),
-            None => crate::core::resolution::SkillRepository::get(&self.committed, id),
+        if let Some(error) = self.invalid.get(id) {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot read bundle skill '{id}': {error}"
+            )));
         }
+        if let Some(spec) = self.incoming.get(id) {
+            return Ok(Some(spec.clone()));
+        }
+        let Some(reference) =
+            crate::core::resolution::SkillRepository::resolve_reference(&self.committed, id)?
+        else {
+            return Ok(None);
+        };
+        if let Some(error) = self.invalid.get(&reference.canonical_id) {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot read bundle skill '{}': {error}",
+                reference.canonical_id
+            )));
+        }
+        Ok(Some(
+            self.incoming
+                .get(&reference.canonical_id)
+                .cloned()
+                .unwrap_or(reference.spec),
+        ))
+    }
+}
+
+fn bundle_skill_spec(
+    package: &BundlePackage,
+    skill: &BundledSkill,
+) -> Result<crate::core::SkillSpec> {
+    let (entries, _) = bundle_skill_entries(package, skill)?;
+    let markdown = bundle_entry_text(&entries, "SKILL.md")?.ok_or_else(|| {
+        MsError::ValidationFailed(format!("bundle skill {} has no SKILL.md", skill.name))
+    })?;
+    let (spec, _) = crate::core::validation::parse_skill_package(
+        &skill.path.join("SKILL.md"),
+        markdown,
+        bundle_entry_text(&entries, "skill.spec.json")?,
+        bundle_entry_text(&entries, "evidence.json")?,
+    )?;
+    Ok(spec)
+}
+
+/// Selecting a skill selects its in-bundle prerequisites too. Preserve the
+/// all-skills sentinel and retained upstream removals, while keeping unrelated
+/// members out of selective installs and subsequent updates.
+fn expand_bundle_skill_selection(
+    ctx: &AppContext,
+    root: &UpdateCandidate,
+    dependencies: &DependencyPlan,
+    selected: &[String],
+) -> Result<Vec<String>> {
+    use crate::core::dependencies::{
+        DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel,
+    };
+    use crate::core::requirements::is_environment_requirement;
+    use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
+
+    let all_selected = selected.is_empty();
+    let mut repository = BundleSkillOverlay {
+        incoming: HashMap::new(),
+        invalid: HashMap::new(),
+        committed: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
+    };
+    let mut package_ids = BTreeSet::new();
+    for skill in &root.package.manifest.skills {
+        package_ids.insert(skill.name.clone());
+        match bundle_skill_spec(&root.package, skill) {
+            Ok(spec) => {
+                repository.incoming.insert(skill.name.clone(), spec);
+            }
+            Err(error) => {
+                // Preserve selective installs of an otherwise valid archive.
+                // Referencing this member still returns its original error.
+                repository
+                    .invalid
+                    .insert(skill.name.clone(), error.to_string());
+            }
+        }
+    }
+    for dependency in &dependencies.pending {
+        for skill in &dependency.candidate.package.manifest.skills {
+            if repository.incoming.contains_key(&skill.name)
+                || repository.invalid.contains_key(&skill.name)
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "multiple candidate bundles provide skill {}",
+                    skill.name
+                )));
+            }
+            repository.incoming.insert(
+                skill.name.clone(),
+                bundle_skill_spec(&dependency.candidate.package, skill)?,
+            );
+        }
+    }
+
+    // Both installed skills and pending dependency bundles can satisfy a
+    // capability. Resolve their metadata against incoming replacements too.
+    let mut source_ids: BTreeSet<_> = repository.incoming.keys().cloned().collect();
+    let mut offset = 0;
+    loop {
+        let records = ctx.db.list_skills(200, offset)?;
+        if records.is_empty() {
+            break;
+        }
+        offset += records.len();
+        source_ids.extend(records.into_iter().map(|record| record.id));
+    }
+    let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for id in source_ids {
+        // Unrelated invalid members must not break a selective install. If a
+        // required provider cannot resolve, traversal below reports its error.
+        let Ok(Some(source)) = repository.get(&id) else {
+            continue;
+        };
+        let metadata = resolve_full(&source, &repository)
+            .map(|resolved| resolved.spec.metadata)
+            .unwrap_or(source.metadata);
+        for capability in &metadata.provides {
+            let capability = capability.trim();
+            if !capability.is_empty() {
+                providers
+                    .entry(capability.to_string())
+                    .or_default()
+                    .insert(metadata.id.clone());
+            }
+        }
+    }
+
+    let mut result: BTreeSet<_> = if all_selected {
+        package_ids.clone()
+    } else {
+        selected.iter().cloned().collect()
+    };
+    let mut pending: BTreeSet<_> = result
+        .iter()
+        .filter(|id| package_ids.contains(*id))
+        .cloned()
+        .collect();
+    let mut visited = HashSet::new();
+    let mut graph = DependencyGraph::new();
+    while let Some(id) = pending.pop_first() {
+        if !visited.insert(id.clone()) {
+            continue;
+        }
+        let source = repository
+            .get(&id)?
+            .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
+        let resolved = resolve_full(&source, &repository).map_err(|error| {
+            MsError::ValidationFailed(format!("cannot select bundle skill '{id}': {error}"))
+        })?;
+        let mut added: BTreeSet<_> = resolved
+            .inheritance_chain
+            .into_iter()
+            .chain(resolved.included_from)
+            .collect();
+        let mut required_ids = BTreeSet::new();
+        for requirement in &resolved.spec.metadata.requires {
+            let requirement = requirement.trim();
+            if requirement.is_empty() || is_environment_requirement(requirement) {
+                continue;
+            }
+            // Exact IDs and aliases always own their names, even if another
+            // member claims to provide a capability with that spelling.
+            if let Some(reference) = repository.resolve_reference(requirement)? {
+                required_ids.insert(reference.canonical_id);
+            } else if let Some(matches) = providers.get(requirement) {
+                // A capability supplied by this skill is already satisfied;
+                // an explicit requires-self ID above remains a real cycle.
+                required_ids.extend(matches.iter().filter(|provider| *provider != &id).cloned());
+            } else if crate::core::skill::resolve_tool(requirement).is_none() {
+                return Err(MsError::ValidationFailed(format!(
+                    "cannot select bundle skill '{id}': missing required skill or capability '{requirement}'. Install its provider or include it in the bundle; use bin:, tool: or env: for environment requirements"
+                )));
+            }
+        }
+        added.extend(required_ids.iter().cloned());
+        graph.add_skill(id.clone(), required_ids.into_iter().collect(), vec![id]);
+        pending.extend(added.iter().cloned());
+        result.extend(added.into_iter().filter(|id| package_ids.contains(id)));
+    }
+    graph.build_edges();
+    let resolver = DependencyResolver::new(&graph);
+    for id in &result {
+        let plan = resolver.resolve(id, DisclosureLevel::Full, DependencyLoadMode::Full)?;
+        if let Some(cycle) = plan.cycles.first() {
+            return Err(MsError::ValidationFailed(format!(
+                "cannot select bundle skill '{id}': dependency cycle: {}",
+                cycle.join(" -> ")
+            )));
+        }
+    }
+    if all_selected {
+        Ok(Vec::new())
+    } else {
+        Ok(result.into_iter().collect())
     }
 }
 
@@ -1343,6 +1687,7 @@ fn preflight_bundle_resolution(
 
     let mut overlay = BundleSkillOverlay {
         incoming: HashMap::new(),
+        invalid: HashMap::new(),
         committed: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
     };
     for (package, selected) in candidates {
@@ -1350,16 +1695,7 @@ fn preflight_bundle_resolution(
             if !selected.is_empty() && !selected.contains(&skill.name) {
                 continue;
             }
-            let (entries, _) = bundle_skill_entries(package, skill)?;
-            let markdown = bundle_entry_text(&entries, "SKILL.md")?.ok_or_else(|| {
-                MsError::ValidationFailed(format!("bundle skill {} has no SKILL.md", skill.name))
-            })?;
-            let (spec, _) = crate::core::validation::parse_skill_package(
-                &skill.path.join("SKILL.md"),
-                markdown,
-                bundle_entry_text(&entries, "skill.spec.json")?,
-                bundle_entry_text(&entries, "evidence.json")?,
-            )?;
+            let spec = bundle_skill_spec(package, skill)?;
             if overlay.incoming.insert(skill.name.clone(), spec).is_some() {
                 return Err(MsError::ValidationFailed(format!(
                     "multiple candidate bundles provide skill {}",
@@ -2324,12 +2660,11 @@ fn build_update_item(
         return Ok(item);
     }
 
-    let selection = if installed.selected_skills_only {
-        installed.skills.as_slice()
+    let mut selection = if installed.selected_skills_only {
+        installed.skills.clone()
     } else {
-        &[]
+        Vec::new()
     };
-    item.retained_skills = retained_bundle_skills(installed, &candidate.package, selection);
     let registry = BundleRegistry::open(ctx.git.root())?;
     let mut dependencies = plan_bundle_dependencies(
         ctx,
@@ -2338,12 +2673,14 @@ fn build_update_item(
         args.token.clone(),
         args.no_verify,
     )?;
+    selection = expand_bundle_skill_selection(ctx, &candidate, &dependencies, &selection)?;
+    item.retained_skills = retained_bundle_skills(installed, &candidate.package, &selection);
     preflight_bundle_plan(
         ctx,
         &registry,
         &candidate,
         Some(installed),
-        selection,
+        &selection,
         &dependencies,
         args.token.clone(),
         args.no_verify,
@@ -2360,7 +2697,7 @@ fn build_update_item(
         token: args.token.clone(),
         no_verify: args.no_verify,
     };
-    let preview = apply_bundle_update(ctx, &preview_args, installed, &candidate, None, selection)?;
+    let preview = apply_bundle_update(ctx, &preview_args, installed, &candidate, None, &selection)?;
     if (!preview.conflicts.is_empty() && !args.force) || args.check || args.dry_run || default_check
     {
         item.conflicts = preview.conflicts;
@@ -2384,7 +2721,7 @@ fn build_update_item(
         args.token.clone(),
         args.no_verify,
     )?;
-    let apply_result = apply_bundle_update(ctx, args, installed, &candidate, None, selection)?;
+    let apply_result = apply_bundle_update(ctx, args, installed, &candidate, None, &selection)?;
     item.applied = apply_result.applied;
     item.conflicts = apply_result.conflicts;
     item.skipped_reason = apply_result.skipped_reason;
@@ -3562,6 +3899,9 @@ struct BundleCreateReport {
     output: String,
     manifest_path: Option<String>,
     checksum: Option<String>,
+    skills: Vec<String>,
+    included_dependencies: Vec<String>,
+    warnings: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -3733,6 +4073,260 @@ mod tests {
         }
         publication.seal().unwrap();
         publication
+    }
+
+    #[test]
+    fn indexed_bundle_closure_rejects_missing_requirements_and_cycles() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["missing-bundle-capability".into()];
+        let tx =
+            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+                .unwrap();
+        tx.write_skills_batch(std::slice::from_ref(&root)).unwrap();
+        let error = indexed_bundle_selection(&ctx, &["root".into()])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("root requires missing-bundle-capability")
+        );
+        root.metadata.requires = vec!["leaf".into()];
+        let mut leaf = crate::core::SkillSpec::new("leaf", "Leaf");
+        leaf.metadata.requires = vec!["root".into()];
+        tx.write_skills_batch(&[root, leaf]).unwrap();
+        let error = indexed_bundle_selection(&ctx, &["root".into()])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("dependency cycle"));
+    }
+
+    #[test]
+    fn selective_bundle_closure_respects_exact_ids_and_self_provided_capabilities() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["foundation".into(), "local-capability".into()];
+        root.metadata.provides = vec!["local-capability".into()];
+        let foundation = crate::core::SkillSpec::new("foundation", "Foundation");
+        let mut impostor = crate::core::SkillSpec::new("unrelated", "Unrelated");
+        impostor.metadata.provides = vec!["foundation".into()];
+        let source = InstallSource::File {
+            path: "release.msb".into(),
+        };
+        let candidate = UpdateCandidate {
+            package: publication_package(&[root, foundation, impostor], false),
+            source: source.clone(),
+            dependency_base: source,
+        };
+        let selected = expand_bundle_skill_selection(
+            &ctx,
+            &candidate,
+            &DependencyPlan::default(),
+            &["root".into()],
+        )
+        .unwrap();
+        assert_eq!(selected, ["foundation", "root"]);
+        preflight_bundle_resolution(&ctx, &[(&candidate.package, &selected)]).unwrap();
+    }
+
+    #[test]
+    fn bundle_closure_rejects_cycles_before_installing() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["base".into()];
+        let mut base = crate::core::SkillSpec::new("base", "Base");
+        base.metadata.requires = vec!["root".into()];
+        let source = InstallSource::File {
+            path: "release.msb".into(),
+        };
+        let candidate = UpdateCandidate {
+            package: publication_package(&[root, base], false),
+            source: source.clone(),
+            dependency_base: source,
+        };
+        for selected in [Vec::new(), vec!["root".to_string()]] {
+            let error = expand_bundle_skill_selection(
+                &ctx,
+                &candidate,
+                &DependencyPlan::default(),
+                &selected,
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("dependency cycle"));
+        }
+        assert!(ctx.db.get_skill("root").unwrap().is_none());
+        assert!(ctx.db.get_skill("base").unwrap().is_none());
+    }
+
+    #[test]
+    fn bundle_closure_rejects_missing_skill_requirements_before_installing() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["unavailable-bundle-capability".into()];
+        let source = InstallSource::File {
+            path: "release.msb".into(),
+        };
+        let candidate = UpdateCandidate {
+            package: publication_package(&[root], false),
+            source: source.clone(),
+            dependency_base: source,
+        };
+        for selected in [Vec::new(), vec!["root".to_string()]] {
+            let error = expand_bundle_skill_selection(
+                &ctx,
+                &candidate,
+                &DependencyPlan::default(),
+                &selected,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains(
+                    "missing required skill or capability 'unavailable-bundle-capability'"
+                )
+            );
+        }
+        assert!(ctx.db.get_skill("root").unwrap().is_none());
+    }
+
+    #[test]
+    fn bundle_closure_traverses_installed_and_pending_capability_providers() {
+        for pending in [false, true] {
+            let temp = TempDir::new().unwrap();
+            let ctx = publication_context(temp.path());
+            let mut root = crate::core::SkillSpec::new("root", "Root");
+            root.metadata.requires = vec!["external-capability".into()];
+            let helper = crate::core::SkillSpec::new("helper", "Helper");
+            let unrelated = crate::core::SkillSpec::new("unrelated", "Unrelated");
+            let mut provider = crate::core::SkillSpec::new("provider", "Provider");
+            provider.metadata.provides = vec!["external-capability".into()];
+            provider.metadata.requires = vec!["helper".into()];
+            let source = InstallSource::File {
+                path: "release.msb".into(),
+            };
+            let candidate = UpdateCandidate {
+                package: publication_package(&[root, helper, unrelated], false),
+                source: source.clone(),
+                dependency_base: source.clone(),
+            };
+            let tx = crate::storage::TxManager::new(
+                ctx.db.clone(),
+                ctx.git.clone(),
+                ctx.ms_root.clone(),
+            )
+            .unwrap();
+            for missing in [false, true] {
+                if missing {
+                    provider.metadata.requires = vec!["missing-transitive-capability".into()];
+                }
+                let mut dependencies = DependencyPlan::default();
+                if pending {
+                    dependencies.pending.push(PlannedDependency {
+                        candidate: UpdateCandidate {
+                            package: publication_package(std::slice::from_ref(&provider), false),
+                            source: source.clone(),
+                            dependency_base: source.clone(),
+                        },
+                        installed: None,
+                    });
+                } else {
+                    tx.write_skills_batch(std::slice::from_ref(&provider))
+                        .unwrap();
+                }
+                for selected in [Vec::new(), vec!["root".to_string()]] {
+                    let result =
+                        expand_bundle_skill_selection(&ctx, &candidate, &dependencies, &selected);
+                    if missing {
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .to_string()
+                                .contains("missing-transitive-capability")
+                        );
+                    } else if selected.is_empty() {
+                        assert!(
+                            result.unwrap().is_empty(),
+                            "preserve the all-skills sentinel"
+                        );
+                    } else {
+                        assert_eq!(result.unwrap(), ["helper", "root"]);
+                    }
+                }
+            }
+            assert!(ctx.db.get_skill("root").unwrap().is_none());
+            assert!(ctx.db.get_skill("helper").unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn selective_bundle_closure_defers_unselected_parse_errors() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        for required in [false, true] {
+            let mut root = crate::core::SkillSpec::new("root", "Root");
+            if required {
+                root.metadata.requires = vec!["broken".into()];
+            }
+            let broken = crate::core::SkillSpec::new("broken", "Broken");
+            let original = publication_package(&[root, broken], false);
+            let mut files = HashMap::new();
+            for skill in &original.manifest.skills {
+                let (mut entries, _) = bundle_skill_entries(&original, skill).unwrap();
+                if skill.name == "broken" {
+                    entries
+                        .iter_mut()
+                        .find(|(path, _)| path == Path::new("skill.spec.json"))
+                        .unwrap()
+                        .1 = b"{invalid canonical package".to_vec();
+                }
+                files.insert(skill.name.clone(), entries);
+            }
+            let mut manifest = original.manifest.clone();
+            for skill in &mut manifest.skills {
+                skill.hash = None;
+            }
+            manifest.checksum = None;
+            let package = BundlePackage::build_from_files(manifest, &files).unwrap();
+            package.verify().unwrap();
+            let source = InstallSource::File {
+                path: "release.msb".into(),
+            };
+            let candidate = UpdateCandidate {
+                package,
+                source: source.clone(),
+                dependency_base: source,
+            };
+            let selection = expand_bundle_skill_selection(
+                &ctx,
+                &candidate,
+                &DependencyPlan::default(),
+                &["root".into()],
+            );
+            if required {
+                assert!(selection.unwrap_err().to_string().contains("broken"));
+            } else {
+                let selection = selection.unwrap();
+                assert_eq!(selection, ["root"]);
+                preflight_bundle_resolution(&ctx, &[(&candidate.package, &selection)]).unwrap();
+            }
+            for selected in [Vec::new(), vec!["broken".to_string()]] {
+                assert!(
+                    expand_bundle_skill_selection(
+                        &ctx,
+                        &candidate,
+                        &DependencyPlan::default(),
+                        &selected,
+                    )
+                    .unwrap_err()
+                    .to_string()
+                    .contains("broken")
+                );
+            }
+        }
     }
 
     #[test]

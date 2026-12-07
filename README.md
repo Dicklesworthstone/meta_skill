@@ -660,6 +660,26 @@ ms bundle update --check             # Preview updates
 ms bundle update my-bundle --force   # Apply with backup
 ```
 
+Create a portable bundle directly from indexed skill IDs or aliases:
+
+```bash
+ms bundle create my-bundle --skills release-workflow
+ms bundle install ./my-bundle.msb --skills release-workflow
+```
+
+Indexed creation includes transitive parents, includes, and skill or capability
+prerequisites from the committed archive, together with their companion files.
+Database-only aliases are rewritten to canonical references so the bundle works
+on a clean recipient. Missing required skills and dependency cycles fail before
+export; missing includes retain the resolver's warnings. JSON creation reports
+list `skills`, `included_dependencies`, and `warnings`.
+
+Selective installs and updates expand the selected skills to their in-bundle
+prerequisites while leaving unrelated members uninstalled. Newly introduced
+prerequisites are included on update. All-skills installs and updates also
+validate every member's prerequisites before publication. Existing signature
+checks, ownership checks, local-change conflicts, and dry-run behavior still apply.
+
 ### Multi-Machine Sync
 
 ```bash

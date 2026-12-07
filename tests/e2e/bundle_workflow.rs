@@ -229,6 +229,271 @@ This skill should NOT be in the bundle.
     Ok(())
 }
 
+fn portable_bundle_spec(id: &str) -> ms::core::SkillSpec {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+    let mut spec = SkillSpec::new(id, id);
+    spec.metadata.version = "1.0.0".into();
+    spec.metadata.description = format!("Portable instructions from {id}");
+    spec.sections.push(SkillSection {
+        id: format!("{id}-rules"),
+        title: "Rules".into(),
+        blocks: vec![SkillBlock {
+            id: format!("{id}-instruction"),
+            block_type: BlockType::Rule,
+            content: format!("Follow the portable {id} procedure."),
+        }],
+    });
+    spec
+}
+
+fn write_portable_bundle_spec(fixture: &E2EFixture, spec: &ms::core::SkillSpec) -> Result<()> {
+    fixture.create_skill(
+        &spec.metadata.id,
+        &ms::core::spec_lens::compile_markdown(spec),
+    )?;
+    std::fs::write(
+        fixture.skills_dirs["project"]
+            .join(&spec.metadata.id)
+            .join("skill.spec.json"),
+        serde_json::to_vec_pretty(spec)?,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()> {
+    use ms::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
+
+    let mut producer = E2EFixture::new("bundle_closure_producer");
+    let initialized = producer.init();
+    producer.assert_success(&initialized, "initialize producer");
+    for id in [
+        "base",
+        "rules",
+        "prerequisite",
+        "provider-a",
+        "provider-b",
+        "unrelated",
+    ] {
+        let mut spec = portable_bundle_spec(id);
+        if id.starts_with("provider-") {
+            spec.metadata.provides = vec!["portable-capability".into()];
+        }
+        write_portable_bundle_spec(&producer, &spec)?;
+    }
+    let reference_dir = producer.skills_dirs["project"].join("base/references");
+    std::fs::create_dir_all(&reference_dir)?;
+    std::fs::write(
+        reference_dir.join("guide.md"),
+        "Portable prerequisite reference",
+    )?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index prerequisite packages");
+    for (alias, target) in [
+        ("legacy-base", "base"),
+        ("legacy-rules", "rules"),
+        ("legacy-prerequisite", "prerequisite"),
+    ] {
+        let added = producer.run_ms(&["--robot", "alias", "add", alias, "--target", target]);
+        producer.assert_success(&added, "register author-local alias");
+    }
+    let mut root = portable_bundle_spec("root");
+    root.extends = Some("legacy-base".into());
+    root.includes.push(SkillInclude {
+        skill: "legacy-rules".into(),
+        into: IncludeTarget::Rules,
+        prefix: None,
+        sections: None,
+        position: IncludePosition::Append,
+    });
+    root.metadata.requires = vec![
+        "legacy-prerequisite".into(),
+        "portable-capability".into(),
+        "bin:portable-environment-tool".into(),
+    ];
+    write_portable_bundle_spec(&producer, &root)?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index composed root");
+    let added = producer.run_ms(&["--robot", "alias", "add", "working-kit", "--target", "root"]);
+    producer.assert_success(&added, "register root alias");
+    let bundle_path = producer.root.join("portable-kit.msb");
+    let exported = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "portable-kit",
+        "--skills",
+        "working-kit",
+        "--output",
+        bundle_path.to_str().unwrap(),
+    ]);
+    producer.assert_success(&exported, "export prerequisite closure from an alias");
+    assert_eq!(
+        exported.json()["skills"],
+        serde_json::json!([
+            "base",
+            "prerequisite",
+            "provider-a",
+            "provider-b",
+            "root",
+            "rules"
+        ])
+    );
+    assert_eq!(
+        exported.json()["included_dependencies"],
+        serde_json::json!(["base", "prerequisite", "provider-a", "provider-b", "rules"])
+    );
+
+    let mut consumer = E2EFixture::new("bundle_closure_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize fresh consumer");
+    let installed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        bundle_path.to_str().unwrap(),
+        "--skills",
+        "root",
+    ]);
+    consumer.assert_success(
+        &installed,
+        "select root and install all of its prerequisites",
+    );
+    assert_eq!(installed.json()["installed"], exported.json()["skills"]);
+    let loaded = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "root",
+        "--full",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    consumer.assert_success(&loaded, "load portable root and prerequisites");
+    let data = loaded.json();
+    let content = data["data"]["content"].as_str().unwrap();
+    assert!(content.contains("portable base procedure"));
+    assert!(content.contains("portable rules procedure"));
+    assert!(content.contains("portable root procedure"));
+    let dependencies = data["data"]["dependencies_loaded"].as_array().unwrap();
+    for id in ["prerequisite", "provider-a", "provider-b"] {
+        assert!(
+            dependencies.contains(&serde_json::json!(id)),
+            "missing {id}: {data}"
+        );
+    }
+    let archive = consumer.ms_root.join("archive/skills/by-id");
+    let stored: ms::core::SkillSpec =
+        serde_json::from_slice(&std::fs::read(archive.join("root/skill.spec.json"))?)?;
+    assert_eq!(stored.extends.as_deref(), Some("base"));
+    assert_eq!(stored.includes[0].skill, "rules");
+    assert_eq!(stored.metadata.requires[0], "prerequisite");
+    assert_eq!(
+        std::fs::read_to_string(archive.join("base/references/guide.md"))?,
+        "Portable prerequisite reference"
+    );
+    assert!(!archive.join("unrelated").exists());
+    Ok(())
+}
+
+#[test]
+fn selective_bundle_updates_add_new_required_members_without_installing_unrelated_skills()
+-> Result<()> {
+    let mut producer = E2EFixture::new("bundle_selection_producer");
+    let initialized = producer.init();
+    producer.assert_success(&initialized, "initialize producer");
+    let mut root = portable_bundle_spec("root");
+    root.extends = Some("base".into());
+    root.metadata.requires = vec!["portable-capability".into()];
+    let mut provider = portable_bundle_spec("provider");
+    provider.metadata.provides = vec!["portable-capability".into()];
+    for spec in [
+        &root,
+        &provider,
+        &portable_bundle_spec("base"),
+        &portable_bundle_spec("unrelated"),
+    ] {
+        write_portable_bundle_spec(&producer, spec)?;
+    }
+    let directory = producer.skills_dirs["project"].clone();
+    let source = producer.root.join("selection.msb");
+    let exported = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "selection-kit",
+        "--from-dir",
+        directory.to_str().unwrap(),
+        "--bundle-version",
+        "1.0.0",
+        "--output",
+        source.to_str().unwrap(),
+    ]);
+    producer.assert_success(&exported, "export first complete directory");
+    let mut consumer = E2EFixture::new("bundle_selection_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize consumer");
+    let installed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        source.to_str().unwrap(),
+        "--skills",
+        "root",
+    ]);
+    consumer.assert_success(
+        &installed,
+        "install root with inherited and capability prerequisites",
+    );
+    assert_eq!(
+        installed.json()["installed"],
+        serde_json::json!(["base", "provider", "root"])
+    );
+    assert_eq!(
+        installed.json()["skipped"],
+        serde_json::json!(["unrelated"])
+    );
+
+    root.metadata.version = "2.0.0".into();
+    root.metadata.requires.push("new-prerequisite".into());
+    write_portable_bundle_spec(&producer, &root)?;
+    write_portable_bundle_spec(&producer, &portable_bundle_spec("new-prerequisite"))?;
+    let replacement = producer.root.join("selection-v2.msb");
+    let exported = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "selection-kit",
+        "--from-dir",
+        directory.to_str().unwrap(),
+        "--bundle-version",
+        "2.0.0",
+        "--output",
+        replacement.to_str().unwrap(),
+    ]);
+    producer.assert_success(&exported, "export updated root with a new prerequisite");
+    std::fs::copy(replacement, &source)?;
+    let preview = consumer.run_ms(&["--robot", "bundle", "update", "selection-kit", "--dry-run"]);
+    consumer.assert_success(&preview, "preview expanded selective update");
+    assert_eq!(preview.json()["updates"][0]["applied"], false);
+    let archive = consumer.ms_root.join("archive/skills/by-id");
+    assert!(!archive.join("new-prerequisite").exists());
+    let updated = consumer.run_ms(&["--robot", "bundle", "update", "selection-kit"]);
+    consumer.assert_success(&updated, "apply expanded selective update");
+    assert_eq!(updated.json()["updates"][0]["applied"], true);
+    let loaded = consumer.run_ms(&["--robot", "load", "root", "--full", "--no-track"]);
+    consumer.assert_success(&loaded, "load updated root with its new prerequisite");
+    assert!(
+        loaded.json()["data"]["dependencies_loaded"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("new-prerequisite"))
+    );
+    assert!(archive.join("new-prerequisite/skill.spec.json").is_file());
+    assert!(!archive.join("unrelated").exists());
+    Ok(())
+}
+
 /// Test bundle with version information.
 #[test]
 fn test_bundle_versioning() -> Result<()> {

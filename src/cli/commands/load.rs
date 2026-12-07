@@ -2303,9 +2303,25 @@ fn build_dependency_indexes(ctx: &AppContext, automatic: bool) -> Result<Depende
         ));
     }
 
-    let references = DependencyReferences::read(ctx, &skills)?;
+    build_manual_dependency_indexes(ctx, &skills, true)
+}
+
+/// Distribution uses committed source metadata. Machine-local overlays are not
+/// packaged, so their block validation must not hide inherited prerequisites or
+/// capabilities from the portable catalog.
+pub(super) fn build_archive_dependency_indexes(ctx: &AppContext) -> Result<DependencyIndexes> {
+    let skills = super::suggest::list_suggestion_skills(ctx)?;
+    build_manual_dependency_indexes(ctx, &skills, false)
+}
+
+fn build_manual_dependency_indexes(
+    ctx: &AppContext,
+    skills: &[SkillRecord],
+    apply_runtime_overlays: bool,
+) -> Result<DependencyIndexes> {
+    let references = DependencyReferences::read(ctx, skills)?;
     let mut known: HashSet<_> = references.names().cloned().collect();
-    for skill in &skills {
+    for skill in skills {
         known.extend(skill_record_to_metadata(skill).provides);
     }
     // Replacements are already active catalog records. Read each once, using
@@ -2316,8 +2332,15 @@ fn build_dependency_indexes(ctx: &AppContext, automatic: bool) -> Result<Depende
         .iter()
         .filter(|skill| references.canonical.get(&skill.id) == Some(&skill.id))
         .map(|skill| {
-            effective_dependency_metadata(ctx, &repo, skill)
-                .unwrap_or_else(|_| skill_record_to_metadata(skill))
+            let metadata = if apply_runtime_overlays {
+                effective_dependency_metadata(ctx, &repo, skill)
+            } else {
+                repo.get(&skill.id).and_then(|spec| {
+                    let spec = spec.ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?;
+                    Ok(resolve_full(&spec, &repo)?.spec.metadata)
+                })
+            };
+            metadata.unwrap_or_else(|_| skill_record_to_metadata(skill))
         })
         .collect();
     Ok(DependencyIndexes::new(metadata, known, references))
@@ -2369,7 +2392,7 @@ pub(super) fn inspect_dependency_graph(
     Ok((id, graph, warnings))
 }
 
-fn build_load_dependency_graph(
+pub(super) fn build_load_dependency_graph(
     root_id: &str,
     metadata: &SkillMetadata,
     indexes: &DependencyIndexes,
