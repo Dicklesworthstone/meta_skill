@@ -275,7 +275,8 @@ fn test_doctor_check_unknown() -> Result<()> {
 
     fixture.log_step("Run doctor --check with unknown check name");
     let output = fixture.run_ms(&["doctor", "--check", "nonexistent"]);
-    // Doctor should still succeed but report the unknown check
+    // An invalid selector must fail rather than imply a completed diagnosis.
+    assert!(!output.success);
     fixture.assert_output_contains(&output, "Unknown check");
     fixture.assert_output_contains(&output, "nonexistent");
     // Should list the available checks so the user knows what to try
@@ -520,27 +521,26 @@ fn test_doctor_idempotent() -> Result<()> {
     Ok(())
 }
 
-/// Doctor should work correctly even without ms being fully initialized
-/// (the CLI constructs AppContext which creates db/archive, so doctor always
-/// has a functional workspace to check).
+/// A dry doctor invocation must not implicitly initialize a workspace.
 #[test]
 fn test_doctor_on_fresh_workspace() -> Result<()> {
     let mut fixture = E2EFixture::new("doctor_fresh");
 
     // Do NOT run `ms init` -- just run doctor directly.
-    // The ms CLI will create the ms root, database, and archive as part of
-    // AppContext construction. Doctor should then find everything healthy.
     fixture.log_step("Run doctor on workspace that was never explicitly initialized");
     let output = fixture.run_ms(&["doctor"]);
-    fixture.assert_success(&output, "doctor fresh");
-
-    // Since AppContext creates the infrastructure, doctor should pass
-    fixture.assert_output_contains(&output, "All checks passed");
+    assert!(
+        !output.success,
+        "missing stores must be reported without initialization"
+    );
+    assert!(!fixture.ms_root.join("ms.db").exists());
+    assert!(!fixture.ms_root.join("archive/.git").exists());
+    assert!(!fixture.ms_root.join("index/meta.json").exists());
 
     fixture.emit_event(
         super::fixture::LogLevel::Info,
         "doctor",
-        "Doctor on implicitly-initialized workspace passed all checks",
+        "Doctor left the uninitialized workspace untouched",
         None,
     );
 
@@ -568,6 +568,98 @@ fn test_doctor_comprehensive_closes_every_connection() -> Result<()> {
         output.stderr
     );
 
+    fixture.generate_report();
+    Ok(())
+}
+
+/// Startup must leave pending publications untouched until a valid doctor
+/// request explicitly asks to fix them. The repair must publish search too.
+#[test]
+fn doctor_dry_requests_preserve_pending_publication_until_explicit_repair() -> Result<()> {
+    let mut fixture = setup_healthy_workspace("doctor_publication_repair")?;
+    {
+        let index = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+        index.replace_skills(&[])?;
+    }
+    ms::storage::TxManager::mark_search_pending(&fixture.ms_root, &["*".to_string()])?;
+    let journal = fixture.ms_root.join("search-refresh.json");
+    let pending = std::fs::read(&journal)?;
+
+    let invalid = fixture.run_ms(&["--robot", "doctor", "--fix", "--check", "nonexistent"]);
+    assert!(!invalid.success);
+    assert_eq!(std::fs::read(&journal)?, pending);
+
+    let dry = fixture.run_ms(&["--robot", "doctor", "--check", "transactions"]);
+    fixture.assert_success(&dry, "read-only transaction diagnosis");
+    assert_eq!(
+        dry.stdout.lines().count(),
+        1,
+        "machine output must be one JSON envelope"
+    );
+    let report = dry.json();
+    assert_eq!(report["status"], "issues");
+    assert_eq!(report["fix_requested"], false);
+    assert_eq!(report["checks"].as_array().unwrap().len(), 1);
+    assert_eq!(report["checks"][0]["name"], "transactions");
+    assert!(
+        report["checks"][0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| {
+                line.as_str()
+                    .is_some_and(|text| text.contains("publication is pending"))
+            })
+    );
+    assert_eq!(std::fs::read(&journal)?, pending);
+    assert!(ms::search::SearchIndex::open_readonly(fixture.ms_root.join("index"))?.is_empty());
+
+    // A pending journal must not make a dry recovery check wait for the
+    // publisher. Bound the child so a regression fails instead of hanging.
+    let lock = ms::storage::tx::GlobalLock::acquire(&fixture.ms_root)?;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_ms"))
+        .args(["--robot", "doctor", "--check", "recovery"])
+        .env("HOME", &fixture.root)
+        .env("MS_ROOT", &fixture.ms_root)
+        .env("MS_CONFIG", &fixture.config_path)
+        .current_dir(&fixture.root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let started = std::time::Instant::now();
+    while child.try_wait()?.is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(10) {
+            child.kill()?;
+            child.wait()?;
+            panic!("dry doctor blocked behind the global publication lock");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output()?;
+    drop(lock);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["status"], "issues");
+    assert_eq!(report["checks"][0]["name"], "recovery");
+    assert_eq!(std::fs::read(&journal)?, pending);
+
+    let repaired = fixture.run_ms(&["--robot", "doctor", "--check", "transactions", "--fix"]);
+    fixture.assert_success(&repaired, "publish derived search during repair");
+    let report = repaired.json();
+    assert_eq!(report["status"], "fixed");
+    assert!(report["issues_fixed"].as_u64().unwrap() > 0);
+    assert!(ms::storage::TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+    let index = ms::search::SearchIndex::open_readonly(fixture.ms_root.join("index"))?;
+    assert_eq!(index.search("Basic", 10)?.len(), 1);
+
+    let repeated = fixture.run_ms(&["--robot", "doctor", "--check", "transactions", "--fix"]);
+    fixture.assert_success(&repeated, "repeat completed repair");
+    assert_eq!(repeated.json()["issues_found"], 0);
+    assert_eq!(repeated.json()["issues_fixed"], 0);
     fixture.generate_report();
     Ok(())
 }

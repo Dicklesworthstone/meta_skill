@@ -70,6 +70,25 @@ impl GitArchive {
         })
     }
 
+    /// Inspect an existing archive without creating its layout or changing
+    /// repository configuration. Repairs must reopen it after writer admission.
+    pub(crate) fn open_existing_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let root = path.as_ref().to_path_buf();
+        let repo = Repository::open(&root)?;
+        let signature = repo
+            .signature()
+            .or_else(|_| Signature::now("ms", "ms@localhost"))
+            .map_err(MsError::Git)?;
+        Ok(Self {
+            repo,
+            root,
+            signature,
+            write_unavailable_reason: Some(
+                "archive was opened for diagnostics; reopen it for writing".to_string(),
+            ),
+        })
+    }
+
     fn require_durable_writes(&self) -> Result<()> {
         if let Some(reason) = &self.write_unavailable_reason {
             return Err(MsError::TransactionFailed(format!(
@@ -870,6 +889,25 @@ mod tests {
                 }],
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn diagnostic_open_does_not_initialize_or_reconfigure_an_archive() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing/archive");
+        assert!(GitArchive::open_existing_readonly(&missing).is_err());
+        assert!(!dir.path().join("missing").exists());
+
+        let archive_path = dir.path().join("archive");
+        drop(Repository::init(&archive_path).unwrap());
+        let config_path = archive_path.join(".git/config");
+        let original = fs::read(&config_path).unwrap();
+        let archive = GitArchive::open_existing_readonly(&archive_path).unwrap();
+        assert!(archive.read_committed_skill("absent").unwrap().is_none());
+        assert_eq!(fs::read(&config_path).unwrap(), original);
+        for path in ["README.md", "skills", "builds", "bundles"] {
+            assert!(!archive_path.join(path).exists());
         }
     }
 

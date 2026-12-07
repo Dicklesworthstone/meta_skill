@@ -1,5 +1,8 @@
 //! ms doctor - Health checks and repairs
 
+use std::cell::RefCell;
+use std::fmt;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,31 +11,21 @@ use tracing::debug;
 
 use crate::app::AppContext;
 use crate::bundler::BlobStore;
-use crate::core::recovery::{RecoveryManager, RecoveryReport};
-use crate::error::Result;
+use crate::core::recovery::{FailureMode, RecoveryIssue, RecoveryManager, RecoveryReport};
+use crate::error::{MsError, Result};
 use crate::output::{
     OutputModeReport, is_agent_environment, is_ci_environment, is_ide_environment,
 };
 use crate::security::{SafetyGate, scan_secrets_summary};
 use crate::storage::tx::GlobalLock;
 
-/// Conditional `println!` for the doctor command. Emits human-readable
-/// output only when the active OutputFormat is *not* machine-readable
-/// (json / jsonl / tsv / toon); otherwise the call is a no-op so that
-/// `ms doctor --robot` can produce a single JSON envelope on stdout
-/// without interleaving the long-form check log (which is what made
-/// the CI robot-mode test fail before this fix — `jq -e .` rejected
-/// the mixed text/JSON capture).
+/// Collect diagnostics for every caller; only the human CLI prints them.
 macro_rules! say {
     ($ctx:expr) => {
-        if !$ctx.output_format.is_machine_readable() {
-            ::std::println!();
-        }
+        ($ctx).line(format_args!(""));
     };
     ($ctx:expr, $($arg:tt)*) => {
-        if !$ctx.output_format.is_machine_readable() {
-            ::std::println!($($arg)*);
-        }
+        ($ctx).line(format_args!($($arg)*));
     };
 }
 
@@ -40,10 +33,95 @@ macro_rules! say {
 /// [`say!`] — silenced under machine-readable output formats.
 macro_rules! say_inline {
     ($ctx:expr, $($arg:tt)*) => {
-        if !$ctx.output_format.is_machine_readable() {
-            ::std::print!($($arg)*);
-        }
+        ($ctx).inline(format_args!($($arg)*));
     };
+}
+
+/// One diagnostic result, including the same details shown by the human CLI.
+#[derive(Debug, serde::Serialize)]
+pub(super) struct DoctorCheck {
+    pub name: &'static str,
+    pub status: &'static str,
+    pub issues_found: usize,
+    pub issues_fixed: usize,
+    pub messages: Vec<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(super) struct DoctorReport {
+    pub status: &'static str,
+    pub issues_found: usize,
+    pub issues_fixed: usize,
+    pub fix_requested: bool,
+    pub comprehensive: bool,
+    pub check: Option<String>,
+    pub checks: Vec<DoctorCheck>,
+}
+
+impl DoctorReport {
+    pub(super) fn is_healthy(&self) -> bool {
+        self.checks.iter().all(|check| check.status != "issues")
+    }
+}
+
+#[derive(Default)]
+struct DiagnosticLines {
+    complete: Vec<String>,
+    pending: String,
+}
+
+/// Keep diagnostic collection local to one request. Native callers never
+/// redirect process stdout or change the shared application's output mode.
+struct DoctorOutput<'a> {
+    app: &'a AppContext,
+    emit: bool,
+    lines: RefCell<DiagnosticLines>,
+}
+
+impl<'a> DoctorOutput<'a> {
+    fn new(app: &'a AppContext, emit: bool) -> Self {
+        Self {
+            app,
+            emit,
+            lines: RefCell::new(DiagnosticLines::default()),
+        }
+    }
+
+    fn line(&self, args: fmt::Arguments<'_>) {
+        let text = args.to_string();
+        let mut lines = self.lines.borrow_mut();
+        lines.pending.push_str(&text);
+        let line = std::mem::take(&mut lines.pending);
+        lines.complete.push(line);
+        if self.emit && !self.output_format.is_machine_readable() {
+            println!("{text}");
+        }
+    }
+
+    fn inline(&self, args: fmt::Arguments<'_>) {
+        let text = args.to_string();
+        self.lines.borrow_mut().pending.push_str(&text);
+        if self.emit && !self.output_format.is_machine_readable() {
+            print!("{text}");
+        }
+    }
+
+    fn take_messages(&self) -> Vec<String> {
+        let mut lines = self.lines.borrow_mut();
+        if !lines.pending.is_empty() {
+            let line = std::mem::take(&mut lines.pending);
+            lines.complete.push(line);
+        }
+        std::mem::take(&mut lines.complete)
+    }
+}
+
+impl Deref for DoctorOutput<'_> {
+    type Target = AppContext;
+
+    fn deref(&self) -> &Self::Target {
+        self.app
+    }
 }
 
 #[derive(Args, Debug)]
@@ -70,12 +148,156 @@ pub struct DoctorArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &DoctorArgs) -> Result<()> {
+    let report = execute_checks(ctx, args, true)?;
+    if ctx.output_format.is_machine_readable() {
+        // Keep the CLI's single-line JSON envelope and success exit semantics.
+        println!("{}", serde_json::to_string(&report)?);
+    } else {
+        let output = DoctorOutput::new(ctx, true);
+        say!(output);
+        if should_use_rich_for_doctor() {
+            let width = terminal_width().clamp(40, 100);
+            say!(output, "{}", "─".repeat(width));
+        }
+        if report.issues_found == 0 {
+            say!(output, "{} All checks passed", "[ok]");
+        } else {
+            say!(
+                output,
+                "{} Found {} issues, fixed {}",
+                if report.is_healthy() { "[ok]" } else { "[!]" },
+                report.issues_found,
+                report.issues_fixed
+            );
+            if !args.fix && !report.is_healthy() {
+                say!(output, "  Run with --fix to attempt automatic repairs");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Run the CLI's real diagnostics and requested repairs without printing.
+pub(super) fn inspect(ctx: &AppContext, args: &DoctorArgs) -> Result<DoctorReport> {
+    execute_checks(ctx, args, false)
+}
+
+fn record_check(
+    output: &DoctorOutput<'_>,
+    report: &mut DoctorReport,
+    name: &'static str,
+    check: impl FnOnce(&mut usize) -> Result<usize>,
+) -> Result<()> {
+    drop(output.take_messages());
+    let mut fixed = 0;
+    let found = check(&mut fixed)?;
+    report.issues_found += found;
+    report.issues_fixed += fixed;
+    report.checks.push(DoctorCheck {
+        name,
+        status: if found == 0 {
+            "ok"
+        } else if fixed >= found {
+            "fixed"
+        } else {
+            "issues"
+        },
+        issues_found: found,
+        issues_fixed: fixed,
+        messages: output.take_messages(),
+    });
+    Ok(())
+}
+
+fn execute_checks(ctx: &AppContext, args: &DoctorArgs, emit: bool) -> Result<DoctorReport> {
     debug!(target: "doctor", mode = ?ctx.output_format, "output mode selected");
     debug!(target: "doctor", stage = "checks_start");
-
-    let mut issues_found = 0;
-    let mut issues_fixed = 0;
+    if let Some(check) = args.check.as_deref()
+        && !matches!(
+            check,
+            "safety"
+                | "security"
+                | "recovery"
+                | "perf"
+                | "output"
+                | "output-mode"
+                | "origins"
+                | "blobs"
+                | "requirements"
+                | "tools"
+                | "layers"
+                | "beads"
+                | "db"
+                | "database"
+                | "git"
+                | "archive"
+                | "stores"
+                | "consistency"
+                | "transactions"
+        )
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "Unknown check: {check}. Available checks: database, archive, stores, transactions, \
+             safety, security, recovery, perf, output, origins, blobs, requirements, layers, beads"
+        )));
+    }
+    let output = DoctorOutput::new(ctx, emit);
+    let ctx = &output;
+    let mut report = DoctorReport {
+        status: "ok",
+        issues_found: 0,
+        issues_fixed: 0,
+        fix_requested: args.fix,
+        comprehensive: args.comprehensive,
+        check: args.check.clone(),
+        checks: Vec::new(),
+    };
     let verbose = ctx.verbosity > 0;
+
+    // A read-only caller may still inspect an already-open context after a
+    // restore was interrupted. Report the blocker without opening a mixed
+    // generation; repairs must use the dedicated restore recovery command.
+    if let Err(error) = super::backup::ensure_no_pending_restore(&ctx.ms_root) {
+        if args.fix || args.break_lock {
+            return Err(error);
+        }
+        record_check(ctx, &mut report, "restore", |_| {
+            say!(ctx, "{} {}", "[FAIL]", error);
+            Ok(1)
+        })?;
+        report.status = "issues";
+        return Ok(report);
+    }
+
+    // A server's previously opened connections can retain an older database
+    // generation or cached metadata. Open only existing stores, without
+    // migrations, Git scaffolding, writer admission, or automatic recovery.
+    let opened = ctx.store_identity();
+    let mut inspection = ctx.app.clone();
+    inspection.db = Arc::new(crate::storage::Database::open_existing_readonly(
+        ctx.ms_root.join("ms.db"),
+    )?);
+    inspection.git = Arc::new(crate::storage::GitArchive::open_existing_readonly(
+        ctx.ms_root.join("archive"),
+    )?);
+    if ctx.search.is_readonly() {
+        inspection.search = Arc::new(crate::search::SearchIndex::open_readonly(
+            ctx.ms_root.join("index"),
+        )?);
+        inspection.search_readonly_preferred = true;
+    }
+    // An internal caller that already owns a writer keeps it: opening a
+    // competing writer for repair would deadlock against that same request.
+    // CLI and MCP doctor contexts deliberately open their search handles read-only.
+    super::backup::ensure_no_pending_restore(&ctx.ms_root)?;
+    if ctx.store_identity() != opened {
+        return Err(MsError::Config(
+            "Doctor backing store changed during inspection; retry after publication finishes"
+                .to_string(),
+        ));
+    }
+    let output = DoctorOutput::new(&inspection, emit);
+    let ctx = &output;
 
     say!(ctx, "{}", "ms doctor - Health Checks");
     say!(ctx);
@@ -83,157 +305,192 @@ pub fn run(ctx: &AppContext, args: &DoctorArgs) -> Result<()> {
     let run_only = args.check.as_deref();
 
     // Check lock status if requested or as part of general health check
-    if run_only.is_none() && (args.check_lock || !args.break_lock) {
-        issues_found += check_lock_status(ctx, verbose)?;
+    if run_only.is_none() && !args.break_lock {
+        record_check(ctx, &mut report, "lock", |_| {
+            check_lock_status(ctx, verbose)
+        })?;
     }
 
     // Break lock if requested
     if run_only.is_none() && args.break_lock {
-        let gate = SafetyGate::from_context(ctx);
-        let lock_path = ctx.ms_root.join("ms.lock");
-        let command_str = format!("rm -f {}", lock_path.display());
-        gate.enforce(&command_str, None)?;
-        if break_stale_lock(ctx)? {
-            issues_fixed += 1;
-            say!(ctx, "{} Stale lock broken", "[ok]");
-        }
+        record_check(ctx, &mut report, "lock", |fixed| {
+            let gate = SafetyGate::from_context(ctx);
+            let lock_path = ctx.ms_root.join("ms.lock");
+            let command_str = format!("rm -f {}", lock_path.display());
+            gate.enforce(&command_str, None)?;
+            if break_stale_lock(ctx)? {
+                *fixed += 1;
+                say!(ctx, "{} Stale lock broken", "[ok]");
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        })?;
     }
 
     // Check database integrity
     if run_only.is_none() {
-        issues_found += check_database(ctx, verbose)?;
+        record_check(ctx, &mut report, "database", |_| {
+            check_database(ctx, verbose)
+        })?;
     }
 
     // Check Git archive integrity
     if run_only.is_none() {
-        issues_found += check_git_archive(ctx, verbose)?;
+        record_check(ctx, &mut report, "git_archive", |_| {
+            check_git_archive(ctx, verbose)
+        })?;
     }
 
     // Check that the database and the Git archive agree on skill ids
     if run_only.is_none() {
-        issues_found += check_store_consistency(ctx, verbose)?;
+        record_check(ctx, &mut report, "store_consistency", |_| {
+            check_store_consistency(ctx, verbose)
+        })?;
     }
 
     // Check that indexed skills' true sources still exist (issue #158)
     if run_only.is_none() {
-        issues_found += check_skill_origins(ctx, verbose)?;
+        record_check(ctx, &mut report, "origins", |_| {
+            check_skill_origins(ctx, verbose)
+        })?;
     }
 
     // Check bundle blob store integrity when blobs are present
     if run_only.is_none() && ctx.git.root().join("bundles").join("blobs").exists() {
-        issues_found += check_bundle_blobs(ctx, verbose)?;
+        record_check(ctx, &mut report, "blobs", |_| {
+            check_bundle_blobs(ctx, verbose)
+        })?;
     }
 
     // Check for incomplete transactions
     if run_only.is_none() {
-        issues_found += check_transactions(ctx, args.fix, verbose, &mut issues_fixed)?;
+        record_check(ctx, &mut report, "transactions", |fixed| {
+            check_transactions(ctx, args.fix, verbose, fixed)
+        })?;
     }
 
     // Check core system tool requirements (git, tar, optional cass/bd/rg)
     if run_only.is_none() {
-        issues_found += check_system_requirements(ctx, verbose)?;
+        record_check(ctx, &mut report, "requirements", |_| {
+            check_system_requirements(ctx, verbose)
+        })?;
     }
 
     // Run comprehensive recovery diagnostics if requested
     if run_only.is_none() && args.comprehensive {
-        issues_found += run_comprehensive_check(ctx, args.fix, verbose, &mut issues_fixed)?;
+        record_check(ctx, &mut report, "recovery", |fixed| {
+            run_comprehensive_check(ctx, args.fix, verbose, fixed)
+        })?;
     }
 
     // Run a specific check if requested
     if let Some(check) = run_only {
-        issues_found += match check {
-            "safety" => check_safety(ctx, verbose)?,
-            "security" => check_security(ctx, verbose)?,
-            "recovery" => run_comprehensive_check(ctx, args.fix, verbose, &mut issues_fixed)?,
-            "perf" => check_perf(ctx, verbose)?,
-            "output" | "output-mode" => check_output_mode(ctx, verbose)?,
-            "origins" => check_skill_origins(ctx, verbose)?,
-            "blobs" => check_bundle_blobs(ctx, verbose)?,
-            "requirements" | "tools" => check_system_requirements(ctx, verbose)?,
-            "layers" => check_layers(ctx, verbose)?,
-            "beads" => check_beads(ctx, verbose)?,
-            other => {
-                say!(ctx, "{} Unknown check: {}", "[!]", other);
-                say!(
-                    ctx,
-                    "  Available checks: safety, security, recovery, perf, output, origins, blobs, requirements, layers, beads"
-                );
-                1
-            }
+        let name = match check {
+            "safety" => "safety",
+            "security" => "security",
+            "recovery" => "recovery",
+            "perf" => "perf",
+            "output" | "output-mode" => "output",
+            "origins" => "origins",
+            "blobs" => "blobs",
+            "requirements" | "tools" => "requirements",
+            "layers" => "layers",
+            "beads" => "beads",
+            "db" | "database" => "database",
+            "git" | "archive" => "git_archive",
+            "stores" | "consistency" => "store_consistency",
+            "transactions" => "transactions",
+            _ => unreachable!("check selector was validated above"),
         };
+        record_check(ctx, &mut report, name, |fixed| match check {
+            "safety" => check_safety(ctx, verbose),
+            "security" => check_security(ctx, verbose),
+            "recovery" => run_comprehensive_check(ctx, args.fix, verbose, fixed),
+            "perf" => check_perf(ctx, verbose),
+            "output" | "output-mode" => check_output_mode(ctx, verbose),
+            "origins" => check_skill_origins(ctx, verbose),
+            "blobs" => check_bundle_blobs(ctx, verbose),
+            "requirements" | "tools" => check_system_requirements(ctx, verbose),
+            "layers" => check_layers(ctx, verbose),
+            "beads" => check_beads(ctx, verbose),
+            "db" | "database" => check_database(ctx, verbose),
+            "git" | "archive" => check_git_archive(ctx, verbose),
+            "stores" | "consistency" => check_store_consistency(ctx, verbose),
+            "transactions" => check_transactions(ctx, args.fix, verbose, fixed),
+            _ => unreachable!("check selector was validated above"),
+        })?;
+    }
+
+    if args.fix && report.issues_fixed > 0 {
+        // A later recovery check may have repaired an earlier diagnosis. Keep
+        // the original evidence and counts, but report the current outcome.
+        // Fresh read handles also avoid stale engine metadata retained by the
+        // connection that preceded repair. These opens cannot initialize or
+        // migrate a replacement store.
+        super::backup::ensure_no_pending_restore(&ctx.ms_root)?;
+        let mut refreshed = ctx.app.clone();
+        refreshed.db = Arc::new(crate::storage::Database::open_existing_readonly(
+            ctx.ms_root.join("ms.db"),
+        )?);
+        refreshed.git = Arc::new(crate::storage::GitArchive::open_existing_readonly(
+            ctx.ms_root.join("archive"),
+        )?);
+        refreshed.search = Arc::new(crate::search::SearchIndex::open_readonly(
+            ctx.ms_root.join("index"),
+        )?);
+        refreshed.search_readonly_preferred = true;
+        let after = DoctorOutput::new(&refreshed, false);
+        for check in &mut report.checks {
+            if check.status != "issues" {
+                continue;
+            }
+            let remaining = match check.name {
+                "lock" => check_lock_status(&after, verbose)?,
+                "database" => check_database(&after, verbose)?,
+                "git_archive" => check_git_archive(&after, verbose)?,
+                "store_consistency" => check_store_consistency(&after, verbose)?,
+                "transactions" => {
+                    let mut ignored_fixed = 0;
+                    check_transactions(&after, false, verbose, &mut ignored_fixed)?
+                }
+                _ => continue,
+            };
+            check.messages.push("After recovery:".to_string());
+            check.messages.extend(after.take_messages());
+            let newly_fixed = check
+                .issues_found
+                .saturating_sub(remaining)
+                .saturating_sub(check.issues_fixed);
+            check.issues_fixed += newly_fixed;
+            report.issues_fixed += newly_fixed;
+            if remaining == 0 {
+                check.status = "fixed";
+            }
+        }
     }
 
     // Summary
     debug!(
         target: "doctor",
         stage = "checks_complete",
-        passed = issues_found == 0,
-        failed = issues_found,
+        passed = report.is_healthy(),
+        failed = report.issues_found,
     );
     debug!(target: "doctor", stage = "render_complete");
 
-    if ctx.output_format.is_machine_readable() {
-        // Robot mode: emit a single JSON envelope on stdout. Every
-        // human-readable check line was already suppressed by the
-        // `say!` macro, so stdout is empty up to this point and the
-        // capturing CI test (`ms doctor --robot 2>&1 | tee | jq -e .`)
-        // sees only this object.
-        let status = if issues_found == 0 {
-            "ok"
-        } else if args.fix && issues_fixed == issues_found {
-            "fixed"
-        } else {
-            "issues"
-        };
-        let payload = serde_json::json!({
-            "status": status,
-            "issues_found": issues_found,
-            "issues_fixed": issues_fixed,
-            "fix_requested": args.fix,
-            "comprehensive": args.comprehensive,
-            "check": args.check,
-        });
-        // Use `to_string` rather than `to_string_pretty` so consumers
-        // doing line-buffered ndjson capture get a single line.
-        println!(
-            "{}",
-            serde_json::to_string(&payload).unwrap_or_else(|_| "{\"status\":\"ok\"}".to_string())
-        );
+    report.status = if report.issues_found == 0 {
+        "ok"
+    } else if report.is_healthy() {
+        "fixed"
     } else {
-        say!(ctx);
-        if should_use_rich_for_doctor() {
-            let width = terminal_width().clamp(40, 100);
-            say!(ctx, "{}", "─".repeat(width));
-        }
-        if issues_found == 0 {
-            say!(ctx, "{} All checks passed", "[ok]");
-        } else if args.fix && issues_fixed == issues_found {
-            say!(
-                ctx,
-                "{} Found {} issues, fixed {}",
-                "[ok]",
-                issues_found,
-                issues_fixed
-            );
-        } else {
-            say!(
-                ctx,
-                "{} Found {} issues, fixed {}",
-                "[!]",
-                issues_found,
-                issues_fixed
-            );
-            if !args.fix && issues_found > issues_fixed {
-                say!(ctx, "  Run with --fix to attempt automatic repairs");
-            }
-        }
-    }
-
-    Ok(())
+        "issues"
+    };
+    Ok(report)
 }
 
 /// Check the global lock status
-fn check_lock_status(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_lock_status(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking lock status... ");
 
     let ms_root = &ctx.ms_root;
@@ -264,7 +521,7 @@ fn check_lock_status(ctx: &AppContext, verbose: bool) -> Result<usize> {
             say!(ctx, "  Lock is held by an active process");
         }
         Ok(0) // Active lock is not an issue
-    } else if ctx.search.is_readonly() {
+    } else if ctx.search.is_readonly() && !ctx.search_readonly_preferred {
         // The transaction lock is free, but this process could not take the
         // search-index writer lock, so `ms index` would fail right now
         // (issue #193). Report it here instead of a false "all clear".
@@ -278,7 +535,7 @@ fn check_lock_status(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Break a stale lock
-fn break_stale_lock(ctx: &AppContext) -> Result<bool> {
+fn break_stale_lock(ctx: &DoctorOutput<'_>) -> Result<bool> {
     say_inline!(ctx, "Breaking stale lock... ");
 
     let ms_root = &ctx.ms_root;
@@ -309,7 +566,7 @@ fn break_stale_lock(ctx: &AppContext) -> Result<bool> {
 }
 
 /// Check database integrity
-fn check_database(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_database(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking database... ");
 
     let db_path = ctx.ms_root.join("ms.db");
@@ -319,37 +576,29 @@ fn check_database(ctx: &AppContext, verbose: bool) -> Result<usize> {
         return Ok(1);
     }
 
-    // Try to open and run integrity check
-    match crate::storage::Database::open(&db_path) {
-        Ok(db) => {
-            // Run SQLite integrity check
-            match db.integrity_check() {
-                Ok(true) => {
-                    say!(ctx, "{} OK", "[ok]");
-                    if verbose {
-                        say!(ctx, "  Database path: {}", db_path.display());
-                    }
-                    Ok(0)
-                }
-                Ok(false) => {
-                    say!(ctx, "{} Integrity check failed", "[FAIL]");
-                    Ok(1)
-                }
-                Err(e) => {
-                    say!(ctx, "{} Error: {}", "[FAIL]", e);
-                    Ok(1)
-                }
+    // Reuse the existing connection. Even `Database::open_readonly` may run
+    // migrations on an old schema; a diagnostic must never initialize stores.
+    match ctx.db.integrity_check() {
+        Ok(true) => {
+            say!(ctx, "{} OK", "[ok]");
+            if verbose {
+                say!(ctx, "  Database path: {}", db_path.display());
             }
+            Ok(0)
+        }
+        Ok(false) => {
+            say!(ctx, "{} Integrity check failed", "[FAIL]");
+            Ok(1)
         }
         Err(e) => {
-            say!(ctx, "{} Cannot open: {}", "[FAIL]", e);
+            say!(ctx, "{} Error: {}", "[FAIL]", e);
             Ok(1)
         }
     }
 }
 
 /// Check Git archive integrity
-fn check_git_archive(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_git_archive(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking Git archive... ");
 
     let archive_path = ctx.ms_root.join("archive");
@@ -365,7 +614,9 @@ fn check_git_archive(ctx: &AppContext, verbose: bool) -> Result<usize> {
         return Ok(1);
     }
 
-    match crate::storage::GitArchive::open(&archive_path) {
+    // GitArchive::open also creates directories and configures durability.
+    // libgit2's existing-repository open is the read-only diagnostic path.
+    match git2::Repository::open(&archive_path) {
         Ok(_git) => {
             say!(ctx, "{} OK", "[ok]");
             if verbose {
@@ -385,7 +636,7 @@ fn check_git_archive(ctx: &AppContext, verbose: bool) -> Result<usize> {
 /// key-set mismatch means interrupted transactions, manual edits, or an id
 /// derivation drift between versions — and every db-only id will fail
 /// `ms show`'s archive-backed paths while doctor otherwise reports healthy.
-fn check_store_consistency(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_store_consistency(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking db/archive skill-id agreement... ");
 
     let db_ids: std::collections::BTreeSet<String> = ctx
@@ -443,7 +694,7 @@ fn check_store_consistency(ctx: &AppContext, verbose: bool) -> Result<usize> {
 /// missing (unmounted / intentionally removed tree) is reported as a note,
 /// not an issue, to avoid false-positive floods. Skills with no recorded
 /// origin (pre-migration rows, imports, bundles) are exempt.
-fn check_skill_origins(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_skill_origins(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking skill source origins... ");
 
     let origins = ctx.db.list_skill_origins()?;
@@ -502,7 +753,7 @@ fn check_skill_origins(ctx: &AppContext, verbose: bool) -> Result<usize> {
     Ok(stale.len())
 }
 
-/// Verify all blobs stored in `<store_root>/blobs` using `BlobStore::verify_blob`.
+/// Verify existing blobs without invoking the store's initializing open path.
 /// Returns `(total_checked, corrupted_hashes)`.
 fn verify_blob_store(store_root: &Path) -> Result<(usize, Vec<String>)> {
     let blobs_dir = store_root.join("blobs");
@@ -510,7 +761,6 @@ fn verify_blob_store(store_root: &Path) -> Result<(usize, Vec<String>)> {
         return Ok((0, Vec::new()));
     }
 
-    let store = BlobStore::open(store_root)?;
     let mut candidate_hashes = Vec::new();
 
     let sha256_dir = blobs_dir.join("sha256");
@@ -553,7 +803,17 @@ fn verify_blob_store(store_root: &Path) -> Result<(usize, Vec<String>)> {
 
     let mut corrupted = Vec::new();
     for hash in &candidate_hashes {
-        let valid = store.has_blob(hash) && store.verify_blob(hash).unwrap_or(false);
+        let hex = hash.strip_prefix("sha256:").unwrap_or_default();
+        let legacy = blobs_dir.join(hash);
+        let path = if legacy.exists() {
+            legacy
+        } else {
+            sha256_dir.join(hex)
+        };
+        let valid = hex.len() == 64
+            && hex.chars().all(|character| character.is_ascii_hexdigit())
+            && path.is_file()
+            && BlobStore::hash_path(&path).is_ok_and(|actual| actual == *hash);
         if !valid {
             corrupted.push(hash.clone());
         }
@@ -563,7 +823,7 @@ fn verify_blob_store(store_root: &Path) -> Result<(usize, Vec<String>)> {
 }
 
 /// Check content-addressed bundle blobs integrity
-fn check_bundle_blobs(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_bundle_blobs(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking bundle blobs... ");
 
     let store_root = ctx.git.root().join("bundles");
@@ -595,7 +855,7 @@ fn check_bundle_blobs(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Check command safety (DCG) availability
-fn check_safety(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_safety(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking command safety... ");
 
     let gate = SafetyGate::from_context(ctx);
@@ -617,7 +877,7 @@ fn check_safety(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Comprehensive security check
-fn check_security(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_security(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say!(ctx, "{}", "Security Checks");
     say!(ctx, "{}", "─".repeat(15));
 
@@ -773,7 +1033,7 @@ fn check_security(ctx: &AppContext, verbose: bool) -> Result<usize> {
 
 /// Check for incomplete transactions
 fn check_transactions(
-    ctx: &AppContext,
+    ctx: &DoctorOutput<'_>,
     fix: bool,
     verbose: bool,
     issues_fixed: &mut usize,
@@ -788,71 +1048,237 @@ fn check_transactions(
         return Ok(0);
     }
 
-    let db = if let Ok(db) = crate::storage::Database::open(&db_path) {
-        std::sync::Arc::new(db)
-    } else {
-        say!(ctx, "{} Skipped (cannot open database)", "-");
+    let incomplete = ctx.db.list_incomplete_transactions()?;
+    let pending_publication = AppContext::has_pending_write_recovery(&ctx.ms_root)?;
+    let found = incomplete.len().max(usize::from(pending_publication));
+    if found == 0 {
+        say!(ctx, "{} OK", "[ok]");
         return Ok(0);
-    };
-
-    let git = if let Ok(git) = crate::storage::GitArchive::open(&archive_path) {
-        std::sync::Arc::new(git)
-    } else {
-        say!(ctx, "{} Skipped (cannot open archive)", "-");
-        return Ok(0);
-    };
-
-    // Check for incomplete transactions
-    let tx_mgr = crate::storage::TxManager::new(db.clone(), git, ctx.ms_root.clone())?;
+    }
 
     if fix {
-        let report = tx_mgr.recover()?;
-        if report.had_work() {
-            say!(ctx, "{} Recovered", "[ok]");
-            if verbose {
-                say!(ctx, "  Rolled back: {}", report.rolled_back);
-                say!(ctx, "  Completed: {}", report.completed);
-                say!(ctx, "  Orphaned files cleaned: {}", report.orphaned_files);
-            }
-            *issues_fixed += report.rolled_back + report.completed + report.orphaned_files;
-            Ok(report.rolled_back + report.completed + report.orphaned_files)
-        } else {
-            say!(ctx, "{} OK", "[ok]");
-            Ok(0)
-        }
+        with_repair_context(ctx, |fresh| fresh.recover_pending_writes())?;
+        *issues_fixed += found;
+        say!(
+            ctx,
+            "{} Recovered canonical transactions and search publication",
+            "[ok]"
+        );
     } else {
-        // Just check without fixing
-        let incomplete = db.list_incomplete_transactions()?;
-        if incomplete.is_empty() {
-            say!(ctx, "{} OK", "[ok]");
-            Ok(0)
-        } else {
+        say!(
+            ctx,
+            "{} {} pending transaction/publication issue(s)",
+            "[!]",
+            found
+        );
+        if verbose {
+            for tx in &incomplete {
+                say!(
+                    ctx,
+                    "  - {} ({}, phase: {})",
+                    tx.id,
+                    tx.entity_type,
+                    tx.phase
+                );
+            }
+        }
+        if pending_publication {
             say!(
                 ctx,
-                "{} {} incomplete transactions",
-                "[!]",
-                incomplete.len()
+                "  Durable canonical or derived-search publication is pending"
             );
-            if verbose {
-                for tx in &incomplete {
-                    say!(
-                        ctx,
-                        "  - {} ({}, phase: {})",
-                        tx.id,
-                        tx.entity_type,
-                        tx.phase
-                    );
-                }
-            }
-            say!(ctx, "  Run with --fix to recover transactions");
-            Ok(incomplete.len())
         }
+        say!(
+            ctx,
+            "  Run with --fix to recover transactions and publish search views"
+        );
     }
+    Ok(found)
 }
 
-/// Run comprehensive recovery diagnostics using `RecoveryManager`.
-fn run_comprehensive_check(
+/// Admit the search writer before touching canonical state. Long-running MCP
+/// contexts keep their original reader and release this temporary writer when
+/// the request ends. All recovery and publication occurs under the same lock.
+fn with_repair_context<T>(
     ctx: &AppContext,
+    repair: impl FnOnce(&AppContext) -> Result<T>,
+) -> Result<T> {
+    let _lock = GlobalLock::try_acquire(&ctx.ms_root)?.ok_or_else(|| {
+        MsError::TransactionFailed(
+            "Cannot repair while another process holds the global publication lock; retry after it finishes".to_string(),
+        )
+    })?;
+    super::backup::ensure_no_pending_restore(&ctx.ms_root)?;
+    // The store may have been replaced after the read pass. An admitted
+    // repair must never turn an incomplete replacement into empty stores.
+    if !ctx.ms_root.join("ms.db").is_file() || !ctx.ms_root.join("index/meta.json").is_file() {
+        return Err(MsError::Config(
+            "Doctor backing store is being replaced; retry after the stores are available"
+                .to_string(),
+        ));
+    }
+    git2::Repository::open(ctx.ms_root.join("archive"))?;
+
+    let mut fresh = ctx.clone();
+    if fresh.search.is_readonly() {
+        fresh.search = Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index"))?);
+    }
+    fresh.require_writable_search()?;
+    fresh.db = Arc::new(crate::storage::Database::open(ctx.ms_root.join("ms.db"))?);
+    fresh.git = Arc::new(crate::storage::GitArchive::open(
+        ctx.ms_root.join("archive"),
+    )?);
+    let result = repair(&fresh)?;
+    drop(fresh);
+    ctx.search.reload()?;
+    ctx.cache.clear();
+    Ok(result)
+}
+
+fn recovery_manager(ctx: &AppContext) -> RecoveryManager {
+    RecoveryManager::new(&ctx.ms_root)
+        .with_retry_config(crate::core::recovery::RetryConfig::default())
+        .with_db(ctx.db.clone())
+        .with_git(ctx.git.clone())
+}
+
+/// Enumerate HEAD rather than the working tree: a missing materialized
+/// directory must remain recoverable, and uncommitted directories are not
+/// authoritative packages to import into SQLite.
+fn committed_skill_ids(ctx: &AppContext) -> Result<Vec<String>> {
+    let repo = ctx.git.repo();
+    let head = match repo.head() {
+        Ok(head) => head,
+        Err(error)
+            if matches!(
+                error.code(),
+                git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let root = head.peel_to_tree()?;
+    let entry = match root.get_path(Path::new("skills/by-id")) {
+        Ok(entry) => entry,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let tree = repo.find_tree(entry.id())?;
+    let mut ids = Vec::new();
+    for entry in &tree {
+        if entry.kind() != Some(git2::ObjectType::Tree) {
+            continue;
+        }
+        let id = entry.name().ok_or_else(|| {
+            MsError::ValidationFailed("Committed archive skill ID is not UTF-8".to_string())
+        })?;
+        if ctx.git.skill_path(id).is_none() {
+            return Err(MsError::ValidationFailed(format!(
+                "Invalid committed skill ID: {id}"
+            )));
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+fn missing_committed_skill_ids(ctx: &AppContext) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for id in committed_skill_ids(ctx)? {
+        if ctx.db.get_skill(&id)?.is_none() {
+            missing.push(id);
+        }
+    }
+    Ok(missing)
+}
+
+fn diagnose_recovery(ctx: &AppContext) -> Result<RecoveryReport> {
+    let mut report = recovery_manager(ctx).diagnose()?;
+    for id in missing_committed_skill_ids(ctx)? {
+        report.issues.push(RecoveryIssue::new(
+            FailureMode::Database,
+            2,
+            format!("Committed skill {id} is missing from SQLite"),
+        ));
+    }
+    if AppContext::has_pending_write_recovery(&ctx.ms_root)? {
+        report.issues.push(RecoveryIssue::new(
+            FailureMode::Transaction,
+            2,
+            "Canonical or derived-search publication is pending",
+        ));
+    }
+    ctx.search.reload()?;
+    if ctx.search.is_empty() && !ctx.db.list_skills(1, 0)?.is_empty() {
+        report.issues.push(RecoveryIssue::new(
+            FailureMode::SearchIndex,
+            2,
+            "Search index is empty despite registered skills",
+        ));
+    }
+    let cache_path = ctx.ms_root.join("cache");
+    if cache_path.is_dir() {
+        let mut temporary = 0;
+        for entry in std::fs::read_dir(cache_path)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(".tmp") || name.ends_with(".tmp"))
+            {
+                temporary += 1;
+            }
+        }
+        if temporary > 0 {
+            report.issues.push(RecoveryIssue::new(
+                FailureMode::Cache,
+                3,
+                "Stale temporary cache entries are present",
+            ));
+        }
+    }
+    Ok(report)
+}
+
+fn restore_committed_packages(ctx: &AppContext) -> Result<usize> {
+    let mut packages = Vec::new();
+    for id in missing_committed_skill_ids(ctx)? {
+        let spec = ctx.git.read_committed_skill(&id)?.ok_or_else(|| {
+            MsError::ValidationFailed(format!("Committed package {id} has no skill specification"))
+        })?;
+        if spec.metadata.id != id {
+            return Err(MsError::ValidationFailed(format!(
+                "Committed package {id} contains a different skill ID: {}",
+                spec.metadata.id
+            )));
+        }
+        packages.push((
+            spec,
+            ctx.git.read_committed_evidence(&id)?,
+            ctx.git.read_committed_assets(&id)?,
+        ));
+    }
+    let entries: Vec<_> = packages
+        .iter()
+        .map(|(spec, evidence, assets)| {
+            (
+                spec,
+                crate::core::SkillLayer::Project,
+                evidence.as_ref(),
+                assets.as_ref(),
+            )
+        })
+        .collect();
+    crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?
+        .write_skill_packages(&entries)?;
+    Ok(packages.len())
+}
+
+/// Run the same complete, journaled recovery for CLI and native clients.
+fn run_comprehensive_check(
+    ctx: &DoctorOutput<'_>,
     fix: bool,
     verbose: bool,
     issues_fixed: &mut usize,
@@ -861,106 +1287,69 @@ fn run_comprehensive_check(
     say!(ctx, "{}", "Comprehensive Recovery Diagnostics");
     say!(ctx, "{}", "─".repeat(35));
 
-    let db_path = ctx.ms_root.join("ms.db");
-    let archive_path = ctx.ms_root.join("archive");
-
-    // Build RecoveryManager with available resources
-    let mut manager = RecoveryManager::new(&ctx.ms_root)
-        .with_retry_config(crate::core::recovery::RetryConfig::default());
-
-    if let Ok(db) = crate::storage::Database::open(&db_path) {
-        manager = manager.with_db(Arc::new(db));
-    }
-
-    if let Ok(git) = crate::storage::GitArchive::open(&archive_path) {
-        manager = manager.with_git(Arc::new(git));
-    }
-
-    // Run diagnosis or recovery
     let report = if fix {
-        manager.recover(true)?
-    } else {
-        manager.diagnose()?
-    };
-    print_recovery_report(ctx, &report, verbose);
-
-    // Update fixed count
-    *issues_fixed += report.fixed;
-
-    if fix {
-        if let Ok(git_ids) = ctx.git.list_skill_ids() {
-            let mut restored_db = 0usize;
-            for skill_id in git_ids {
-                if ctx.db.get_skill(&skill_id).ok().flatten().is_none() {
-                    if let Ok(spec) = ctx.git.read_skill(&skill_id) {
-                        let body = crate::core::spec_lens::compile_markdown(&spec);
-                        let now = chrono::Utc::now().to_rfc3339();
-                        let source_path = ctx
-                            .git
-                            .skill_path(&skill_id)
-                            .map_or_else(|| skill_id.clone(), |p| p.to_string_lossy().to_string());
-                        let record = crate::storage::sqlite::SkillRecord {
-                            id: spec.metadata.id.clone(),
-                            name: spec.metadata.name.clone(),
-                            description: spec.metadata.description.clone(),
-                            version: Some(spec.metadata.version.clone()),
-                            author: spec.metadata.author.clone(),
-                            source_path,
-                            source_layer: "project".to_string(),
-                            git_remote: None,
-                            git_commit: None,
-                            content_hash: String::new(),
-                            body,
-                            metadata_json: serde_json::to_string(&spec.metadata)
-                                .unwrap_or_else(|_| "{}".to_string()),
-                            assets_json: "{}".to_string(),
-                            token_count: crate::core::SkillSlicer::estimate_total_tokens(&spec)
-                                as i64,
-                            quality_score: 0.5,
-                            indexed_at: now.clone(),
-                            modified_at: now,
-                            is_deprecated: false,
-                            deprecation_reason: None,
-                        };
-                        if ctx.db.upsert_skill(&record).is_ok() {
-                            restored_db += 1;
-                        }
-                    }
-                }
+        with_repair_context(ctx, |fresh| {
+            let before = diagnose_recovery(fresh)?;
+            let pending = AppContext::has_pending_write_recovery(&fresh.ms_root)?
+                || !fresh.db.list_incomplete_transactions()?.is_empty();
+            if pending {
+                crate::storage::TxManager::mark_search_pending(&fresh.ms_root, &["*".to_string()])?;
             }
-            if restored_db > 0 {
+            let mut report = recovery_manager(fresh).recover(true)?;
+            super::bundle::recover_publications(fresh)?;
+            let restored = restore_committed_packages(fresh)?;
+            if restored > 0 {
                 say!(
                     ctx,
-                    "  {} Reconciled {} skill(s) from Git archive into SQLite",
+                    "  {} Restored {} committed package(s) into SQLite",
                     "[ok]",
-                    restored_db
+                    restored
                 );
-                *issues_fixed += restored_db;
             }
-        }
-    }
-
-    if fix && !ctx.search.is_readonly() && ctx.search.is_empty() {
-        if let Ok(records) = ctx.db.list_skills(10_000, 0) {
-            if !records.is_empty() {
-                if let Ok(reindexed) = ctx.search.index_skills(&records) {
-                    say!(
-                        ctx,
-                        "  {} Rebuilt Tantivy search index ({} skills)",
-                        "[ok]",
-                        reindexed
-                    );
-                    *issues_fixed += 1;
+            if pending
+                || restored > 0
+                || AppContext::has_pending_write_recovery(&fresh.ms_root)?
+                || (fresh.search.is_empty() && !fresh.db.list_skills(1, 0)?.is_empty())
+            {
+                let reindexed = super::index::refresh_registry_search_locked(fresh)?;
+                say!(
+                    ctx,
+                    "  {} Published search views for {} skill(s)",
+                    "[ok]",
+                    reindexed
+                );
+            }
+            let after = diagnose_recovery(fresh)?;
+            report.fixed = before
+                .issues
+                .iter()
+                .filter(|issue| {
+                    !after.issues.iter().any(|remaining| {
+                        issue.mode == remaining.mode && issue.description == remaining.description
+                    })
+                })
+                .count();
+            report.unfixed = after.issues.len();
+            report.issues = before.issues;
+            for issue in after.issues {
+                if !report.issues.iter().any(|before| {
+                    before.mode == issue.mode && before.description == issue.description
+                }) {
+                    report.issues.push(issue);
                 }
             }
-        }
-    }
-
+            Ok(report)
+        })?
+    } else {
+        diagnose_recovery(ctx)?
+    };
+    print_recovery_report(ctx, &report, verbose);
+    *issues_fixed += report.fixed;
     Ok(report.issues.len())
 }
 
 /// Print a formatted recovery report.
-fn print_recovery_report(ctx: &AppContext, report: &RecoveryReport, verbose: bool) {
+fn print_recovery_report(ctx: &DoctorOutput<'_>, report: &RecoveryReport, verbose: bool) {
     if report.issues.is_empty() {
         say!(ctx, "{} No issues detected", "[ok]");
     } else {
@@ -1051,7 +1440,7 @@ fn print_recovery_report(ctx: &AppContext, report: &RecoveryReport, verbose: boo
 }
 
 /// Check output mode detection and explain the decision
-fn check_output_mode(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_output_mode(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say!(ctx, "{}", "Output Mode Detection Report");
     say!(ctx, "{}", "═".repeat(28));
     say!(ctx);
@@ -1234,7 +1623,7 @@ fn check_output_mode(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Check performance metrics
-fn check_perf(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_perf(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking performance... ");
 
     let mut issues = 0;
@@ -1317,7 +1706,7 @@ fn check_perf(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Check core system tool requirements (git, tar, optional cass/bd/rg)
-fn check_system_requirements(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_system_requirements(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking system requirements... ");
     let checks = crate::core::requirements::check_requirements()?;
     let missing_required: Vec<_> = checks
@@ -1354,7 +1743,7 @@ fn check_system_requirements(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Check layered skill paths for multi-layer override conflicts
-fn check_layers(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_layers(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking skill layers and conflicts... ");
     let registry =
         crate::core::layering::LayeredRegistry::from_skill_paths(&ctx.config.skill_paths);
@@ -1411,7 +1800,7 @@ fn check_layers(ctx: &AppContext, verbose: bool) -> Result<usize> {
 }
 
 /// Check beads (br/bd) availability, version compatibility, and preflight sync status
-fn check_beads(ctx: &AppContext, verbose: bool) -> Result<usize> {
+fn check_beads(ctx: &DoctorOutput<'_>, verbose: bool) -> Result<usize> {
     say_inline!(ctx, "Checking beads issue tracker... ");
     let client = crate::beads::BeadsClient::new();
     if !client.is_available() {
@@ -1488,6 +1877,279 @@ fn terminal_width() -> usize {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn inspection_context(root: &Path) -> AppContext {
+        let mut config = crate::config::Config::default();
+        config.search.use_embeddings = false;
+        AppContext {
+            ms_root: root.to_path_buf(),
+            config_path: root.join("config.toml"),
+            config,
+            db: Arc::new(crate::storage::Database::open(root.join("ms.db")).unwrap()),
+            git: Arc::new(crate::storage::GitArchive::open(root.join("archive")).unwrap()),
+            search: Arc::new(crate::search::SearchIndex::open(root.join("index")).unwrap()),
+            cache: Arc::new(crate::search::CacheLayer::new()),
+            robot_mode: false,
+            output_format: crate::output::OutputFormat::Human,
+            verbosity: 0,
+            search_readonly_preferred: false,
+        }
+    }
+
+    fn inspection_args(check: &str, fix: bool) -> DoctorArgs {
+        DoctorArgs {
+            check: Some(check.to_string()),
+            fix,
+            check_lock: false,
+            break_lock: false,
+            comprehensive: false,
+        }
+    }
+
+    fn prefer_readonly_search(ctx: &mut AppContext) {
+        ctx.search =
+            Arc::new(crate::search::SearchIndex::open_readonly(ctx.ms_root.join("index")).unwrap());
+        ctx.search_readonly_preferred = true;
+    }
+
+    #[test]
+    fn dry_inspection_does_not_initialize_transactions_or_repair_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = inspection_context(temp.path());
+        std::fs::create_dir_all(temp.path().join("cache")).unwrap();
+        let pending = temp.path().join("cache/unfinished.tmp");
+        std::fs::write(&pending, b"unfinished cache bytes").unwrap();
+
+        let transactions = inspect(&ctx, &inspection_args("transactions", false)).unwrap();
+        assert!(transactions.is_healthy());
+        assert_eq!(transactions.checks.len(), 1);
+        assert_eq!(transactions.checks[0].name, "transactions");
+        assert!(transactions.checks[0].messages[0].contains("Checking transactions"));
+
+        let recovery = inspect(&ctx, &inspection_args("recovery", false)).unwrap();
+        assert!(!recovery.is_healthy());
+        assert!(
+            recovery.checks[0]
+                .messages
+                .iter()
+                .any(|message| { message.contains("Stale temporary cache entries") })
+        );
+        assert_eq!(std::fs::read(&pending).unwrap(), b"unfinished cache bytes");
+        assert!(!temp.path().join("tx").exists());
+        assert!(!temp.path().join("tombstones").exists());
+        assert!(!temp.path().join("ms.lock").exists());
+
+        let error = inspect(&ctx, &inspection_args("not-a-check", true)).unwrap_err();
+        assert!(error.to_string().contains("Unknown check"));
+        assert!(!temp.path().join("ms.lock").exists());
+        assert_eq!(std::fs::read(&pending).unwrap(), b"unfinished cache bytes");
+    }
+
+    #[test]
+    fn repairs_admit_both_locks_and_refuse_interrupted_restores_before_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = inspection_context(temp.path());
+        let spec = crate::core::SkillSpec::new("pending-doctor", "Pending Doctor");
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skills_batch(&[spec])
+            .unwrap();
+        prefer_readonly_search(&mut ctx);
+        let journal = temp.path().join("search-refresh.json");
+        let pending_bytes = std::fs::read(&journal).unwrap();
+        let dry = inspect(&ctx, &inspection_args("transactions", false)).unwrap();
+        assert!(!dry.is_healthy());
+        assert_eq!(std::fs::read(&journal).unwrap(), pending_bytes);
+
+        let lock = GlobalLock::acquire(temp.path()).unwrap();
+        let error = inspect(&ctx, &inspection_args("transactions", true)).unwrap_err();
+        assert!(error.to_string().contains("global publication lock"));
+        assert_eq!(std::fs::read(&journal).unwrap(), pending_bytes);
+        drop(lock);
+
+        let writer = crate::search::SearchIndex::open(temp.path().join("index")).unwrap();
+        assert!(inspect(&ctx, &inspection_args("transactions", true)).is_err());
+        assert_eq!(std::fs::read(&journal).unwrap(), pending_bytes);
+        assert!(writer.is_empty());
+        drop(writer);
+
+        let restore = temp.path().join("restore.pending.json");
+        std::fs::write(&restore, b"retained restore plan").unwrap();
+        let dry = inspect(&ctx, &inspection_args("transactions", false)).unwrap();
+        assert!(!dry.is_healthy());
+        assert_eq!(dry.checks[0].name, "restore");
+        let error = inspect(&ctx, &inspection_args("transactions", true)).unwrap_err();
+        assert!(error.to_string().contains("interrupted backup restore"));
+        assert_eq!(std::fs::read(&journal).unwrap(), pending_bytes);
+        std::fs::rename(&restore, temp.path().join("retained-restore-plan.json")).unwrap();
+
+        let repaired = inspect(&ctx, &inspection_args("transactions", true)).unwrap();
+        assert_eq!(repaired.status, "fixed");
+        assert!(repaired.is_healthy());
+        assert!(
+            crate::storage::TxManager::pending_search_updates(temp.path())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Vec<String>>(&std::fs::read(&journal).unwrap()).unwrap(),
+            Vec::<String>::new()
+        );
+        ctx.search.reload().unwrap();
+        assert_eq!(ctx.search.search("Pending", 10).unwrap().len(), 1);
+        assert!(ctx.search.is_readonly());
+        assert!(crate::search::SearchIndex::open(temp.path().join("index")).is_ok());
+    }
+
+    #[test]
+    fn recovery_restores_committed_packages_with_evidence_companions_and_search() {
+        use fsqlite::compat::RowExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut ctx = inspection_context(temp.path());
+        let mut spec = crate::core::SkillSpec::new("committed-doctor", "Committed Doctor");
+        spec.metadata.description = "committednebula".to_string();
+        spec.sections.push(crate::core::SkillSection {
+            id: "rules".to_string(),
+            title: "Rules".to_string(),
+            blocks: vec![crate::core::SkillBlock {
+                id: "verify".to_string(),
+                block_type: crate::core::BlockType::Rule,
+                content: "Preserve committednebula during recovery".to_string(),
+            }],
+        });
+        let mut evidence = crate::core::SkillEvidenceIndex::default();
+        evidence.rules.insert(
+            "verify".to_string(),
+            vec![crate::core::EvidenceRef {
+                session_id: "doctor-provenance".to_string(),
+                message_range: (2, 4),
+                snippet_hash: "committed-evidence-hash".to_string(),
+                excerpt: Some("committed evidence".to_string()),
+                level: crate::core::EvidenceLevel::Excerpt,
+                confidence: 0.9,
+            }],
+        );
+        evidence.coverage.total_rules = 1;
+        evidence.coverage.rules_with_evidence = 1;
+        evidence.coverage.avg_confidence = 0.9;
+        let source = temp.path().join("source");
+        std::fs::create_dir_all(source.join("scripts")).unwrap();
+        std::fs::write(source.join("SKILL.md"), "# Source\n").unwrap();
+        std::fs::write(source.join("scripts/check.sh"), "echo committednebula\n").unwrap();
+        let assets = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        {
+            let _lock = GlobalLock::acquire(temp.path()).unwrap();
+            ctx.git
+                .write_skill_packages(&[(&spec, Some(&evidence), Some(&assets))])
+                .unwrap();
+        }
+
+        // Neither dirty authoring files nor abandoned canonical files may
+        // become the recovery source. Uncommitted extra packages stay absent.
+        let canonical = ctx.git.skill_path(&spec.metadata.id).unwrap();
+        let mut dirty = spec.clone();
+        dirty.metadata.description = "abandonedquasar".to_string();
+        std::fs::write(
+            canonical.join("skill.spec.json"),
+            serde_json::to_vec(&dirty).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(canonical.join("evidence.json"), b"{}").unwrap();
+        std::fs::write(canonical.join("scripts/check.sh"), "echo abandonedquasar\n").unwrap();
+        let uncommitted = ctx.git.skill_path("uncommitted-doctor").unwrap();
+        std::fs::create_dir_all(&uncommitted).unwrap();
+        std::fs::write(
+            uncommitted.join("skill.spec.json"),
+            serde_json::to_vec(&dirty).unwrap(),
+        )
+        .unwrap();
+        prefer_readonly_search(&mut ctx);
+
+        let diagnosis = inspect(&ctx, &inspection_args("recovery", false)).unwrap();
+        assert!(!diagnosis.is_healthy());
+        assert!(ctx.db.get_skill(&spec.metadata.id).unwrap().is_none());
+        assert!(!temp.path().join("tx").exists());
+
+        let repaired = inspect(&ctx, &inspection_args("recovery", true)).unwrap();
+        assert!(repaired.is_healthy(), "{repaired:?}");
+        assert_eq!(repaired.status, "fixed");
+        let db = crate::storage::Database::open(temp.path().join("ms.db")).unwrap();
+        let restored = db.get_skill(&spec.metadata.id).unwrap().unwrap();
+        assert_eq!(restored.description, "committednebula");
+        assert!(restored.content_hash.starts_with("v2:"));
+        let pack_path: String = db
+            .conn()
+            .query_row("SELECT pack_path FROM skill_packs WHERE skill_id = 'committed-doctor'")
+            .unwrap()
+            .get_typed(0)
+            .unwrap();
+        let pack: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(pack_path).unwrap()).unwrap();
+        assert_eq!(pack["spec_hash"], restored.content_hash);
+        assert!(
+            pack["slices"]["slices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|slice| {
+                    slice["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("committednebula"))
+                })
+        );
+        assert_eq!(
+            db.get_evidence(&spec.metadata.id).unwrap().rules["verify"][0].session_id,
+            "doctor-provenance"
+        );
+        let restored_assets: crate::core::skill::SkillAssets =
+            serde_json::from_str(&restored.assets_json).unwrap();
+        assert_eq!(restored_assets.files[0].sha256, assets.files[0].sha256);
+        assert_eq!(
+            std::fs::read_to_string(canonical.join("scripts/check.sh")).unwrap(),
+            "echo committednebula\n"
+        );
+        assert!(db.get_skill("uncommitted-doctor").unwrap().is_none());
+        assert!(db.list_incomplete_transactions().unwrap().is_empty());
+        assert!(
+            crate::storage::TxManager::pending_search_updates(temp.path())
+                .unwrap()
+                .is_empty()
+        );
+        ctx.search.reload().unwrap();
+        assert_eq!(ctx.search.search("committednebula", 10).unwrap().len(), 1);
+        assert!(ctx.search.search("abandonedquasar", 10).unwrap().is_empty());
+        assert!(ctx.search.is_readonly());
+
+        let head = ctx.git.repo().head().unwrap().target();
+        let repeated = inspect(&ctx, &inspection_args("recovery", true)).unwrap();
+        assert_eq!(repeated.status, "ok");
+        assert_eq!(repeated.issues_fixed, 0);
+        assert_eq!(ctx.git.repo().head().unwrap().target(), head);
+        assert!(crate::search::SearchIndex::open(temp.path().join("index")).is_ok());
+
+        // General comprehensive repair must update diagnoses emitted before
+        // the recovery pass, not retain a stale store-consistency failure.
+        std::fs::rename(&uncommitted, temp.path().join("retained-uncommitted")).unwrap();
+        db.delete_skill(&spec.metadata.id).unwrap();
+        let mut comprehensive = inspection_args("recovery", true);
+        comprehensive.check = None;
+        comprehensive.comprehensive = true;
+        let report = inspect(&ctx, &comprehensive).unwrap();
+        let consistency = report
+            .checks
+            .iter()
+            .find(|check| check.name == "store_consistency")
+            .unwrap();
+        assert_eq!(consistency.status, "fixed", "{report:?}");
+        assert!(
+            consistency
+                .messages
+                .iter()
+                .any(|message| message == "After recovery:")
+        );
+        assert!(report.is_healthy(), "{report:?}");
+    }
 
     // =========================================================================
     // Argument parsing tests

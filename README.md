@@ -796,6 +796,17 @@ while positive context expansion requires the current source and reports export
 or stale-range failures. Both cached and fresh excerpts are redacted, and these
 requests do not rewrite stored evidence or record skill usage.
 
+The `doctor` tool runs the same detailed checks and repairs as the CLI. Use
+`{"check":"recovery"}` to diagnose interrupted publications, missing SQLite
+projections of committed packages, empty search indexes, and stale temporary
+cache entries. Add `"fix":true` to recover the supported issues under the global
+publication and search-writer locks, or use `{"comprehensive":true}` to include
+recovery diagnostics with the default checks. Reports retain each check's
+messages and counts; unresolved issues set `isError: true`. Diagnostic requests
+do not initialize stores, replay journals, or perform repairs, including when a
+running server follows a replacement store. Interrupted backup restores remain
+the responsibility of `ms backup recover`.
+
 HTTP listens at `http://127.0.0.1:8080/mcp`. It binds to the loopback interface,
 validates Host and Origin, and bounds request sizes and connection admission.
 Each accepted request receives a JSON response; legacy notifications receive an
@@ -826,7 +837,8 @@ transports, including refreshing long-running servers after external writes.
 
 ```bash
 ms doctor                            # Health checks
-ms doctor --fix                      # Auto-repair issues
+ms doctor --fix                      # Recover pending transactions and publications
+ms doctor --comprehensive --fix      # Also restore committed packages and derived search
 ms backup create                     # Snapshot ms state
 ms backup list                       # List backups
 ms backup diff before                # Preview archived packages a restore would add, replace, or remove

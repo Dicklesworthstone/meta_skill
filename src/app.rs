@@ -187,6 +187,9 @@ impl AppContext {
 
     pub fn from_cli(cli: &crate::cli::Cli) -> Result<Self> {
         let (ms_root, config_path) = Self::paths_from_cli(cli)?;
+        let doctor = matches!(&cli.command, crate::cli::Commands::Doctor(_));
+        // A fresh process has no coherent handles for an interrupted restore.
+        // Doctor's in-process guard only inspects contexts opened beforehand.
         crate::cli::commands::backup::ensure_no_pending_restore(&ms_root)?;
         let config = Config::load(cli.config.as_deref(), &ms_root)?;
 
@@ -204,7 +207,8 @@ impl AppContext {
         crate::cli::output::set_robot_include_metadata(config.robot.include_metadata);
         let robot_mode = output_format != OutputFormat::Human;
 
-        if config.update.auto_check
+        if !doctor
+            && config.update.auto_check
             && !matches!(cli.command, crate::cli::Commands::Update(_))
             && crate::cli::commands::update::is_update_check_due(&ms_root, &config.update)
         {
@@ -219,7 +223,10 @@ impl AppContext {
         // views before a command can observe partially finalized state.
         // Acquire the global lock before opening recovery's writable stores.
         let archive_path = ms_root.join("archive");
-        let needs_write_recovery = Self::has_pending_write_recovery(&ms_root)?;
+        // Doctor validates its requested check before deciding whether to repair.
+        // Even --fix must reach that engine without consuming a journal or
+        // waiting for another writer during application startup.
+        let needs_write_recovery = !doctor && Self::has_pending_write_recovery(&ms_root)?;
         let recovery_lock = if needs_write_recovery {
             Some(crate::storage::GlobalLock::acquire(&ms_root)?)
         } else {
@@ -237,7 +244,9 @@ impl AppContext {
             _ => false,
         };
         let preview_suggestions = matches!(&cli.command, crate::cli::Commands::Suggest(args) if args.pack.is_some() && !args.load);
-        let db_readonly_preferred = load_without_tracking || preview_suggestions
+        let db_readonly_preferred = doctor
+            || load_without_tracking
+            || preview_suggestions
             || matches!(&cli.command, crate::cli::Commands::Migrate(args) if args.check)
             || matches!(&cli.command, crate::cli::Commands::Meta(args)
                 if matches!(&args.command, crate::cli::commands::meta::MetaCommand::Update(update) if update.dry_run))
@@ -285,10 +294,27 @@ impl AppContext {
                 &cli.command,
                 crate::cli::Commands::Index(args) if args.watch
             );
-        let db = if db_readonly_preferred && !needs_write_recovery {
+        let db = if doctor {
+            Database::open_existing_readonly(ms_root.join("ms.db"))?
+        } else if db_readonly_preferred && !needs_write_recovery {
             Database::open_readonly(ms_root.join("ms.db"))?
         } else {
             Database::open(ms_root.join("ms.db"))?
+        };
+        let git = if doctor {
+            GitArchive::open_existing_readonly(archive_path)?
+        } else {
+            GitArchive::open(archive_path)?
+        };
+        let search = if doctor {
+            // The general helper creates missing indexes. Diagnostics must
+            // preserve missing/corrupt state for an explicit repair command.
+            SearchIndex::open_readonly(ms_root.join("index"))?
+        } else {
+            open_search_index(
+                &ms_root.join("index"),
+                search_readonly_preferred && !needs_write_recovery,
+            )?
         };
 
         let mut context = Self {
@@ -296,11 +322,8 @@ impl AppContext {
             config_path,
             config,
             db: Arc::new(db),
-            git: Arc::new(GitArchive::open(archive_path)?),
-            search: Arc::new(open_search_index(
-                &ms_root.join("index"),
-                search_readonly_preferred && !needs_write_recovery,
-            )?),
+            git: Arc::new(git),
+            search: Arc::new(search),
             cache: Arc::new(CacheLayer::new()),
             robot_mode,
             output_format,

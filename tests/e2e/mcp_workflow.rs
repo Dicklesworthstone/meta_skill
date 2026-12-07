@@ -2619,6 +2619,353 @@ fn test_mcp_config_tool_cannot_write() -> Result<()> {
     Ok(())
 }
 
+mod doctor_inspection {
+    use super::*;
+    use ms::search::SearchIndex;
+    use ms::storage::{Database, GlobalLock, TxManager};
+
+    fn payload(response: &McpResponse) -> Result<Value> {
+        assert!(response.is_success(), "{}", response.raw);
+        assert!(!response.contains_ansi(), "{}", response.raw);
+        Ok(serde_json::from_str(
+            response.tool_text().expect("structured doctor report"),
+        )?)
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "Windows cannot replace a store with live handles")]
+    fn test_mcp_doctor_reads_replacement_without_initializing_it() -> Result<()> {
+        let fixture = setup_mcp_fixture("mcp_doctor_old_generation")?;
+        let replacement = setup_mcp_fixture("mcp_doctor_new_generation")?;
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+
+        let origin = Database::open(replacement.ms_root.join("ms.db"))?
+            .get_skill_origin("rust-error-handling")?
+            .expect("replacement source origin");
+        std::fs::rename(&origin.0, replacement.root.join("retained-origin.md"))?;
+        let archive = replacement.ms_root.join("archive");
+        {
+            let repo = git2::Repository::open(&archive)?;
+            repo.config()?.set_bool("core.fsyncObjectFiles", false)?;
+        }
+        for name in ["builds", "bundles"] {
+            if archive.join(name).exists() {
+                std::fs::rename(archive.join(name), replacement.root.join(name))?;
+            }
+        }
+        let config = std::fs::read(archive.join(".git/config"))?;
+        let previous = fixture.root.join("previous-ms-generation");
+        std::fs::rename(&fixture.ms_root, &previous)?;
+        std::fs::rename(&replacement.ms_root, &fixture.ms_root)?;
+
+        let response = client.call_tool("doctor", json!({"check": "unknown", "fix": true}))?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+        assert!(response.tool_text().unwrap().contains("Unknown check"));
+        let response = client.call_tool("doctor", json!({"check": "origins", "fix": false}))?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+        let report = payload(&response)?;
+        assert_eq!(report["issues_found"], 1);
+        assert!(response.tool_text().unwrap().contains(&origin.0));
+        assert_eq!(
+            std::fs::read(fixture.ms_root.join("archive/.git/config"))?,
+            config,
+            "diagnosis must not enable Git writes while reopening a generation"
+        );
+        for name in ["builds", "bundles"] {
+            assert!(!fixture.ms_root.join("archive").join(name).exists());
+        }
+
+        // A temporary diagnostic view must not make the persistent server's
+        // ordinary tools read-only or leave them attached to the old generation.
+        let response = client.call_tool(
+            "feedback",
+            json!({"skill_id": "rust-testing", "helpful": true}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        client.kill();
+        assert_eq!(
+            Database::open(fixture.ms_root.join("ms.db"))?.count_skill_feedback("rust-testing")?,
+            1
+        );
+        assert_eq!(
+            Database::open(previous.join("ms.db"))?.count_skill_feedback("rust-testing")?,
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_mcp_doctor_matches_cli_and_preserves_unrepaired_diagnostics() -> Result<()> {
+        let mut fixture = setup_mcp_fixture("mcp_doctor_diagnostics")?;
+        let db_path = fixture.ms_root.join("ms.db");
+        let origin = Database::open(&db_path)?
+            .get_skill_origin("rust-error-handling")?
+            .expect("indexed source origin");
+        std::fs::rename(&origin.0, fixture.root.join("retained-origin.md"))?;
+        let cache = fixture.ms_root.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        let stale = cache.join("unfinished.tmp");
+        std::fs::write(&stale, "retain until recovery is requested")?;
+
+        let cli = fixture.run_ms(&["--robot", "doctor", "--check", "origins"]);
+        fixture.assert_success(&cli, "CLI reports missing origins");
+        let expected: Value = serde_json::from_str(&cli.stdout)?;
+        assert_eq!(expected["status"], "issues");
+        assert_eq!(expected["issues_found"], 1);
+        assert_eq!(expected["issues_fixed"], 0);
+
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let tools = client.list_tools()?;
+        let schema = &tools.result().unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "doctor")
+            .unwrap()["inputSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(
+            schema["properties"]["check"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("recovery"))
+        );
+        assert_eq!(schema["properties"]["comprehensive"]["default"], false);
+
+        let response = client.call_tool("doctor", json!({"check": "origins"}))?;
+        assert!(
+            response.tool_is_error(),
+            "unresolved issues must be actionable"
+        );
+        let report = payload(&response)?;
+        assert_eq!(report, expected);
+        assert_eq!(report["checks"][0]["name"], "origins");
+        assert!(
+            report["checks"][0]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message.as_str().unwrap().contains(&origin.0))
+        );
+        assert!(
+            response
+                .tool_text()
+                .unwrap()
+                .contains("rust-error-handling")
+        );
+        assert!(
+            stale.exists(),
+            "a selected diagnostic cannot clean unrelated cache"
+        );
+
+        for arguments in [
+            json!({"fix": "true"}),
+            json!({"check": true}),
+            json!({"check": ""}),
+            json!({"check": "unknown", "fix": true}),
+            json!({"comprehensive": "true", "fix": true}),
+            json!({"break_lock": true, "fix": true}),
+            json!({"fix": true, "unexpected": true}),
+            json!([]),
+        ] {
+            let response = client.call_tool("doctor", arguments)?;
+            assert!(response.tool_is_error(), "{}", response.raw);
+            assert!(stale.exists(), "invalid arguments must precede any repair");
+        }
+
+        let response = client.call_tool("doctor", json!({"check": "origins", "fix": true}))?;
+        assert!(
+            response.tool_is_error(),
+            "unrepairable origins must remain issues"
+        );
+        let report = payload(&response)?;
+        assert_eq!(report["fix_requested"], true);
+        assert_eq!(report["issues_found"], 1);
+        assert_eq!(report["issues_fixed"], 0);
+        assert_eq!(report["checks"][0]["status"], "issues");
+        assert!(stale.exists());
+
+        let response = client.call_tool("doctor", json!({"check": "database"}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        assert_eq!(payload(&response)?["checks"][0]["name"], "database");
+        client.kill();
+        let db = Database::open(&db_path)?;
+        assert!(db.get_skill("rust-error-handling")?.is_some());
+        assert_eq!(db.count_skill_usage("rust-error-handling")?, 0);
+        assert_eq!(db.count_skill_feedback("rust-error-handling")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn test_mcp_doctor_repairs_publication_and_cache_under_writer_guards() -> Result<()> {
+        let fixture = setup_mcp_fixture("mcp_doctor_recovery")?;
+        let db_path = fixture.ms_root.join("ms.db");
+        let index_path = fixture.ms_root.join("index");
+        let cache = fixture.ms_root.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        let stale = cache.join("unfinished.tmp");
+        let valid = cache.join("retained.bin");
+        std::fs::write(&stale, "incomplete cached content")?;
+        std::fs::write(&valid, "valid cached content")?;
+
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        {
+            let _lock = GlobalLock::acquire(&fixture.ms_root)?;
+            SearchIndex::open(&index_path)?.replace_skills(&[])?;
+        }
+        let response = client.call_tool("doctor", json!({"check": "recovery"}))?;
+        assert!(
+            response.tool_is_error(),
+            "empty derived search must be diagnosed"
+        );
+        assert_eq!(payload(&response)?["issues_fixed"], 0);
+        assert!(stale.exists());
+        assert!(SearchIndex::open_readonly(&index_path)?.is_empty());
+        let response =
+            client.call_tool("search", json!({"query": "error", "search_type": "bm25"}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let empty: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert!(empty["results"].as_array().unwrap().is_empty());
+
+        // Simulate an interrupted publication after this server opened its
+        // handles. A diagnostic request must retain both the journal and the
+        // missing SQLite projection instead of silently running preflight repair.
+        {
+            let _lock = GlobalLock::acquire(&fixture.ms_root)?;
+            Database::open(&db_path)?.delete_skill("rust-error-handling")?;
+            TxManager::mark_search_pending(&fixture.ms_root, &["*".to_string()])?;
+        }
+        let pending = TxManager::pending_search_updates(&fixture.ms_root)?;
+        assert!(!pending.is_empty());
+        let response = client.call_tool("doctor", json!({"check": "recovery", "fix": "true"}))?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+        assert_eq!(
+            TxManager::pending_search_updates(&fixture.ms_root)?,
+            pending
+        );
+        let response = client.call_tool("doctor", json!({"check": "recovery", "fix": false}))?;
+        assert!(response.tool_is_error(), "{}", response.raw);
+        let diagnosed = payload(&response)?;
+        assert_eq!(diagnosed["fix_requested"], false);
+        assert_eq!(diagnosed["issues_fixed"], 0);
+        assert!(diagnosed["issues_found"].as_u64().unwrap() >= 2);
+        assert_eq!(
+            TxManager::pending_search_updates(&fixture.ms_root)?,
+            pending
+        );
+        assert!(
+            Database::open(&db_path)?
+                .get_skill("rust-error-handling")?
+                .is_none()
+        );
+        assert!(stale.exists());
+
+        {
+            let _lock = GlobalLock::acquire(&fixture.ms_root)?;
+            let response = client.call_tool("doctor", json!({"check": "recovery", "fix": true}))?;
+            assert!(
+                response.tool_is_error(),
+                "a live global writer must block repair"
+            );
+            assert!(response.tool_text().unwrap().contains("lock"));
+            assert!(stale.exists());
+            assert_eq!(
+                TxManager::pending_search_updates(&fixture.ms_root)?,
+                pending
+            );
+        }
+        {
+            let _writer = SearchIndex::open(&index_path)?;
+            let response = client.call_tool("doctor", json!({"check": "recovery", "fix": true}))?;
+            assert!(
+                response.tool_is_error(),
+                "a live search writer must block repair"
+            );
+            assert!(
+                Database::open(&db_path)?
+                    .get_skill("rust-error-handling")?
+                    .is_none()
+            );
+            assert!(
+                stale.exists(),
+                "writer admission must precede cache mutation"
+            );
+            assert_eq!(
+                TxManager::pending_search_updates(&fixture.ms_root)?,
+                pending
+            );
+        }
+
+        let response = client.call_tool("doctor", json!({"check": "recovery", "fix": true}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let repaired = payload(&response)?;
+        assert_eq!(repaired["fix_requested"], true);
+        assert_eq!(repaired["status"], "fixed");
+        assert!(repaired["issues_fixed"].as_u64().unwrap() > 0);
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read_to_string(&valid)?, "valid cached content");
+        assert!(TxManager::pending_search_updates(&fixture.ms_root)?.is_empty());
+        let db = Database::open(&db_path)?;
+        assert!(db.get_skill("rust-error-handling")?.is_some());
+        assert!(db.get_embedding("rust-error-handling")?.is_some());
+        drop(db);
+        assert!(!SearchIndex::open_readonly(&index_path)?.is_empty());
+
+        // Use the same query that was empty before repair: the existing native
+        // reader and its query cache must observe the newly published documents.
+        let response =
+            client.call_tool("search", json!({"query": "error", "search_type": "bm25"}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let searched: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert!(
+            searched["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|result| result["id"] == "rust-error-handling")
+        );
+        let response = client.call_tool("doctor", json!({"check": "recovery", "fix": true}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let repeated = payload(&response)?;
+        assert_eq!(repeated["issues_found"], 0);
+        assert_eq!(repeated["issues_fixed"], 0);
+        let response = client.call_tool("doctor", json!({"comprehensive": true}))?;
+        let comprehensive = payload(&response)?;
+        assert_eq!(comprehensive["comprehensive"], true);
+        assert!(
+            comprehensive["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|check| check["name"] == "recovery")
+        );
+
+        // An interrupted backup restore belongs to its dedicated recovery
+        // protocol. Doctor must leave its journal and state untouched.
+        let restore = fixture.ms_root.join("restore.pending.json");
+        std::fs::write(&restore, "retained interrupted-restore journal")?;
+        std::fs::write(&stale, "retain while restore is unresolved")?;
+        for fix in [false, true] {
+            let response = client.call_tool("doctor", json!({"check": "recovery", "fix": fix}))?;
+            assert!(response.tool_is_error(), "{}", response.raw);
+            assert!(response.tool_text().unwrap().contains("interrupted"));
+            assert_eq!(
+                std::fs::read_to_string(&restore)?,
+                "retained interrupted-restore journal"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&stale)?,
+                "retain while restore is unresolved"
+            );
+        }
+        assert!(client.request("ping", json!({}))?.is_success());
+        client.kill();
+        Ok(())
+    }
+}
+
 #[test]
 fn test_mcp_doctor_tool() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_doctor_tool")?;

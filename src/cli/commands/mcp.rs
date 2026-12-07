@@ -646,13 +646,29 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "doctor".to_string(),
-            description: "Run health checks on the ms installation".to_string(),
+            description: "Run installation diagnostics and optionally repair recoverable state. Returns detailed checks and marks remaining issues as a tool error.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "fix": {
                         "type": "boolean",
-                        "description": "Attempt to fix issues",
+                        "description": "Attempt real repairs under the global writer lock; false only diagnoses",
+                        "default": false
+                    },
+                    "check": {
+                        "type": "string",
+                        "enum": [
+                            "db", "database", "git", "archive", "stores", "consistency",
+                            "transactions", "safety", "security", "recovery", "perf",
+                            "output", "output-mode", "origins", "blobs", "requirements",
+                            "tools", "layers", "beads"
+                        ],
+                        "description": "Run only this check; recovery includes durable publications, search and cache"
+                    },
+                    "comprehensive": {
+                        "type": "boolean",
+                        "description": "Include recovery diagnostics alongside the default installation checks",
                         "default": false
                     }
                 }
@@ -1551,7 +1567,12 @@ fn handle_request(
 
     // Protocol discovery and ping remain usable while a rebuild is in progress,
     // but no tool may read stale data or mutate an orphaned store.
-    if request.method == "tools/call" {
+    if request.method == "tools/call"
+        && request.params.get("name").and_then(Value::as_str) != Some("doctor")
+    {
+        // Doctor validates its request and opens an isolated, strictly read-only
+        // view of the current stores. Generic reopening can initialize stores
+        // or replay journals, so it must not precede a diagnostic-only request.
         if let Err(error) = maybe_reopen_stores(ctx, opened, debug) {
             return (!notification).then(|| {
                 JsonRpcResponse::error(
@@ -2087,50 +2108,30 @@ fn handle_tool_show(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoctorToolArgs {
+    #[serde(default)]
+    fix: bool,
+    check: Option<String>,
+    #[serde(default)]
+    comprehensive: bool,
+}
+
 fn handle_tool_doctor(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let fix = args
-        .get("fix")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-
-    // Basic health checks
-    let mut checks = Vec::new();
-
-    // Check database - just try to list skills
-    let db_ok = ctx.db.list_skills(1, 0).is_ok();
-    checks.push(serde_json::json!({
-        "name": "database",
-        "status": if db_ok { "ok" } else { "error" },
-        "message": if db_ok { "SQLite database accessible" } else { "Database connection failed" }
-    }));
-
-    // Check search index - try a simple search
-    let search_ok = ctx.search.search("test", 1).is_ok();
-    checks.push(serde_json::json!({
-        "name": "search_index",
-        "status": if search_ok { "ok" } else { "error" },
-        "message": if search_ok { "Tantivy index accessible" } else { "Search index failed" }
-    }));
-
-    // Check git archive - just check if root exists
-    let git_ok = ctx.git.root().exists();
-    checks.push(serde_json::json!({
-        "name": "git_archive",
-        "status": if git_ok { "ok" } else { "error" },
-        "message": if git_ok { "Git archive accessible" } else { "Git archive failed" }
-    }));
-
-    let all_ok = checks
-        .iter()
-        .all(|c| c.get("status").and_then(|s| s.as_str()) == Some("ok"));
-
-    let output = serde_json::json!({
-        "status": if all_ok { "healthy" } else { "unhealthy" },
-        "fix_requested": fix,
-        "checks": checks
-    });
-
-    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+    let args: DoctorToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid doctor parameters: {err}")))?;
+    let report = super::doctor::inspect(
+        ctx,
+        &super::doctor::DoctorArgs {
+            fix: args.fix,
+            check: args.check,
+            comprehensive: args.comprehensive,
+            check_lock: false,
+            break_lock: false,
+        },
+    )?;
+    ToolResult::diagnostic(&report, report.is_healthy())
 }
 
 fn handle_tool_lint(ctx: &AppContext, args: &Value) -> Result<ToolResult> {

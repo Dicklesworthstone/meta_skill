@@ -245,6 +245,32 @@ impl Database {
         Self::open(path)
     }
 
+    /// Open an existing current-schema database for diagnostics. Unlike
+    /// `open_readonly`, this never falls back to initialization or migrations.
+    pub(crate) fn open_existing_readonly(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if !std::fs::metadata(path)?.is_file() {
+            return Err(MsError::Config(format!(
+                "Cannot inspect database {}: the path is not a regular file",
+                path.display()
+            )));
+        }
+        let conn = Connection::open_readonly(path.to_string_lossy().into_owned())?;
+        let schema_version = conn
+            .query_row("PRAGMA user_version;")?
+            .get_typed::<u32>(0)?;
+        if schema_version < migrations::SCHEMA_VERSION {
+            return Err(MsError::Config(format!(
+                "Database schema version {schema_version} is older than the required {}; diagnostic opening will not run migrations",
+                migrations::SCHEMA_VERSION
+            )));
+        }
+        Ok(Self {
+            conn,
+            schema_version,
+        })
+    }
+
     /// Write a coherent, self-contained database snapshot to a new file.
     ///
     /// The engine includes committed WAL contents and validates the resulting
@@ -2257,6 +2283,30 @@ mod tests {
     use crate::search::embeddings::HashEmbedder;
     use crate::security::AcipClassification;
     use tempfile::tempdir;
+
+    #[test]
+    fn diagnostic_open_never_creates_or_migrates_a_database() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing/ms.db");
+        assert!(Database::open_existing_readonly(&missing).is_err());
+        assert!(!dir.path().join("missing").exists());
+
+        let legacy = dir.path().join("legacy.db");
+        let conn = Connection::open(legacy.to_string_lossy().into_owned()).unwrap();
+        conn.execute_batch("CREATE TABLE retained (value TEXT); PRAGMA user_version = 1;")
+            .unwrap();
+        drop(conn);
+        let original = std::fs::read(&legacy).unwrap();
+        let error = Database::open_existing_readonly(&legacy).unwrap_err();
+        assert!(error.to_string().contains("will not run migrations"));
+        assert_eq!(std::fs::read(&legacy).unwrap(), original);
+
+        let current = dir.path().join("current.db");
+        drop(Database::open(&current).unwrap());
+        let readonly = Database::open_existing_readonly(&current).unwrap();
+        assert_eq!(readonly.schema_version(), migrations::SCHEMA_VERSION);
+        assert!(readonly.get_skill("missing").unwrap().is_none());
+    }
 
     #[test]
     fn test_database_creation_and_schema_version() {
