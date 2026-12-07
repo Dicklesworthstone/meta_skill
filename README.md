@@ -624,6 +624,30 @@ ms cross-project gaps                         # Patterns with weak/no skill matc
 ms cross-project gaps --min-score 1.0         # Treat low-scoring matches as gaps
 ```
 
+Session counts and occurrence thresholds use distinct transcript paths, so repeated
+message hits do not inflate the evidence. Search cursors are followed to fill the
+requested source limit. Ignored sessions are excluded; anti-pattern sessions are
+kept out of positive pattern learning and identified separately in coverage.
+Limits count scanned sources, including excluded sources. Incomplete scans and
+failed transcript exports return errors instead of presenting partial learning
+as complete.
+
+### Personalization from Session History
+
+```bash
+ms personalize extract --sessions 100
+ms personalize extract --project "my-project" --output ./style.json
+```
+
+Extraction uses the configured CASS binary (`cass.cass_path` or `MS_CASS_PATH`),
+deduplicates transcript sources, and respects ignored and anti-pattern session
+marks. It analyzes every eligible source within the requested limit, removes
+tainted messages, and redacts secrets before examining assistant code samples.
+The JSON result reports the actual `sessions_analyzed` and `code_samples` counts.
+Unavailable CASS, failed exports, and scans without usable code return a failure
+and preserve the existing style profile. A successful extraction replaces the
+profile atomically.
+
 ### Bundles and Distribution
 
 ```bash

@@ -8,12 +8,12 @@ use colored::Colorize;
 
 use crate::app::AppContext;
 use crate::cass::CassClient;
-use crate::cli::output::OutputFormat;
+use crate::cli::output::{OutputFormat, emit_json};
 use crate::dedup::{
     CaseStyle, CodePattern, CommentStyle, NamingConvention, PersonalizedSkill, Personalizer,
     StyleProfile,
 };
-use crate::error::Result;
+use crate::error::{MsError, Result};
 
 #[derive(Args, Debug)]
 pub struct PersonalizeArgs {
@@ -120,21 +120,17 @@ fn run_skill(ctx: &AppContext, args: &SkillArgs) -> Result<()> {
 }
 
 fn run_extract(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
-    // Check if CASS is available
-    let cass = CassClient::new();
+    if args.sessions == 0 {
+        return Err(MsError::ValidationFailed(
+            "--sessions must be greater than zero".into(),
+        ));
+    }
+    let cass = CassClient::from_context(ctx);
 
     if !cass.is_available() {
-        if ctx.output_format != OutputFormat::Human {
-            let output = serde_json::json!({
-                "status": "error",
-                "error": "CASS server is not available"
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            eprintln!("{} CASS server is not available", "✗".red());
-            eprintln!("  Start CASS or configure CASS_URL in your config");
-        }
-        return Ok(());
+        return Err(MsError::CassUnavailable(
+            "CASS binary is unavailable; configure cass.cass_path or MS_CASS_PATH".into(),
+        ));
     }
 
     if ctx.output_format == OutputFormat::Human {
@@ -145,25 +141,16 @@ fn run_extract(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
         println!();
     }
 
-    // Query recent sessions (use project filter as search query if provided)
-    let query = args.project.as_deref().unwrap_or("");
-    let sessions = cass.search(query, args.sessions)?;
-
-    if sessions.is_empty() {
-        if ctx.output_format != OutputFormat::Human {
-            let output = serde_json::json!({
-                "status": "error",
-                "error": "no sessions found"
-            });
-            println!("{}", serde_json::to_string_pretty(&output)?);
-        } else {
-            eprintln!("{} No CASS sessions found to extract style from", "✗".red());
-        }
-        return Ok(());
-    }
-
-    // Extract style from sessions
-    let style = extract_style_from_sessions(&cass, &sessions)?;
+    let query = args
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .unwrap_or("*");
+    let marks = super::cross_project::load_session_marks(&ctx.ms_root)?;
+    let sources = super::cross_project::collect_sources(&cass, query, args.sessions, &marks)?;
+    let extraction = extract_style_from_sessions(&cass, &sources, &marks)?;
+    let style = &extraction.style;
 
     // Save or output the style profile
     let output_path = args
@@ -178,25 +165,26 @@ fn run_extract(ctx: &AppContext, args: &ExtractArgs) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
     }
-    std::fs::write(&output_path, &json)?;
+    crate::core::recovery::atomic_write(std::path::Path::new(&output_path), json.as_bytes())?;
 
     if ctx.output_format != OutputFormat::Human {
         let output = serde_json::json!({
             "status": "ok",
-            "sessions_analyzed": sessions.len(),
+            "sessions_analyzed": extraction.sessions_analyzed,
+            "code_samples": extraction.code_samples,
             "style": style,
             "output_path": output_path,
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        emit_json(&output)?;
     } else {
         println!(
             "{} Style profile extracted from {} sessions",
             "✓".green(),
-            sessions.len()
+            extraction.sessions_analyzed
         );
         println!("  Saved to: {output_path}");
         println!();
-        print_style_summary(&style);
+        print_style_summary(style);
     }
 
     Ok(())
@@ -270,42 +258,70 @@ fn load_style_profile(ctx: &AppContext, path: Option<&str>) -> Result<StyleProfi
     Ok(StyleProfile::default())
 }
 
-/// Extract style profile from CASS sessions
+struct StyleExtraction {
+    style: StyleProfile,
+    sessions_analyzed: usize,
+    code_samples: usize,
+}
+
+/// Extract from independent, allowed sources. A failed or empty scan must not
+/// replace a learned profile with fabricated default preferences.
 fn extract_style_from_sessions(
     cass: &CassClient,
-    sessions: &[crate::cass::SessionMatch],
-) -> Result<StyleProfile> {
+    sources: &[super::cross_project::MatchedSource],
+    marks: &[super::cross_project::SessionMarkRecord],
+) -> Result<StyleExtraction> {
     let mut style = StyleProfile::default();
     let mut code_samples: Vec<String> = Vec::new();
+    let mut sessions_analyzed = 0;
 
-    // Collect code samples from sessions
-    for session_match in sessions.iter().take(10) {
-        if let Ok(session) = cass.get_session(&session_match.path) {
-            for msg in &session.messages {
-                // Look for code blocks in assistant messages
-                if msg.role == "assistant" {
-                    code_samples.extend(extract_code_blocks(&msg.content));
-                }
+    for source in sources {
+        if source.excludes_positive_evidence(marks) {
+            continue;
+        }
+        let session = cass.get_session(&source.matched.path)?;
+        if marks.iter().any(|mark| {
+            mark.excludes_positive_evidence()
+                && (mark.session_id == session.id || mark.session_id == session.path)
+        }) {
+            continue;
+        }
+        let clean = crate::cass::mining::without_tainted_messages(&session, false);
+        let clean = crate::cass::mining::with_secrets_redacted(&clean);
+        sessions_analyzed += 1;
+        for msg in &clean.messages {
+            if msg.role == "assistant" {
+                code_samples.extend(
+                    extract_code_blocks(&msg.content)
+                        .into_iter()
+                        .filter(|sample| !sample.trim().is_empty()),
+                );
             }
         }
     }
 
-    // Analyze code samples for patterns
-    if !code_samples.is_empty() {
-        style.naming = analyze_naming_conventions(&code_samples);
-        style.patterns = analyze_code_patterns(&code_samples);
-        style.comment_style = analyze_comment_style(&code_samples);
-        style.language_prefs.insert(
-            "default".to_string(),
-            crate::dedup::LanguagePrefs {
-                error_handling: style.patterns.first().map(|p| p.name.clone()),
-                async_patterns: None,
-                test_framework: None,
-            },
-        );
+    if code_samples.is_empty() {
+        return Err(MsError::ValidationFailed(
+            "No usable assistant code samples found in eligible CASS sessions; the style profile was not updated".into(),
+        ));
     }
+    style.naming = analyze_naming_conventions(&code_samples);
+    style.patterns = analyze_code_patterns(&code_samples);
+    style.comment_style = analyze_comment_style(&code_samples);
+    style.language_prefs.insert(
+        "default".to_string(),
+        crate::dedup::LanguagePrefs {
+            error_handling: style.patterns.first().map(|p| p.name.clone()),
+            async_patterns: None,
+            test_framework: None,
+        },
+    );
 
-    Ok(style)
+    Ok(StyleExtraction {
+        style,
+        sessions_analyzed,
+        code_samples: code_samples.len(),
+    })
 }
 
 /// Extract code blocks from markdown content
