@@ -768,7 +768,7 @@ impl TxManager {
             Option<&AssetSnapshot>,
         )],
     ) -> Result<()> {
-        self.write_skill_packages_with_message(skills, None)
+        self.write_skill_packages_with_message(skills, None, || Ok(()))
     }
 
     pub(crate) fn write_skill_packages_with_message(
@@ -780,6 +780,7 @@ impl TxManager {
             Option<&AssetSnapshot>,
         )],
         message: Option<&str>,
+        prepare_source: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         if skills.is_empty() {
             return Ok(());
@@ -793,6 +794,8 @@ impl TxManager {
         // Reconcile older attempts before capturing the exact record that this
         // publication must restore if its Git commit does not complete.
         self.recover()?;
+        // Prepare this release only after settling previous publications.
+        prepare_source()?;
         let entries: Vec<BatchSkillEntry> = skills
             .iter()
             .map(|(spec, layer, evidence, assets)| {
@@ -1482,6 +1485,7 @@ impl TxManager {
             }
         }
 
+        crate::storage::release_source::recover(&self.ms_root, &self.db, &self.git)?;
         if report.had_work() || canonical_publications > 0 {
             info!(
                 "Recovery complete: {} rolled back, {} completed, {} orphaned files cleaned, {} canonical publications recovered",

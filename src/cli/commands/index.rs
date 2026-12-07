@@ -211,14 +211,15 @@ fn index_once(
             }
             Err(error) => return Err(error),
         };
-        if AppContext::has_pending_write_recovery(&fresh.ms_root)? {
-            fresh.recover_pending_writes()?;
-        }
         &fresh
     } else {
         ctx
     };
 
+    // A release can have been interrupted after a waiting indexer opened its stores.
+    if AppContext::has_pending_write_recovery(&ctx.ms_root)? {
+        ctx.recover_pending_writes()?;
+    }
     let mutated_db = if ctx.output_format != OutputFormat::Human {
         index_robot(ctx, roots, args, report)?
     } else {
@@ -310,7 +311,10 @@ fn watch_and_reindex(
         polls += 1;
 
         let current_snapshot = snapshot_skill_mtimes(roots);
-        if current_snapshot != last_snapshot && index_once(ctx, roots, args, None, false)? {
+        if (current_snapshot != last_snapshot
+            || crate::storage::release_source::pending(&ctx.ms_root)?)
+            && index_once(ctx, roots, args, None, false)?
+        {
             // On contention keep the previous snapshot so this exact change
             // is retried even when the source file is never touched again.
             last_snapshot = current_snapshot;

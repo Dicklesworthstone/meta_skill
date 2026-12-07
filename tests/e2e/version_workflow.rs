@@ -721,10 +721,172 @@ fn bump_publishes_source_notes_and_companions_as_one_package_revision() -> Resul
         json!(["Remove retired option"])
     );
     let retry = fixture.run_ms(&args);
-    assert!(!retry.status.success());
+    assert!(!retry.success);
     assert_eq!(archive_head(&fixture)?, revision);
     let indexed = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&indexed, "reindex released source");
     assert_eq!(package(&fixture, "release-me")?, stored);
+    Ok(())
+}
+
+#[test]
+fn interrupted_release_source_recovers_before_indexing_and_live_watch_polls() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+
+    let mut fixture = E2EFixture::new("release_source_recovery");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    let id = "release-recovery";
+    let original = source(id, "1.0.0", "Keep the release instructions intact.");
+    let dir = write_source(&fixture, &original, "local")?.canonicalize()?;
+    write_evidence(&dir, &original, "source-recovery-session")?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index original source");
+
+    let parent = archive_head(&fixture)?;
+    let origin = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?
+        .get_skill_origin(id)?
+        .unwrap()
+        .0;
+    let marker = fixture.ms_root.join("pending-release-source.json");
+    let markdown = dir.join("SKILL.md");
+    let sidecar = dir.join("skill.spec.json");
+    let original_markdown = fs::read(&markdown)?;
+    let original_spec = fs::read(&sidecar)?;
+    let evidence = fs::read(dir.join("evidence.json"))?;
+    let blob = |bytes: &[u8]| {
+        git2::Oid::hash_object(git2::ObjectType::Blob, bytes).map(|oid| oid.to_string())
+    };
+    let mut next = original.clone();
+    next.metadata.version = "1.1.0".into();
+    let target_spec = blob(&serde_json::to_vec_pretty(&next)?)?;
+    let target_markdown = blob(ms::core::spec_lens::compile_markdown(&next).as_bytes())?;
+    let mut journal = json!({
+        "skill_id": id, "origin": origin, "directory": dir, "archive_parent": parent,
+        "spec_blob": target_spec, "message": "Release release-recovery 1.1.0: Recovery fixture",
+        "files": {
+            "markdown": {"before": blob(&original_markdown)?, "after": target_markdown},
+            "spec": {"before": blob(&original_spec)?, "after": target_spec},
+            "lens": {"before": null, "after": null},
+            "evidence": {"before": blob(&evidence)?, "after": blob(&evidence)?}
+        }
+    });
+    fs::write(&marker, serde_json::to_vec_pretty(&journal)?)?;
+    let precommit = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&precommit, "discard release intent before its commit");
+    assert!(!marker.exists());
+    assert_eq!(archive_head(&fixture)?, parent);
+    assert_eq!(fs::read(&markdown)?, original_markdown);
+    assert_eq!(fs::read(&sidecar)?, original_spec);
+
+    let bumped = fixture.run_ms(&[
+        "--robot",
+        "version",
+        "bump",
+        id,
+        "--minor",
+        "--message",
+        "Recovery fixture",
+    ]);
+    fixture.assert_success(
+        &bumped,
+        "capture an actual release commit and authoring bytes",
+    );
+    let released = archive_head(&fixture)?;
+    let released_markdown = fs::read(&markdown)?;
+    let released_spec = fs::read(&sidecar)?;
+    let repo = git2::Repository::open(fixture.ms_root.join("archive"))?;
+    let commit = repo.find_commit(git2::Oid::from_str(&released)?)?;
+    assert_eq!(commit.parent_id(0)?.to_string(), parent);
+    let tree = commit.tree()?;
+    let spec_blob = tree
+        .get_path(
+            &PathBuf::from("skills/by-id")
+                .join(id)
+                .join("skill.spec.json"),
+        )?
+        .id();
+    journal["spec_blob"] = json!(spec_blob.to_string());
+    journal["message"] = json!(String::from_utf8_lossy(commit.message_bytes()));
+    for (key, file) in [
+        ("markdown", "SKILL.md"),
+        ("spec", "skill.spec.json"),
+        ("lens", "spec.lens.json"),
+        ("evidence", "evidence.json"),
+    ] {
+        let path = dir.join(file);
+        journal["files"][key]["after"] = if path.try_exists()? {
+            json!(blob(&fs::read(path)?)?)
+        } else {
+            Value::Null
+        };
+    }
+    let published = serde_json::to_vec_pretty(&journal)?;
+    fs::write(&markdown, &original_markdown)?;
+    let concurrent = b"independent source edit made after the release";
+    fs::write(&sidecar, concurrent)?;
+    fs::write(&marker, &published)?;
+    let conflict = fixture.run_ms(&["--robot", "index"]);
+    assert!(
+        !conflict.success,
+        "a changed source must hold back indexing"
+    );
+    assert_eq!(fs::read(&sidecar)?.as_slice(), concurrent);
+    assert_eq!(fs::read(&markdown)?, original_markdown);
+    assert_eq!(fs::read(&marker)?, published);
+    assert_eq!(archive_head(&fixture)?, released);
+
+    fs::write(&sidecar, &released_spec)?;
+    let recovered = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(
+        &recovered,
+        "finish a partially applied release before indexing",
+    );
+    assert!(!marker.exists());
+    assert_eq!(fs::read(&markdown)?, released_markdown);
+    assert_eq!(fs::read(&sidecar)?, released_spec);
+    assert_eq!(archive_head(&fixture)?, released);
+
+    // Wait for the first indexing pass to finish so this interruption can
+    // only be repaired by the next pass in an already-running process.
+    let mut watcher = Command::new(env!("CARGO_BIN_EXE_ms"))
+        .args(["--output-format", "human", "index", "--watch"])
+        .current_dir(&fixture.root)
+        .env("HOME", &fixture.root)
+        .env("MS_ROOT", &fixture.ms_root)
+        .env("MS_CONFIG", &fixture.config_path)
+        .env("MS_WATCH_MAX_POLLS", "3")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdout = BufReader::new(watcher.stdout.take().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(
+            stdout.read_line(&mut line)? > 0,
+            "watcher exited before the initial pass finished"
+        );
+        if line.contains("Watching ") {
+            break;
+        }
+    }
+    {
+        let _lock = ms::storage::GlobalLock::acquire(&fixture.ms_root)?;
+        fs::write(&marker, &published)?;
+        fs::write(&markdown, &original_markdown)?;
+        fs::File::open(&markdown)?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3))?;
+    }
+    let mut remaining = String::new();
+    stdout.read_to_string(&mut remaining)?;
+    assert!(watcher.wait()?.success(), "{remaining}");
+    assert!(
+        !marker.exists(),
+        "watcher did not consume the release intent"
+    );
+    assert_eq!(fs::read(markdown)?, released_markdown);
+    assert_eq!(fs::read(sidecar)?, released_spec);
+    assert_eq!(archive_head(&fixture)?, released);
     Ok(())
 }

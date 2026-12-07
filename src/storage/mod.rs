@@ -5,6 +5,7 @@
 pub mod conn;
 pub mod git;
 pub mod migrations;
+pub(crate) mod release_source;
 pub mod sqlite;
 pub mod sqlite_compat;
 pub mod tombstone;

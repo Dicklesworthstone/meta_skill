@@ -150,6 +150,16 @@ pub(super) fn run(ctx: &AppContext, args: &VersionBumpArgs) -> Result<()> {
     }
 
     let source_path = edit::indexed_authoring_path(ctx, &args.skill)?;
+    let snapshot = if args.dry_run {
+        None
+    } else {
+        crate::storage::release_source::Snapshot::capture(
+            &ctx.db,
+            &ctx.git,
+            &args.skill,
+            &source_path,
+        )?
+    };
     let contents = std::fs::read_to_string(&source_path)?;
     let (source, evidence) = edit::read_authoring_source(&source_path, &contents)?;
     if source.metadata.id != args.skill {
@@ -179,7 +189,10 @@ pub(super) fn run(ctx: &AppContext, args: &VersionBumpArgs) -> Result<()> {
             &source,
             &updated,
             evidence,
-            Some(&message),
+            Some(edit::Release {
+                message: &message,
+                source: snapshot.as_ref(),
+            }),
         )?;
         Some(ctx.git.repo().head()?.peel_to_commit()?.id().to_string())
     };

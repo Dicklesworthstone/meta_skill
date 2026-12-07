@@ -155,7 +155,11 @@ impl AppContext {
         let canonical = GitArchive::has_pending_publications(&archive)?;
         let transactions = TxManager::has_pending_records(ms_root)?;
         let search = !TxManager::pending_search_updates(ms_root)?.is_empty();
-        Ok(bundles || canonical || transactions || search)
+        Ok(bundles
+            || canonical
+            || transactions
+            || search
+            || crate::storage::release_source::pending(ms_root)?)
     }
 
     /// Finish publication and its derived search views under the caller's

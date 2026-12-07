@@ -203,6 +203,11 @@ pub(super) fn read_authoring_source(
     }
 }
 
+pub(super) struct Release<'a> {
+    pub message: &'a str,
+    pub source: Option<&'a crate::storage::release_source::Snapshot>,
+}
+
 /// Publish a checked authoring change while the caller holds the global writer lock.
 pub(super) fn publish_skill_change(
     ctx: &AppContext,
@@ -210,7 +215,7 @@ pub(super) fn publish_skill_change(
     spec: &SkillSpec,
     updated_spec: &SkillSpec,
     evidence: Option<SkillEvidenceIndex>,
-    message: Option<&str>,
+    release: Option<Release<'_>>,
 ) -> Result<()> {
     let package = skill_md.file_name().is_some_and(|name| name == "SKILL.md");
     let skill_dir = skill_md
@@ -256,25 +261,23 @@ pub(super) fn publish_skill_change(
             "edited ID already belongs to an indexed skill".into(),
         ));
     }
+    let mut files = vec![(skill_md.to_owned(), formatted.as_bytes())];
+    if package {
+        files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
+        if let Some(json) = &lens_json {
+            files.push((lens_path, json.as_bytes()));
+        }
+        if let Some(json) = &evidence_json {
+            files.push((skill_dir.join("evidence.json"), json.as_bytes()));
+        }
+    }
     publish_with_source(
         ctx,
         skill_md,
         updated_spec,
         next_evidence.as_ref(),
-        message,
-        || {
-            let mut files = vec![(skill_md.to_path_buf(), formatted.as_bytes())];
-            if package {
-                files.push((skill_dir.join("skill.spec.json"), spec_json.as_bytes()));
-                if let Some(json) = &lens_json {
-                    files.push((lens_path, json.as_bytes()));
-                }
-                if let Some(json) = &evidence_json {
-                    files.push((skill_dir.join("evidence.json"), json.as_bytes()));
-                }
-            }
-            write_source_files(&files)
-        },
+        release,
+        &files,
     )?;
     Ok(())
 }
@@ -287,7 +290,7 @@ pub(super) fn publish_indexed_skill(
     spec: &SkillSpec,
     source_evidence: Option<&SkillEvidenceIndex>,
 ) -> Result<bool> {
-    publish_with_source(ctx, markdown, spec, source_evidence, None, || Ok(()))
+    publish_with_source(ctx, markdown, spec, source_evidence, None, &[])
 }
 
 fn publish_with_source(
@@ -295,12 +298,17 @@ fn publish_with_source(
     markdown: &Path,
     spec: &SkillSpec,
     source_evidence: Option<&SkillEvidenceIndex>,
-    message: Option<&str>,
-    write_source: impl FnOnce() -> Result<()>,
+    release: Option<Release<'_>>,
+    files: &[(PathBuf, &[u8])],
 ) -> Result<bool> {
     let id = &spec.metadata.id;
     let Some(existing) = ctx.db.get_skill(id)? else {
-        write_source()?;
+        if release.is_some() {
+            return Err(MsError::ValidationFailed(format!(
+                "indexed origin changed for {id}"
+            )));
+        }
+        write_source_files(files)?;
         return Ok(false);
     };
     let editing_archive = ctx
@@ -312,7 +320,12 @@ fn publish_with_source(
         && ctx.db.get_skill_origin(id)?.is_some()
         && !ctx.db.skill_came_from(id, markdown)?
     {
-        write_source()?;
+        if release.is_some() {
+            return Err(MsError::ValidationFailed(format!(
+                "indexed origin changed for {id}"
+            )));
+        }
+        write_source_files(files)?;
         return Ok(false);
     }
     ctx.require_writable_search()?;
@@ -343,10 +356,14 @@ fn publish_with_source(
     } else {
         None
     };
-    // The archive transaction itself writes its package. For an external
-    // source, fail a grouped source write before changing the active registry.
-    if !editing_archive {
-        write_source()?;
+    if let Some(release) = &release {
+        if editing_archive == release.source.is_some() {
+            return Err(MsError::ValidationFailed(format!(
+                "authoring source changed for {id}"
+            )));
+        }
+    } else if !editing_archive {
+        write_source_files(files)?;
     }
     let publication = tx_mgr
         .write_skill_packages_with_message(
@@ -356,15 +373,30 @@ fn publish_with_source(
                 source_evidence.or(archived.as_ref()),
                 assets.as_ref(),
             )],
-            message,
+            release.as_ref().map(|r| r.message),
+            || match &release {
+                Some(Release {
+                    source: Some(snapshot),
+                    message,
+                }) => snapshot.prepare(&ctx.ms_root, &ctx.db, &ctx.git, spec, message, files),
+                _ => Ok(()),
+            },
         )
-        .and_then(|()| super::index::refresh_published_skill(ctx, std::slice::from_ref(id)));
+        .and_then(|()| {
+            if !editing_archive && release.is_some() {
+                crate::storage::release_source::recover(&ctx.ms_root, &ctx.db, &ctx.git)?;
+            }
+            super::index::refresh_published_skill(ctx, std::slice::from_ref(id))
+        });
     if editing_archive {
         publication?;
     } else {
         publication.map_err(|error| {
-            let recovery = if message.is_some() {
-                format!("Check ms version history {id}. If the release is absent, retry ms version bump {id} --to {} with the original release notes.", spec.metadata.version)
+            let recovery = if release.is_some() {
+                format!(
+                    "Recovery checks the archive commit before updating {}. Inspect skills/by-id/{id} in {} for the released contents. If the release is absent, retry --to {} with the original release notes.",
+                    markdown.display(), ctx.git.root().display(), spec.metadata.version
+                )
             } else {
                 format!("After correcting the cause, run ms edit on {} and save the source unchanged to retry the archive and search updates.", markdown.display())
             };
