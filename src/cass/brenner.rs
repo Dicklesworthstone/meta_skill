@@ -173,7 +173,7 @@ fn guided_source_fields(message: &SessionMessage) -> impl Iterator<Item = (&'sta
         })
 }
 
-fn guided_source_excerpt(message: &SessionMessage) -> String {
+fn guided_message_excerpt(message: &SessionMessage) -> String {
     // Join fields without copying full command output before applying the cap.
     guided_source_fields(message)
         .flat_map(|(label, text)| std::iter::once('\n').chain(label.chars()).chain(text.chars()))
@@ -195,7 +195,7 @@ impl SelectedSession {
         MoveEvidence {
             session_id: self.session.id.clone(),
             message_indices: vec![msg.index],
-            excerpt: guided_source_excerpt(msg),
+            excerpt: guided_message_excerpt(msg),
             notes: None,
         }
     }
@@ -1890,7 +1890,7 @@ pub fn run_interactive(
                             "  @{} [{}] {}",
                             msg.index,
                             msg.role,
-                            crate::utils::format::truncate_string(&guided_source_excerpt(msg), 100)
+                            crate::utils::format::truncate_string(&guided_message_excerpt(msg), 100)
                         );
                     }
                 }
