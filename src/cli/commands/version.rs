@@ -54,10 +54,10 @@ pub struct VersionDiffArgs {
     /// Exact archived skill ID; aliases are not followed
     pub skill: String,
 
-    /// Archive Git revision, such as a revision from `ms version history`
+    /// Skill version (e.g. v1.2.0) or archive Git revision
     pub from: String,
 
-    /// Archive Git revision to compare against (defaults to HEAD)
+    /// Skill version or archive Git revision to compare against (defaults to HEAD)
     #[arg(default_value = "HEAD")]
     pub to: String,
 }
@@ -67,7 +67,7 @@ pub struct VersionRestoreArgs {
     /// Exact archived skill ID; aliases are not followed
     pub skill: String,
 
-    /// Archive revision containing the complete package to restore
+    /// Skill version or archive revision containing the complete package to restore
     pub revision: String,
 
     /// Publish the previewed package; without this flag, only show the plan
@@ -244,7 +244,7 @@ fn run_restore(ctx: &AppContext, args: &VersionRestoreArgs) -> Result<()> {
         .transpose()?
         .unwrap_or(SkillLayer::Project);
     let repo = ctx.git.repo();
-    let source = resolve_revision(repo, &args.revision)?;
+    let source = resolve_revision(repo, &path, &args.skill, &args.revision)?;
     let source_revision = source.id().to_string();
     let package = read_restore_package(repo, &source, &path, &args.skill)?;
     let proposed = RestoreRepository {
@@ -659,6 +659,26 @@ fn version(spec: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+fn changed_artifacts(
+    path: &Path,
+    tree: &Tree<'_>,
+    parent_tree: Option<&Tree<'_>>,
+) -> Result<Vec<&'static str>> {
+    let mut changed_artifacts = Vec::new();
+    for name in ARTIFACTS {
+        let artifact_path = path.join(name);
+        let current = artifact_key(tree, &artifact_path)?;
+        let previous = parent_tree
+            .map(|tree| artifact_key(tree, &artifact_path))
+            .transpose()?
+            .flatten();
+        if current != previous {
+            changed_artifacts.push(name);
+        }
+    }
+    Ok(changed_artifacts)
+}
+
 fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Result<HistoryReport> {
     let path = package_path(archive, skill_id)?;
     if !(1..=1000).contains(&limit) {
@@ -678,19 +698,7 @@ fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Result<HistoryRe
             Some(commit.parent(0)?)
         };
         let parent_tree = parent.as_ref().map(Commit::tree).transpose()?;
-        let mut changed_artifacts = Vec::new();
-        for name in ARTIFACTS {
-            let artifact_path = path.join(name);
-            let current = artifact_key(&tree, &artifact_path)?;
-            let previous = parent_tree
-                .as_ref()
-                .map(|tree| artifact_key(tree, &artifact_path))
-                .transpose()?
-                .flatten();
-            if current != previous {
-                changed_artifacts.push(name);
-            }
-        }
+        let changed_artifacts = changed_artifacts(&path, &tree, parent_tree.as_ref())?;
         if !changed_artifacts.is_empty() {
             let spec = read_spec(repo, &tree, &path, skill_id)?;
             let timestamp =
@@ -767,7 +775,41 @@ fn package_view(
     Ok(json!({ "spec": spec, "evidence": evidence, "companions": companions }))
 }
 
-fn resolve_revision<'repo>(repo: &'repo Repository, revision: &str) -> Result<Commit<'repo>> {
+fn resolve_revision<'repo>(
+    repo: &'repo Repository,
+    path: &Path,
+    skill_id: &str,
+    revision: &str,
+) -> Result<Commit<'repo>> {
+    // Version-like names refer to this skill. Fully qualified Git refs remain
+    // available, including refs/tags/v1.0.0 when multiple skills share a tag.
+    let label = revision.strip_prefix('v').unwrap_or(revision);
+    if semver::Version::parse(label).is_ok() {
+        let mut commit = repo.head()?.peel_to_commit()?;
+        loop {
+            let tree = commit.tree()?;
+            let parent = if commit.parent_count() == 0 {
+                None
+            } else {
+                Some(commit.parent(0)?)
+            };
+            let parent_tree = parent.as_ref().map(Commit::tree).transpose()?;
+            if !changed_artifacts(path, &tree, parent_tree.as_ref())?.is_empty() {
+                let spec = read_spec(repo, &tree, path, skill_id)?;
+                if let Some(stored) = version(spec.as_ref())
+                    && stored.strip_prefix('v').unwrap_or(&stored) == label
+                {
+                    return Ok(commit);
+                }
+            }
+            let Some(previous) = parent else { break };
+            commit = previous;
+        }
+        return Err(MsError::SkillNotFound(format!(
+            "no archived version '{revision}' for exact skill ID '{skill_id}'"
+        )));
+    }
+
     repo.revparse_single(revision)
         .and_then(|object| object.peel_to_commit())
         .map_err(|err| {
@@ -780,8 +822,8 @@ fn resolve_revision<'repo>(repo: &'repo Repository, revision: &str) -> Result<Co
 fn diff(archive: &GitArchive, skill_id: &str, from: &str, to: &str) -> Result<DiffReport> {
     let path = package_path(archive, skill_id)?;
     let repo = archive.repo();
-    let from_commit = resolve_revision(repo, from)?;
-    let to_commit = resolve_revision(repo, to)?;
+    let from_commit = resolve_revision(repo, &path, skill_id, from)?;
+    let to_commit = resolve_revision(repo, &path, skill_id, to)?;
     let before = package_view(repo, &from_commit, &path, skill_id)?;
     let after = package_view(repo, &to_commit, &path, skill_id)?;
     if before.is_null() && after.is_null() {
@@ -924,7 +966,7 @@ mod tests {
         let skill = spec();
         let legacy = archive.write_skill(&skill).unwrap();
         let path = package_path(&archive, "versioned").unwrap();
-        let commit = resolve_revision(archive.repo(), &legacy.oid).unwrap();
+        let commit = resolve_revision(archive.repo(), &path, "versioned", &legacy.oid).unwrap();
         let error = read_restore_package(archive.repo(), &commit, &path, "versioned")
             .err()
             .unwrap();
@@ -934,7 +976,7 @@ mod tests {
         let complete = archive
             .write_skill_packages(&[(&skill, None, Some(&assets))])
             .unwrap();
-        let commit = resolve_revision(archive.repo(), &complete.oid).unwrap();
+        let commit = resolve_revision(archive.repo(), &path, "versioned", &complete.oid).unwrap();
         let restored = read_restore_package(archive.repo(), &commit, &path, "versioned").unwrap();
         assert_eq!(
             serde_json::to_value(&restored.spec).unwrap(),
@@ -967,7 +1009,8 @@ mod tests {
             };
             std::fs::write(archive.skill_path("versioned").unwrap().join(name), bytes).unwrap();
             let malformed_revision = commit_fixture_artifact(&archive, name);
-            let commit = resolve_revision(archive.repo(), &malformed_revision).unwrap();
+            let commit =
+                resolve_revision(archive.repo(), &path, "versioned", &malformed_revision).unwrap();
             assert!(
                 read_restore_package(archive.repo(), &commit, &path, "versioned").is_err(),
                 "{malformed}"
@@ -1004,6 +1047,45 @@ mod tests {
             archive.repo().head().unwrap().target().unwrap().to_string(),
             unchanged.oid
         );
+    }
+
+    #[test]
+    fn version_selectors_follow_the_latest_package_change_for_the_exact_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = GitArchive::open(dir.path()).unwrap();
+        let mut skill = spec();
+        let original = archive.write_skill(&skill).unwrap();
+        let assets = snapshot("echo changed companion", false);
+        let refreshed = archive
+            .write_skill_packages(&[(&skill, None, Some(&assets))])
+            .unwrap();
+        let mut other = SkillSpec::new("other", "Other");
+        other.metadata.version = "1.0.0".into();
+        archive.write_skill(&other).unwrap();
+        skill.metadata.version = "2.0.0-rc.1+build.7".into();
+        let second = archive.write_skill(&skill).unwrap();
+        archive
+            .repo()
+            .tag_lightweight(
+                "v1.0.0",
+                &archive
+                    .repo()
+                    .find_object(Oid::from_str(&second.oid).unwrap(), None)
+                    .unwrap(),
+                false,
+            )
+            .unwrap();
+
+        let report = diff(&archive, "versioned", "v1.0.0", "2.0.0-rc.1+build.7").unwrap();
+        assert_eq!(report.from_revision, refreshed.oid);
+        assert_ne!(report.from_revision, original.oid);
+        assert_eq!(report.to_revision, second.oid);
+        assert!(
+            diff(&archive, "versioned", "refs/tags/v1.0.0", &second.oid)
+                .unwrap()
+                .same
+        );
+        assert!(diff(&archive, "other", "2.0.0-rc.1+build.7", "HEAD").is_err());
     }
 
     #[test]

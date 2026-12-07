@@ -874,6 +874,12 @@ first-parent history, including provenance, companion-only updates, and deleted
 packages. Use its revision IDs with `ms version diff <skill-id> <from> [to]`;
 `to` defaults to the archive's `HEAD`. Diffs show canonical metadata and block
 changes, provenance, and companion paths, hashes, and executable permissions.
+Both diff and restore also accept an exact skill version, for example
+`ms version diff rust-patterns v1.0.0 v2.0.0`. A version selects the latest
+first-parent change to that skill's package carrying the requested version,
+including companion-only or provenance-only changes. Use a history revision
+to select an earlier publication of the same version, or `refs/tags/<name>`
+to explicitly select an archive-wide Git tag.
 These commands inspect committed archive objects, so unsaved source edits do
 not affect the result. Aliases are not followed, which keeps retired IDs and
 their replacements independently inspectable. Missing legacy companion

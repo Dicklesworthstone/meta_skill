@@ -157,9 +157,10 @@ fn test_version_restore_complete_package_and_dependent_search() -> Result<()> {
     let current_package = package(&fixture, "restorable")?;
     let db_bytes = fs::read(fixture.ms_root.join("ms.db"))?;
     let authoring_bytes = fs::read(path.join("skill.spec.json"))?;
-    let preview = fixture.run_ms(&["--robot", "version", "restore", "restorable", &selected]);
+    let preview = fixture.run_ms(&["--robot", "version", "restore", "restorable", "v1.0.0"]);
     fixture.assert_success(&preview, "preview one historical package");
     let plan = preview.json();
+    assert_eq!(plan["source_revision"], selected);
     assert_eq!(plan["restored"], false);
     assert_eq!(plan["requires_approval"], true);
     assert_eq!(plan["previous_version"], "2.0.0");
