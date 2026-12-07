@@ -617,6 +617,17 @@ esac
     Command::cargo_bin("ms")
         .unwrap()
         .env("MS_ROOT", root.path())
+        .env("MS_CONFIG", root.path().join("config.toml"))
+        .args(["index", source.path().to_str().unwrap()])
+        .assert()
+        .success();
+    let scripts = source.path().join("scripts");
+    std::fs::create_dir(&scripts).unwrap();
+    std::fs::write(scripts.join("new.sh"), "echo from-edit").unwrap();
+    Command::cargo_bin("ms")
+        .unwrap()
+        .env("MS_ROOT", root.path())
+        .env("MS_CONFIG", root.path().join("config.toml"))
         .env("MS_SAFETY_DCG_BIN", guard)
         .env(
             "EXPECTED_EDITOR",
@@ -627,7 +638,7 @@ esac
             ),
         )
         .arg("edit")
-        .arg(&markdown)
+        .arg("stable")
         .arg("--meta")
         .arg("--editor")
         .arg(format!("sh '{}'", editor.display()))
@@ -640,6 +651,27 @@ esac
     );
     let saved: Value = serde_json::from_slice(&std::fs::read(sidecar).unwrap()).unwrap();
     assert_eq!(saved, serde_json::to_value(&spec).unwrap());
+    let archived = root.path().join("archive/skills/by-id/stable");
+    let assets: Value =
+        serde_json::from_slice(&std::fs::read(archived.join("assets.json")).unwrap()).unwrap();
+    assert!(
+        assets["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "scripts/new.sh")
+    );
+    Command::cargo_bin("ms")
+        .unwrap()
+        .env("MS_ROOT", root.path())
+        .env("MS_CONFIG", root.path().join("config.toml"))
+        .args(["index", source.path().to_str().unwrap()])
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(archived.join("SKILL.md")).unwrap(),
+        compile_markdown(&spec)
+    );
 }
 
 #[test]

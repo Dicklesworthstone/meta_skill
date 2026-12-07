@@ -33,19 +33,9 @@ pub struct EditArgs {
 
 pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
     let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
-    let mut skill_md = std::path::absolute(resolve_skill_markdown(ctx, &args.skill)?)?;
+    let (skill_md, indexed_id) = resolve_edit_source(ctx, &args.skill)?;
     if args.import_markdown {
-        // An indexed ID can resolve to its compiled archive copy even when the
-        // author edited the external package. An explicit path always wins.
-        if !super::expand_path(&args.skill).exists()
-            && let Some(dir) = skill_md.parent()
-            && let Some(id) = dir.file_name().and_then(|s| s.to_str())
-            && ctx.git.skill_path(id).as_deref() == Some(dir)
-            && let Some((origin, _)) = ctx.db.get_skill_origin(id)?
-        {
-            skill_md = std::path::absolute(origin)?;
-        }
-        return import_markdown(ctx, &skill_md);
+        return import_markdown(ctx, &skill_md, indexed_id.as_deref());
     }
     let skill_dir = skill_md
         .parent()
@@ -57,6 +47,7 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
         crate::error::MsError::Config(format!("read {}: {err}", skill_md.display()))
     })?;
     let (spec, evidence) = read_authoring_source(&skill_md, &raw)?;
+    check_source_identity(indexed_id.as_deref(), &spec)?;
     let yaml = if args.meta {
         serde_yaml::to_string(&spec.metadata)
             .map_err(|err| crate::error::MsError::Config(format!("serialize metadata: {err}")))?
@@ -100,7 +91,52 @@ pub fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
     Ok(())
 }
 
-fn import_markdown(ctx: &AppContext, path: &Path) -> Result<()> {
+/// Explicit paths select that copy. Indexed IDs and unique names select the
+/// source that won layer precedence on the last index, even outside skill roots.
+fn resolve_edit_source(ctx: &AppContext, input: &str) -> Result<(PathBuf, Option<String>)> {
+    if !super::expand_path(input).try_exists()? {
+        let record = if let Some(exact) = ctx.db.get_skill(input)? {
+            Some(exact)
+        } else {
+            let mut matches = ctx.db.get_skills_by_name(input)?;
+            if matches.len() > 1 {
+                return Err(MsError::ValidationFailed(format!(
+                    "multiple indexed skills are named '{input}'; specify an exact ID or path"
+                )));
+            }
+            matches.pop()
+        };
+        if let Some(skill) = record {
+            let path = if let Some((origin, _)) = ctx.db.get_skill_origin(&skill.id)? {
+                PathBuf::from(origin)
+            } else {
+                ctx.git
+                    .skill_path(&skill.id)
+                    .ok_or_else(|| MsError::SkillNotFound(skill.id.clone()))?
+                    .join("SKILL.md")
+            };
+            return Ok((std::path::absolute(path)?, Some(skill.id)));
+        }
+    }
+    Ok((
+        std::path::absolute(resolve_skill_markdown(ctx, input)?)?,
+        None,
+    ))
+}
+
+fn check_source_identity(expected: Option<&str>, spec: &SkillSpec) -> Result<()> {
+    if let Some(expected) = expected
+        && spec.metadata.id != expected
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "the recorded source for '{expected}' now identifies '{}'; re-index before editing by ID",
+            spec.metadata.id
+        )));
+    }
+    Ok(())
+}
+
+fn import_markdown(ctx: &AppContext, path: &Path, indexed_id: Option<&str>) -> Result<()> {
     use crate::cli::output::{OutputFormat, emit_json_for_format};
     let dir = path
         .parent()
@@ -116,6 +152,7 @@ fn import_markdown(ctx: &AppContext, path: &Path) -> Result<()> {
     crate::security::path_policy::deny_symlink_escape(&dir.join(".ms/field_history.jsonl"), dir)?;
     let raw = std::fs::read_to_string(path)?;
     let (before, evidence) = crate::core::validation::formatting_source(path, &raw)?;
+    check_source_identity(indexed_id, &before)?;
     let id = &before.metadata.id;
     let indexed_source = ctx.db.skill_came_from(id, path)?
         || ctx.git.skill_path(id).is_some_and(|archive| archive == dir);
@@ -286,13 +323,26 @@ fn publish_with_source(
         reconcile_evidence(&previous, spec, &mut evidence);
         archived = Some(evidence);
     }
+    // Publishing an external package captures the same companion generation
+    // as indexing. The managed archive already owns its immutable snapshot.
+    let assets = if !editing_archive && markdown.file_name().is_some_and(|name| name == "SKILL.md")
+    {
+        Some(crate::core::assets::discover(markdown)?)
+    } else {
+        None
+    };
     // The archive transaction itself writes its package. For an external
     // source, fail a grouped source write before changing the active registry.
     if !editing_archive {
         write_source()?;
     }
     let publication = tx_mgr
-        .write_skills_batch_with_evidence(&[(spec, layer, source_evidence.or(archived.as_ref()))])
+        .write_skill_packages(&[(
+            spec,
+            layer,
+            source_evidence.or(archived.as_ref()),
+            assets.as_ref(),
+        )])
         .and_then(|()| super::index::refresh_published_skill(ctx, std::slice::from_ref(id)));
     if editing_archive {
         publication?;
