@@ -1452,7 +1452,8 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
             &mut io::stdin().lock(),
             &mut io::stdout().lock(),
             args.name.as_deref(),
-        )? else {
+        )?
+        else {
             return Ok(());
         };
         prompted_args = BuildArgs {
@@ -1556,7 +1557,10 @@ fn prompt_build_topic(
     name: Option<&str>,
 ) -> Result<Option<String>> {
     let default = name.map(str::trim).filter(|name| !name.is_empty());
-    writeln!(output, "What topic should I look for in your CASS sessions?")?;
+    writeln!(
+        output,
+        "What topic should I look for in your CASS sessions?"
+    )?;
     match default {
         Some(name) => write!(output, "Topic [Enter for {name}, /cancel to quit]> ")?,
         None => write!(output, "Topic [Enter or /cancel to quit]> ")?,
@@ -1977,27 +1981,17 @@ fn run_guided_wizard(
         }
     } else {
         let client = settings.client(ctx)?;
-        if let WizardState::SessionSelection { query, results, .. } = wizard.state() {
-            if results.is_empty() && settings.cm_context.is_some() {
-                let query = query.clone();
-                let mut matches = client.search(&query, wizard.search_limit())?;
-                let (used, _) = extend_with_cm_queries(
-                    &client,
-                    &query,
-                    wizard.search_limit(),
-                    settings.cm_context.as_ref(),
-                    &mut matches,
-                    &std::collections::HashSet::new(),
-                    SourceScan::Topic,
-                )?;
+        if let Some(context) = &settings.cm_context {
+            let used = wizard.discover_sessions(&client, &context.suggested_queries)?;
+            if !used.is_empty() {
                 for query in used {
                     if !settings.cm_queries_used.contains(&query) {
                         settings.cm_queries_used.push(query);
                     }
                 }
-                wizard.set_session_results(matches);
                 wizard = wizard
                     .with_checkpoint_store(ctx.ms_root.clone(), serde_json::to_value(&settings)?)?;
+                wizard.save_checkpoint()?;
             }
         }
         let transformer = build_transformer(
@@ -4237,7 +4231,11 @@ esac
     #[test]
     fn build_topic_prompt_handles_named_defaults_eof_and_cancellation() {
         for (input, name, expected) in [
-            ("  async error handling  \n", Some("My skill"), Some("async error handling")),
+            (
+                "  async error handling  \n",
+                Some("My skill"),
+                Some("async error handling"),
+            ),
             ("\n", Some("My skill"), Some("My skill")),
             ("\n", None, None),
             ("", Some("Do not start on EOF"), None),
@@ -4247,7 +4245,9 @@ esac
             let topic = prompt_build_topic(&mut input.as_bytes(), &mut output, name).unwrap();
             assert_eq!(topic.as_deref(), expected);
             assert_eq!(
-                String::from_utf8(output).unwrap().contains("Build cancelled."),
+                String::from_utf8(output)
+                    .unwrap()
+                    .contains("Build cancelled."),
                 expected.is_none()
             );
         }

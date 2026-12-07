@@ -218,6 +218,14 @@ ms build --from-cass "error handling" --since "7 days"
 ms build --guided --from-cass "authentication"
 ```
 
+Guided terminal and TUI builds fill `--sessions` with distinct eligible source
+paths, following CASS pagination and refilling after ignored or anti-pattern
+sources are excluded. Supplemental CM queries use the same source policy,
+including aliases discovered on later pages. Discovery does not export
+transcripts; exports happen when you confirm the selected sources. Search and
+pagination failures preserve the checkpoint for retry, while a saved selection
+can be resumed without searching CASS again.
+
 The extraction pipeline:
 1. Searches CASS for relevant sessions
 2. Applies quality filters (clear resolution, tests passed, no backtracking)

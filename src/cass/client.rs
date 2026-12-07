@@ -441,6 +441,30 @@ impl CassClient {
         excluded_paths: &std::collections::HashSet<String>,
         mode: SourceScan,
     ) -> Result<SourceBatch> {
+        self.scan_source_matches(query, limit, excluded_paths, mode, |_| false)
+    }
+
+    /// Fill a guided selection with distinct eligible sources, without opening
+    /// transcripts. Retain all observed aliases so a later exclusion can still
+    /// invalidate an earlier hit for the same path.
+    pub(crate) fn topic_sources_excluding(
+        &self,
+        query: &str,
+        limit: usize,
+        excluded_paths: &std::collections::HashSet<String>,
+        is_excluded: impl FnMut(&SessionMatch) -> bool,
+    ) -> Result<SourceBatch> {
+        self.scan_source_matches(query, limit, excluded_paths, SourceScan::Topic, is_excluded)
+    }
+
+    fn scan_source_matches(
+        &self,
+        query: &str,
+        limit: usize,
+        excluded_paths: &std::collections::HashSet<String>,
+        mode: SourceScan,
+        mut is_excluded: impl FnMut(&SessionMatch) -> bool,
+    ) -> Result<SourceBatch> {
         let metadata_only = mode != SourceScan::Changed;
         if limit == 0 {
             return Ok(SourceBatch {
@@ -453,6 +477,7 @@ impl CassClient {
         let mut cursor = None::<String>;
         let mut seen_cursors = std::collections::HashSet::new();
         let mut seen_paths = std::collections::HashSet::new();
+        let mut ineligible_paths = std::collections::HashSet::new();
         let mut hits_seen = 0usize;
         let mut delta = Vec::new();
         loop {
@@ -485,11 +510,24 @@ impl CassClient {
                 .filter(|value| !value.is_empty());
             for mut matched in results.hits.into_iter().map(normalize_match) {
                 self.check_deadline()?;
-                if excluded_paths.contains(&matched.path) || !self.matches_filters(&matched) {
+                if !self.matches_filters(&matched) {
+                    continue;
+                }
+                if excluded_paths.contains(&matched.path) {
+                    // Guided refills still need a newly observed negative alias
+                    // for an assessed source, without counting it as new capacity.
+                    // Other scans pass an always-false predicate and keep their
+                    // existing exclusion behavior.
+                    if metadata_only && is_excluded(&matched) {
+                        delta.push(matched);
+                    }
                     continue;
                 }
                 if metadata_only {
                     seen_paths.insert(matched.path.clone());
+                    if is_excluded(&matched) {
+                        ineligible_paths.insert(matched.path.clone());
+                    }
                     delta.push(matched);
                     continue;
                 }
@@ -510,7 +548,7 @@ impl CassClient {
             // a stronger mark. Further pages belong to the next discovery window.
             let uncertain_end = !has_metadata
                 && (results.truncated || results.total_count > hits_seen || returned == page_limit);
-            if metadata_only && seen_paths.len() >= limit {
+            if metadata_only && seen_paths.len() - ineligible_paths.len() >= limit {
                 return Ok(SourceBatch {
                     matches: delta,
                     may_have_more: next_cursor.is_some() || uncertain_end,

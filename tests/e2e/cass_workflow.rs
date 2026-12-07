@@ -1671,6 +1671,369 @@ fn run_guided_with_input(
     Ok(child.wait_with_output()?)
 }
 
+#[cfg(unix)]
+mod guided_discovery {
+    use std::os::unix::fs::PermissionsExt;
+
+    use ms::cass::WizardState;
+    use ms::cass::brenner::PersistedWizard;
+    use ms::core::recovery::Checkpoint;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn setup(name: &str) -> Result<(E2EFixture, PathBuf, PathBuf)> {
+        let mut fixture = E2EFixture::new(name);
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init guided discovery");
+        let cass = fixture.root.join("discovery-cass");
+        fs::write(
+            &cass,
+            r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    query="$2"; shift 2
+    cursor=first
+    while [ $# -gt 0 ]; do
+      if [ "$1" = --cursor ]; then cursor="$2"; shift 2; else shift; fi
+    done
+    printf '%s:%s\n' "$query" "$cursor" >> "$task_root/search.log"
+    if [ "$(cat "$task_root/discovery-mode")" = fail ] && [ "$cursor" = second ]; then
+      echo 'upstream discovery unavailable' >&2
+      exit 17
+    fi
+    cat "$task_root/$query-$cursor.json"
+    ;;
+  export) printf '%s\n' "$2" >> "$task_root/export.log"; exit 19 ;;
+  *) exit 21 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+        fs::write(fixture.root.join("discovery-mode"), "ok")?;
+        let dcg = stand_in_dcg(&fixture)?;
+        Ok((fixture, cass, dcg))
+    }
+
+    fn page(fixture: &E2EFixture, query: &str, cursor: &str, data: Value) -> Result<()> {
+        fs::write(
+            fixture.root.join(format!("{query}-{cursor}.json")),
+            serde_json::to_vec(&data)?,
+        )?;
+        Ok(())
+    }
+
+    fn start(
+        fixture: &mut E2EFixture,
+        environment: &[(&str, &str)],
+        sessions: &str,
+        flags: &[&str],
+    ) -> Result<String> {
+        let mut args = vec![
+            "--robot",
+            "build",
+            "--guided",
+            "--from-cass",
+            "primary",
+            "--sessions",
+            sessions,
+        ];
+        args.extend_from_slice(flags);
+        let started = fixture.run_ms_with_env(&args, environment);
+        fixture.assert_success(&started, "start resumable guided discovery");
+        let report: Value = serde_json::from_str(&started.stdout)?;
+        Ok(report["checkpoint_id"].as_str().unwrap().to_string())
+    }
+
+    fn saved(fixture: &E2EFixture, id: &str) -> Result<PersistedWizard> {
+        PersistedWizard::load(&Checkpoint::load(&fixture.ms_root, id)?.unwrap())
+    }
+
+    fn paths(fixture: &E2EFixture, id: &str) -> Result<Vec<String>> {
+        let WizardState::SessionSelection { results, .. } = saved(fixture, id)?.checkpoint.state
+        else {
+            panic!("expected a saved session selection");
+        };
+        Ok(results.into_iter().map(|hit| hit.path).collect())
+    }
+
+    #[test]
+    fn guided_discovery_refills_distinct_marked_sources_and_reuses_saved_selection() -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("guided_paged_marks")?;
+        for args in [
+            vec!["--robot", "mark", "blocked-alias", "--ignore"],
+            vec!["--robot", "mark", "negative", "--anti-pattern"],
+            vec!["--robot", "mark", "preferred-alias", "--exemplary"],
+        ] {
+            let result = fixture.run_ms(&args);
+            fixture.assert_success(&result, "mark guided source");
+        }
+        page(
+            &fixture,
+            "primary",
+            "first",
+            json!({
+                "hits": [
+                    {"source_path": "/sessions/blocked.jsonl"},
+                    {"source_path": "/sessions/blocked.jsonl"}
+                ],
+                "_meta": {"next_cursor": "second"}
+            }),
+        )?;
+        page(
+            &fixture,
+            "primary",
+            "second",
+            json!({
+                "hits": [
+                    {"source_path": "/sessions/blocked.jsonl", "session_id": "blocked-alias"},
+                    {"source_path": "/sessions/negative.jsonl"},
+                    {"source_path": "/sessions/ordinary-a.jsonl"}
+                ],
+                "_meta": {"next_cursor": "third"}
+            }),
+        )?;
+        page(
+            &fixture,
+            "primary",
+            "third",
+            json!({
+                "hits": [
+                    {"source_path": "/sessions/ordinary-a.jsonl"},
+                    {"source_path": "/sessions/ordinary-b.jsonl"},
+                    {"source_path": "/sessions/preferred.jsonl", "session_id": "preferred-alias"}
+                ],
+                "_meta": {"next_cursor": null}
+            }),
+        )?;
+        let environment = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ];
+        let id = start(&mut fixture, &environment, "3", &[])?;
+        let selected =
+            run_guided_with_input(&fixture, &["build", "--resume", &id], &environment, "q\n")?;
+        assert!(
+            selected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&selected.stderr)
+        );
+        let expected = vec![
+            "/sessions/preferred.jsonl",
+            "/sessions/ordinary-a.jsonl",
+            "/sessions/ordinary-b.jsonl",
+        ];
+        assert_eq!(paths(&fixture, &id)?, expected);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("search.log"))?,
+            "primary:first\nprimary:second\nprimary:third\n"
+        );
+        assert!(!fixture.root.join("export.log").exists());
+
+        let unexpected = fixture.root.join("unexpected-cass-call");
+        fs::write(
+            &cass,
+            format!(
+                "#!/bin/sh\necho invoked >> '{}'\nexit 73\n",
+                unexpected.display()
+            ),
+        )?;
+        let resumed =
+            run_guided_with_input(&fixture, &["build", "--resume", &id], &environment, "q\n")?;
+        assert!(
+            resumed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&resumed.stderr)
+        );
+        assert_eq!(paths(&fixture, &id)?, expected);
+        assert!(
+            !unexpected.exists(),
+            "saved selections must not query CASS again"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guided_cm_discovery_refills_after_supplemental_and_later_pages_reveal_excluded_aliases()
+    -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("guided_cm_alias_refill")?;
+        for alias in ["blocked-alias", "late-a"] {
+            let marked = fixture.run_ms(&["--robot", "mark", alias, "--ignore"]);
+            fixture.assert_success(&marked, "mark alias revealed during guided discovery");
+        }
+        page(
+            &fixture,
+            "primary",
+            "first",
+            json!({
+                "hits": [
+                    {"source_path": "/sessions/blocked.jsonl"},
+                    {"source_path": "/sessions/ordinary-a.jsonl"}
+                ],
+                "_meta": {"next_cursor": "second"}
+            }),
+        )?;
+        page(
+            &fixture,
+            "primary",
+            "second",
+            json!({
+                "hits": [
+                    {"source_path": "/sessions/ordinary-a.jsonl", "session_id": "late-a"},
+                    {"source_path": "/sessions/refilled.jsonl"}
+                ],
+                "_meta": {"next_cursor": "third"}
+            }),
+        )?;
+        page(
+            &fixture,
+            "primary",
+            "third",
+            json!({
+                "hits": [{"source_path": "/sessions/replacement.jsonl"}],
+                "_meta": {"next_cursor": null}
+            }),
+        )?;
+        page(
+            &fixture,
+            "extra",
+            "first",
+            json!({
+                "hits": [{"source_path": "/sessions/blocked.jsonl", "session_id": "blocked-alias"}],
+                "_meta": {"next_cursor": null}
+            }),
+        )?;
+        let cm = stand_in_cm_context(
+            &fixture,
+            &json!({
+                "success": true, "task": "primary", "relevantBullets": [], "antiPatterns": [],
+                "historySnippets": [], "suggestedCassQueries": ["extra"]
+            }),
+        )?;
+        let environment = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+            ("MS_CM_PATH", cm.to_str().unwrap()),
+        ];
+        let id = start(&mut fixture, &environment, "2", &["--with-cm"])?;
+        let output =
+            run_guided_with_input(&fixture, &["build", "--resume", &id], &environment, "q\n")?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            paths(&fixture, &id)?,
+            ["/sessions/refilled.jsonl", "/sessions/replacement.jsonl"]
+        );
+        assert_eq!(
+            saved(&fixture, &id)?.context["cm_queries_used"],
+            json!(["extra"])
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("search.log"))?,
+            "primary:first\nextra:first\nprimary:first\nprimary:second\nprimary:first\nprimary:second\nprimary:third\n"
+        );
+        assert!(!fixture.root.join("export.log").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn guided_discovery_failures_preserve_checkpoints_in_both_frontends() -> Result<()> {
+        for tui in [false, true] {
+            let (mut fixture, cass, dcg) = setup(&format!("guided_discovery_failure_{tui}"))?;
+            let environment = [
+                ("MS_CASS_PATH", cass.to_str().unwrap()),
+                ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+            ];
+            let flags = if tui { vec!["--tui"] } else { Vec::new() };
+            let id = start(&mut fixture, &environment, "2", &flags)?;
+            for (scenario, expected) in [
+                ("command", "upstream discovery unavailable"),
+                ("cursor", "repeated pagination cursor"),
+                ("truncated", "truncated without a next cursor"),
+            ] {
+                fs::write(
+                    fixture.root.join("discovery-mode"),
+                    if scenario == "command" { "fail" } else { "ok" },
+                )?;
+                page(
+                    &fixture,
+                    "primary",
+                    "first",
+                    if scenario == "truncated" {
+                        json!({"hits": [
+                        {"source_path": "/sessions/one.jsonl"},
+                        {"source_path": "/sessions/one.jsonl"}
+                    ], "truncated": true})
+                    } else {
+                        json!({"hits": [{"source_path": "/sessions/one.jsonl"}], "_meta": {"next_cursor": "second"}})
+                    },
+                )?;
+                page(
+                    &fixture,
+                    "primary",
+                    "second",
+                    json!({
+                        "hits": [{"source_path": "/sessions/one.jsonl"}],
+                        "_meta": {"next_cursor": "second"}
+                    }),
+                )?;
+                let output = run_guided_with_input(
+                    &fixture,
+                    &["build", "--resume", &id],
+                    &environment,
+                    "q\n",
+                )?;
+                let diagnostic = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    !output.status.success(),
+                    "{scenario} must fail for tui={tui}"
+                );
+                assert!(diagnostic.contains(expected), "{scenario}: {diagnostic}");
+                assert!(
+                    !String::from_utf8_lossy(&output.stdout).contains("No CASS sessions found")
+                );
+                assert!(
+                    paths(&fixture, &id)?.is_empty(),
+                    "partial results must remain uncommitted"
+                );
+                assert!(!fixture.root.join("export.log").exists());
+            }
+            if !tui {
+                fs::write(fixture.root.join("discovery-mode"), "ok")?;
+                page(
+                    &fixture,
+                    "primary",
+                    "first",
+                    json!({
+                        "hits": [], "_meta": {"next_cursor": null}
+                    }),
+                )?;
+                let retried = run_guided_with_input(
+                    &fixture,
+                    &["build", "--resume", &id],
+                    &environment,
+                    "q\n",
+                )?;
+                assert!(
+                    retried.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&retried.stderr)
+                );
+                assert!(
+                    String::from_utf8_lossy(&retried.stdout).contains("No CASS sessions found")
+                );
+                assert!(paths(&fixture, &id)?.is_empty());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// util-linux script supplies a real terminal to the normal CLI entry point.
 #[cfg(target_os = "linux")]
 #[test]
@@ -1723,9 +2086,17 @@ fn bare_terminal_build_resolves_its_topic_before_requesting_cm() -> Result<()> {
     let start = run(b"workspace checks\nq\n")?;
     let transcript = String::from_utf8_lossy(&start.stdout);
     assert!(start.status.success(), "{transcript}");
-    assert!(transcript.contains("Query: workspace checks"), "{transcript}");
+    assert!(
+        transcript.contains("Query: workspace checks"),
+        "{transcript}"
+    );
     let calls = fs::read_to_string(log)?;
-    assert!(calls.lines().any(|line| line == "context\tworkspace checks"), "{calls}");
+    assert!(
+        calls
+            .lines()
+            .any(|line| line == "context\tworkspace checks"),
+        "{calls}"
+    );
     assert!(!calls.contains("context\tNamed skill"));
     let checkpoint = fs::read_dir(fixture.ms_root.join("checkpoints"))?
         .filter_map(std::result::Result::ok)
@@ -1792,8 +2163,14 @@ fn guided_build_cites_tool_only_native_messages_without_exposing_hidden_fields()
     let output = run_guided_with_input(
         &fixture,
         &[
-            "build", "--guided", "--from-cass", "workspace checks",
-            "--min-session-quality", "0", "--output", dir.to_str().unwrap(),
+            "build",
+            "--guided",
+            "--from-cass",
+            "workspace checks",
+            "--min-session-quality",
+            "0",
+            "--output",
+            dir.to_str().unwrap(),
         ],
         &[
             ("MS_CASS_PATH", cass.to_str().unwrap()),
@@ -1801,9 +2178,18 @@ fn guided_build_cites_tool_only_native_messages_without_exposing_hidden_fields()
         ],
         "0\nc\na 8 @0 Invalid description\na 8 @3 Invalid taint\na 8 @1 Run the workspace tests.\na 8 @2 Check their result.\nf\ny\ny\nc\n",
     )?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let transcript = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(transcript.matches("Choose a listed source message.").count(), 2);
+    assert_eq!(
+        transcript
+            .matches("Choose a listed source message.")
+            .count(),
+        2
+    );
     assert!(transcript.contains("@1 [assistant] Command: cargo test --workspace"));
     assert!(transcript.contains("@2 [tool] Tool result: All checks passed."));
     let evidence: ms::core::SkillEvidenceIndex =
@@ -1812,13 +2198,21 @@ fn guided_build_cites_tool_only_native_messages_without_exposing_hidden_fields()
     refs.sort_by_key(|reference| reference.message_range);
     assert_eq!(refs.len(), 2);
     assert_eq!(refs[0].message_range, (1, 1));
-    assert_eq!(refs[0].excerpt.as_deref(), Some("Command: cargo test --workspace"));
+    assert_eq!(
+        refs[0].excerpt.as_deref(),
+        Some("Command: cargo test --workspace")
+    );
     assert_eq!(refs[1].message_range, (2, 2));
     let result = refs[1].excerpt.as_deref().unwrap();
     assert!(result.starts_with("Tool result: All checks passed. [REDACTED]"));
     assert_eq!(result.chars().count(), 512);
     let markdown = fs::read_to_string(dir.join("SKILL.md"))?;
-    for absent in [token, "unrelated-private-path", "previous instructions", "Display text"] {
+    for absent in [
+        token,
+        "unrelated-private-path",
+        "previous instructions",
+        "Display text",
+    ] {
         assert!(!markdown.contains(absent));
         assert!(!transcript.contains(absent));
     }
@@ -2091,7 +2485,7 @@ mod marked_build_sources {
                    n=$(cat '{root}/search-count' 2>/dev/null || echo 0)\n\
                    n=$((n + 1)); echo \"$n\" > '{root}/search-count'\n\
                    if [ \"{pause}\" = yes ] && [ \"$n\" -eq 2 ]; then sleep 6; fi\n\
-                   echo '{{\"hits\":[{{\"source_path\":\"/sessions/ordinary.jsonl\"}},{{\"source_path\":\"/sessions/exemplary.jsonl\"}},{{\"source_path\":\"{FAILURE_PATH}\"}}]}}' ;;\n\
+                   echo '{{\"hits\":[{{\"source_path\":\"/sessions/ordinary.jsonl\"}},{{\"source_path\":\"/sessions/exemplary.jsonl\"}},{{\"source_path\":\"{FAILURE_PATH}\"}}],\"_meta\":{{\"next_cursor\":null}}}}' ;;\n\
                  export)\n\
                    echo \"$2\" >> '{root}/export-log'\n\
                    case \"$2\" in\n\
@@ -2205,12 +2599,18 @@ mod marked_build_sources {
             &env,
             "0\n1\nc\nq\n",
         )?;
-        assert!(rejected.status.success(), "{}", String::from_utf8_lossy(&rejected.stderr));
+        assert!(
+            rejected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
         let screen = String::from_utf8_lossy(&rejected.stdout);
         assert!(screen.contains("ordinary (0.00)"), "{screen}");
         let checkpoint = ms::core::recovery::Checkpoint::load(&fixture.ms_root, id)?.unwrap();
         let saved = ms::cass::brenner::PersistedWizard::load(&checkpoint)?;
-        assert!(matches!(saved.checkpoint.state, ms::cass::WizardState::SessionSelection { selected, .. } if selected.len() == 2));
+        assert!(
+            matches!(saved.checkpoint.state, ms::cass::WizardState::SessionSelection { selected, .. } if selected.len() == 2)
+        );
         // Deselect the low-quality source. The frozen exemplary mark still
         // admits the other transcript, with the same bonus as automatic builds.
         let output =

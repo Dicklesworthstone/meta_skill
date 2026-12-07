@@ -157,11 +157,16 @@ pub struct SelectedSession {
 /// Only values that have passed session filtering and redaction can be cited.
 /// A tool label or inline description alone is not evidence of an invocation.
 fn guided_source_fields(message: &SessionMessage) -> impl Iterator<Item = (&'static str, &str)> {
-    let commands = message.tool_calls.iter().filter_map(|call| {
-        call.shell_command().map(|command| ("Command: ", command))
-    });
+    let commands = message
+        .tool_calls
+        .iter()
+        .filter_map(|call| call.shell_command().map(|command| ("Command: ", command)));
     let results = message.tool_results.iter().map(|result| {
-        let label = if result.is_error { "Tool error: " } else { "Tool result: " };
+        let label = if result.is_error {
+            "Tool error: "
+        } else {
+            "Tool result: "
+        };
         (label, result.content.as_str())
     });
     std::iter::once(("", message.content.as_str()))
@@ -176,7 +181,11 @@ fn guided_source_fields(message: &SessionMessage) -> impl Iterator<Item = (&'sta
 fn guided_message_excerpt(message: &SessionMessage) -> String {
     // Join fields without copying full command output before applying the cap.
     guided_source_fields(message)
-        .flat_map(|(label, text)| std::iter::once('\n').chain(label.chars()).chain(text.chars()))
+        .flat_map(|(label, text)| {
+            std::iter::once('\n')
+                .chain(label.chars())
+                .chain(text.chars())
+        })
         .skip(1)
         .take(512)
         .collect()
@@ -747,6 +756,8 @@ pub struct BrennerWizard {
     initial_moves: Vec<CognitiveMove>,
     initial_pitfalls: Vec<String>,
     source_marks: GuidedSourceMarks,
+    /// Empty results are complete for this attempt, but may be retried on resume.
+    session_search_complete: bool,
 }
 
 /// Freeze the source identities relevant to guided extraction; mark notes can
@@ -807,6 +818,7 @@ impl BrennerWizard {
             initial_moves: Vec::new(),
             initial_pitfalls: Vec::new(),
             source_marks: GuidedSourceMarks::default(),
+            session_search_complete: false,
         }
     }
 
@@ -828,6 +840,7 @@ impl BrennerWizard {
             initial_moves: Vec::new(),
             initial_pitfalls: Vec::new(),
             source_marks: GuidedSourceMarks::default(),
+            session_search_complete: false,
         }
     }
 
@@ -940,6 +953,99 @@ impl BrennerWizard {
         self.config
             .max_sessions
             .saturating_add(self.source_marks.excluded.len())
+    }
+
+    /// Discover one complete selection before changing its saved state. Primary
+    /// and supplemental queries share the frozen source policy, including aliases
+    /// discovered by a different query. Resuming a checked selection needs no CASS.
+    pub(crate) fn discover_sessions(
+        &mut self,
+        client: &CassClient,
+        supplemental_queries: &[String],
+    ) -> Result<Vec<String>> {
+        let WizardState::SessionSelection { query, results, .. } = &self.state else {
+            return Ok(Vec::new());
+        };
+        if !results.is_empty() || self.session_search_complete {
+            return Ok(Vec::new());
+        }
+        let normalized = |query: &str| {
+            query
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase()
+        };
+        let mut queries = vec![query.clone()];
+        let mut seen_queries = HashSet::from([normalized(query)]);
+        for suggested in supplemental_queries {
+            if !suggested.trim().is_empty() && seen_queries.insert(normalized(suggested)) {
+                queries.push(suggested.clone());
+            }
+        }
+        let mut pending: Vec<_> = (0..queries.len()).collect();
+        let mut seen_paths = HashSet::new();
+        let mut excluded = HashSet::new();
+        let mut matches = Vec::new();
+        let mut eligible = 0;
+        while !pending.is_empty() && eligible < self.config.max_sessions {
+            // Keep aliases visible across queries in this round. On refill, skip
+            // only paths assessed by all queries in preceding rounds.
+            let assessed = seen_paths.clone();
+            let wanted = self.config.max_sessions - eligible;
+            let mut next = Vec::new();
+            for index in pending {
+                let batch =
+                    client.topic_sources_excluding(&queries[index], wanted, &assessed, |hit| {
+                        excluded.contains(&hit.path)
+                            || hit
+                                .source_keys()
+                                .iter()
+                                .any(|&key| self.source_marks.excluded.contains(key))
+                    })?;
+                if batch.matches.iter().any(|hit| hit.path.trim().is_empty()) {
+                    return Err(MsError::CassUnavailable(
+                        "CASS search returned a guided source without a path".into(),
+                    ));
+                }
+                excluded.extend(super::client::marked_source_paths(&batch.matches, |key| {
+                    self.source_marks.excluded.contains(key)
+                }));
+                seen_paths.extend(batch.matches.iter().map(|hit| hit.path.clone()));
+                matches.extend(batch.matches);
+                if batch.may_have_more {
+                    next.push(index);
+                }
+            }
+            eligible = seen_paths.difference(&excluded).count();
+            if eligible < self.config.max_sessions
+                && !next.is_empty()
+                && seen_paths.len() == assessed.len()
+            {
+                return Err(MsError::CassUnavailable(
+                    "CASS guided search could not advance to more distinct eligible sources".into(),
+                ));
+            }
+            pending = next;
+        }
+        let mut source_ids = BTreeMap::new();
+        for hit in matches.iter().filter(|hit| !excluded.contains(&hit.path)) {
+            for id in [
+                hit.session_id.clone(),
+                super::client::session_id_from_path(&hit.path),
+            ] {
+                if let Some(prior) = source_ids.insert(id.clone(), &hit.path)
+                    && prior != &hit.path
+                {
+                    return Err(MsError::ValidationFailed(format!(
+                        "CASS session ID '{id}' identifies multiple source paths; narrow cass.session_pattern before building"
+                    )));
+                }
+            }
+        }
+        self.set_session_results(matches);
+        self.session_search_complete = true;
+        Ok(queries.into_iter().skip(1).collect())
     }
 
     #[must_use]
@@ -1123,14 +1229,20 @@ impl BrennerWizard {
         scorer: &QualityScorer,
         mut load: impl FnMut(&SessionMatch) -> Result<Session>,
     ) -> Result<()> {
-        let WizardState::SessionSelection { results, selected, .. } = &self.state else {
+        let WizardState::SessionSelection {
+            results, selected, ..
+        } = &self.state
+        else {
             return Err(MsError::Config("Not selecting sessions".into()));
         };
         let mut sessions = Vec::with_capacity(selected.len());
         for (idx, hit) in results.iter().enumerate() {
             if selected.contains(&idx) {
                 let session = load(hit).map_err(|error| {
-                    MsError::CassUnavailable(format!("Failed to load session {}: {error}", hit.session_id))
+                    MsError::CassUnavailable(format!(
+                        "Failed to load session {}: {error}",
+                        hit.session_id
+                    ))
                 })?;
                 let quality = scorer.score(&session);
                 sessions.push(SelectedSession {
@@ -1173,7 +1285,10 @@ impl BrennerWizard {
                 .quality
                 .apply_build_policy(self.config.min_quality, exemplary)
             {
-                below_minimum.push(format!("{} ({:.2})", hit.session_id, selected.quality.score));
+                below_minimum.push(format!(
+                    "{} ({:.2})",
+                    hit.session_id, selected.quality.score
+                ));
             }
         }
         if !below_minimum.is_empty() {
@@ -1768,24 +1883,8 @@ pub fn run_interactive(
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
-    let mut searched_once = false;
-
+    wizard.discover_sessions(client, &[])?;
     loop {
-        if !searched_once {
-            if let WizardState::SessionSelection { query, results, .. } = wizard.state() {
-                if results.is_empty() {
-                    let query_str = query.clone();
-                    let max_sessions = wizard.search_limit();
-                    if let Ok(found) = client.search(&query_str, max_sessions) {
-                        if !found.is_empty() {
-                            wizard.set_session_results(found);
-                        }
-                    }
-                }
-            }
-            searched_once = true;
-        }
-
         wizard.save_checkpoint()?;
         match wizard.state() {
             WizardState::SessionSelection {
@@ -1909,7 +2008,10 @@ pub fn run_interactive(
                             "  @{} [{}] {}",
                             msg.index,
                             msg.role,
-                            crate::utils::format::truncate_string(&guided_message_excerpt(msg), 100)
+                            crate::utils::format::truncate_string(
+                                &guided_message_excerpt(msg),
+                                100
+                            )
                         );
                     }
                 }

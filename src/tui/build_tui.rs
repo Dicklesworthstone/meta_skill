@@ -836,9 +836,15 @@ impl BuildTui {
             .into_iter()
             .enumerate()
             .filter(|(_, (text, _))| {
-                filter.as_ref().is_none_or(|q| text.to_lowercase().contains(q))
+                filter
+                    .as_ref()
+                    .is_none_or(|q| text.to_lowercase().contains(q))
             })
-            .map(|(index, (text, confidence))| PatternRow { index, text, confidence })
+            .map(|(index, (text, confidence))| PatternRow {
+                index,
+                text,
+                confidence,
+            })
             .collect()
     }
 
@@ -849,7 +855,10 @@ impl BuildTui {
 
     fn align_review_cursor(&mut self) {
         if let WizardState::ThirdAlternativeGuard { current_idx, .. } = self.wizard.state() {
-            let position = self.get_pattern_items().iter().position(|row| row.index == *current_idx);
+            let position = self
+                .get_pattern_items()
+                .iter()
+                .position(|row| row.index == *current_idx);
             self.pattern_list_state.select(position);
         }
     }
@@ -869,8 +878,15 @@ impl BuildTui {
                     Text::from("No eligible source message")
                 }
             }
-            WizardState::ThirdAlternativeGuard { moves, flagged_indices, current_idx } => {
-                if let Some(mov) = flagged_indices.get(*current_idx).and_then(|idx| moves.get(*idx)) {
+            WizardState::ThirdAlternativeGuard {
+                moves,
+                flagged_indices,
+                current_idx,
+            } => {
+                if let Some(mov) = flagged_indices
+                    .get(*current_idx)
+                    .and_then(|idx| moves.get(*idx))
+                {
                     Text::from(vec![
                         Line::from(mov.description.clone()),
                         Line::from(mov.evidence.session_id.clone()),
@@ -887,7 +903,10 @@ impl BuildTui {
                 ))
             }
             WizardState::SkillFormalization { draft, .. } => {
-                if let Some(rule) = self.selected_pattern_index().and_then(|idx| draft.rules.get(idx)) {
+                if let Some(rule) = self
+                    .selected_pattern_index()
+                    .and_then(|idx| draft.rules.get(idx))
+                {
                     let mut lines: Vec<Line<'static>> = vec![
                         Line::from(Span::styled(
                             rule.id.clone(),
@@ -1022,13 +1041,8 @@ pub fn run_build_tui_with_wizard(
     client: &CassClient,
     quality_scorer: &QualityScorer,
 ) -> Result<WizardOutput> {
-    if let WizardState::SessionSelection { query, results, .. } = wizard.state() {
-        if results.is_empty() {
-            if let Ok(found) = client.search(query, wizard.search_limit()) {
-                wizard.set_session_results(found);
-            }
-        }
-    }
+    wizard.discover_sessions(client, &[])?;
+    wizard.save_checkpoint()?;
     BuildTui::new(wizard).run(client, quality_scorer)
 }
 
@@ -1273,8 +1287,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(loaded, ["wanted"]);
-        tui.wizard.add_move(make_move("other", CognitiveMoveTag::InnerTruth, 0.9));
-        tui.wizard.add_move(make_move("wanted", CognitiveMoveTag::InnerTruth, 0.8));
+        tui.wizard
+            .add_move(make_move("other", CognitiveMoveTag::InnerTruth, 0.9));
+        tui.wizard
+            .add_move(make_move("wanted", CognitiveMoveTag::InnerTruth, 0.8));
         tui.active_filter = Some("wanted".into());
         tui.handle_key(KeyCode::Char('x'), KeyModifiers::empty(), &client, &scorer)
             .unwrap();
@@ -1307,7 +1323,9 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("second"));
         assert_eq!(fetched, ["first", "second"]);
-        assert!(matches!(wizard.state(), WizardState::SessionSelection { selected, .. } if selected.len() == 2));
+        assert!(
+            matches!(wizard.state(), WizardState::SessionSelection { selected, .. } if selected.len() == 2)
+        );
         wizard
             .load_selected_sessions(&scorer, |hit| Ok(make_session(&hit.session_id)))
             .unwrap();
@@ -1321,7 +1339,9 @@ mod tests {
     #[test]
     fn filtered_review_cannot_accept_a_hidden_move() {
         let mut wizard = BrennerWizard::new("query", BrennerConfig::default());
-        wizard.confirm_sessions(vec![make_selected_session("s1")]).unwrap();
+        wizard
+            .confirm_sessions(vec![make_selected_session("s1")])
+            .unwrap();
         wizard.add_move(make_move("first", CognitiveMoveTag::InnerTruth, 0.9));
         wizard.add_move(make_move("second", CognitiveMoveTag::InnerTruth, 0.8));
         wizard.finish_extraction().unwrap();
@@ -1331,15 +1351,23 @@ mod tests {
         tui.active_filter = Some("second".into());
         tui.handle_key(KeyCode::Char('y'), KeyModifiers::empty(), &client, &scorer)
             .unwrap();
-        let WizardState::ThirdAlternativeGuard { moves, current_idx, .. } = tui.wizard.state() else {
+        let WizardState::ThirdAlternativeGuard {
+            moves, current_idx, ..
+        } = tui.wizard.state()
+        else {
             panic!("expected review to remain open");
         };
         assert_eq!(*current_idx, 0);
         assert!(!moves[0].reviewed);
-        tui.handle_key(KeyCode::Esc, KeyModifiers::empty(), &client, &scorer).unwrap();
-        tui.handle_key(KeyCode::Char('y'), KeyModifiers::empty(), &client, &scorer).unwrap();
+        tui.handle_key(KeyCode::Esc, KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
+        tui.handle_key(KeyCode::Char('y'), KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
         assert_eq!(tui.selected_pattern_index(), Some(1));
-        assert_eq!(tui.get_selected_detail().lines[0].spans[0].content, "Move second");
+        assert_eq!(
+            tui.get_selected_detail().lines[0].spans[0].content,
+            "Move second"
+        );
     }
 
     #[test]
