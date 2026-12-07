@@ -55,6 +55,13 @@ impl FocusPanel {
     }
 }
 
+/// A visible list row retains its position in the unfiltered wizard state.
+struct PatternRow {
+    index: usize,
+    text: String,
+    confidence: f32,
+}
+
 /// TUI application state.
 pub struct BuildTui {
     /// The underlying wizard.
@@ -120,6 +127,7 @@ impl BuildTui {
         client: &CassClient,
         quality_scorer: &QualityScorer,
     ) -> Result<WizardOutput> {
+        self.align_review_cursor();
         self.wizard.save_checkpoint()?;
         if matches!(self.wizard.state(), WizardState::MaterializationTest { .. }) {
             self.wizard.run_materialization_test()?;
@@ -250,14 +258,14 @@ impl BuildTui {
         let items = self.get_pattern_items();
         let items_widget: Vec<ListItem> = items
             .iter()
-            .map(|(text, confidence)| {
-                let color = self.quality_color(*confidence);
+            .map(|row| {
+                let color = self.quality_color(row.confidence);
                 ListItem::new(Line::from(vec![
                     Span::styled(
-                        format!("[{:.0}%] ", confidence * 100.0),
+                        format!("[{:.0}%] ", row.confidence * 100.0),
                         Style::default().fg(color),
                     ),
-                    Span::raw(text),
+                    Span::raw(row.text.as_str()),
                 ]))
             })
             .collect();
@@ -396,6 +404,7 @@ impl BuildTui {
                 }
                 _ => {}
             }
+            self.align_review_cursor();
             return Ok(());
         }
 
@@ -430,6 +439,7 @@ impl BuildTui {
                     self.active_filter = None;
                     self.status_message = Some("Filter cleared".to_string());
                     self.pattern_list_state.select(Some(0));
+                    self.align_review_cursor();
                 }
                 return Ok(());
             }
@@ -445,21 +455,29 @@ impl BuildTui {
             _ => {}
         }
 
-        // State-specific handling
-        match self.wizard.state().clone() {
-            WizardState::SessionSelection {
-                query,
-                results,
-                selected,
-            } => {
-                self.handle_session_selection_key(
-                    key,
-                    &query,
-                    &results,
-                    &selected,
-                    client,
-                    quality_scorer,
-                )?;
+        let phase = self.get_phase_name();
+        if matches!(
+            self.wizard.state(),
+            WizardState::SessionSelection { .. }
+                | WizardState::MoveExtraction { .. }
+                | WizardState::SkillFormalization { .. }
+        ) && matches!(key, KeyCode::Up | KeyCode::Down | KeyCode::Char('j' | 'k'))
+        {
+            let count = self.get_pattern_items().len();
+            let index = self.pattern_list_state.selected().unwrap_or(0);
+            let next = if matches!(key, KeyCode::Up | KeyCode::Char('k')) {
+                index.saturating_sub(1)
+            } else {
+                index.saturating_add(1)
+            };
+            self.pattern_list_state
+                .select(count.checked_sub(1).map(|last| next.min(last)));
+            return Ok(());
+        }
+
+        match self.wizard.state() {
+            WizardState::SessionSelection { .. } => {
+                self.handle_session_selection_key(key, client, quality_scorer)?;
             }
             WizardState::MoveExtraction { .. } => {
                 self.handle_move_extraction_key(key)?;
@@ -476,36 +494,25 @@ impl BuildTui {
             _ => {}
         }
 
+        if self.get_phase_name() != phase {
+            self.active_filter = None;
+            self.search_query = None;
+            self.pattern_list_state.select(Some(0));
+        }
+        self.align_review_cursor();
         Ok(())
     }
 
     fn handle_session_selection_key(
         &mut self,
         key: KeyCode,
-        _query: &str,
-        results: &[crate::cass::client::SessionMatch],
-        selected: &std::collections::HashSet<usize>,
         client: &CassClient,
         quality_scorer: &QualityScorer,
     ) -> Result<()> {
         match key {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(i) = self.pattern_list_state.selected() {
-                    if i > 0 {
-                        self.pattern_list_state.select(Some(i - 1));
-                    }
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(i) = self.pattern_list_state.selected() {
-                    if i < results.len().saturating_sub(1) {
-                        self.pattern_list_state.select(Some(i + 1));
-                    }
-                }
-            }
             KeyCode::Char(' ') | KeyCode::Enter => {
                 // Toggle selection
-                if let Some(i) = self.pattern_list_state.selected() {
+                if let Some(i) = self.selected_pattern_index() {
                     self.wizard.toggle_session(i);
                 }
             }
@@ -537,55 +544,31 @@ impl BuildTui {
                 self.status_message = Some("Loaded demo data".to_string());
             }
             KeyCode::Char('n') => {
-                // Proceed to next phase - build selected sessions
-                let mut sessions = Vec::new();
-                for &idx in selected {
-                    if let Some(match_data) = results.get(idx) {
-                        // Attempt to load full session (falling back to demo session for /demo/* paths)
-                        let session_res = client.get_session(&match_data.path).or_else(|e| {
-                            if match_data.path.starts_with("/demo/") {
-                                Ok(crate::cass::client::Session {
-                                    id: match_data.session_id.clone(),
-                                    path: match_data.path.clone(),
-                                    messages: vec![crate::cass::client::SessionMessage {
-                                        index: 0,
-                                        role: "assistant".to_string(),
-                                        content: match_data
-                                            .snippet
-                                            .clone()
-                                            .unwrap_or_else(|| "Demo session message".to_string()),
-                                        tool_calls: Vec::new(),
-                                        tool_results: Vec::new(),
-                                    }],
-                                    metadata: crate::cass::client::SessionMetadata::default(),
-                                    content_hash: format!("demo-hash-{}", match_data.session_id),
-                                })
-                            } else {
-                                Err(e)
-                            }
-                        });
-                        match session_res {
-                            Ok(session) => {
-                                let quality = quality_scorer.score(&session);
-                                sessions.push(SelectedSession {
-                                    match_data: match_data.clone(),
-                                    session,
-                                    quality,
-                                    confirmed: true,
-                                });
-                            }
-                            Err(e) => {
-                                self.status_message = Some(format!(
-                                    "Failed to load session {}: {}",
-                                    match_data.session_id, e
-                                ));
-                                return Ok(());
-                            }
+                let result = self.wizard.load_selected_sessions(quality_scorer, |hit| {
+                    client.get_session(&hit.path).or_else(|error| {
+                        if !hit.path.starts_with("/demo/") {
+                            return Err(error);
                         }
-                    }
-                }
-                if let Err(e) = self.wizard.confirm_sessions(sessions) {
-                    self.status_message = Some(format!("Error: {e}"));
+                        Ok(crate::cass::client::Session {
+                            id: hit.session_id.clone(),
+                            path: hit.path.clone(),
+                            messages: vec![crate::cass::client::SessionMessage {
+                                index: 0,
+                                role: "assistant".into(),
+                                content: hit
+                                    .snippet
+                                    .clone()
+                                    .unwrap_or_else(|| "Demo session message".into()),
+                                tool_calls: Vec::new(),
+                                tool_results: Vec::new(),
+                            }],
+                            metadata: crate::cass::client::SessionMetadata::default(),
+                            content_hash: format!("demo-hash-{}", hit.session_id),
+                        })
+                    })
+                });
+                if let Err(error) = result {
+                    self.status_message = Some(error.to_string());
                 }
             }
             _ => {}
@@ -611,21 +594,6 @@ impl BuildTui {
 
     fn handle_move_extraction_key(&mut self, key: KeyCode) -> Result<()> {
         match key {
-            KeyCode::Up | KeyCode::Char('k') => {
-                if let Some(i) = self.pattern_list_state.selected() {
-                    if i > 0 {
-                        self.pattern_list_state.select(Some(i - 1));
-                    }
-                }
-            }
-            KeyCode::Down | KeyCode::Char('j') => {
-                if let Some(i) = self.pattern_list_state.selected() {
-                    let count = self.get_moves_count();
-                    if i < count.saturating_sub(1) {
-                        self.pattern_list_state.select(Some(i + 1));
-                    }
-                }
-            }
             KeyCode::Char('[') => {
                 self.source_cursor = self.source_cursor.saturating_sub(1);
             }
@@ -651,21 +619,21 @@ impl BuildTui {
                 };
                 self.wizard.add_move(mov);
                 let count = self.get_moves_count();
-                self.pattern_list_state.select(Some(count - 1));
+                let visible = self.get_pattern_items();
+                if let Some(position) = visible.iter().position(|row| row.index == count - 1) {
+                    self.pattern_list_state.select(Some(position));
+                }
                 self.status_message = Some(format!("Added cognitive move #{count}"));
             }
             KeyCode::Char('x') => {
-                // Remove selected cognitive move
-                if let Some(idx) = self.pattern_list_state.selected() {
-                    if let Some(removed) = self.wizard.remove_move(idx) {
-                        let count = self.get_moves_count();
-                        if count == 0 {
-                            self.pattern_list_state.select(Some(0));
-                        } else if idx >= count {
-                            self.pattern_list_state.select(Some(count - 1));
-                        }
-                        self.status_message = Some(format!("Removed move {}", removed.id));
-                    }
+                if let Some(index) = self.selected_pattern_index()
+                    && let Some(removed) = self.wizard.remove_move(index)
+                {
+                    let count = self.get_pattern_items().len();
+                    let cursor = self.pattern_list_state.selected().unwrap_or(0);
+                    self.pattern_list_state
+                        .select(count.checked_sub(1).map(|last| cursor.min(last)));
+                    self.status_message = Some(format!("Removed move {}", removed.id));
                 }
             }
             KeyCode::Char('n') => {
@@ -688,6 +656,14 @@ impl BuildTui {
     }
 
     fn handle_guard_key(&mut self, key: KeyCode) -> Result<()> {
+        if self.active_filter.is_some()
+            && matches!(key, KeyCode::Char('y' | 'a' | 'n' | 'r' | 'e'))
+            && let WizardState::ThirdAlternativeGuard { current_idx, .. } = self.wizard.state()
+            && self.selected_pattern_index() != Some(*current_idx)
+        {
+            self.status_message = Some("Clear the filter to review the current move".into());
+            return Ok(());
+        }
         match key {
             KeyCode::Char('y' | 'a') => {
                 // Accept
@@ -793,7 +769,7 @@ impl BuildTui {
         }
     }
 
-    fn get_pattern_items(&self) -> Vec<(String, f32)> {
+    fn get_pattern_items(&self) -> Vec<PatternRow> {
         let items: Vec<(String, f32)> = match self.wizard.state() {
             WizardState::SessionSelection {
                 results, selected, ..
@@ -847,21 +823,30 @@ impl BuildTui {
             _ => vec![],
         };
 
-        // Apply active filter if present (case-insensitive substring match)
-        if let Some(filter) = &self.active_filter {
-            let filter_lower = filter.to_lowercase();
-            items
-                .into_iter()
-                .filter(|(text, _)| text.to_lowercase().contains(&filter_lower))
-                .collect()
-        } else {
-            items
+        let filter = self.active_filter.as_ref().map(|text| text.to_lowercase());
+        items
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (text, _))| {
+                filter.as_ref().is_none_or(|q| text.to_lowercase().contains(q))
+            })
+            .map(|(index, (text, confidence))| PatternRow { index, text, confidence })
+            .collect()
+    }
+
+    fn selected_pattern_index(&self) -> Option<usize> {
+        let row = self.pattern_list_state.selected()?;
+        self.get_pattern_items().get(row).map(|item| item.index)
+    }
+
+    fn align_review_cursor(&mut self) {
+        if let WizardState::ThirdAlternativeGuard { current_idx, .. } = self.wizard.state() {
+            let position = self.get_pattern_items().iter().position(|row| row.index == *current_idx);
+            self.pattern_list_state.select(position);
         }
     }
 
     fn get_selected_detail(&self) -> Text<'static> {
-        let idx = self.pattern_list_state.selected().unwrap_or(0);
-
         match self.wizard.state() {
             WizardState::MoveExtraction { .. } => {
                 if let Some((session, msg)) = self.selected_source(self.source_cursor) {
@@ -876,6 +861,17 @@ impl BuildTui {
                     Text::from("No eligible source message")
                 }
             }
+            WizardState::ThirdAlternativeGuard { moves, flagged_indices, current_idx } => {
+                if let Some(mov) = flagged_indices.get(*current_idx).and_then(|idx| moves.get(*idx)) {
+                    Text::from(vec![
+                        Line::from(mov.description.clone()),
+                        Line::from(mov.evidence.session_id.clone()),
+                        Line::from(mov.evidence.excerpt.clone()),
+                    ])
+                } else {
+                    Text::from("No moves awaiting review")
+                }
+            }
             WizardState::MaterializationTest { test_results, .. } => {
                 Text::from(test_results.as_ref().map_or_else(
                     || "Materialization checks have not run.".to_string(),
@@ -883,7 +879,7 @@ impl BuildTui {
                 ))
             }
             WizardState::SkillFormalization { draft, .. } => {
-                if let Some(rule) = draft.rules.get(idx) {
+                if let Some(rule) = self.selected_pattern_index().and_then(|idx| draft.rules.get(idx)) {
                     let mut lines: Vec<Line<'static>> = vec![
                         Line::from(Span::styled(
                             rule.id.clone(),
@@ -1218,7 +1214,7 @@ mod tests {
         let tui = BuildTui::new(wizard);
 
         let items = tui.get_pattern_items();
-        assert!(items[1].0.starts_with("[x]"));
+        assert!(items[1].text.starts_with("[x]"));
     }
 
     #[test]
@@ -1233,7 +1229,105 @@ mod tests {
 
         let items = tui.get_pattern_items();
         assert_eq!(items.len(), 1);
-        assert!(items[0].0.to_lowercase().contains("rust"));
+        assert!(items[0].text.to_lowercase().contains("rust"));
+    }
+
+    #[test]
+    fn filtered_rows_keep_the_selected_source_and_move_identity() {
+        let mut wizard = BrennerWizard::new("query", BrennerConfig::default());
+        wizard.set_session_results(vec![
+            make_session_match("other", 0.9),
+            make_session_match("wanted", 0.8),
+        ]);
+        let mut tui = BuildTui::new(wizard);
+        let client = CassClient::with_binary("/nonexistent/cass");
+        let scorer = QualityScorer::with_defaults();
+        tui.active_filter = Some("wanted".into());
+        tui.handle_key(KeyCode::Down, KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
+        assert_eq!(tui.pattern_list_state.selected(), Some(0));
+        tui.handle_key(KeyCode::Enter, KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
+        tui.active_filter = Some("no match".into());
+        tui.handle_key(KeyCode::Char(' '), KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
+
+        // Confirmation includes all checked rows, even under a different filter.
+        let mut loaded = Vec::new();
+        tui.wizard
+            .load_selected_sessions(&scorer, |hit| {
+                loaded.push(hit.session_id.clone());
+                Ok(make_session(&hit.session_id))
+            })
+            .unwrap();
+        assert_eq!(loaded, ["wanted"]);
+        tui.wizard.add_move(make_move("other", CognitiveMoveTag::InnerTruth, 0.9));
+        tui.wizard.add_move(make_move("wanted", CognitiveMoveTag::InnerTruth, 0.8));
+        tui.active_filter = Some("wanted".into());
+        tui.handle_key(KeyCode::Char('x'), KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
+        let WizardState::MoveExtraction { moves, .. } = tui.wizard.state() else {
+            panic!("expected move extraction");
+        };
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].id, "other");
+    }
+
+    #[test]
+    fn failed_export_preserves_every_checked_source_for_an_ordered_retry() {
+        let mut wizard = BrennerWizard::new("query", BrennerConfig::default());
+        wizard.set_session_results(vec![
+            make_session_match("first", 0.9),
+            make_session_match("second", 0.8),
+        ]);
+        wizard.toggle_session(1);
+        wizard.toggle_session(0);
+        let scorer = QualityScorer::with_defaults();
+        let mut fetched = Vec::new();
+        let error = wizard
+            .load_selected_sessions(&scorer, |hit| {
+                fetched.push(hit.session_id.clone());
+                if hit.session_id == "second" {
+                    return Err(crate::error::MsError::CassUnavailable("offline".into()));
+                }
+                Ok(make_session(&hit.session_id))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("second"));
+        assert_eq!(fetched, ["first", "second"]);
+        assert!(matches!(wizard.state(), WizardState::SessionSelection { selected, .. } if selected.len() == 2));
+        wizard
+            .load_selected_sessions(&scorer, |hit| Ok(make_session(&hit.session_id)))
+            .unwrap();
+        let WizardState::MoveExtraction { sessions, .. } = wizard.state() else {
+            panic!("expected both transcripts after retry");
+        };
+        let ids: Vec<_> = sessions.iter().map(|s| s.session.id.as_str()).collect();
+        assert_eq!(ids, ["first", "second"]);
+    }
+
+    #[test]
+    fn filtered_review_cannot_accept_a_hidden_move() {
+        let mut wizard = BrennerWizard::new("query", BrennerConfig::default());
+        wizard.confirm_sessions(vec![make_selected_session("s1")]).unwrap();
+        wizard.add_move(make_move("first", CognitiveMoveTag::InnerTruth, 0.9));
+        wizard.add_move(make_move("second", CognitiveMoveTag::InnerTruth, 0.8));
+        wizard.finish_extraction().unwrap();
+        let mut tui = BuildTui::new(wizard);
+        let client = CassClient::with_binary("/nonexistent/cass");
+        let scorer = QualityScorer::with_defaults();
+        tui.active_filter = Some("second".into());
+        tui.handle_key(KeyCode::Char('y'), KeyModifiers::empty(), &client, &scorer)
+            .unwrap();
+        let WizardState::ThirdAlternativeGuard { moves, current_idx, .. } = tui.wizard.state() else {
+            panic!("expected review to remain open");
+        };
+        assert_eq!(*current_idx, 0);
+        assert!(!moves[0].reviewed);
+        tui.handle_key(KeyCode::Esc, KeyModifiers::empty(), &client, &scorer).unwrap();
+        tui.handle_key(KeyCode::Char('y'), KeyModifiers::empty(), &client, &scorer).unwrap();
+        assert_eq!(tui.selected_pattern_index(), Some(1));
+        assert_eq!(tui.get_selected_detail().lines[0].spans[0].content, "Move second");
     }
 
     #[test]
@@ -1271,7 +1365,7 @@ mod tests {
 
         let items = tui.get_pattern_items();
         assert_eq!(items.len(), 2);
-        assert!(items[0].0.contains("Move m1"));
+        assert!(items[0].text.contains("Move m1"));
     }
 
     #[test]
@@ -1315,7 +1409,7 @@ mod tests {
 
         let tui = BuildTui::new(wizard);
         let items = tui.get_pattern_items();
-        assert!(items[0].0.starts_with("[x]"));
+        assert!(items[0].text.starts_with("[x]"));
     }
 
     #[test]

@@ -1088,6 +1088,34 @@ impl BrennerWizard {
         }
     }
 
+    /// Load exactly the checked sources, in their displayed order. Keep the
+    /// selection intact if any export fails so the user can retry or uncheck it.
+    pub(crate) fn load_selected_sessions(
+        &mut self,
+        scorer: &QualityScorer,
+        mut load: impl FnMut(&SessionMatch) -> Result<Session>,
+    ) -> Result<()> {
+        let WizardState::SessionSelection { results, selected, .. } = &self.state else {
+            return Err(MsError::Config("Not selecting sessions".into()));
+        };
+        let mut sessions = Vec::with_capacity(selected.len());
+        for (idx, hit) in results.iter().enumerate() {
+            if selected.contains(&idx) {
+                let session = load(hit).map_err(|error| {
+                    MsError::CassUnavailable(format!("Failed to load session {}: {error}", hit.session_id))
+                })?;
+                let quality = scorer.score(&session);
+                sessions.push(SelectedSession {
+                    match_data: hit.clone(),
+                    session,
+                    quality,
+                    confirmed: true,
+                });
+            }
+        }
+        self.confirm_sessions(sessions)
+    }
+
     /// Confirm session selection and move to extraction
     ///
     /// The caller is responsible for fetching full sessions and scoring them.
@@ -1762,34 +1790,9 @@ pub fn run_interactive(
                         return wizard.pause("User paused");
                     }
                     "c" => {
-                        // Build Vec<SelectedSession> from selected indices
-                        let mut sessions = Vec::new();
-                        for &idx in selected {
-                            if let Some(match_data) = results.get(idx) {
-                                match client.get_session(&match_data.path) {
-                                    Ok(session) => {
-                                        let quality = quality_scorer.score(&session);
-                                        sessions.push(SelectedSession {
-                                            match_data: match_data.clone(),
-                                            session,
-                                            quality,
-                                            confirmed: true,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        println!(
-                                            "Failed to load session {}: {}",
-                                            match_data.session_id, e
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        if sessions.is_empty() {
-                            println!("No valid sessions to confirm");
-                            continue;
-                        }
-                        if let Err(e) = wizard.confirm_sessions(sessions) {
+                        if let Err(e) = wizard.load_selected_sessions(quality_scorer, |hit| {
+                            client.get_session(&hit.path)
+                        }) {
                             println!("Error: {e}");
                             continue;
                         }
