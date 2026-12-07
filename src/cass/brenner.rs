@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::error::{MsError, Result};
 
-use super::client::{CassClient, Session, SessionMatch};
+use super::client::{CassClient, Session, SessionMatch, SessionMessage};
 use super::model_refinement::{CandidateReview, ModelRefiner, RefinementCritique, ReviewExample};
 use super::quality::{QualityScorer, SessionQuality};
 use super::transformation::{GeneralizationValidation, SpecificToGeneralTransformer};
@@ -154,20 +154,48 @@ pub struct SelectedSession {
 // Skill Draft
 // =============================================================================
 
+/// Only values that have passed session filtering and redaction can be cited.
+/// A tool label or inline description alone is not evidence of an invocation.
+fn guided_source_fields(message: &SessionMessage) -> impl Iterator<Item = (&'static str, &str)> {
+    let commands = message.tool_calls.iter().filter_map(|call| {
+        call.shell_command().map(|command| ("Command: ", command))
+    });
+    let results = message.tool_results.iter().map(|result| {
+        let label = if result.is_error { "Tool error: " } else { "Tool result: " };
+        (label, result.content.as_str())
+    });
+    std::iter::once(("", message.content.as_str()))
+        .chain(commands)
+        .chain(results)
+        .filter_map(|(label, text)| {
+            let text = text.trim();
+            (!text.is_empty()).then_some((label, text))
+        })
+}
+
+fn guided_source_excerpt(message: &SessionMessage) -> String {
+    // Join fields without copying full command output before applying the cap.
+    guided_source_fields(message)
+        .flat_map(|(label, text)| std::iter::once('\n').chain(label.chars()).chain(text.chars()))
+        .skip(1)
+        .take(512)
+        .collect()
+}
+
 impl SelectedSession {
     /// Source positions survive safety filtering, which empties excluded messages.
-    pub(crate) fn evidence_messages(&self) -> impl Iterator<Item = &super::client::SessionMessage> {
+    pub(crate) fn evidence_messages(&self) -> impl Iterator<Item = &SessionMessage> {
         self.session
             .messages
             .iter()
-            .filter(|msg| !msg.content.trim().is_empty())
+            .filter(|msg| guided_source_fields(msg).next().is_some())
     }
 
-    pub(crate) fn evidence_for(&self, msg: &super::client::SessionMessage) -> MoveEvidence {
+    pub(crate) fn evidence_for(&self, msg: &SessionMessage) -> MoveEvidence {
         MoveEvidence {
             session_id: self.session.id.clone(),
             message_indices: vec![msg.index],
-            excerpt: msg.content.trim().chars().take(512).collect(),
+            excerpt: guided_source_excerpt(msg),
             notes: None,
         }
     }
@@ -1862,7 +1890,7 @@ pub fn run_interactive(
                             "  @{} [{}] {}",
                             msg.index,
                             msg.role,
-                            crate::utils::format::truncate_string(msg.content.trim(), 100)
+                            crate::utils::format::truncate_string(&guided_source_excerpt(msg), 100)
                         );
                     }
                 }
