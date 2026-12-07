@@ -123,6 +123,8 @@ pub enum PackError {
         required: usize,
         included: usize,
     },
+    #[error("could not resolve required coverage after trying {limit} alternative selections")]
+    CoverageSearchLimit { limit: usize },
 }
 
 /// Constrained packer implementation.
@@ -197,73 +199,18 @@ impl ConstrainedPacker {
 
         let mut group_counts = count_groups(&selected);
 
-        // Reserve required coverage, including prerequisites, before spending any
-        // budget on optional overview or high-utility content.
-        for quota in &required_coverage {
-            while group_counts.get(&quota.group).copied().unwrap_or(0) < quota.min_count {
-                let group_slices: Vec<&SkillSlice> = slices
-                    .iter()
-                    .filter(|slice| slice.coverage_group.as_deref() == Some(quota.group.as_str()))
-                    .filter(|slice| !selected_ids.contains(&slice.id))
-                    .filter(|slice| !is_excluded(slice, &excluded_groups))
-                    .collect();
-                let ranked = rank_by_density(
-                    &group_slices,
-                    &group_counts,
-                    &constraints.recent_slice_ids,
-                    mode,
-                    contract,
-                );
-                let mut options = Vec::new();
-                for slice in ranked {
-                    let mut closure = Vec::new();
-                    if add_with_transitive_requires(
-                        slice,
-                        slices,
-                        &mut selected_ids.clone(),
-                        &mut HashSet::new(),
-                        &mut closure,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    let tokens = closure
-                        .iter()
-                        .map(|slice| slice.token_estimate)
-                        .sum::<usize>();
-                    if tokens > remaining {
-                        continue;
-                    }
-                    let mut counts = group_counts.clone();
-                    if closure.iter().all(|slice| {
-                        if !can_add_slice(slice, &excluded_groups, &counts, max_per_group) {
-                            return false;
-                        }
-                        add_group_count(&mut counts, slice);
-                        true
-                    }) {
-                        options.push((tokens, closure));
-                    }
-                }
-                // Minimize the cost of the hard requirements. Stable sorting
-                // retains utility/deterministic ID ordering for equal costs.
-                options.sort_by_key(|(tokens, _)| *tokens);
-                let Some((tokens, closure)) = options.into_iter().next() else {
-                    return Err(PackError::UnsatisfiedCoverage {
-                        group: quota.group.clone(),
-                        required: quota.min_count,
-                        included: group_counts.get(&quota.group).copied().unwrap_or(0),
-                    });
-                };
-                remaining -= tokens;
-                for slice in closure {
-                    selected_ids.insert(slice.id.clone());
-                    add_group_count(&mut group_counts, &slice);
-                    selected.push(slice);
-                }
-            }
-        }
+        reserve_required_coverage(
+            slices,
+            constraints,
+            mode,
+            &required_coverage,
+            &excluded_groups,
+            max_per_group,
+            &mut selected,
+            &mut selected_ids,
+            &mut group_counts,
+            &mut remaining,
+        )?;
 
         if let Some(overview) = slices
             .iter()
@@ -349,6 +296,164 @@ impl ConstrainedPacker {
     }
 }
 
+/// Reserve hard quotas before optional content. Try the cheapest closure first,
+/// but retain alternatives: a later group may need a different shared
+/// prerequisite or the group slot taken by an earlier choice.
+fn reserve_required_coverage(
+    slices: &[SkillSlice],
+    constraints: &PackConstraints,
+    mode: PackMode,
+    quotas: &[CoverageQuota],
+    excluded: &HashSet<String>,
+    max_per_group: usize,
+    selected: &mut Vec<SkillSlice>,
+    selected_ids: &mut HashSet<String>,
+    counts: &mut HashMap<String, usize>,
+    remaining: &mut usize,
+) -> Result<(), PackError> {
+    // Bound alternative exploration on infeasible contracts. A successful
+    // greedy path never uses this allowance.
+    const MAX_BACKTRACKS: usize = 1024;
+    if quotas.is_empty() {
+        return Ok(());
+    }
+    for quota in quotas {
+        let available = slices
+            .iter()
+            .filter(|slice| slice.coverage_group.as_deref() == Some(quota.group.as_str()))
+            .filter(|slice| !is_excluded(slice, excluded))
+            .take(quota.min_count)
+            .count();
+        if available < quota.min_count {
+            return Err(PackError::UnsatisfiedCoverage {
+                group: quota.group.clone(),
+                required: quota.min_count,
+                included: available,
+            });
+        }
+    }
+    let coupled_groups = slices.iter().any(|slice| !slice.requires.is_empty());
+    let mut backtracks = 0;
+    let mut next_choice = 0;
+    // Each checkpoint stores just the selected prefix length and a candidate
+    // index. Recompute ranked options only when revisiting that branch.
+    let mut alternatives = Vec::new();
+    while let Some(quota) = quotas
+        .iter()
+        .find(|quota| counts.get(&quota.group).copied().unwrap_or(0) < quota.min_count)
+    {
+        let mut options = coverage_options(
+            slices,
+            &quota.group,
+            selected_ids,
+            counts,
+            *remaining,
+            max_per_group,
+            excluded,
+            constraints,
+            mode,
+        );
+        if options.is_empty() {
+            let Some((checkpoint, choice)) = alternatives.pop() else {
+                return Err(PackError::UnsatisfiedCoverage {
+                    group: quota.group.clone(),
+                    required: quota.min_count,
+                    included: counts.get(&quota.group).copied().unwrap_or(0),
+                });
+            };
+            if backtracks == MAX_BACKTRACKS {
+                return Err(PackError::CoverageSearchLimit {
+                    limit: MAX_BACKTRACKS,
+                });
+            }
+            backtracks += 1;
+            for slice in selected.drain(checkpoint..) {
+                selected_ids.remove(&slice.id);
+                *remaining += slice.token_estimate;
+                if let Some(count) = slice
+                    .coverage_group
+                    .as_ref()
+                    .and_then(|group| counts.get_mut(group))
+                {
+                    *count -= 1;
+                }
+            }
+            next_choice = choice;
+            continue;
+        }
+        // Without prerequisites, coverage groups are disjoint and choosing the
+        // cheapest members already minimizes the total cost of every quota.
+        if coupled_groups && next_choice + 1 < options.len() {
+            alternatives.push((selected.len(), next_choice + 1));
+        }
+        for slice in options.swap_remove(next_choice) {
+            *remaining -= slice.token_estimate;
+            selected_ids.insert(slice.id.clone());
+            add_group_count(counts, slice);
+            selected.push(slice.clone());
+        }
+        next_choice = 0;
+    }
+    Ok(())
+}
+
+fn coverage_options<'a>(
+    slices: &'a [SkillSlice],
+    group: &str,
+    selected_ids: &HashSet<String>,
+    counts: &HashMap<String, usize>,
+    remaining: usize,
+    max_per_group: usize,
+    excluded: &HashSet<String>,
+    constraints: &PackConstraints,
+    mode: PackMode,
+) -> Vec<Vec<&'a SkillSlice>> {
+    let candidates: Vec<_> = slices
+        .iter()
+        .filter(|slice| slice.coverage_group.as_deref() == Some(group))
+        .filter(|slice| !selected_ids.contains(&slice.id) && !is_excluded(slice, excluded))
+        .collect();
+    let ranked = rank_by_density(
+        &candidates,
+        counts,
+        &constraints.recent_slice_ids,
+        mode,
+        constraints.contract.as_ref(),
+    );
+    let mut options = Vec::new();
+    for slice in ranked {
+        let mut closure = Vec::new();
+        if add_with_transitive_requires(
+            slice,
+            slices,
+            &mut selected_ids.clone(),
+            &mut HashSet::new(),
+            &mut closure,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let mut budget = remaining;
+        let mut next_counts = counts.clone();
+        if closure.iter().all(|candidate| {
+            if candidate.token_estimate > budget
+                || !can_add_slice(candidate, excluded, &next_counts, max_per_group)
+            {
+                return false;
+            }
+            budget -= candidate.token_estimate;
+            add_group_count(&mut next_counts, candidate);
+            true
+        }) {
+            options.push((remaining - budget, closure));
+        }
+    }
+    // Stable sorting preserves density and ID tie-breaks from the greedy path.
+    options.sort_by_key(|(tokens, _)| *tokens);
+    options.into_iter().map(|(_, closure)| closure).collect()
+}
+
 fn contract_max_per_group(constraints: &PackConstraints) -> usize {
     constraints
         .contract
@@ -378,12 +483,12 @@ fn merge_required_coverage(constraints: &PackConstraints) -> Vec<CoverageQuota> 
     items
 }
 
-fn add_with_transitive_requires(
-    slice: &SkillSlice,
-    all_slices: &[SkillSlice],
+fn add_with_transitive_requires<'a>(
+    slice: &'a SkillSlice,
+    all_slices: &'a [SkillSlice],
     seen: &mut HashSet<String>,
     visiting: &mut HashSet<String>,
-    mandatory: &mut Vec<SkillSlice>,
+    mandatory: &mut Vec<&'a SkillSlice>,
 ) -> Result<(), PackError> {
     if seen.contains(&slice.id) {
         return Ok(());
@@ -404,7 +509,7 @@ fn add_with_transitive_requires(
     }
     visiting.remove(&slice.id);
     if seen.insert(slice.id.clone()) {
-        mandatory.push(slice.clone());
+        mandatory.push(slice);
     }
     Ok(())
 }
@@ -422,7 +527,7 @@ fn collect_mandatory_slices(
 
     let mut seen: HashSet<String> = HashSet::new();
     let mut visiting: HashSet<String> = HashSet::new();
-    let mut mandatory: Vec<SkillSlice> = Vec::new();
+    let mut mandatory = Vec::new();
     for spec in mandatory_specs {
         match spec {
             MandatorySlice::ById(id) => {
@@ -454,7 +559,7 @@ fn collect_mandatory_slices(
             }
         }
     }
-    Ok(mandatory)
+    Ok(mandatory.into_iter().cloned().collect())
 }
 
 fn matches_predicate(slice: &SkillSlice, predicate: &MandatoryPredicate) -> bool {
@@ -1143,6 +1248,77 @@ mod tests {
                 Err(PackError::UnsatisfiedCoverage { group, .. }) if group == "commands"
             ));
         }
+    }
+
+    #[test]
+    fn coverage_can_reuse_a_shared_prerequisite_to_fit_the_contract() {
+        let policy = make_slice("policy", SliceType::Policy, 2, 1.0, "policy");
+        let cheap = make_slice("cheap", SliceType::Command, 3, 1.0, "commands");
+        let shared = make_slice("setup", SliceType::Rule, 4, 0.2, "rules");
+        let mut command = make_slice("command", SliceType::Command, 1, 0.2, "commands");
+        command.requires.push("setup".into());
+        let mut pitfall = make_slice("pitfall", SliceType::Pitfall, 2, 0.2, "pitfalls");
+        pitfall.requires.push("setup".into());
+        let mut slices = vec![cheap, shared, command, pitfall, policy];
+
+        let mut constraints = PackConstraints::new(9, 1);
+        constraints.contract = Some(PackContract {
+            id: "investigate".into(),
+            description: String::new(),
+            required_groups: vec!["commands".into(), "pitfalls".into()],
+            mandatory_slices: vec!["policy".into()],
+            max_per_group: None,
+            group_weights: None,
+            tag_weights: None,
+        });
+        for _ in 0..2 {
+            let result = ConstrainedPacker
+                .pack(&slices, &constraints, PackMode::Balanced)
+                .unwrap();
+            let ids: Vec<_> = result
+                .slices
+                .iter()
+                .map(|slice| slice.id.as_str())
+                .collect();
+            assert_eq!(ids, ["policy", "setup", "command", "pitfall"]);
+            assert_eq!(result.total_tokens, 9);
+            slices.reverse();
+        }
+        constraints.budget = 8;
+        assert!(matches!(
+            ConstrainedPacker.pack(&slices, &constraints, PackMode::Balanced),
+            Err(PackError::UnsatisfiedCoverage { .. })
+        ));
+    }
+
+    #[test]
+    fn coverage_releases_group_slots_when_retrying_an_earlier_choice() {
+        let left = make_slice("left", SliceType::Rule, 1, 1.0, "setup");
+        let right = make_slice("right", SliceType::Rule, 1, 1.0, "setup");
+        let mut fast = make_slice("fast", SliceType::Command, 1, 0.8, "commands");
+        fast.requires.push("left".into());
+        let standalone = make_slice("standalone", SliceType::Command, 5, 0.2, "commands");
+        let mut pitfall = make_slice("pitfall", SliceType::Pitfall, 1, 1.0, "pitfalls");
+        pitfall.requires.push("right".into());
+        let slices = [left, right, fast, standalone, pitfall];
+        let mut constraints = PackConstraints::new(100, 1);
+        constraints.required_coverage = ["commands", "pitfalls"]
+            .into_iter()
+            .map(|group| CoverageQuota {
+                group: group.into(),
+                min_count: 1,
+            })
+            .collect();
+        let result = ConstrainedPacker
+            .pack(&slices, &constraints, PackMode::Balanced)
+            .unwrap();
+        let ids: Vec<_> = result
+            .slices
+            .iter()
+            .map(|slice| slice.id.as_str())
+            .collect();
+        assert_eq!(ids, ["standalone", "right", "pitfall"]);
+        assert_eq!(result.total_tokens, 7);
     }
 
     #[test]
