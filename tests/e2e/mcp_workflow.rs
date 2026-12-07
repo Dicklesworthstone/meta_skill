@@ -1491,6 +1491,320 @@ fn test_mcp_load_respects_packing_failure_and_minimal_disclosure() -> Result<()>
     Ok(())
 }
 
+fn setup_mcp_packing_fixture(scenario: &str) -> Result<E2EFixture> {
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    let mut fixture = setup_mcp_fixture(scenario)?;
+    let mut spec = SkillSpec::new("mcp-packing", "MCP Packing");
+    spec.metadata.description = "Constrained packing instructions".to_string();
+    spec.sections.push(SkillSection {
+        id: "choices".to_string(),
+        title: "Choices".to_string(),
+        blocks: [
+            ("rule-one", BlockType::Rule, "RULE_GUIDANCE_1"),
+            ("rule-two", BlockType::Rule, "RULE_GUIDANCE_2"),
+            ("risk-one", BlockType::Pitfall, "RISK_GUIDANCE_1"),
+            ("risk-two", BlockType::Pitfall, "RISK_GUIDANCE_2"),
+            ("exec-one", BlockType::Command, "EXEC_GUIDANCE_1"),
+        ]
+        .into_iter()
+        .map(|(id, block_type, marker)| SkillBlock {
+            id: id.to_string(),
+            block_type,
+            // Equal-sized slices make the selection depend on packing strategy.
+            content: format!("{marker} {}", "x".repeat(100)),
+        })
+        .collect(),
+    });
+    let mut child = SkillSpec::new("mcp-packing-child", "MCP Packing Child");
+    child.metadata.description = "Inherited packing instructions".to_string();
+    child.extends = Some("mcp-packing".to_string());
+    child.sections.push(SkillSection {
+        id: "child".to_string(),
+        title: "Child".to_string(),
+        blocks: vec![SkillBlock {
+            id: "child-check".to_string(),
+            block_type: BlockType::Rule,
+            content: "CHILD_GUIDANCE: use the inherited checks.".to_string(),
+        }],
+    });
+
+    for spec in [spec, child] {
+        fixture.create_skill_in_layer(
+            &spec.metadata.id,
+            &ms::core::spec_lens::compile_markdown(&spec),
+            "project",
+        )?;
+        std::fs::write(
+            fixture.skills_dirs["project"]
+                .join(&spec.metadata.id)
+                .join("skill.spec.json"),
+            serde_json::to_string_pretty(&spec)?,
+        )?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index canonical packing fixtures");
+    Ok(fixture)
+}
+
+#[test]
+fn test_mcp_load_applies_packing_modes_and_group_limits() -> Result<()> {
+    let fixture = setup_mcp_packing_fixture("mcp_packing_modes")?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    let metadata = client.call_tool(
+        "load",
+        json!({
+            "skill": "mcp-packing", "pack": 1000, "max_per_group": 0, "no_track": true
+        }),
+    )?;
+    assert!(!metadata.tool_is_error(), "{}", metadata.raw);
+    let metadata: Value = serde_json::from_str(metadata.tool_text().unwrap())?;
+    assert_eq!(metadata["slices_included"], 0);
+    assert_eq!(metadata["content"], "");
+    // Forty tokens fit any one equal-sized slice, but cannot fit two.
+    let budget = metadata["token_estimate"].as_u64().unwrap() + 40;
+
+    for (mode, expected, excluded) in [
+        ("balanced", "RULE_GUIDANCE_1", "RISK_GUIDANCE"),
+        ("utility-first", "RULE_GUIDANCE_1", "RISK_GUIDANCE"),
+        ("coverage-first", "RULE_GUIDANCE_1", "RISK_GUIDANCE"),
+        ("pitfall-safe", "RISK_GUIDANCE_1", "RULE_GUIDANCE"),
+    ] {
+        let response = client.call_tool(
+            "load",
+            json!({
+                "skill": "mcp-packing", "pack": budget, "mode": mode, "no_track": true
+            }),
+        )?;
+        assert!(!response.tool_is_error(), "{mode}: {}", response.raw);
+        let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        let content = loaded["content"].as_str().unwrap();
+        assert!(content.contains(expected), "{mode}: {content}");
+        assert!(!content.contains(excluded), "{mode}: {content}");
+        assert_eq!(loaded["slices_included"], 1);
+        assert!(loaded["token_estimate"].as_u64().unwrap() <= budget);
+    }
+
+    for (limit, count) in [(1, 3), (2, 5)] {
+        let response = client.call_tool(
+            "load",
+            json!({
+                "skill": "mcp-packing", "pack": 1000,
+                "max_per_group": limit, "no_track": true
+            }),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(loaded["slices_included"], count);
+    }
+    client.kill();
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("mcp-packing")?, 0);
+    Ok(())
+}
+
+#[test]
+fn test_mcp_load_contracts_require_coverage_and_fail_without_tracking() -> Result<()> {
+    let fixture = setup_mcp_packing_fixture("mcp_packing_contracts")?;
+    std::fs::write(
+        fixture.ms_root.join("contracts.json"),
+        serde_json::to_vec_pretty(&json!([{
+            "id": "mandatory-risk",
+            "description": "Preserve the second risk instruction",
+            "required_groups": [],
+            "mandatory_slices": ["risk-two"],
+            "max_per_group": 1,
+            "group_weights": null,
+            "tag_weights": null
+        }]))?,
+    )?;
+    let state_paths = [
+        "suggestion_tracking.json",
+        "cooldowns.json",
+        "contextual_bandit.json",
+    ];
+    let state_before: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+
+    let metadata = client.call_tool(
+        "load",
+        json!({
+            "skill": "mcp-packing", "pack": 1000, "max_per_group": 0, "no_track": true
+        }),
+    )?;
+    assert!(!metadata.tool_is_error(), "{}", metadata.raw);
+    let metadata: Value = serde_json::from_str(metadata.tool_text().unwrap())?;
+    let header_tokens = metadata["token_estimate"].as_u64().unwrap();
+    let response = client.call_tool(
+        "load",
+        json!({
+            "skill": "mcp-packing", "pack": header_tokens + 40,
+            "contract_id": "mandatory-risk", "no_track": true
+        }),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(loaded["slices_included"], 1);
+    assert!(
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("RISK_GUIDANCE_2")
+    );
+    assert!(
+        !loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("RULE_GUIDANCE")
+    );
+
+    // This budget fits metadata, but none of the mandatory slice. Tracking is
+    // enabled to prove a rejected contract is not counted as a successful load.
+    let rejected = client.call_tool(
+        "load",
+        json!({
+            "skill": "mcp-packing", "pack": header_tokens,
+            "contract_id": "mandatory-risk"
+        }),
+    )?;
+    assert!(rejected.tool_is_error(), "{}", rejected.raw);
+    assert!(rejected.tool_text().unwrap().contains("mandatory"));
+    assert!(!rejected.tool_text().unwrap().contains("RISK_GUIDANCE_2"));
+
+    let debug = client.call_tool(
+        "load",
+        json!({
+            "skill": "mcp-packing", "pack": 1000, "contract": "debug", "no_track": true
+        }),
+    )?;
+    assert!(!debug.tool_is_error(), "{}", debug.raw);
+    let debug: Value = serde_json::from_str(debug.tool_text().unwrap())?;
+    let content = debug["content"].as_str().unwrap();
+    for marker in ["RULE_GUIDANCE", "RISK_GUIDANCE", "EXEC_GUIDANCE"] {
+        assert!(content.contains(marker), "{content}");
+    }
+
+    for invalid in [
+        json!({"mode": "unknown", "pack": 1000}),
+        json!({"contract": "unknown", "pack": 1000}),
+        json!({"contract": "debug"}),
+        json!({"contract_id": "mandatory-risk"}),
+        json!({"contract": "debug", "contract_id": "mandatory-risk", "pack": 1000}),
+        json!({"contract_id": " ", "pack": 1000}),
+        json!({"contract_id": "missing-contract", "pack": 1000}),
+        json!({"max_per_group": -1, "pack": 1000}),
+        json!({"max_per_group": "1", "pack": 1000}),
+        json!({"no_track": "true"}),
+    ] {
+        let mut arguments = json!({"skill": "mcp-packing"});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(invalid.as_object().unwrap().clone());
+        let rejected = client.call_tool("load", arguments)?;
+        assert!(rejected.tool_is_error(), "{}", rejected.raw);
+        assert!(!rejected.tool_text().unwrap().contains("RULE_GUIDANCE"));
+    }
+    client.kill();
+
+    for (path, before) in state_paths.iter().zip(state_before) {
+        assert_eq!(std::fs::read(fixture.ms_root.join(path)).ok(), before);
+    }
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("mcp-packing")?, 0);
+    assert_eq!(db.count_skill_feedback("mcp-packing")?, 0);
+    Ok(())
+}
+
+#[test]
+fn test_mcp_no_track_preserves_usage_feedback_and_resolution_state() -> Result<()> {
+    let fixture = setup_mcp_packing_fixture("mcp_load_no_track")?;
+    let cache_count = || {
+        let db = rusqlite::Connection::open_with_flags(
+            fixture.ms_root.join("ms.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open fixture database for inspection");
+        db.query_row(
+            "SELECT COUNT(*) FROM resolved_skill_cache WHERE skill_id = ?1",
+            ["mcp-packing-child"],
+            |row| row.get::<_, u64>(0),
+        )
+        .expect("count cached resolutions")
+    };
+    assert_eq!(cache_count(), 0);
+    let state_paths = [
+        "suggestion_tracking.json",
+        "cooldowns.json",
+        "contextual_bandit.json",
+    ];
+    let state_before: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let readonly = client.call_tool(
+        "load",
+        json!({"skill": "mcp-packing-child", "full": true, "no_track": true}),
+    )?;
+    assert!(!readonly.tool_is_error(), "{}", readonly.raw);
+    let loaded: Value = serde_json::from_str(readonly.tool_text().unwrap())?;
+    assert!(
+        loaded["content"]
+            .as_str()
+            .unwrap()
+            .contains("RULE_GUIDANCE_1")
+    );
+    client.kill();
+
+    assert_eq!(
+        cache_count(),
+        0,
+        "read-only loads must not publish resolutions"
+    );
+    for (path, before) in state_paths.iter().zip(state_before) {
+        assert_eq!(std::fs::read(fixture.ms_root.join(path)).ok(), before);
+    }
+    {
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        assert_eq!(db.count_skill_usage("mcp-packing-child")?, 0);
+        assert_eq!(db.count_skill_feedback("mcp-packing-child")?, 0);
+    }
+
+    // Default loads still learn; opting out must also preserve existing state.
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let tracked = client.call_tool("load", json!({"skill": "mcp-packing-child", "full": true}))?;
+    assert!(!tracked.tool_is_error(), "{}", tracked.raw);
+    assert!(fixture.ms_root.join("suggestion_tracking.json").is_file());
+    let tracked_state: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+    let readonly = client.call_tool(
+        "load",
+        json!({"skill": "mcp-packing-child", "full": true, "no_track": true}),
+    )?;
+    assert!(!readonly.tool_is_error(), "{}", readonly.raw);
+    client.kill();
+
+    for (path, before) in state_paths.iter().zip(tracked_state) {
+        assert_eq!(std::fs::read(fixture.ms_root.join(path)).ok(), before);
+    }
+    assert_eq!(cache_count(), 1);
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("mcp-packing-child")?, 1);
+    Ok(())
+}
+
 #[test]
 fn test_mcp_load_returns_dependency_content_and_shared_token_count() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_dependency_content")?;

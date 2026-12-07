@@ -21,7 +21,7 @@ use std::sync::{
     mpsc,
 };
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -469,7 +469,35 @@ fn define_tools() -> Vec<Tool> {
                     },
                     "pack": {
                         "type": "integer",
+                        "minimum": 0,
                         "description": "Token budget for constrained slice packing"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["balanced", "utility-first", "coverage-first", "pitfall-safe"],
+                        "description": "Packing strategy for individual skills or contracted meta-skills",
+                        "default": "balanced"
+                    },
+                    "contract": {
+                        "type": "string",
+                        "enum": ["complete", "debug", "refactor", "learn", "quickref", "codegen"],
+                        "description": "Built-in packing contract; requires pack and cannot be combined with contract_id. Fails if required content cannot fit."
+                    },
+                    "contract_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Custom packing contract ID; requires pack and cannot be combined with contract"
+                    },
+                    "max_per_group": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Maximum slices per coverage group unless the contract sets its own limit",
+                        "default": 2
+                    },
+                    "no_track": {
+                        "type": "boolean",
+                        "description": "Load without recording usage, feedback, or resolution-cache updates",
+                        "default": false
                     },
                     "deps": {
                         "type": "string",
@@ -1657,6 +1685,12 @@ struct LoadToolArgs {
     full: bool,
     level: Option<String>,
     pack: Option<usize>,
+    mode: Option<String>,
+    contract: Option<String>,
+    contract_id: Option<String>,
+    max_per_group: Option<usize>,
+    #[serde(default)]
+    no_track: bool,
     #[serde(default)]
     for_ntm: bool,
     deps: Option<String>,
@@ -1665,6 +1699,38 @@ struct LoadToolArgs {
 fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let args: LoadToolArgs = serde_json::from_value(args.clone())
         .map_err(|err| MsError::ValidationFailed(format!("Invalid load parameters: {err}")))?;
+    let mode = args
+        .mode
+        .as_deref()
+        .map(|mode| super::load::CliPackMode::from_str(mode, false))
+        .transpose()
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid packing mode: {err}")))?
+        .unwrap_or_default();
+    let contract = args
+        .contract
+        .as_deref()
+        .map(|contract| super::load::CliPackContract::from_str(contract, false))
+        .transpose()
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid packing contract: {err}")))?;
+    if contract.is_some() && args.contract_id.is_some() {
+        return Err(MsError::ValidationFailed(
+            "use either contract or contract_id".to_string(),
+        ));
+    }
+    if (contract.is_some() || args.contract_id.is_some()) && args.pack.is_none() {
+        return Err(MsError::ValidationFailed(
+            "contract and contract_id require pack".to_string(),
+        ));
+    }
+    if args
+        .contract_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err(MsError::ValidationFailed(
+            "contract_id must not be empty".to_string(),
+        ));
+    }
     let working_dir = if let Some(cwd) = &args.cwd {
         if cwd.trim().is_empty() || !std::path::Path::new(cwd).is_dir() {
             return Err(MsError::ValidationFailed(
@@ -1702,17 +1768,17 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let load_args = super::load::LoadArgs {
         skill: Some(args.skill.clone()),
         auto: false,
-        no_track: false,
+        no_track: args.no_track,
         threshold: None,
         max_skills: None,
         confirm: false,
         dry_run: false,
         level: args.level.clone(),
         pack: args.pack,
-        mode: super::load::CliPackMode::Balanced,
-        contract: None,
-        contract_id: None,
-        max_per_group: 2,
+        mode,
+        contract,
+        contract_id: args.contract_id.clone(),
+        max_per_group: args.max_per_group.unwrap_or(2),
         full: args.full && args.level.is_none() && args.pack.is_none(),
         complete: false,
         deps,
@@ -2960,6 +3026,24 @@ mod tests {
         let load_props = load_tool.input_schema.get("properties").unwrap();
         assert!(load_props.get("level").is_some());
         assert!(load_props.get("pack").is_some());
+        assert_eq!(
+            load_props["mode"]["enum"],
+            serde_json::json!([
+                "balanced",
+                "utility-first",
+                "coverage-first",
+                "pitfall-safe"
+            ])
+        );
+        assert_eq!(
+            load_props["contract"]["enum"],
+            serde_json::json!([
+                "complete", "debug", "refactor", "learn", "quickref", "codegen"
+            ])
+        );
+        assert!(load_props.get("contract_id").is_some());
+        assert_eq!(load_props["max_per_group"]["default"], 2);
+        assert_eq!(load_props["no_track"]["default"], false);
         assert_eq!(
             load_props["deps"]["enum"],
             serde_json::json!(["auto", "full", "off"])
