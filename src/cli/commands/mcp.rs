@@ -645,6 +645,29 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "version_history".to_string(),
+            description: "List committed revisions of an exact skill ID, including release notes, provenance changes, companion updates, and deleted packages.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false, "required": ["skill"],
+                "properties": {
+                    "skill": { "type": "string", "minLength": 1, "description": "Exact archived skill ID" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 }
+                }
+            }),
+        },
+        Tool {
+            name: "version_diff".to_string(),
+            description: "Compare the specification, evidence and companion metadata for one skill at two committed revisions. Accepts exact skill versions or archive Git references.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false, "required": ["skill", "from"],
+                "properties": {
+                    "skill": { "type": "string", "minLength": 1, "description": "Exact archived skill ID" },
+                    "from": { "type": "string", "minLength": 1, "description": "Base skill version or archive revision" },
+                    "to": { "type": "string", "minLength": 1, "default": "HEAD", "description": "Target skill version or archive revision" }
+                }
+            }),
+        },
+        Tool {
             name: "doctor".to_string(),
             description: "Run installation diagnostics and optionally repair recoverable state. Returns detailed checks and marks remaining issues as a tool error.".to_string(),
             input_schema: serde_json::json!({
@@ -1683,6 +1706,8 @@ fn handle_tools_call(
         "evidence" => handle_tool_evidence(ctx, &arguments),
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
+        "version_history" => handle_tool_version_history(ctx, &arguments),
+        "version_diff" => handle_tool_version_diff(ctx, &arguments),
         "doctor" => handle_tool_doctor(ctx, &arguments),
         "lint" => handle_tool_lint(ctx, &arguments),
         "suggest" => handle_tool_suggest(ctx, &arguments),
@@ -2069,6 +2094,35 @@ fn handle_tool_list(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     });
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionHistoryToolArgs {
+    skill: String,
+    limit: Option<u32>,
+}
+
+fn handle_tool_version_history(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: VersionHistoryToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid version_history parameters: {err}")))?;
+    let report = super::version::history(&ctx.git, &args.skill, args.limit.unwrap_or(20))?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionDiffToolArgs {
+    skill: String,
+    from: String,
+    to: Option<String>,
+}
+
+fn handle_tool_version_diff(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: VersionDiffToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid version_diff parameters: {err}")))?;
+    let report = super::version::diff(&ctx.git, &args.skill, &args.from, args.to.as_deref().unwrap_or("HEAD"))?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
 fn handle_tool_show(ctx: &AppContext, args: &Value) -> Result<ToolResult> {

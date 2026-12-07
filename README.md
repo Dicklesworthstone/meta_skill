@@ -948,6 +948,8 @@ first-parent history, including provenance, companion-only updates, and deleted
 packages. Use its revision IDs with `ms version diff <skill-id> <from> [to]`;
 `to` defaults to the archive's `HEAD`. Diffs show canonical metadata and block
 changes, provenance, and companion paths, hashes, and executable permissions.
+MCP clients can inspect the same committed snapshots with the read-only
+`version_history` and `version_diff` tools. Both tools require an exact skill ID.
 Both diff and restore also accept an exact skill version, for example
 `ms version diff rust-patterns v1.0.0 v2.0.0`. A version selects the latest
 first-parent change to that skill's package carrying the requested version,

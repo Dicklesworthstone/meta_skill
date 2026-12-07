@@ -4051,3 +4051,43 @@ fn test_index_succeeds_while_mcp_server_is_running() -> Result<()> {
     fixture.generate_report();
     Ok(())
 }
+
+#[test]
+fn mcp_inspects_a_new_release_in_an_existing_session() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_release_inspection")?;
+    let mut spec = ms::core::SkillSpec::new("release-inspection", "Release inspection");
+    spec.metadata.version = "1.0.0".into();
+    spec.metadata.description = "Inspect a release across live MCP requests.".into();
+    fixture.create_skill_in_layer(&spec.metadata.id, &ms::core::spec_lens::compile_markdown(&spec), "project")?;
+    std::fs::write(fixture.skills_dirs["project"].join(&spec.metadata.id).join("skill.spec.json"), serde_json::to_vec_pretty(&spec)?)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index first release");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let initial = client.call_tool("version_history", json!({"skill": spec.metadata.id,"limit":1}))?;
+    let initial: Value = serde_json::from_str(initial.tool_text().unwrap())?;
+    assert_eq!(initial["entries"][0]["version"], "1.0.0");
+
+    let release = fixture.run_ms(&["--robot", "version", "bump", &spec.metadata.id, "--major", "--message", "New contract", "--breaking", "Changed input"]);
+    fixture.assert_success(&release, "publish release while MCP reader is active");
+    let history = client.call_tool("version_history", json!({"skill": spec.metadata.id}))?;
+    let history: Value = serde_json::from_str(history.tool_text().unwrap())?;
+    assert_eq!(history["entries"][0]["revision"], release.json()["revision"]);
+    assert_eq!(history["entries"][0]["breaking_changes"], json!(["Changed input"]));
+    let diff = client.call_tool("version_diff", json!({"skill": spec.metadata.id, "from": "v1.0.0"}))?;
+    let diff: Value = serde_json::from_str(diff.tool_text().unwrap())?;
+    let cli = fixture.run_ms(&["--robot", "version", "diff", &spec.metadata.id, "1.0.0", "v2.0.0"]);
+    fixture.assert_success(&cli, "compare published versions");
+    assert_eq!(diff, cli.json());
+    assert_eq!(diff["same"], false);
+    for (name, input) in [
+        ("version_history", json!({"skill": spec.metadata.id, "limit": 0})),
+        ("version_diff", json!({"skill": spec.metadata.id, "from": "8.0.0"})),
+        ("version_diff", json!({"skill": spec.metadata.id, "from": "HEAD", "approve": true})),
+    ] {
+        assert!(client.call_tool(name, input)?.tool_is_error());
+    }
+    client.kill();
+    Ok(())
+}

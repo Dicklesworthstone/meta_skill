@@ -81,7 +81,7 @@ pub struct VersionRestoreArgs {
 }
 
 #[derive(Debug, Serialize)]
-struct HistoryReport {
+pub(super) struct HistoryReport {
     status: &'static str,
     skill_id: String,
     head: String,
@@ -103,7 +103,7 @@ struct HistoryEntry {
 }
 
 #[derive(Debug, Serialize)]
-struct DiffReport {
+pub(super) struct DiffReport {
     status: &'static str,
     skill_id: String,
     from_revision: String,
@@ -690,7 +690,7 @@ fn changed_artifacts(
     Ok(changed_artifacts)
 }
 
-fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Result<HistoryReport> {
+pub(super) fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Result<HistoryReport> {
     let path = package_path(archive, skill_id)?;
     if !(1..=1000).contains(&limit) {
         return Err(MsError::ValidationFailed(
@@ -836,7 +836,7 @@ fn resolve_revision<'repo>(
         })
 }
 
-fn diff(archive: &GitArchive, skill_id: &str, from: &str, to: &str) -> Result<DiffReport> {
+pub(super) fn diff(archive: &GitArchive, skill_id: &str, from: &str, to: &str) -> Result<DiffReport> {
     let path = package_path(archive, skill_id)?;
     let repo = archive.repo();
     let from_commit = resolve_revision(repo, &path, skill_id, from)?;
