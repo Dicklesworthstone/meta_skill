@@ -233,6 +233,13 @@ The extraction pipeline:
 4. Synthesizes into structured skill format
 5. Links evidence back to source sessions
 
+Generalization follows additional search pages until its budget contains distinct
+corroborating sessions or the source is exhausted. Duplicate hits, copied
+transcripts, and observations that fail the evidence checks do not consume that
+budget. Later exclusion aliases retract earlier candidates, and discovery or
+export failures remain explicit errors instead of becoming insufficient-evidence
+results. Command recipes still require observed invocations in the exact order.
+
 #### Model review of generalizations
 
 `--generalize llm` and `--llm-critique` use an explicitly configured model to review the proposed guidance and its observations. Configure a Chat Completions endpoint that supports JSON-object responses in your user configuration, or in a file selected with `--config`:
