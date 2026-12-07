@@ -8,7 +8,7 @@ use tracing::debug;
 use crate::app::AppContext;
 use crate::cli::formatters::{
     LoadedSuggestionSkill, ScorePercentageBreakdown, SuggestionContext, SuggestionItem,
-    SuggestionOutput,
+    SuggestionOutput, SuggestionPack,
 };
 use crate::cli::output::Formattable;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
@@ -75,6 +75,18 @@ pub struct SuggestArgs {
     #[arg(long)]
     pub budget: Option<usize>,
 
+    /// Preview each suggestion packed into at most this many tokens, including prerequisites
+    #[arg(long)]
+    pub pack: Option<usize>,
+
+    /// Slice selection strategy for packed previews and automatic loading
+    #[arg(long, value_enum, default_value = "balanced")]
+    pub mode: super::load::CliPackMode,
+
+    /// Maximum slices selected from each group when packing
+    #[arg(long, default_value_t = 2)]
+    pub max_per_group: usize,
+
     /// Ignore suggestion cooldowns
     #[arg(long)]
     pub ignore_cooldowns: bool,
@@ -112,6 +124,7 @@ pub struct Suggestion {
     pub is_favorite: bool,
     pub tags: Vec<String>,
     pub requirements: SkillRequirementReport,
+    pub pack: Option<SuggestionPack>,
 }
 
 /// Score breakdown for explanation mode.
@@ -222,7 +235,14 @@ pub(crate) fn recommend(
     let mut task_matches = query
         .map(|query| super::search::task_matches(ctx, query, all_skills.len()))
         .transpose()?;
-    let learning_guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
+    // A planning preview must not settle a pending recommendation round or
+    // record shown IDs, cooldowns, or usage. An explicit load still does both.
+    let preview_only = args.pack.is_some() && !args.load;
+    let learning_guard = if preview_only {
+        None
+    } else {
+        Some(crate::suggestions::learning::LearningGuard::acquire(ctx)?)
+    };
 
     // 2. Load cooldown cache (preserve corrupt files on disk unless --reset-cooldowns)
     let cache_path = ctx.ms_root.join("cooldowns.json");
@@ -249,7 +269,7 @@ pub(crate) fn recommend(
         }
     };
 
-    if args.reset_cooldowns {
+    if args.reset_cooldowns && !preview_only {
         crate::suggestions::cooldown_storage::save_cache(&cache_path, &cache)?;
     }
 
@@ -258,7 +278,9 @@ pub(crate) fn recommend(
     let mut contextual_bandit_corrupt = false;
     let mut contextual_bandit = if args.reset_bandit {
         let bandit = ContextualBandit::with_feature_dim(FEATURE_DIM);
-        bandit.save(&contextual_bandit_path)?;
+        if !preview_only {
+            bandit.save(&contextual_bandit_path)?;
+        }
         bandit
     } else {
         match ContextualBandit::load(&contextual_bandit_path) {
@@ -284,7 +306,9 @@ pub(crate) fn recommend(
     let mut signal_bandit_corrupt = false;
     let mut signal_bandit = if args.reset_bandit {
         let bandit = crate::suggestions::SignalBandit::new();
-        bandit.save(&signal_bandit_path)?;
+        if !preview_only {
+            bandit.save(&signal_bandit_path)?;
+        }
         bandit
     } else {
         match crate::suggestions::SignalBandit::load(&signal_bandit_path) {
@@ -431,6 +455,7 @@ pub(crate) fn recommend(
                 is_discovery: rec.components.pull_count < 5,
                 is_favorite,
                 tags,
+                pack: None,
                 requirements: requirement_reports.get(&rec.skill_id)?.clone(),
             })
         })
@@ -503,13 +528,41 @@ pub(crate) fn recommend(
 
     // 13. Apply budget before truncation so a later affordable skill can fill
     // the result. Main and discovery suggestions share the same allowance.
-    let mut remaining_suggestion_budget = args.budget.filter(|_| !args.load);
-    if let Some(budget) = remaining_suggestion_budget {
-        let used = apply_suggestion_budget(&mut suggestions, &skill_map, budget, args.limit);
-        remaining_suggestion_budget = Some(budget - used);
+    let indexes = if args.pack.is_some() || args.load {
+        Some(super::load::DependencyIndexes::new(
+            catalog.eligible_metadata(),
+            catalog.known,
+            catalog.references,
+        ))
     } else {
-        suggestions.truncate(args.limit);
-    }
+        None
+    };
+    let mut remaining_budget = args.budget.filter(|_| !args.load);
+    let mut select = |candidates: &mut Vec<Suggestion>, limit: usize| -> Result<()> {
+        if let (Some(cap), Some(indexes)) = (args.pack, indexes.as_ref()) {
+            select_packed_suggestions(candidates, limit, cap, &mut remaining_budget, |id, budget| {
+                let load = suggestion_load_args(args, id, budget, true);
+                match super::load::load_skill_with_indexes(
+                    ctx, &load, id, &collected_context.cwd, Some(indexes),
+                ) {
+                    Ok(result) => Ok(Some(SuggestionPack {
+                        pack_budget: budget,
+                        packed_token_estimate: result.total_token_count(),
+                        slice_count: result.slices_included.unwrap_or(0),
+                        dependencies: result.dependencies_loaded,
+                    })),
+                    Err(MsError::ValidationFailed(_) | MsError::SkillNotFound(_)) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })?;
+        } else if let Some(budget) = remaining_budget.as_mut() {
+            *budget -= apply_suggestion_budget(candidates, &skill_map, *budget, limit);
+        } else {
+            candidates.truncate(limit);
+        }
+        Ok(())
+    };
+    select(&mut suggestions, args.limit)?;
 
     // 14. Build discovery suggestions if requested.
     let mut discovery_suggestions: Vec<Suggestion> = Vec::new();
@@ -537,13 +590,16 @@ pub(crate) fn recommend(
                 .then_with(|| a.skill_id.cmp(&b.skill_id))
         });
 
-        if let Some(budget) = remaining_suggestion_budget {
-            apply_suggestion_budget(&mut discovery_candidates, &skill_map, budget, 3);
-        } else {
-            discovery_candidates.truncate(3);
-        }
+        select(&mut discovery_candidates, 3)?;
         discovery_suggestions = discovery_candidates;
     }
+
+    let Some(learning_guard) = learning_guard else {
+        return Ok(build_recommendation(
+            ctx, args, fingerprint, &suggestions, &discovery_suggestions,
+            &[], &collected_context,
+        ));
+    };
 
     // 15. Record suggestions for closed-loop implicit bandit learning
     // (never overwrite corrupt tracking or bandit files on disk)
@@ -656,13 +712,8 @@ pub(crate) fn recommend(
     )?;
 
     // 15c. Auto-load top suggested skills if --load is requested
-    let loaded_skills = if args.load {
-        let indexes = super::load::DependencyIndexes::new(
-            catalog.eligible_metadata(),
-            catalog.known,
-            catalog.references,
-        );
-        auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd, &indexes)
+    let loaded_skills = if let Some(indexes) = indexes.as_ref().filter(|_| args.load) {
+        auto_load_suggestions(ctx, args, &suggestions, &collected_context.cwd, indexes)
     } else {
         Vec::new()
     };
@@ -869,6 +920,67 @@ fn apply_suggestion_budget(
     budget - remaining
 }
 
+/// Evaluate alternatives in ranking order, stopping as soon as the requested
+/// number fits. Discovery spends the remainder of the same optional allowance.
+fn select_packed_suggestions(
+    candidates: &mut Vec<Suggestion>,
+    limit: usize,
+    cap: usize,
+    remaining: &mut Option<usize>,
+    mut preview: impl FnMut(&str, usize) -> Result<Option<SuggestionPack>>,
+) -> Result<()> {
+    let mut kept = Vec::with_capacity(candidates.len().min(limit));
+    for mut candidate in candidates.drain(..) {
+        let budget = remaining.unwrap_or(cap).min(cap);
+        if kept.len() == limit || budget == 0 {
+            break;
+        }
+        if !candidate.requirements.satisfied {
+            continue;
+        }
+        let Some(pack) = preview(&candidate.skill_id, budget)? else { continue };
+        if let Some(balance) = remaining.as_mut() {
+            *balance = balance.saturating_sub(pack.packed_token_estimate);
+        }
+        candidate.pack = Some(pack);
+        kept.push(candidate);
+    }
+    *candidates = kept;
+    Ok(())
+}
+
+fn suggestion_load_args(
+    args: &SuggestArgs,
+    skill_id: &str,
+    budget: usize,
+    no_track: bool,
+) -> super::load::LoadArgs {
+    use super::load::{DepsMode, LoadArgs};
+    LoadArgs {
+        skill: Some(skill_id.to_owned()),
+        // The internal loader uses this to enforce automatic eligibility
+        // for the effective skill and its prerequisite providers as well.
+        auto: true,
+        no_track,
+        threshold: None,
+        max_skills: None,
+        confirm: false,
+        dry_run: false,
+        level: None,
+        pack: Some(budget),
+        mode: args.mode,
+        contract: None,
+        contract_id: None,
+        max_per_group: args.max_per_group,
+        full: false,
+        complete: false,
+        deps: DepsMode::Auto,
+        experiment_id: None,
+        variant_id: None,
+        for_ntm: args.for_ntm,
+    }
+}
+
 /// Auto-load the top `args.top` suggested skills within `args.budget` (or `disclosure.token_budget`).
 fn auto_load_suggestions(
     ctx: &AppContext,
@@ -877,7 +989,7 @@ fn auto_load_suggestions(
     working_dir: &std::path::Path,
     indexes: &super::load::DependencyIndexes,
 ) -> Vec<LoadedSuggestionSkill> {
-    use crate::cli::commands::load::{CliPackMode, DepsMode, LoadArgs, load_skill_with_indexes};
+    use crate::cli::commands::load::load_skill_with_indexes;
 
     let total_budget = args
         .budget
@@ -895,29 +1007,8 @@ fn auto_load_suggestions(
         if loaded_roots >= args.top || remaining_budget == 0 {
             break;
         }
-        let load_args = LoadArgs {
-            skill: Some(suggestion.skill_id.clone()),
-            // The internal loader uses this to enforce automatic eligibility
-            // for the effective skill and its prerequisite providers as well.
-            auto: true,
-            no_track: false,
-            threshold: None,
-            max_skills: None,
-            confirm: false,
-            dry_run: false,
-            level: None,
-            pack: Some(remaining_budget),
-            mode: CliPackMode::Balanced,
-            contract: None,
-            contract_id: None,
-            max_per_group: 2,
-            full: false,
-            complete: false,
-            deps: DepsMode::Auto,
-            experiment_id: None,
-            variant_id: None,
-            for_ntm: args.for_ntm,
-        };
+        let budget = args.pack.map_or(remaining_budget, |cap| cap.min(remaining_budget));
+        let load_args = suggestion_load_args(args, &suggestion.skill_id, budget, false);
         // Validate the full root + prerequisite budget before recording a load,
         // evaluating all conditions in the same project used for recommendation.
         if let Ok(result) = load_skill_with_indexes(
@@ -999,6 +1090,7 @@ fn build_recommendation(
             tags: s.tags.clone(),
             breakdown,
             requirements: Some(s.requirements.clone()),
+            pack: s.pack.clone(),
         });
     }
 
@@ -1037,6 +1129,7 @@ fn build_recommendation(
             tags: s.tags.clone(),
             breakdown,
             requirements: Some(s.requirements.clone()),
+            pack: s.pack.clone(),
         });
     }
 
@@ -1336,6 +1429,7 @@ mod tests {
             is_discovery: false,
             is_favorite,
             tags: vec![],
+            pack: None,
             requirements: SkillRequirementReport {
                 skill_id: "test-skill".to_string(),
                 skill_name: "Test Skill".to_string(),
@@ -1343,6 +1437,42 @@ mod tests {
                 checks: vec![],
             },
         }
+    }
+
+    #[test]
+    fn pack_previews_keep_rank_order_and_only_cost_candidates_needed_for_each_section() {
+        let candidate = |id: &str, eligible: bool| {
+            let mut item = make_test_suggestion(false, 0.5, 0);
+            item.skill_id = id.to_owned();
+            item.requirements.satisfied = eligible;
+            item
+        };
+        let mut calls = Vec::new();
+        let mut preview = |id: &str, cap: usize| -> Result<Option<SuggestionPack>> {
+            calls.push((id.to_owned(), cap));
+            Ok((id != "too-large").then_some(SuggestionPack {
+                pack_budget: cap,
+                packed_token_estimate: cap.min(7),
+                slice_count: 1,
+                dependencies: Vec::new(),
+            }))
+        };
+        let mut balance = Some(11);
+        let mut main = vec![
+            candidate("unavailable", false),
+            candidate("too-large", true),
+            candidate("main", true),
+            candidate("not-needed", true),
+        ];
+        select_packed_suggestions(&mut main, 1, 8, &mut balance, &mut preview).unwrap();
+        let mut discovery = vec![candidate("discovery", true), candidate("over-budget", true)];
+        select_packed_suggestions(&mut discovery, 3, 8, &mut balance, preview).unwrap();
+        assert_eq!(calls, [("too-large".into(), 8), ("main".into(), 8), ("discovery".into(), 4)]);
+        assert_eq!(balance, Some(0));
+        assert_eq!(main.len(), 1);
+        assert_eq!(main[0].skill_id, "main");
+        assert_eq!(discovery.len(), 1);
+        assert_eq!(discovery[0].pack.as_ref().unwrap().packed_token_estimate, 4);
     }
 
     #[test]
@@ -1469,6 +1599,7 @@ mod tests {
             is_discovery: discovery,
             tags: vec!["cli".to_string(), "rust".to_string()],
             breakdown: None,
+            pack: None,
             requirements: None,
         }
     }

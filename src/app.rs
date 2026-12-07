@@ -236,7 +236,8 @@ impl AppContext {
             ),
             _ => false,
         };
-        let db_readonly_preferred = load_without_tracking
+        let preview_suggestions = matches!(&cli.command, crate::cli::Commands::Suggest(args) if args.pack.is_some() && !args.load);
+        let db_readonly_preferred = load_without_tracking || preview_suggestions
             || matches!(&cli.command, crate::cli::Commands::Migrate(args) if args.check)
             || matches!(&cli.command, crate::cli::Commands::Meta(args)
                 if matches!(&args.command, crate::cli::commands::meta::MetaCommand::Update(update) if update.dry_run))

@@ -741,6 +741,19 @@ fn define_tools() -> Vec<Tool> {
                         "description": "Give additional weight to historical preferences",
                         "default": false
                     },
+                    "pack": {
+                        "type": "integer", "minimum": 0,
+                        "description": "Preview each suggestion within this token cap, including prerequisites, without recording it as shown or loaded unless load is true"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["balanced", "utility-first", "coverage-first", "pitfall-safe", "utility_first", "coverage_first", "pitfall_safe"],
+                        "default": "balanced"
+                    },
+                    "max_per_group": {
+                        "type": "integer", "minimum": 0, "default": 2,
+                        "description": "Maximum slices selected from one group when packing"
+                    },
                     "budget": {
                         "type": "integer",
                         "minimum": 0,
@@ -2217,6 +2230,9 @@ struct SuggestToolArgs {
     #[serde(default)]
     personal: bool,
     budget: Option<usize>,
+    pack: Option<usize>,
+    mode: Option<String>,
+    max_per_group: Option<usize>,
     #[serde(default)]
     load: bool,
     top: Option<usize>,
@@ -2261,6 +2277,10 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         cwd: args.cwd,
         file: args.file,
         budget: args.budget,
+        pack: args.pack,
+        mode: super::load::CliPackMode::from_str(args.mode.as_deref().unwrap_or("balanced"), false)
+            .map_err(MsError::ValidationFailed)?,
+        max_per_group: args.max_per_group.unwrap_or(2),
         ignore_cooldowns: args.ignore_cooldowns,
         reset_cooldowns: false,
         no_bandit: args.no_bandit,
@@ -2322,6 +2342,12 @@ fn suggestion_tool_item(
         "tags": suggestion.tags,
         "requirements": suggestion.requirements,
     });
+    if let Some(pack) = &suggestion.pack {
+        item["pack_budget"] = serde_json::json!(pack.pack_budget);
+        item["packed_token_estimate"] = serde_json::json!(pack.packed_token_estimate);
+        item["slice_count"] = serde_json::json!(pack.slice_count);
+        item["dependencies"] = serde_json::json!(pack.dependencies);
+    }
     if explain {
         item["explanation"] = serde_json::json!(
             suggestion

@@ -1092,6 +1092,68 @@ fn test_suggest_zero_and_tiny_budgets_do_not_load_or_track_skills() -> Result<()
 }
 
 #[test]
+fn packed_suggestions_match_disclosure_without_consuming_the_recommendation_round() -> Result<()> {
+    use ms::storage::sqlite::Database;
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup_suggest_fixture("suggest_pack_preview")?;
+    fixture.create_skill(
+        "packed-task",
+        "---\nname: Packed Task\ndescription: Packing fixture\ntags: [pack-preview]\nrequires: [git-workflow]\n---\n\n# Packed Task\n\n## Rules\n\n- Check the prerequisite.\n\n## Pitfalls\n\n- Avoid dropping prerequisites.\n",
+    )?;
+    let setup = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&setup, "index dependent skill");
+    let prior = fixture.run_ms(&["--robot", "suggest", "--domain", "thiserror", "--no-bandit", "--limit", "1"]);
+    fixture.assert_success(&prior, "start a real recommendation round");
+
+    let tracking_files = [
+        FeedbackCollector::default_path(&fixture.ms_root),
+        fixture.ms_root.join("cooldowns.json"),
+        fixture.ms_root.join("bandit.json"),
+        fixture.ms_root.join("contextual_bandit.json"),
+    ];
+    let snapshot = || tracking_files.iter().map(|path| std::fs::read(path).ok()).collect::<Vec<_>>();
+    let prior_state = snapshot();
+    assert!(prior_state[0].is_some());
+    let load = fixture.run_ms(&[
+        "--robot", "load", "packed-task", "--no-track", "--pack", "800",
+        "--mode", "pitfall-safe", "--max-per-group", "1",
+    ]);
+    fixture.assert_success(&load, "compute reference disclosure");
+    let disclosed = &load.json()["data"];
+
+    for _ in 0..2 {
+        let preview = fixture.run_ms(&[
+            "--robot", "suggest", "--query", "packed-task", "--no-bandit", "--pack", "800",
+            "--mode", "pitfall_safe", "--max-per-group", "1", "--limit", "1",
+        ]);
+        fixture.assert_success(&preview, "preview dependent skill");
+        let json = preview.json();
+        let item = &json["suggestions"][0];
+        assert_eq!(item["skill_id"], "packed-task", "{json}");
+        assert_eq!(item["pack_budget"], 800, "{json}");
+        assert_eq!(item["packed_token_estimate"], disclosed["token_count"], "{json}");
+        assert_eq!(item["slice_count"], disclosed["slices_included"], "{json}");
+        assert_eq!(item["dependencies"], serde_json::json!(["git-workflow"]));
+        assert!(json.get("loaded_skills").is_none());
+    }
+
+    let tiny = fixture.run_ms(&[
+        "--robot", "suggest", "--domain", "pack-preview", "--no-bandit", "--ignore-cooldowns",
+        "--discover", "--pack", "800", "--budget", "1",
+    ]);
+    fixture.assert_success(&tiny, "reject a preview whose prerequisites do not fit");
+    let tiny = tiny.json();
+    assert!(tiny["suggestions"].as_array().unwrap().is_empty());
+    assert!(tiny["discovery_suggestions"].as_array().unwrap().is_empty());
+    assert_eq!(snapshot(), prior_state, "previews must preserve the pending round");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("git-workflow")?, 0);
+    assert_eq!(db.count_skill_usage("packed-task")?, 0);
+    Ok(())
+}
+
+#[test]
 fn test_suggest_auto_load_includes_prerequisites_in_shared_budget() -> Result<()> {
     use ms::storage::sqlite::Database;
 

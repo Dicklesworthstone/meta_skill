@@ -3287,6 +3287,22 @@ fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() 
         .sum();
     assert!(used <= 1000, "{payload}");
 
+    let mut preview_args = args.clone();
+    preview_args["load"] = json!(false);
+    preview_args["pack"] = json!(1000);
+    preview_args["mode"] = json!("balanced");
+    preview_args["max_per_group"] = json!(2);
+    let preview = client.call_tool("suggest", preview_args)?;
+    assert!(!preview.tool_is_error(), "{}", preview.raw);
+    let preview: Value = serde_json::from_str(preview.tool_text().unwrap())?;
+    let item = &preview["suggestions"][0];
+    assert_eq!(item["skill_id"], "composed-task");
+    assert_eq!(item["pack_budget"], 1000);
+    assert_eq!(item["packed_token_estimate"], used);
+    assert!(item["slice_count"].as_u64().unwrap() > 0);
+    assert_eq!(item["dependencies"], json!(["rust-error-handling"]));
+    assert!(preview["loaded_skills"].as_array().unwrap().is_empty());
+
     // A subsequent request without cwd still uses the server's directory.
     // Loading with explicit context must not change the process directory.
     args.as_object_mut().unwrap().remove("cwd");

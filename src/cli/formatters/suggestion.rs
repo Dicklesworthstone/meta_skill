@@ -68,6 +68,25 @@ impl ScorePercentageBreakdown {
     }
 }
 
+/// Cost of a concrete packed disclosure for one suggested root.
+#[derive(Debug, Clone, Serialize)]
+pub struct SuggestionPack {
+    pub pack_budget: usize,
+    /// Estimated root and prerequisite tokens combined.
+    pub packed_token_estimate: usize,
+    /// Number of selected slices in the root skill.
+    pub slice_count: usize,
+    pub dependencies: Vec<String>,
+}
+
+impl std::fmt::Display for SuggestionPack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} of {} tokens, {} root slices, {} prerequisites",
+            self.packed_token_estimate, self.pack_budget, self.slice_count, self.dependencies.len()
+        )
+    }
+}
+
 /// A skill suggestion with confidence and explanation
 #[derive(Debug, Clone)]
 pub struct SuggestionItem {
@@ -89,6 +108,7 @@ pub struct SuggestionItem {
     pub breakdown: Option<ScorePercentageBreakdown>,
     /// Hard requirements and their availability in the current environment.
     pub requirements: Option<SkillRequirementReport>,
+    pub pack: Option<SuggestionPack>,
 }
 
 /// Context information for suggestions
@@ -153,6 +173,8 @@ struct SuggestionJson {
     breakdown: Option<ScorePercentageBreakdown>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requirements: Option<SkillRequirementReport>,
+    #[serde(flatten)]
+    pack: Option<SuggestionPack>,
 }
 
 /// Serializable suggestion response for JSON output
@@ -218,6 +240,7 @@ impl SuggestionOutput {
             tags: item.tags.clone(),
             breakdown: item.breakdown.clone(),
             requirements: item.requirements.clone(),
+            pack: item.pack.clone(),
         }
     }
 
@@ -277,6 +300,10 @@ impl SuggestionOutput {
                 out.push_str(&format!("{}\n", conf_styled));
 
                 // Description
+                if let Some(pack) = &suggestion.pack {
+                    out.push_str(&format!("   {pack}\n"));
+                }
+
                 if !suggestion.description.is_empty() {
                     out.push_str(&format!("   {}\n", suggestion.description));
                 }
@@ -352,6 +379,10 @@ impl SuggestionOutput {
                     style(&suggestion.name).cyan(),
                     style("[explore]").dim()
                 ));
+
+                if let Some(pack) = &suggestion.pack {
+                    out.push_str(&format!("   {pack}\n"));
+                }
 
                 if !suggestion.description.is_empty() {
                     out.push_str(&format!("   {}\n", suggestion.description));
@@ -474,6 +505,7 @@ mod tests {
             tags: vec!["git".to_string(), "vcs".to_string()],
             breakdown: None,
             requirements: None,
+            pack: None,
         }
     }
 

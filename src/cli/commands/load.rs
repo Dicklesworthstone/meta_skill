@@ -68,10 +68,13 @@ pub enum CliPackMode {
     #[default]
     Balanced,
     /// Prioritize highest-utility slices
+    #[value(alias = "utility_first")]
     UtilityFirst,
     /// Prioritize coverage (rules, commands first)
+    #[value(alias = "coverage_first")]
     CoverageFirst,
     /// Boost pitfalls and warnings
+    #[value(alias = "pitfall_safe")]
     PitfallSafe,
 }
 
