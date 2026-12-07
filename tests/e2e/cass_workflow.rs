@@ -342,9 +342,20 @@ exit 0
 #[cfg(unix)]
 #[test]
 fn test_incremental_build_refills_after_quality_and_mark_exclusions() -> Result<()> {
+    assert_build_refills("incremental_build_refill", "*")
+}
+
+#[cfg(unix)]
+#[test]
+fn test_topic_build_refills_after_quality_and_mark_exclusions() -> Result<()> {
+    assert_build_refills("topic_build_refill", "project checks")
+}
+
+#[cfg(unix)]
+fn assert_build_refills(fixture_name: &str, query: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    let mut fixture = E2EFixture::new("incremental_build_refill");
+    let mut fixture = E2EFixture::new(fixture_name);
     let initialized = fixture.init();
     fixture.assert_success(&initialized, "init");
     fs::write(
@@ -370,7 +381,7 @@ task_root=$(dirname "$0")
 case "$1" in
   --version) echo 'cass 0.6.0' ;;
   search)
-    if [ "$2" != '*' ]; then echo '{"hits":[]}'; exit 0; fi
+    case "$2" in '*'|'project checks') ;; *) echo '{"hits":[]}'; exit 0 ;; esac
     case " $* " in
       *' --cursor next-page '*)
         echo '{"hits":[{"source_path":"/sessions/useful.jsonl"}],"_meta":{"next_cursor":null}}' ;;
@@ -401,7 +412,7 @@ esac
             "build",
             "--auto",
             "--from-cass",
-            "*",
+            query,
             "--sessions",
             "1",
             "--min-sessions",

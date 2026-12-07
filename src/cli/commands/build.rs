@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::AppContext;
 use crate::beads::{BeadsClient, IssueStatus, UpdateIssueRequest};
+use crate::cass::client::SourceScan;
 use crate::cass::{
     CassClient, QualityScorer,
     brenner::{BrennerConfig, BrennerWizard, WizardOutput, run_interactive},
@@ -977,22 +978,20 @@ fn extend_with_cm_queries(
     context: Option<&CmBuildContext>,
     matches: &mut Vec<crate::cass::SessionMatch>,
     excluded_paths: &std::collections::HashSet<String>,
-    metadata_only: bool,
-) -> Result<Vec<String>> {
+    mode: SourceScan,
+) -> Result<(Vec<String>, bool)> {
     let mut used = Vec::new();
+    let mut may_have_more = false;
     if let Some(context) = context {
         for suggested in &context.suggested_queries {
             if cm_normalized(suggested) == cm_normalized(query) {
                 continue;
             }
-            let search = if query == "*" {
-                client.incremental_matches(suggested, limit, excluded_paths, metadata_only)
-            } else {
-                client.search(suggested, limit)
-            };
+            let search = client.source_matches(suggested, limit, excluded_paths, mode);
             match search {
                 Ok(found) => {
-                    matches.extend(found);
+                    may_have_more |= found.may_have_more;
+                    matches.extend(found.matches);
                     used.push(suggested.clone());
                 }
                 Err(error @ MsError::Timeout(_)) => return Err(error),
@@ -1006,7 +1005,7 @@ fn extend_with_cm_queries(
         }
     }
     validate_session_match_sources(matches.iter())?;
-    Ok(used)
+    Ok((used, may_have_more))
 }
 
 fn validate_session_match_sources<'a>(
@@ -1911,14 +1910,14 @@ fn run_guided_wizard(
             if results.is_empty() && settings.cm_context.is_some() {
                 let query = query.clone();
                 let mut matches = client.search(&query, wizard.search_limit())?;
-                let used = extend_with_cm_queries(
+                let (used, _) = extend_with_cm_queries(
                     &client,
                     &query,
                     wizard.search_limit(),
                     settings.cm_context.as_ref(),
                     &mut matches,
                     &std::collections::HashSet::new(),
-                    true,
+                    SourceScan::Topic,
                 )?;
                 for query in used {
                     if !settings.cm_queries_used.contains(&query) {
@@ -2584,24 +2583,33 @@ fn discover_auto_candidates(
         .chain(saved.inactive_paths.iter().cloned())
         .collect();
     loop {
-        let mut matches = if incremental {
-            client.incremental_matches(query, limit, &assessed, marked_incremental)?
+        // Topic builds have no fingerprint cache. Page through their search
+        // metadata too: a message hit is not a distinct, qualifying session.
+        let mode = if !incremental {
+            SourceScan::Topic
+        } else if marked_incremental {
+            SourceScan::MarkedIncremental
         } else {
-            client.search(query, limit)?
+            SourceScan::Changed
         };
-        let queries = extend_with_cm_queries(
+        let batch = client.source_matches(query, limit, &assessed, mode)?;
+        let mut matches = batch.matches;
+        let (queries, cm_has_more) = extend_with_cm_queries(
             client,
             query,
             limit,
             saved.cm_context.as_ref(),
             &mut matches,
             &assessed,
-            marked_incremental,
+            mode,
         )?;
         for query in queries {
             if !saved.cm_queries_used.contains(&query) {
                 saved.cm_queries_used.push(query);
             }
+        }
+        if !incremental {
+            saved.topic_search_can_refill = batch.may_have_more || cm_has_more;
         }
         if matches.is_empty() {
             return Ok(0);
@@ -2873,7 +2881,9 @@ fn run_auto_session_inner(
                     session.save_auto_checkpoint(&ctx.ms_root, saved)?;
                 }
             }
-            if query != "*" || saved.sources.len() >= args.sessions {
+            if saved.sources.len() >= args.sessions
+                || (query != "*" && !saved.topic_search_can_refill)
+            {
                 break;
             }
             if session.is_timed_out() {

@@ -16,6 +16,21 @@ use crate::ms_params as params;
 use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SourceScan {
+    Changed,
+    MarkedIncremental,
+    Topic,
+}
+
+/// One bounded batch of source matches. An explicit terminal cursor can prove
+/// exhaustion even when the final page happens to fill the batch.
+#[derive(Debug)]
+pub(crate) struct SourceBatch {
+    pub matches: Vec<SessionMatch>,
+    pub may_have_more: bool,
+}
+
 /// Client for interacting with CASS (Coding Agent Session Search)
 pub struct CassClient {
     /// Path to cass binary (default: "cass")
@@ -412,20 +427,26 @@ impl CassClient {
         limit: usize,
         excluded_paths: &std::collections::HashSet<String>,
     ) -> Result<Vec<SessionMatch>> {
-        self.incremental_matches(query, limit, excluded_paths, false)
+        Ok(self
+            .source_matches(query, limit, excluded_paths, SourceScan::Changed)?
+            .matches)
     }
 
     /// Marked builds must see aliases on later pages and in supplemental
     /// queries before deciding whether a transcript may be opened at all.
-    pub(crate) fn incremental_matches(
+    pub(crate) fn source_matches(
         &self,
         query: &str,
         limit: usize,
         excluded_paths: &std::collections::HashSet<String>,
-        metadata_only: bool,
-    ) -> Result<Vec<SessionMatch>> {
+        mode: SourceScan,
+    ) -> Result<SourceBatch> {
+        let metadata_only = mode != SourceScan::Changed;
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok(SourceBatch {
+                matches: Vec::new(),
+                may_have_more: false,
+            });
         }
         let page_limit = limit.min(100);
         let page_size = page_limit.to_string();
@@ -478,14 +499,22 @@ impl CassClient {
                 delta.push(matched);
                 if delta.len() == limit {
                     self.check_deadline()?;
-                    return Ok(delta);
+                    return Ok(SourceBatch {
+                        matches: delta,
+                        may_have_more: true,
+                    });
                 }
             }
             self.check_deadline()?;
             // Finish this page so a later hit for the same path can still supply
             // a stronger mark. Further pages belong to the next discovery window.
+            let uncertain_end = !has_metadata
+                && (results.truncated || results.total_count > hits_seen || returned == page_limit);
             if metadata_only && seen_paths.len() >= limit {
-                return Ok(delta);
+                return Ok(SourceBatch {
+                    matches: delta,
+                    may_have_more: next_cursor.is_some() || uncertain_end,
+                });
             }
             match next_cursor {
                 Some(next) => {
@@ -498,16 +527,26 @@ impl CassClient {
                 }
                 // An explicit terminal cursor wins over a total-count estimate.
                 // Without metadata a full/clamped page cannot prove exhaustion.
-                None if !has_metadata
-                    && (results.truncated
-                        || results.total_count > hits_seen
-                        || returned == page_limit) =>
-                {
+                None if uncertain_end && mode == SourceScan::Topic && !delta.is_empty() => {
+                    // Legacy search may fill a page with several hits from one
+                    // source. Let quality assessment use those hits. If it asks
+                    // for more, their paths are excluded and truncation surfaces.
+                    return Ok(SourceBatch {
+                        matches: delta,
+                        may_have_more: true,
+                    });
+                }
+                None if uncertain_end => {
                     return Err(MsError::CassUnavailable(
                         "CASS incremental search was truncated without a next cursor".into(),
                     ));
                 }
-                None => return Ok(delta),
+                None => {
+                    return Ok(SourceBatch {
+                        matches: delta,
+                        may_have_more: false,
+                    });
+                }
             }
         }
     }
@@ -1799,6 +1838,35 @@ esac
         )
         .unwrap();
         let error = client.incremental_sessions(2).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("truncated without a next cursor")
+        );
+
+        // A legacy topic search filled the raw page but found only one
+        // distinct source. Its aliases must still reach quality assessment.
+        std::fs::write(
+            &first_page,
+            serde_json::json!({
+                "hits":[
+                    {"source_path":"/sessions/kept.jsonl", "session_id":"alias-a"},
+                    {"source_path":"/sessions/kept.jsonl", "session_id":"alias-b"}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let empty = std::collections::HashSet::new();
+        let page = client
+            .source_matches("checks", 2, &empty, SourceScan::Topic)
+            .unwrap();
+        assert_eq!(page.matches.len(), 2);
+        assert!(page.may_have_more);
+        let assessed = std::collections::HashSet::from([page.matches[0].path.clone()]);
+        let error = client
+            .source_matches("checks", 2, &assessed, SourceScan::Topic)
+            .unwrap_err();
         assert!(
             error
                 .to_string()

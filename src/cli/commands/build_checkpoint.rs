@@ -90,6 +90,10 @@ pub(super) struct AutoBuildCheckpoint {
     /// Incremental candidates already found unchanged or excluded in this build.
     #[serde(default)]
     pub inactive_paths: std::collections::BTreeSet<String>,
+    /// Earlier topic builds froze only their initial candidate list. Preserve
+    /// that list when resuming a pre-pagination quality-filter checkpoint.
+    #[serde(default)]
+    pub topic_search_can_refill: bool,
     pub candidates: Vec<BuildCandidate>,
     pub quality_cursor: usize,
     pub sources: Vec<QualifiedSource>,
@@ -146,6 +150,7 @@ impl AutoBuildCheckpoint {
             excluded_positive_sources: Vec::new(),
             source_marks: None,
             inactive_paths: Default::default(),
+            topic_search_can_refill: false,
             candidates: Vec::new(),
             quality_cursor: 0,
             sources: Vec::new(),
