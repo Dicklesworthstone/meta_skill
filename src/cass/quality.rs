@@ -259,69 +259,94 @@ impl Default for QualityScorer {
 
 /// Check if tests were run and passed
 fn has_tests_passed(messages: &[SessionMessage]) -> bool {
-    for msg in messages {
-        // Check tool results for test execution
-        for result in &msg.tool_results {
-            let content_lower = result.content.to_lowercase();
-
-            // Positive test indicators
-            if content_lower.contains("tests passed")
-                || content_lower.contains("all tests passing")
-                || content_lower.contains("test passed")
-                || (content_lower.contains("ok") && content_lower.contains("test"))
-            {
-                return true;
-            }
-
-            // pytest success patterns
-            if content_lower.contains("pytest")
-                && !content_lower.contains("failed")
-                && content_lower.contains("passed")
-            {
-                return true;
-            }
-
-            // cargo test success - require success indicator, not just "cargo test"
-            if content_lower.contains("cargo test")
-                && !content_lower.contains("failed")
-                && (content_lower.contains("ok") || content_lower.contains("passed"))
-            {
-                return true;
-            }
-            // cargo test output pattern (e.g., "running 5 tests" ... "test foo ... ok")
-            if content_lower.contains("running")
-                && content_lower.contains("test")
-                && content_lower.contains("ok")
-                && !content_lower.contains("failed")
-            {
-                return true;
-            }
-
-            // npm/jest test success
-            if (content_lower.contains("jest") || content_lower.contains("npm test"))
-                && content_lower.contains("passed")
-            {
-                return true;
-            }
-
-            // go test success
-            if content_lower.contains("go test") && content_lower.contains("pass") {
-                return true;
-            }
-        }
-
-        // Also check assistant content for test result mentions
-        if msg.role == "assistant" {
-            let content_lower = msg.content.to_lowercase();
-            if content_lower.contains("all tests pass")
-                || content_lower.contains("tests are passing")
-                || content_lower.contains("tests pass")
-            {
-                return true;
+    // A later successful rerun can supersede a failure. Prefer observed tool
+    // outcomes to prose, which may describe earlier runs or expectations.
+    for message in messages.iter().rev() {
+        for result in message.tool_results.iter().rev() {
+            if let Some(passed) = test_tool_outcome(&result.content, result.is_error) {
+                return passed;
             }
         }
     }
+    for message in messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "assistant")
+    {
+        let text = message.content.to_ascii_lowercase();
+        if text.contains("tests failed")
+            || text.contains("tests are failing")
+            || text.contains("not all tests pass")
+        {
+            return false;
+        }
+        if text.contains("all tests pass")
+            || text.contains("tests are passing")
+            || text.contains("tests pass")
+        {
+            return true;
+        }
+    }
     false
+}
+
+fn test_tool_outcome(output: &str, is_error: bool) -> Option<bool> {
+    let text = output.to_ascii_lowercase();
+    let mut previous = "";
+    let mut before_previous = "";
+    let mut passes: Option<bool> = None;
+    let mut failures: Option<bool> = None;
+    let mut explicit_failure = false;
+    let mut test_context = false;
+    let mut has_ok = false;
+    for word in text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+    {
+        has_ok |= word == "ok";
+        test_context |= matches!(
+            word,
+            "test" | "tests" | "pytest" | "jest" | "vitest" | "ctest"
+        );
+        if word == "failed" && matches!(previous, "test" | "tests" | "pytest") {
+            explicit_failure |= before_previous != "0";
+        }
+        // Summaries can include several suites and may legitimately say "0 failed".
+        match (word, previous.parse::<usize>()) {
+            ("passed", Ok(count)) => passes = Some(passes == Some(true) || count > 0),
+            ("failed", Ok(count)) => failures = Some(failures == Some(true) || count > 0),
+            _ => {}
+        }
+        before_previous = previous;
+        previous = word;
+    }
+    if !(test_context || (passes.is_some() && failures.is_some())) {
+        return None;
+    }
+    let failed = is_error
+        || failures == Some(true)
+        || explicit_failure
+        || text.contains("test result: failed")
+        || text.lines().map(str::trim).any(|line| {
+            line.ends_with("... failed") || line == "fail" || line.starts_with("fail\t")
+        });
+    if failed {
+        return Some(false);
+    }
+    if passes == Some(false) {
+        return None;
+    }
+    let passed = has_ok
+        || passes == Some(true)
+        || text.contains("tests passed")
+        || text.contains("all tests passing")
+        || text.contains("test passed")
+        || (["cargo test", "pytest", "jest", "npm test"]
+            .iter()
+            .any(|&tool| text.contains(tool))
+            && text.contains("passed"))
+        || (text.contains("go test") && text.contains("pass"));
+    passed.then_some(true)
 }
 
 /// Check if the session has a clear resolution marker
@@ -670,8 +695,10 @@ mod tests {
 
     #[test]
     fn build_quality_accepts_the_boundary_and_honors_exemplary_marks() {
-        let raw = QualityScorer::with_defaults()
-            .score(&make_session(vec![make_message("assistant", "Completed the fix.")]));
+        let raw = QualityScorer::with_defaults().score(&make_session(vec![make_message(
+            "assistant",
+            "Completed the fix.",
+        )]));
         assert_eq!(raw.score, 0.25);
         assert!(raw.clone().apply_build_policy(0.25, false));
         assert!(!raw.clone().apply_build_policy(0.26, false));
@@ -721,6 +748,44 @@ mod tests {
             !has_tests_passed(&messages),
             "cargo test with failure should not indicate success"
         );
+    }
+
+    #[test]
+    fn latest_test_run_controls_quality_even_with_mixed_output() {
+        let mut failed = make_message_with_tool_result(
+            "assistant",
+            "All tests passed.",
+            "test parse_empty ... ok\ntest parse_header ... FAILED\ntest result: FAILED. 5 passed; 1 failed",
+        );
+        let passed = make_message_with_tool_result(
+            "assistant",
+            "Rerun after fixing the header parser.",
+            "test result: ok. 6 passed; 0 failed",
+        );
+        assert!(!has_tests_passed(&[passed.clone(), failed.clone()]));
+        assert!(has_tests_passed(&[failed.clone(), passed.clone()]));
+        assert_eq!(
+            test_tool_outcome("pytest: 8 passed, 2 failed", false),
+            Some(false)
+        );
+        assert_eq!(
+            test_tool_outcome("test result: ok. 0 passed; 0 failed", false),
+            None
+        );
+        assert_eq!(
+            test_tool_outcome("cargo test failed after setup was ok", false),
+            Some(false)
+        );
+
+        // An error result with incidental success text is still a failed run.
+        failed.tool_results[0].content =
+            "cargo test: setup looked ok, then the runner exited".into();
+        failed.tool_results[0].is_error = true;
+        assert!(!has_tests_passed(&[passed.clone(), failed]));
+        // An unrelated tool error leaves the most recent test outcome intact.
+        let mut unrelated = make_message_with_tool_result("tool", "", "copy failed");
+        unrelated.tool_results[0].is_error = true;
+        assert!(has_tests_passed(&[passed, unrelated]));
     }
 
     #[test]

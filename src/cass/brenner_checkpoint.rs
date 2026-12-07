@@ -216,7 +216,8 @@ mod tests {
             messages: vec![SessionMessage {
                 index: 0,
                 role: "assistant".into(),
-                content: "Completed authentication using ghp_abcdefghijklmnopqrstuvwxyz0123456789.".into(),
+                content: "Completed authentication using ghp_abcdefghijklmnopqrstuvwxyz0123456789."
+                    .into(),
                 tool_calls: Vec::new(),
                 tool_results: Vec::new(),
             }],
@@ -326,7 +327,7 @@ mod tests {
             std::fs::read_to_string(root.path().join("checkpoints").join(format!("{id}.json")))
                 .unwrap();
         assert!(!raw.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
-        wizard.add_move(CognitiveMove {
+        let reviewed = CognitiveMove {
             id: "reviewed-rule".into(),
             tag: CognitiveMoveTag::InnerTruth,
             description: "Publish only validated packages.".into(),
@@ -339,8 +340,16 @@ mod tests {
             confidence: 0.7,
             reviewed: false,
             decision: None,
+        };
+        wizard.add_move(reviewed.clone());
+        wizard.add_move(CognitiveMove {
+            id: "deferred-rule".into(),
+            description: "Apply this workflow to other package registries.".into(),
+            ..reviewed
         });
         wizard.finish_extraction().unwrap();
+        wizard.review_move(MoveDecision::Accept).unwrap();
+        assert!(wizard.next_flagged_move());
         wizard.review_move(MoveDecision::NeedsEvidence).unwrap();
         let paused = wizard.pause("test pause").unwrap();
         assert!(
@@ -357,6 +366,7 @@ mod tests {
         assert_eq!(saved.config.output_dir, root.path().join("published"));
         assert_eq!(saved.context["original"], "settings");
         assert_eq!(saved.uncertainties.len(), 1);
+        assert_eq!(saved.uncertainties[0].pattern_candidate.id, "deferred-rule");
         let mut resumed = BrennerWizard::resume_saved(saved, root.path().to_path_buf()).unwrap();
         assert_eq!(resumed.checkpoint().id, id);
         assert_eq!(resumed.uncertainty_queue().unwrap().list(None).len(), 1);
@@ -375,7 +385,18 @@ mod tests {
                     root.path().join("published/calibration.md")
                 );
                 assert_eq!(draft.name, "Reviewed deployment");
-                assert_eq!(draft.rules[0].id, "reviewed-rule");
+                assert_eq!(
+                    draft
+                        .rules
+                        .iter()
+                        .map(|rule| rule.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["reviewed-rule"]
+                );
+                assert_eq!(
+                    draft.calibration,
+                    ["Needs more evidence: Apply this workflow to other package registries."]
+                );
             }
             other => panic!("expected successful draft: {other:?}"),
         }
