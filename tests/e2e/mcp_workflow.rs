@@ -2924,6 +2924,58 @@ esac
     }
 
     #[test]
+    fn mcp_traces_source_impact_from_stored_citations() -> Result<()> {
+        let mut fixture = setup_mcp_fixture("mcp_source_impact")?;
+        record(&fixture, "procedure", (2, 5), Some(SECRET.into()))?;
+        record(&fixture, "other", (6, 7), None)?;
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let result =
+            client.call_tool("evidence_impact", json!({"session": SOURCE, "message": 5}))?;
+        assert!(!result.tool_is_error(), "{}", result.raw);
+        assert!(!result.raw.contains(SECRET));
+        let report: Value = serde_json::from_str(result.tool_text().unwrap())?;
+        let cli = fixture.run_ms(&[
+            "--robot",
+            "evidence",
+            "export",
+            "--session",
+            SOURCE,
+            "--message",
+            "5",
+        ]);
+        fixture.assert_success(&cli, "trace a source at the inclusive endpoint");
+        assert_eq!(report, cli.json());
+        assert_eq!(report["edges"].as_array().unwrap().len(), 2);
+        assert!(
+            report["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["label"] == "procedure")
+        );
+        let missing =
+            client.call_tool("evidence_impact", json!({"session": SOURCE, "message": 1}))?;
+        let empty: Value = serde_json::from_str(missing.tool_text().unwrap())?;
+        assert_eq!(empty["nodes"], json!([]));
+        for invalid in [
+            json!({"message": 5}),
+            json!({"session": " "}),
+            json!({"session": SOURCE, "message": -1}),
+            json!({"session": SOURCE, "rule_id": "procedure"}),
+            json!({"session": SOURCE, "excerpts": true}),
+        ] {
+            assert!(
+                client
+                    .call_tool("evidence_impact", invalid)?
+                    .tool_is_error()
+            );
+        }
+        client.kill();
+        Ok(())
+    }
+
+    #[test]
     fn mcp_evidence_verify_keeps_structured_failures_without_excerpts() -> Result<()> {
         let mut fixture = setup_mcp_fixture("mcp_evidence_verify")?;
         let directory = evidence_cass(&fixture)?;
@@ -4840,6 +4892,27 @@ fn mcp_inspects_a_new_release_in_an_existing_session() -> Result<()> {
         history["entries"][0]["breaking_changes"],
         json!(["Changed input"])
     );
+    let checked = client.call_tool(
+        "version_check",
+        json!({"skill": spec.metadata.id, "from": "1.0.0"}),
+    )?;
+    assert!(!checked.tool_is_error(), "{}", checked.raw);
+    let check: Value = serde_json::from_str(checked.tool_text().unwrap())?;
+    let expected = fixture.run_ms(&[
+        "--robot",
+        "version",
+        "check",
+        &spec.metadata.id,
+        "--from",
+        "1.0.0",
+    ]);
+    fixture.assert_success(&expected, "plan a local upgrade");
+    assert_eq!(check, expected.json());
+    assert_eq!(check["review_steps"], 1);
+    assert_eq!(
+        check["steps"][0]["breaking_changes"],
+        json!(["Changed input"])
+    );
     let diff = client.call_tool(
         "version_diff",
         json!({"skill": spec.metadata.id, "from": "v1.0.0"}),
@@ -4857,6 +4930,14 @@ fn mcp_inspects_a_new_release_in_an_existing_session() -> Result<()> {
     assert_eq!(diff, cli.json());
     assert_eq!(diff["same"], false);
     for (name, input) in [
+        (
+            "version_check",
+            json!({"skill": spec.metadata.id, "from": "HEAD"}),
+        ),
+        (
+            "version_check",
+            json!({"skill": spec.metadata.id, "apply": true}),
+        ),
         (
             "version_history",
             json!({"skill": spec.metadata.id, "limit": 0}),

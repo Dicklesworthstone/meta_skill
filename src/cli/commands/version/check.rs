@@ -10,7 +10,8 @@ use crate::cli::output::{OutputFormat, emit_json_for_format};
 use crate::error::{MsError, Result};
 use crate::storage::GitArchive;
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VersionCheckArgs {
     /// Exact skill ID currently present in the archive
     pub skill: String,
@@ -41,7 +42,7 @@ struct Step {
 }
 
 #[derive(Serialize)]
-struct CheckReport {
+pub(in crate::cli::commands) struct CheckReport {
     status: &'static str,
     scope: &'static str,
     skill_id: String,
@@ -109,7 +110,10 @@ fn selector(raw: &str, skill: &str, catalog: &[Release]) -> Result<Version> {
     Ok(parsed)
 }
 
-fn check(archive: &GitArchive, args: &VersionCheckArgs) -> Result<CheckReport> {
+pub(in crate::cli::commands) fn check(
+    archive: &GitArchive,
+    args: &VersionCheckArgs,
+) -> Result<CheckReport> {
     let path = package_path(archive, &args.skill)?;
     let spec_path = path.join("skill.spec.json");
     let repo = archive.repo();

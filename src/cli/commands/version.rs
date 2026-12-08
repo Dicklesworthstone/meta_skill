@@ -25,6 +25,7 @@ mod bump;
 mod check;
 pub use bump::VersionBumpArgs;
 pub use check::VersionCheckArgs;
+pub(super) use check::check as check_upgrade;
 
 const ARTIFACTS: [&str; 3] = ["skill.spec.json", "evidence.json", "assets.json"];
 

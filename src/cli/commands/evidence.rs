@@ -335,23 +335,54 @@ fn run_export(ctx: &AppContext, args: &ExportEvidenceArgs) -> Result<()> {
         .session
         .as_deref()
         .map(|session| (session, args.message));
-    let render = |graph: graph::ProvenanceGraph<'_>| match args.format.as_str() {
+    let output = render_graph(
+        ctx,
+        args.skill.as_deref(),
+        args.rule.as_deref(),
+        source,
+        &args.format,
+    )?;
+    if let Some(ref path) = args.output {
+        std::fs::write(path, &output)?;
+        if ctx.output_format == OutputFormat::Human {
+            println!("Exported to: {path}");
+        }
+    } else {
+        println!("{output}");
+    }
+
+    Ok(())
+}
+
+pub(super) fn render_graph(
+    ctx: &AppContext,
+    skill: Option<&str>,
+    rule: Option<&str>,
+    source: Option<(&str, Option<u32>)>,
+    format: &str,
+) -> Result<String> {
+    if rule.is_some() && skill.is_none() {
+        return Err(MsError::ValidationFailed(
+            "a rule filter requires a skill ID".into(),
+        ));
+    }
+    let render = |graph: graph::ProvenanceGraph<'_>| match format {
         "json" => Ok(serde_json::to_string_pretty(&graph)?),
         "dot" => Ok(graph.to_dot()),
         other => Err(MsError::Config(format!(
             "unsupported export format: {other} (use json or dot)"
         ))),
     };
-    let output = if let Some(skill) = args.skill.as_deref() {
+    if let Some(skill) = skill {
         let index = ctx.db.get_evidence(skill)?;
         render(graph::ProvenanceGraph::build(
             index
                 .rules
                 .iter()
                 .map(|(rule, refs)| (skill, rule.as_str(), refs.as_slice())),
-            args.rule.as_deref(),
+            rule,
             source,
-        ))?
+        ))
     } else {
         let records = ctx.db.list_all_evidence()?;
         render(graph::ProvenanceGraph::build(
@@ -364,19 +395,8 @@ fn run_export(ctx: &AppContext, args: &ExportEvidenceArgs) -> Result<()> {
             }),
             None,
             source,
-        ))?
-    };
-
-    if let Some(ref path) = args.output {
-        std::fs::write(path, &output)?;
-        if ctx.output_format == OutputFormat::Human {
-            println!("Exported to: {path}");
-        }
-    } else {
-        println!("{output}");
+        ))
     }
-
-    Ok(())
 }
 
 // =============================================================================

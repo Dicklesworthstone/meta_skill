@@ -682,6 +682,20 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "evidence_impact".to_string(),
+            description: "Find every stored skill rule citing an exact CASS session or one message in it. Returns the offline provenance graph with citation ranges and hashes.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false, "required": ["session"],
+                "properties": {
+                    "session": { "type": "string", "minLength": 1, "description": "Exact stored session ID or transcript path" },
+                    "message": { "type": "integer", "minimum": 0, "maximum": u32::MAX, "description": "Zero-based message index within an inclusive citation range" },
+                    "skill": { "type": "string", "minLength": 1, "description": "Restrict results to this exact stored skill ID" },
+                    "rule_id": { "type": "string", "minLength": 1, "description": "Restrict results to this rule within the selected skill" }
+                },
+                "allOf": [{"if": {"required": ["rule_id"]}, "then": {"required": ["skill"]}}]
+            }),
+        },
+        Tool {
             name: "list".to_string(),
             description: "List all indexed skills".to_string(),
             input_schema: serde_json::json!({
@@ -727,6 +741,18 @@ fn define_tools() -> Vec<Tool> {
                 "properties": {
                     "skill": { "type": "string", "minLength": 1, "description": "Exact archived skill ID" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 }
+                }
+            }),
+        },
+        Tool {
+            name: "version_check".to_string(),
+            description: "Plan a local archived skill upgrade. Reports ordered releases, breaking-change notes and steps requiring review.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false, "required": ["skill"],
+                "properties": {
+                    "skill": { "type": "string", "minLength": 1, "description": "Exact archived skill ID" },
+                    "from": { "type": "string", "minLength": 1, "description": "Archived semantic baseline, defaults to the current package" },
+                    "to": { "type": "string", "minLength": 1, "description": "Archived semantic target, defaults to the highest local version" }
                 }
             }),
         },
@@ -1817,10 +1843,12 @@ fn handle_tools_call(
         "deps" => handle_tool_deps(ctx, &arguments),
         "requirements" => handle_tool_requirements(ctx, &arguments),
         "evidence" => handle_tool_evidence(ctx, &arguments),
+        "evidence_impact" => handle_tool_evidence_impact(ctx, &arguments),
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
         "version_history" => handle_tool_version_history(ctx, &arguments),
         "version_diff" => handle_tool_version_diff(ctx, &arguments),
+        "version_check" => handle_tool_version_check(ctx, &arguments),
         "doctor" => handle_tool_doctor(ctx, &arguments),
         "lint" => handle_tool_lint(ctx, &arguments),
         "suggest" => handle_tool_suggest(ctx, &arguments),
@@ -2299,6 +2327,42 @@ fn handle_tool_evidence(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     )?))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EvidenceImpactToolArgs {
+    session: String,
+    message: Option<u32>,
+    skill: Option<String>,
+    rule_id: Option<String>,
+}
+
+fn handle_tool_evidence_impact(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: EvidenceImpactToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid evidence_impact parameters: {err}"))
+    })?;
+    if [
+        Some(args.session.as_str()),
+        args.skill.as_deref(),
+        args.rule_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|s| s.trim().is_empty())
+    {
+        return Err(MsError::ValidationFailed(
+            "session, skill and rule IDs must be nonempty".into(),
+        ));
+    }
+    let graph = super::evidence::render_graph(
+        ctx,
+        args.skill.as_deref(),
+        args.rule_id.as_deref(),
+        Some((&args.session, args.message)),
+        "json",
+    )?;
+    Ok(ToolResult::text(graph))
+}
+
 fn handle_tool_list(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let limit = args
         .get("limit")
@@ -2338,6 +2402,15 @@ fn handle_tool_version_history(ctx: &AppContext, args: &Value) -> Result<ToolRes
         MsError::ValidationFailed(format!("Invalid version_history parameters: {err}"))
     })?;
     let report = super::version::history(&ctx.git, &args.skill, args.limit.unwrap_or(20))?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
+}
+
+fn handle_tool_version_check(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: super::version::VersionCheckArgs =
+        serde_json::from_value(args.clone()).map_err(|err| {
+            MsError::ValidationFailed(format!("Invalid version_check parameters: {err}"))
+        })?;
+    let report = super::version::check_upgrade(&ctx.git, &args)?;
     Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
