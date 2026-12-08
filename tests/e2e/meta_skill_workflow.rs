@@ -704,6 +704,291 @@ fn setup_sources(scenario: &str, specs: &[SkillSpec]) -> Result<E2EFixture> {
     Ok(fixture)
 }
 
+fn reindex_source(fixture: &mut E2EFixture, spec: &SkillSpec) -> Result<()> {
+    fixture.create_skill(
+        &spec.metadata.id,
+        &ms::core::spec_lens::compile_markdown(spec),
+    )?;
+    fs::write(
+        fixture.skills_dirs["project"]
+            .join(&spec.metadata.id)
+            .join("skill.spec.json"),
+        serde_json::to_string_pretty(spec)?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "publish changed canonical source");
+    assert_eq!(output.json()["status"], "ok");
+    Ok(())
+}
+
+#[test]
+fn authored_content_pins_reject_drift_and_refresh_preserves_the_definition() -> Result<()> {
+    let mut source = source_spec(
+        "pinned-source",
+        &[("stable-rule", "ORIGINAL_PINNED_GUIDANCE")],
+    );
+    source.metadata.version.clear();
+    let mut fixture = setup_sources("meta_content_pin", &[source.clone()])?;
+    let created = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        KIT,
+        "--from",
+        "pinned-source:stable-rule",
+    ]);
+    fixture.assert_success(&created, "capture an unversioned source by content");
+    assert_eq!(
+        created.json()["pin_strategy"]["locked"]["policy"],
+        "content"
+    );
+    let path = fixture.ms_root.join(format!("meta-skills/{KIT}.toml"));
+    let authored = fs::read_to_string(&path)?.replacen(
+        "[meta_skill]",
+        "# Keep the team's explanation\n[meta_skill]\nteam_field = 7",
+        1,
+    );
+    fs::write(&path, &authored)?;
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        let output = entry.run(&mut fixture, "1000", true);
+        fixture.assert_success(&output, "load unchanged pinned source");
+    }
+    source.sections[0].blocks[0].content = "CHANGED_WITH_SAME_SLICE_AND_VERSION".into();
+    reindex_source(&mut fixture, &source)?;
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        let output = entry.run(&mut fixture, "1000", true);
+        assert!(
+            !output.success,
+            "{entry:?} silently accepted changed pinned content"
+        );
+        assert!(format!("{}{}", output.stdout, output.stderr).contains("content drift"));
+    }
+    let validation = fixture.run_ms(&["--robot", "meta", "validate", KIT]);
+    assert!(!validation.success);
+    assert!(
+        validation.json()["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| {
+                issue
+                    .as_str()
+                    .unwrap()
+                    .contains("pinned-source:stable-rule")
+            })
+    );
+    let verify = fixture.run_ms(&["--robot", "meta", "pin", KIT]);
+    assert!(!verify.success, "repeating pin must not accept drift");
+    assert_eq!(fs::read_to_string(&path)?, authored);
+    for policy in ["compatible", "major"] {
+        let refused = fixture.run_ms(&[
+            "--robot",
+            "meta",
+            "pin",
+            KIT,
+            "--policy",
+            policy,
+            "--refresh",
+        ]);
+        assert!(!refused.success, "{policy} accepted an unversioned source");
+        assert_eq!(fs::read_to_string(&path)?, authored);
+    }
+    let refreshed = fixture.run_ms(&["--robot", "meta", "pin", KIT, "--refresh"]);
+    fixture.assert_success(&refreshed, "explicitly accept reviewed source drift");
+    let updated = fs::read_to_string(&path)?;
+    assert!(updated.contains("# Keep the team's explanation"));
+    assert!(updated.contains("team_field = 7"));
+    assert_ne!(updated, authored);
+    let verify = fixture.run_ms(&["--robot", "meta", "pin", path.to_str().unwrap()]);
+    fixture.assert_success(&verify, "verify refreshed pin by definition path");
+    assert_eq!(verify.json()["changed"], false);
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        let output = entry.run(&mut fixture, "1000", true);
+        fixture.assert_success(&output, "load explicitly refreshed content");
+        assert!(
+            entry.data(&output.json())["content"]
+                .as_str()
+                .unwrap()
+                .contains("CHANGED_WITH_SAME_SLICE_AND_VERSION")
+        );
+    }
+    // A hand-edited optional source cannot make a locked kit silently partial.
+    let missing = updated.replace(
+        "skill_id = \"pinned-source\"",
+        "skill_id = \"missing-source\"",
+    );
+    assert_ne!(missing, updated);
+    fs::write(&path, &missing)?;
+    assert!(!LoadEntry::Load.run(&mut fixture, "1000", true).success);
+    let failed_refresh = fixture.run_ms(&["--robot", "meta", "pin", KIT, "--refresh"]);
+    assert!(!failed_refresh.success);
+    assert_eq!(fs::read_to_string(&path)?, missing);
+    Ok(())
+}
+
+#[test]
+fn major_pins_float_versions_but_keep_slice_selection_and_provider_closure() -> Result<()> {
+    let mut source = source_spec("floating-source", &[("stable-rule", "FIRST_GUIDANCE")]);
+    source.metadata.version = "1.2.0".into();
+    source.metadata.requires = vec!["preparation".into()];
+    let mut provider = source_spec("pin-provider", &[("preflight", "PREREQUISITE_GUIDANCE")]);
+    provider.metadata.provides = vec!["preparation".into()];
+    let mut fixture = setup_sources("meta_major_pin", &[source.clone(), provider.clone()])?;
+    let created = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        KIT,
+        "--from",
+        "floating-source:stable-rule",
+        "--pin",
+        "major",
+    ]);
+    fixture.assert_success(&created, "capture root and capability provider baselines");
+    let json = created.json();
+    let snapshots = json["pin_strategy"]["locked"]["sources"]
+        .as_object()
+        .unwrap();
+    assert!(snapshots.contains_key("floating-source"));
+    assert!(snapshots.contains_key("pin-provider"));
+
+    source.metadata.version = "1.8.0".into();
+    source.sections[0].blocks[0].content = "NEW_COMPATIBLE_GUIDANCE".into();
+    reindex_source(&mut fixture, &source)?;
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        let output = entry.run(&mut fixture, "1000", true);
+        fixture.assert_success(&output, "load newer source inside the pinned major");
+        assert!(
+            entry.data(&output.json())["content"]
+                .as_str()
+                .unwrap()
+                .contains("NEW_COMPATIBLE_GUIDANCE")
+        );
+    }
+    provider.sections[0].blocks[0].content = "REPUBLISHED_PREREQUISITE".into();
+    reindex_source(&mut fixture, &provider)?;
+    let rejected = LoadEntry::Load.run(&mut fixture, "1000", true);
+    assert!(
+        !rejected.success,
+        "a prerequisite changed without a version bump"
+    );
+    assert!(format!("{}{}", rejected.stdout, rejected.stderr).contains("pin-provider"));
+    provider.metadata.version = "1.1.0".into();
+    reindex_source(&mut fixture, &provider)?;
+    let output = LoadEntry::MetaLoad.run(&mut fixture, "1000", true);
+    fixture.assert_success(&output, "allow a newer pinned prerequisite version");
+
+    for version in ["2.0.0", "1.1.0"] {
+        source.metadata.version = version.into();
+        reindex_source(&mut fixture, &source)?;
+        assert!(
+            !LoadEntry::Load.run(&mut fixture, "1000", true).success,
+            "accepted {version}"
+        );
+    }
+    source.metadata.version = "1.9.0".into();
+    source.sections[0].blocks[0].id = "renamed-rule".into();
+    reindex_source(&mut fixture, &source)?;
+    assert!(
+        !LoadEntry::MetaLoad.run(&mut fixture, "1000", true).success,
+        "a floating version erased a selected slice"
+    );
+    let path = fixture.ms_root.join(format!("meta-skills/{KIT}.toml"));
+    let before = fs::read(&path)?;
+    assert!(
+        !fixture
+            .run_ms(&["--robot", "meta", "pin", KIT, "--refresh"])
+            .success
+    );
+    assert_eq!(fs::read(&path)?, before);
+    let repaired = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "edit",
+        KIT,
+        "--remove",
+        "floating-source:stable-rule",
+        "--add",
+        "floating-source:renamed-rule",
+        "--refresh-pins",
+    ]);
+    fixture.assert_success(
+        &repaired,
+        "explicitly update selection and baseline together",
+    );
+    let loaded = LoadEntry::Load.run(&mut fixture, "1000", true);
+    fixture.assert_success(&loaded, "load repaired pinned kit");
+    Ok(())
+}
+
+#[test]
+fn content_pins_include_effective_inherited_and_overlaid_guidance() -> Result<()> {
+    use ms::core::overlay::{OverlayModification, SkillOverlay};
+
+    let parent = source_spec("pin-parent", &[("inherited-rule", "PARENT_GUIDANCE")]);
+    let mut child = source_spec("pin-child", &[("child-rule", "CHILD_GUIDANCE")]);
+    child.extends = Some("pin-parent".into());
+    let mut fixture = setup_sources("meta_effective_pin", &[parent, child])?;
+    let overlays = fixture.ms_root.join("overlays");
+    fs::create_dir_all(&overlays)?;
+    let mut overlay = SkillOverlay {
+        id: "pin-overlay".into(),
+        skill_id: "pin-child".into(),
+        priority: 1,
+        conditions: vec![],
+        modifications: vec![OverlayModification::ReplaceBlock {
+            block_id: "inherited-rule".into(),
+            content: "EFFECTIVE_PINNED_GUIDANCE".into(),
+        }],
+    };
+    fs::write(
+        overlays.join("pin.json"),
+        serde_json::to_string_pretty(&overlay)?,
+    )?;
+    let created = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        KIT,
+        "--from",
+        "pin-child:inherited-rule",
+    ]);
+    fixture.assert_success(&created, "pin inherited slices with current overlays");
+    let loaded = LoadEntry::Load.run(&mut fixture, "1000", true);
+    fixture.assert_success(&loaded, "load effective pinned content");
+    assert!(
+        loaded.json()["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("EFFECTIVE_PINNED_GUIDANCE")
+    );
+    overlay.modifications = vec![OverlayModification::ReplaceBlock {
+        block_id: "inherited-rule".into(),
+        content: "CHANGED_OVERLAY_GUIDANCE".into(),
+    }];
+    fs::write(
+        overlays.join("pin.json"),
+        serde_json::to_string_pretty(&overlay)?,
+    )?;
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        assert!(
+            !entry.run(&mut fixture, "1000", true).success,
+            "{entry:?} missed overlay drift"
+        );
+    }
+    let refreshed = fixture.run_ms(&["--robot", "meta", "pin", KIT, "--refresh"]);
+    fixture.assert_success(&refreshed, "review and accept the new effective overlay");
+    let loaded = LoadEntry::MetaLoad.run(&mut fixture, "1000", true);
+    fixture.assert_success(&loaded, "load refreshed inherited overlay");
+    assert!(
+        loaded.json()["content"]
+            .as_str()
+            .unwrap()
+            .contains("CHANGED_OVERLAY_GUIDANCE")
+    );
+    Ok(())
+}
+
 fn expected_usage(ids: &[&str], count: u64) -> BTreeMap<String, u64> {
     ids.iter().map(|id| ((*id).into(), count)).collect()
 }

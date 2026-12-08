@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,21 @@ impl MetaSkill {
         }
         for slice in &self.slices {
             slice.validate()?;
+        }
+        if let PinStrategy::Locked { sources, .. } = &self.pin_strategy {
+            for (source, snapshot) in sources {
+                if source.trim().is_empty()
+                    || !valid_content_hash(&snapshot.content_hash)
+                    || snapshot
+                        .slice_hashes
+                        .iter()
+                        .any(|(id, hash)| id.trim().is_empty() || !valid_content_hash(hash))
+                {
+                    return Err(MsError::ValidationFailed(format!(
+                        "invalid source snapshot for '{source}': expected SHA-256 hashes"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -138,6 +153,35 @@ pub enum PinStrategy {
     FloatingMajor,
     LocalInstalled,
     PerSkill(HashMap<String, String>),
+    /// Persisted baselines, captured explicitly by `meta create` or `meta pin`.
+    Locked {
+        policy: PinPolicy,
+        sources: BTreeMap<String, SourceSnapshot>,
+    },
+}
+
+/// How an authored baseline may evolve. A stable version cannot change content.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PinPolicy {
+    Content,
+    Compatible,
+    Major,
+}
+
+/// Identity of the effective source after inheritance, includes, and overlays.
+/// Snapshots include prerequisite sources and every addressable source slice.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SourceSnapshot {
+    pub version: String,
+    pub content_hash: String,
+    pub slice_hashes: BTreeMap<String, String>,
+}
+
+fn valid_content_hash(hash: &str) -> bool {
+    hash.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// TOML document for meta-skill definitions.

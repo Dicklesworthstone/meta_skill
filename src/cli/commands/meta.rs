@@ -4,13 +4,14 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use colored::Colorize;
 
 use crate::app::AppContext;
 use crate::cass::mining::TaintLabel;
 use crate::cli::output::{OutputFormat, emit_json};
 use crate::error::{MsError, Result};
+use crate::meta_skills::types::{PinPolicy, PinStrategy};
 use crate::meta_skills::{
     ConditionContext, MetaSkillDoc, MetaSkillHeader, MetaSkillManager, MetaSkillQuery,
     MetaSkillRegistry, MetaSkillSliceRef,
@@ -34,6 +35,8 @@ pub enum MetaCommand {
     Create(CreateArgs),
     /// Add or remove source slices in an existing meta-skill
     Edit(edit::EditArgs),
+    /// Capture, verify, or explicitly refresh reproducible source pins
+    Pin(PinArgs),
     /// List available meta-skills
     List(ListArgs),
     /// Show details of a meta-skill
@@ -71,6 +74,47 @@ pub struct CreateArgs {
     /// Default token budget when loading the composed skill
     #[arg(long, default_value = "4000")]
     pub budget: usize,
+
+    /// Source policy: content hashes, compatible versions, same major, or local floating
+    #[arg(long, value_enum, default_value = "content")]
+    pub pin: PinMode,
+
+    /// Output as JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PinMode {
+    Content,
+    Compatible,
+    Major,
+    Local,
+}
+
+impl PinMode {
+    fn policy(self) -> Option<PinPolicy> {
+        match self {
+            Self::Content => Some(PinPolicy::Content),
+            Self::Compatible => Some(PinPolicy::Compatible),
+            Self::Major => Some(PinPolicy::Major),
+            Self::Local => None,
+        }
+    }
+}
+
+#[derive(Args, Debug)]
+pub struct PinArgs {
+    /// Registered meta-skill ID or explicit TOML file
+    pub target: String,
+
+    /// Policy to author (defaults to existing policy, or content for an unpinned kit)
+    #[arg(long, value_enum)]
+    pub policy: Option<PinMode>,
+
+    /// Accept current source content and versions as a new baseline after review
+    #[arg(long)]
+    pub refresh: bool,
 
     /// Output as JSON
     #[arg(long)]
@@ -175,6 +219,7 @@ pub fn run(ctx: &AppContext, args: &MetaArgs) -> Result<()> {
     match &args.command {
         MetaCommand::Create(create_args) => run_create(ctx, create_args),
         MetaCommand::Edit(edit_args) => edit::run(ctx, edit_args),
+        MetaCommand::Pin(pin_args) => edit::pin(ctx, pin_args),
         MetaCommand::List(list_args) => run_list(ctx, list_args),
         MetaCommand::Show(show_args) => run_show(ctx, show_args),
         MetaCommand::Load(load_args) => run_load(ctx, load_args),
@@ -231,7 +276,7 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
         }
     }
 
-    let doc = MetaSkillDoc {
+    let mut doc = MetaSkillDoc {
         meta_skill: MetaSkillHeader {
             id: args.id.clone(),
             name: args.name.clone().unwrap_or_else(|| args.id.clone()),
@@ -239,13 +284,20 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
                 let sources: Vec<_> = slices.iter().map(|entry| entry.skill_id.as_str()).collect();
                 format!("Selected slices from {}", sources.join(", "))
             }),
-            pin_strategy: Default::default(),
+            pin_strategy: PinStrategy::LocalInstalled,
             metadata: Default::default(),
             min_context_tokens: 0,
             recommended_context_tokens: args.budget,
         },
         slices,
     };
+    if let Some(policy) = args.pin.policy() {
+        doc.meta_skill.pin_strategy = manager.capture_pins(
+            &doc.clone().into_meta_skill()?,
+            policy,
+            &std::env::current_dir()?,
+        )?;
+    }
     let content =
         toml::to_string_pretty(&doc).map_err(|err| MsError::Serialization(err.to_string()))?;
     let meta = doc.into_meta_skill()?;
@@ -263,6 +315,7 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
             args.json,
             &serde_json::json!({
                 "id": meta.id, "path": path, "slices": meta.slices,
+                "pin_strategy": meta.pin_strategy,
             }),
         );
     }
@@ -1103,6 +1156,12 @@ fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
         }
         let mut slice_errors = Vec::new();
         let mut slice_warnings = Vec::new();
+        if let Some(warning) = MetaSkillManager::unanchored_pin_warning(ms) {
+            slice_warnings.push(warning);
+        }
+        if let Err(error) = manager.validate_pins(ms, &std::env::current_dir()?) {
+            slice_errors.push(format!("Meta-skill '{}': {error}", ms.id));
+        }
         for slice_ref in &ms.slices {
             let source = &slice_ref.skill_id;
             match manager.source_slice_ids(source, &ms.pin_strategy) {

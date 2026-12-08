@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use toml_edit::{Array, DocumentMut, Item, Table};
@@ -11,7 +11,8 @@ use toml_edit::{Array, DocumentMut, Item, Table};
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::error::{MsError, Result};
-use crate::meta_skills::{MetaSkillManager, MetaSkillParser, MetaSkillRegistry};
+use crate::meta_skills::types::{PinPolicy, PinStrategy};
+use crate::meta_skills::{MetaSkill, MetaSkillManager, MetaSkillParser, MetaSkillRegistry};
 
 #[derive(Args, Debug)]
 pub struct EditArgs {
@@ -34,40 +35,17 @@ pub struct EditArgs {
     )]
     pub remove: Vec<String>,
 
+    /// Accept the current source versions/content and pin newly added sources
+    #[arg(long)]
+    pub refresh_pins: bool,
+
     /// Output as JSON
     #[arg(long)]
     pub json: bool,
 }
 
 pub(super) fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
-    let requested = Path::new(&args.target);
-    let by_path = requested.is_file() && requested.extension().is_some_and(|ext| ext == "toml");
-    let path = if by_path {
-        requested.canonicalize()?
-    } else {
-        let mut registry = MetaSkillRegistry::new();
-        registry.load_from_paths(&super::get_meta_skill_paths(ctx))?;
-        registry.definition_path(&args.target)?
-    };
-    let directory = path
-        .parent()
-        .ok_or_else(|| MsError::Config("invalid definition path".into()))?;
-    // All editors of the same definition serialize here, including invocations
-    // from different projects editing a common global kit.
-    let lock_root = directory
-        .ancestors()
-        .find(|dir| dir.file_name().is_some_and(|name| name == "meta-skills"))
-        .and_then(Path::parent)
-        .unwrap_or(directory);
-    let _lock = crate::storage::GlobalLock::acquire(lock_root)?;
-    let original = fs::read_to_string(&path)?;
-    let meta = MetaSkillParser::parse_str(&original, &path)?;
-    if !by_path && meta.id != args.target {
-        return Err(MsError::ValidationFailed(format!(
-            "the definition at {} changed during lookup",
-            path.display()
-        )));
-    }
+    let (path, original, meta, _lock) = open_definition(ctx, &args.target)?;
     let mut document = original
         .parse::<DocumentMut>()
         .map_err(|err| MsError::InvalidSkill(err.to_string()))?;
@@ -82,7 +60,21 @@ pub(super) fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
     }
     let manager = MetaSkillManager::new(ctx);
     for selector in &args.add {
-        let (source, ids) = super::resolve_selection(&manager, selector, &meta.pin_strategy)?;
+        let strategy = if args.refresh_pins {
+            &PinStrategy::LocalInstalled
+        } else {
+            &meta.pin_strategy
+        };
+        let (source, ids) =
+            super::resolve_selection(&manager, selector, strategy).map_err(|error| {
+                if matches!(strategy, PinStrategy::Locked { .. }) {
+                    MsError::ValidationFailed(format!(
+                        "{error}; use --refresh-pins to accept current sources while editing"
+                    ))
+                } else {
+                    error
+                }
+            })?;
         let mut names: HashSet<_> = ctx.db.get_aliases_for_skill(&source)?.into_iter().collect();
         names.insert(source.clone());
         names.insert(
@@ -102,29 +94,137 @@ pub(super) fn run(ctx: &AppContext, args: &EditArgs) -> Result<()> {
     }
 
     // Validate the entire edit before publishing, including removal of the last source.
-    let content = document.to_string();
-    let updated = MetaSkillParser::parse_str(&content, &path)?;
+    let updated = MetaSkillParser::parse_str(&document.to_string(), &path)?;
+    if args.refresh_pins {
+        let PinStrategy::Locked { policy, .. } = &meta.pin_strategy else {
+            return Err(MsError::ValidationFailed(
+                "this kit has no saved pins; use `ms meta pin <id>` first".into(),
+            ));
+        };
+        let pins = manager.capture_pins(&updated, *policy, &std::env::current_dir()?)?;
+        set_pin_strategy(&mut document, &pins)?;
+    } else {
+        manager.validate_pins(&updated, &std::env::current_dir()?)?;
+    }
+    publish_definition(ctx, args.json, &path, &original, &document.to_string())
+}
+
+pub(super) fn pin(ctx: &AppContext, args: &super::PinArgs) -> Result<()> {
+    let (path, original, meta, _lock) = open_definition(ctx, &args.target)?;
+    let manager = MetaSkillManager::new(ctx);
+    let existing = match &meta.pin_strategy {
+        PinStrategy::Locked { policy, .. } => Some(*policy),
+        _ => None,
+    };
+    let policy = args
+        .policy
+        .map(super::PinMode::policy)
+        .unwrap_or(Some(existing.unwrap_or(PinPolicy::Content)));
+    let mut document = original
+        .parse::<DocumentMut>()
+        .map_err(|error| MsError::InvalidSkill(error.to_string()))?;
+    if let Some(policy) = policy {
+        if let Some(existing) = existing
+            && !args.refresh
+        {
+            if policy != existing {
+                return Err(MsError::ValidationFailed(
+                    "changing a saved pin policy requires --refresh after reviewing current sources"
+                        .into(),
+                ));
+            }
+            // Repeating the command verifies the saved baseline. It must not
+            // turn content drift into an implicit refresh.
+            manager.validate_pins(&meta, &std::env::current_dir()?)?;
+            return publish_definition(ctx, args.json, &path, &original, &original);
+        }
+        let pins = manager.capture_pins(&meta, policy, &std::env::current_dir()?)?;
+        set_pin_strategy(&mut document, &pins)?;
+    } else {
+        set_pin_strategy(&mut document, &PinStrategy::LocalInstalled)?;
+    }
+    publish_definition(ctx, args.json, &path, &original, &document.to_string())
+}
+
+fn set_pin_strategy(document: &mut DocumentMut, pins: &PinStrategy) -> Result<()> {
+    let encoded = toml::to_string(&std::collections::BTreeMap::from([("pin_strategy", pins)]))
+        .map_err(|error| MsError::Serialization(error.to_string()))?;
+    let mut replacement = encoded
+        .parse::<DocumentMut>()
+        .map_err(|error| MsError::InvalidSkill(error.to_string()))?;
+    document["meta_skill"]["pin_strategy"] = replacement
+        .remove("pin_strategy")
+        .ok_or_else(|| MsError::Serialization("missing serialized pin strategy".into()))?;
+    Ok(())
+}
+
+fn open_definition(
+    ctx: &AppContext,
+    target: &str,
+) -> Result<(PathBuf, String, MetaSkill, crate::storage::GlobalLock)> {
+    let requested = Path::new(target);
+    let by_path = requested.is_file() && requested.extension().is_some_and(|ext| ext == "toml");
+    let path = if by_path {
+        requested.canonicalize()?
+    } else {
+        let mut registry = MetaSkillRegistry::new();
+        registry.load_from_paths(&super::get_meta_skill_paths(ctx))?;
+        registry.definition_path(target)?
+    };
+    let directory = path
+        .parent()
+        .ok_or_else(|| MsError::Config("invalid definition path".into()))?;
+    // Editors of a shared global definition use the same lock across projects.
+    let lock_root = directory
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == "meta-skills"))
+        .and_then(Path::parent)
+        .unwrap_or(directory);
+    let lock = crate::storage::GlobalLock::acquire(lock_root)?;
+    let original = fs::read_to_string(&path)?;
+    let meta = MetaSkillParser::parse_str(&original, &path)?;
+    if !by_path && meta.id != target {
+        return Err(MsError::ValidationFailed(format!(
+            "the definition at {} changed during lookup",
+            path.display()
+        )));
+    }
+    Ok((path, original, meta, lock))
+}
+
+fn publish_definition(
+    ctx: &AppContext,
+    json: bool,
+    path: &Path,
+    original: &str,
+    content: &str,
+) -> Result<()> {
+    let updated = MetaSkillParser::parse_str(content, path)?;
     let changed = content != original;
     if changed {
+        let directory = path
+            .parent()
+            .ok_or_else(|| MsError::Config("invalid definition path".into()))?;
         let mut file = tempfile::NamedTempFile::new_in(directory)?;
         file.write_all(content.as_bytes())?;
         file.as_file()
-            .set_permissions(fs::metadata(&path)?.permissions())?;
+            .set_permissions(fs::metadata(path)?.permissions())?;
         file.as_file().sync_all()?;
-        if fs::read_to_string(&path)? != original {
+        if fs::read_to_string(path)? != original {
             return Err(MsError::ValidationFailed(format!(
                 "the definition at {} changed during editing; retry the edit",
                 path.display()
             )));
         }
-        file.persist(&path).map_err(|err| err.error)?;
+        file.persist(path).map_err(|err| err.error)?;
     }
-    if args.json || ctx.output_format != OutputFormat::Human {
+    if json || ctx.output_format != OutputFormat::Human {
         return super::emit_meta_output(
             ctx,
-            args.json,
+            json,
             &serde_json::json!({
                 "id": updated.id, "path": path, "changed": changed, "slices": updated.slices,
+                "pin_strategy": updated.pin_strategy,
             }),
         );
     }

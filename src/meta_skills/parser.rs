@@ -294,4 +294,38 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.to_string().contains("read meta-skill"));
     }
+
+    #[test]
+    fn locked_sources_roundtrip_without_changing_legacy_documents() {
+        let hash = format!("sha256:{}", "a".repeat(64));
+        let content = format!(
+            r#"
+            [meta_skill]
+            id = "reproducible"
+            name = "Reproducible"
+            description = "A saved source baseline"
+            [meta_skill.pin_strategy.locked]
+            policy = "content"
+            [meta_skill.pin_strategy.locked.sources."source:one"]
+            version = ""
+            content_hash = "{hash}"
+            [meta_skill.pin_strategy.locked.sources."source:one".slice_hashes]
+            "stable-rule" = "{hash}"
+            [[slices]]
+            skill_id = "source:one"
+            slice_ids = ["stable-rule"]
+        "#
+        );
+        let doc: MetaSkillDoc = toml::from_str(&content).unwrap();
+        let encoded = toml::to_string_pretty(&doc).unwrap();
+        let meta = MetaSkillParser::parse_str(&encoded, Path::new("locked.toml")).unwrap();
+        let PinStrategy::Locked { policy, sources } = meta.pin_strategy else {
+            panic!("expected persisted lock");
+        };
+        assert_eq!(policy, super::super::types::PinPolicy::Content);
+        assert_eq!(sources["source:one"].version, "");
+        assert_eq!(sources["source:one"].slice_hashes["stable-rule"], hash);
+        let corrupt = content.replace(&hash, "not-a-hash");
+        assert!(MetaSkillParser::parse_str(&corrupt, Path::new("corrupt.toml")).is_err());
+    }
 }

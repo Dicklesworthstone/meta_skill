@@ -13,5 +13,5 @@ pub use parser::MetaSkillParser;
 pub use registry::{MetaSkillQuery, MetaSkillRegistry, MetaSkillRegistryStats};
 pub use types::{
     MetaDisclosureLevel, MetaSkill, MetaSkillDoc, MetaSkillHeader, MetaSkillMetadata,
-    MetaSkillSliceRef, PinStrategy, SliceCondition,
+    MetaSkillSliceRef, PinPolicy, PinStrategy, SliceCondition, SourceSnapshot,
 };

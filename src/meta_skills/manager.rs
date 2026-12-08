@@ -1,7 +1,9 @@
 //! `MetaSkill` manager - resolves slices, evaluates conditions, and packs content.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+
+use sha2::{Digest, Sha256};
 
 use crate::app::AppContext;
 use crate::core::dependencies::DependencyLoadMode;
@@ -21,7 +23,8 @@ use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
 
 use super::types::{
-    MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, PinStrategy, SliceCondition,
+    MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, PinPolicy, PinStrategy, SliceCondition,
+    SourceSnapshot,
 };
 
 type SliceKey = (String, String);
@@ -137,6 +140,7 @@ struct SkillDependencyPlan {
 struct SourcePins {
     exact: Option<String>,
     versions: HashMap<String, Vec<String>>,
+    locked: Option<(PinPolicy, BTreeMap<String, SourceSnapshot>)>,
 }
 
 struct PrerequisiteContext<'a, 'b> {
@@ -257,10 +261,14 @@ impl<'a> MetaSkillManager<'a> {
             loaded_slices: &previously_loaded,
         };
         let pins = self.canonical_pins(&meta_skill.pin_strategy);
+        let locked = pins.locked.is_some();
         let mut resolved_slices: Vec<ResolvedSlice> = Vec::new();
         let mut resolved_positions: HashMap<(String, String), usize> = HashMap::new();
         let mut skipped = Vec::new();
         let mut warnings = Vec::new();
+        if let Some(warning) = Self::unanchored_pin_warning(meta_skill) {
+            warnings.push(warning);
+        }
         let mut loaded_slice_keys: HashSet<(String, String)> = condition_ctx.loaded_slices.clone();
         let mut parsed_skills_cache: HashMap<String, SkillSpec> = HashMap::new();
         let mut slice_dependencies = Vec::new();
@@ -288,7 +296,7 @@ impl<'a> MetaSkillManager<'a> {
                     continue;
                 }
                 Err(error) => {
-                    if requested_ref.required {
+                    if requested_ref.required || locked {
                         return Err(error);
                     }
                     skipped.push(SkippedSlice {
@@ -366,7 +374,7 @@ impl<'a> MetaSkillManager<'a> {
                     }
 
                     if let Some(message) = dependency_error {
-                        if slice_ref.required {
+                        if slice_ref.required || locked {
                             return Err(MsError::ValidationFailed(format!(
                                 "required source '{}' has unavailable prerequisites: {message}",
                                 slice_ref.skill_id
@@ -414,7 +422,8 @@ impl<'a> MetaSkillManager<'a> {
                     }
                 }
                 SliceResolution::Skipped(skip) => {
-                    if slice_ref.required && !matches!(skip.reason, SkipReason::ConditionNotMet(_))
+                    if (slice_ref.required || locked)
+                        && !matches!(skip.reason, SkipReason::ConditionNotMet(_))
                     {
                         return Err(MsError::ValidationFailed(format!(
                             "required source '{}' could not be loaded: {:?}",
@@ -616,11 +625,37 @@ impl<'a> MetaSkillManager<'a> {
                         .push(version.clone());
                 }
             }
+            PinStrategy::Locked { policy, sources } => {
+                // Snapshot keys are the canonical identities at authoring time.
+                // Retargeting an alias or a retired ID must not transfer its pin.
+                canonical.locked = Some((*policy, sources.clone()));
+            }
             PinStrategy::LatestCompatible
             | PinStrategy::FloatingMajor
             | PinStrategy::LocalInstalled => {}
         }
         canonical
+    }
+
+    pub(crate) fn unanchored_pin_warning(meta: &MetaSkill) -> Option<String> {
+        matches!(
+            meta.pin_strategy,
+            PinStrategy::LatestCompatible | PinStrategy::FloatingMajor
+        )
+        .then(|| {
+            format!(
+                "meta-skill '{}' has a legacy version policy without a saved baseline; \
+                 version/content drift is NOT enforced. Run `ms meta pin {} --policy {}` \
+                 to capture a baseline",
+                meta.id,
+                meta.id,
+                if matches!(meta.pin_strategy, PinStrategy::FloatingMajor) {
+                    "major"
+                } else {
+                    "compatible"
+                }
+            )
+        })
     }
 
     fn reference_roots(
@@ -774,6 +809,24 @@ impl<'a> MetaSkillManager<'a> {
                 slice_id: None,
                 reason: SkipReason::ResolutionError(message),
             });
+        }
+        if pin_strategy.locked.is_some() {
+            let available: HashSet<_> = SkillSlicer::slice(spec)
+                .slices
+                .into_iter()
+                .map(|slice| slice.id)
+                .collect();
+            if let Some(id) = slice_ref
+                .slice_ids
+                .iter()
+                .find(|id| !available.contains(*id))
+            {
+                return SliceResolution::Skipped(SkippedSlice {
+                    skill_id: slice_ref.skill_id.clone(),
+                    slice_id: Some(id.clone()),
+                    reason: SkipReason::SliceNotFound,
+                });
+            }
         }
         Self::select_source_slices(slice_ref, SkillSlicer::slice(spec).slices, condition_ctx)
     }
@@ -1001,6 +1054,143 @@ impl<'a> MetaSkillManager<'a> {
             .collect()
     }
 
+    /// Explicitly capture the effective sources, including the providers the
+    /// normal prerequisite resolver would choose. Loading never creates pins.
+    pub(crate) fn capture_pins(
+        &self,
+        meta: &MetaSkill,
+        policy: PinPolicy,
+        working_dir: &Path,
+    ) -> Result<PinStrategy> {
+        let specs = self.pin_sources(meta, working_dir, &SourcePins::default())?;
+        let mut sources = BTreeMap::new();
+        for (id, spec) in specs {
+            if policy != PinPolicy::Content {
+                Self::parse_pin_version(&id, &spec.metadata.version)
+                    .map_err(MsError::ValidationFailed)?;
+            }
+            sources.insert(id, Self::snapshot_source(&spec)?);
+        }
+        Ok(PinStrategy::Locked { policy, sources })
+    }
+
+    /// Validate the complete authored kit, including inactive source references.
+    /// Normal loading checks only active references and their actual providers.
+    pub(crate) fn validate_pins(&self, meta: &MetaSkill, working_dir: &Path) -> Result<()> {
+        if !matches!(meta.pin_strategy, PinStrategy::Locked { .. }) {
+            return Ok(());
+        }
+        let pins = self.canonical_pins(&meta.pin_strategy);
+        for spec in self.pin_sources(meta, working_dir, &pins)?.values() {
+            Self::check_source_version(spec, &pins).map_err(MsError::ValidationFailed)?;
+        }
+        Ok(())
+    }
+
+    fn pin_sources(
+        &self,
+        meta: &MetaSkill,
+        working_dir: &Path,
+        pins: &SourcePins,
+    ) -> Result<BTreeMap<String, SkillSpec>> {
+        let mut cache = HashMap::new();
+        let mut roots = Vec::new();
+        for reference in &meta.slices {
+            let source = resolve_skill_reference(&self.ctx.db, &reference.skill_id)?
+                .ok_or_else(|| MsError::SkillNotFound(reference.skill_id.clone()))?;
+            if source.skill.is_deprecated {
+                return Err(MsError::ValidationFailed(format!(
+                    "cannot pin retired source '{}' without an active replacement",
+                    reference.skill_id
+                )));
+            }
+            let id = source.skill.id;
+            self.cache_source_spec(&id, &mut cache, &mut Vec::new())?;
+            let available: HashSet<_> = SkillSlicer::slice(&cache[&id])
+                .slices
+                .into_iter()
+                .map(|slice| slice.id)
+                .collect();
+            for slice in &reference.slice_ids {
+                if !available.contains(slice) {
+                    return Err(MsError::ValidationFailed(format!(
+                        "cannot pin missing slice '{id}:{slice}'; edit the source selection first"
+                    )));
+                }
+            }
+            if !roots.contains(&id) {
+                roots.push(id);
+            }
+        }
+        let needs_catalog = roots.iter().any(|id| {
+            cache[id].metadata.requires.iter().any(|requirement| {
+                !requirement.trim().is_empty() && !is_environment_requirement(requirement)
+            })
+        });
+        let mut selected: HashSet<_> = roots.iter().cloned().collect();
+        if needs_catalog {
+            let catalog = self.build_dependency_catalog(&mut cache)?;
+            let conditions = ConditionContext {
+                working_dir,
+                tech_stacks: &[],
+                loaded_slices: &HashSet::new(),
+            };
+            let resolver = PrerequisiteContext {
+                specs: &cache,
+                catalog: &catalog,
+                conditions: &conditions,
+                mode: DependencyLoadMode::Auto,
+                pins,
+            };
+            let mut providers = HashMap::new();
+            for root in &roots {
+                let plan = resolver
+                    .resolve(root, &providers)
+                    .map_err(MsError::ValidationFailed)?;
+                providers = plan.providers;
+                selected.extend(plan.ordered);
+            }
+        }
+        Ok(cache
+            .into_iter()
+            .filter(|(id, _)| selected.contains(id))
+            .collect())
+    }
+
+    fn snapshot_source(spec: &SkillSpec) -> Result<SourceSnapshot> {
+        // Explicit sorting also covers a transitively enabled preserve_order
+        // feature. Declaration order of sections and blocks stays meaningful.
+        let mut value = serde_json::to_value(spec)?;
+        value.sort_all_objects();
+        let json = serde_json::to_vec(&value)?;
+        Ok(SourceSnapshot {
+            version: spec.metadata.version.clone(),
+            content_hash: format!("sha256:{}", hex::encode(Sha256::digest(json))),
+            slice_hashes: SkillSlicer::slice(spec)
+                .slices
+                .into_iter()
+                .map(|slice| {
+                    (
+                        slice.id,
+                        format!(
+                            "sha256:{}",
+                            hex::encode(Sha256::digest(slice.content.as_bytes()))
+                        ),
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    fn parse_pin_version(id: &str, version: &str) -> std::result::Result<semver::Version, String> {
+        semver::Version::parse(version).map_err(|_| {
+            format!(
+                "source '{id}' needs a declared semantic version for this pin policy; \
+                 found {version:?}. Use a content pin for unversioned sources"
+            )
+        })
+    }
+
     /// List addressable slices, including conditional slices that are inactive here.
     /// Authors select from the same composed, overlaid spec used during loading.
     pub(crate) fn source_slice_ids(
@@ -1073,9 +1263,11 @@ impl<'a> MetaSkillManager<'a> {
             .exact
             .iter()
             .chain(pins.versions.get(&spec.metadata.id).into_iter().flatten())
-            .filter(|version| !version.is_empty())
             .map(String::as_str)
             .collect();
+        if versions.iter().any(|version| version.trim().is_empty()) {
+            return Err(format!("empty version pin for '{}'", spec.metadata.id));
+        }
         versions.sort_unstable();
         versions.dedup();
         if versions.len() > 1 {
@@ -1087,13 +1279,77 @@ impl<'a> MetaSkillManager<'a> {
         }
         if let Some(expected) = versions.first()
             && !expected.is_empty()
-            && !spec.metadata.version.is_empty()
             && *expected != spec.metadata.version
         {
             return Err(format!(
                 "version mismatch for '{}': expected {expected}, found {}",
-                spec.metadata.id, spec.metadata.version
+                spec.metadata.id,
+                if spec.metadata.version.is_empty() {
+                    "<missing>"
+                } else {
+                    &spec.metadata.version
+                }
             ));
+        }
+        if let Some((policy, sources)) = &pins.locked {
+            let id = &spec.metadata.id;
+            let expected = sources.get(id).ok_or_else(|| {
+                format!(
+                    "source '{id}' has no saved pin (its identity or prerequisite provider may \
+                     have changed); review it and run `ms meta pin <id> --refresh`"
+                )
+            })?;
+            let enforce_hash = if *policy == PinPolicy::Content {
+                true
+            } else {
+                let baseline = Self::parse_pin_version(id, &expected.version)?;
+                let current = Self::parse_pin_version(id, &spec.metadata.version)?;
+                let requirement = match policy {
+                    PinPolicy::Compatible => format!("^{baseline}"),
+                    PinPolicy::Major => format!(">={baseline}, {}.*", baseline.major),
+                    PinPolicy::Content => unreachable!(),
+                };
+                let compatible = semver::VersionReq::parse(&requirement)
+                    .map_err(|error| format!("invalid pin baseline for '{id}': {error}"))?;
+                if current.cmp_precedence(&baseline).is_lt() || !compatible.matches(&current) {
+                    return Err(format!(
+                        "version drift for '{id}': pinned baseline {baseline} with {policy:?} \
+                         policy, found {current}; review it and run `ms meta pin <id> --refresh`"
+                    ));
+                }
+                current.cmp_precedence(&baseline).is_eq()
+            };
+            if enforce_hash {
+                let actual = Self::snapshot_source(spec).map_err(|error| error.to_string())?;
+                let changed_slice = expected
+                    .slice_hashes
+                    .iter()
+                    .find(|(slice, hash)| actual.slice_hashes.get(*slice) != Some(*hash));
+                if actual.content_hash != expected.content_hash || changed_slice.is_some() {
+                    let detail = if let Some((slice, hash)) = changed_slice {
+                        format!(
+                            "slice '{id}:{slice}' expected {hash}, found {}",
+                            actual
+                                .slice_hashes
+                                .get(slice)
+                                .map(String::as_str)
+                                .unwrap_or("<missing>")
+                        )
+                    } else {
+                        format!(
+                            "effective source expected {}, found {} (version {:?} -> {:?})",
+                            expected.content_hash,
+                            actual.content_hash,
+                            expected.version,
+                            actual.version
+                        )
+                    };
+                    return Err(format!(
+                        "content drift for '{id}': {detail}; review it and run \
+                         `ms meta pin <id> --refresh`"
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -3235,9 +3491,112 @@ mod tests {
         let pins = SourcePins {
             exact: None,
             versions: HashMap::from([("canonical".into(), vec!["1.0.0".into(), "2.0.0".into()])]),
+            ..Default::default()
         };
         let error = MetaSkillManager::check_source_version(&spec, &pins).unwrap_err();
         assert!(error.contains("conflicting version pins"), "{error}");
+    }
+
+    fn locked_source(spec: &SkillSpec, policy: PinPolicy) -> SourcePins {
+        SourcePins {
+            locked: Some((
+                policy,
+                BTreeMap::from([(
+                    spec.metadata.id.clone(),
+                    MetaSkillManager::snapshot_source(spec).unwrap(),
+                )]),
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn content_pins_detect_stable_slice_and_metadata_drift_without_a_version() {
+        let mut source = prerequisite_spec("unversioned", &[], &[]);
+        source.metadata.version.clear();
+        let pins = locked_source(&source, PinPolicy::Content);
+        assert!(MetaSkillManager::check_source_version(&source, &pins).is_ok());
+
+        let mut changed = source.clone();
+        changed.sections[0].blocks[0].content = "REPLACEMENT_GUIDANCE".into();
+        let error = MetaSkillManager::check_source_version(&changed, &pins).unwrap_err();
+        assert!(error.contains("content drift"), "{error}");
+        assert!(error.contains("unversioned:rule"), "{error}");
+
+        changed = source.clone();
+        changed.metadata.requires.push("new-prerequisite".into());
+        let error = MetaSkillManager::check_source_version(&changed, &pins).unwrap_err();
+        assert!(error.contains("effective source"), "{error}");
+        let refreshed = locked_source(&changed, PinPolicy::Content);
+        assert!(MetaSkillManager::check_source_version(&changed, &refreshed).is_ok());
+        assert!(MetaSkillManager::check_source_version(&source, &refreshed).is_err());
+    }
+
+    #[test]
+    fn floating_pins_allow_newer_compatible_content_but_reject_republished_versions() {
+        let mut source = prerequisite_spec("versioned", &[], &[]);
+        source.metadata.version = "1.2.3".into();
+        for policy in [PinPolicy::Compatible, PinPolicy::Major] {
+            let pins = locked_source(&source, policy);
+            let mut changed = source.clone();
+            changed.sections[0].blocks[0].content = "NEW_GUIDANCE".into();
+            assert!(MetaSkillManager::check_source_version(&changed, &pins).is_err());
+            for version in ["1.2.4", "1.9.0"] {
+                changed.metadata.version = version.into();
+                assert!(
+                    MetaSkillManager::check_source_version(&changed, &pins).is_ok(),
+                    "{policy:?}: {version}"
+                );
+            }
+            for version in ["1.2.2", "2.0.0", "", "unversioned", "2.0.0-beta.1"] {
+                changed.metadata.version = version.into();
+                assert!(
+                    MetaSkillManager::check_source_version(&changed, &pins).is_err(),
+                    "{policy:?}: {version}"
+                );
+            }
+        }
+        source.metadata.version = "0.2.3".into();
+        let compatible = locked_source(&source, PinPolicy::Compatible);
+        let major = locked_source(&source, PinPolicy::Major);
+        source.metadata.version = "0.3.0".into();
+        assert!(MetaSkillManager::check_source_version(&source, &compatible).is_err());
+        assert!(MetaSkillManager::check_source_version(&source, &major).is_ok());
+    }
+
+    #[test]
+    fn explicit_pins_reject_missing_source_identity_and_missing_versions() {
+        let mut source = prerequisite_spec("original", &[], &[]);
+        let pins = locked_source(&source, PinPolicy::Content);
+        source.metadata.id = "replacement".into();
+        let error = MetaSkillManager::check_source_version(&source, &pins).unwrap_err();
+        assert!(error.contains("no saved pin"), "{error}");
+
+        source.metadata.version.clear();
+        let exact = SourcePins {
+            exact: Some("1.0.0".into()),
+            ..Default::default()
+        };
+        let error = MetaSkillManager::check_source_version(&source, &exact).unwrap_err();
+        assert!(error.contains("<missing>"), "{error}");
+        let empty = SourcePins {
+            exact: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(
+            MetaSkillManager::check_source_version(&source, &empty)
+                .unwrap_err()
+                .contains("empty version pin")
+        );
+
+        let mut legacy = budget_meta_skill();
+        assert!(
+            MetaSkillManager::unanchored_pin_warning(&legacy)
+                .unwrap()
+                .contains("NOT enforced")
+        );
+        legacy.pin_strategy = PinStrategy::LocalInstalled;
+        assert!(MetaSkillManager::unanchored_pin_warning(&legacy).is_none());
     }
 
     #[test]

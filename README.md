@@ -393,20 +393,42 @@ ms suggest --query "review the database migration" --explain
 Save a selection of indexed slices as one skill that can be loaded by name.
 Pass a source ID to select all its current slices, or quote a list of slice ID
 patterns. Each pattern must match. The definition stores the matching IDs and
-reads their current content on each load.
+saves a reproducible source baseline. By default, content pins detect changes to
+effective inherited and overlaid guidance, selected slices, and prerequisite
+providers, including sources without semantic versions.
 
 ```bash
 ms meta create frontend-polish --from 'ui-guidelines:rule-*,checklist-*' --from accessibility
-ms meta edit frontend-polish --remove ui-guidelines:rule-obsolete --add 'ui-guidelines:rule-focus*'
+ms meta edit frontend-polish --remove ui-guidelines:rule-obsolete --add 'ui-guidelines:rule-focus*' --refresh-pins
 ms meta show frontend-polish
-ms meta doctor frontend-polish  # Check source versions and slice IDs after reindexing
+ms meta doctor frontend-polish  # Check source pins and slice IDs after reindexing
+ms meta pin frontend-polish     # Verify the saved baseline without changing it
+ms meta pin frontend-polish --refresh  # Accept reviewed source changes
 ms load frontend-polish --pack 1200
 ```
 
 Edits remove saved references first, then add slices from the current index.
 This lets you replace a retired source in one command. A bare `--remove SOURCE`
 removes its entire entry. The command preserves the definition if a selector
-fails or the edit would leave it empty.
+fails or the edit would leave it empty. Use `--refresh-pins` when adding a new
+source or accepting drift as part of an edit; comments and custom TOML fields
+are preserved.
+
+Choose a policy with `meta create --pin`, or `meta pin --policy` for an existing
+definition:
+
+| Policy | Accepted source changes |
+|--------|-------------------------|
+| `content` (default) | The saved effective content must match exactly. |
+| `compatible` | Newer semantic versions within the baseline's caret range. |
+| `major` | Newer semantic versions within the baseline's major version. |
+| `local` | Use currently installed sources without a saved baseline. |
+
+Version policies reject downgrades and require unchanged content at the same
+version. Selected slices and pinned provider identities must still exist. Changing
+a saved policy requires `--refresh`, except an explicit switch to `local`.
+Legacy floating definitions without saved baselines still load with a warning;
+run `ms meta pin <id> --policy compatible` or `--policy major` to capture one.
 
 ### Context-Aware Auto-Loading
 
