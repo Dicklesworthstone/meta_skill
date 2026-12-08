@@ -9,6 +9,7 @@ mod common;
 mod cross_project_workflow;
 mod dedup_workflow;
 mod doctor_workflow;
+mod evidence_source_workflow;
 mod experiment_workflow;
 mod fixture;
 mod fresh_install;

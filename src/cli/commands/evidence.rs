@@ -3,6 +3,7 @@
 //! Provides commands to view evidence linking skills to CASS sessions,
 //! export provenance graphs, and navigate to source sessions.
 
+mod graph;
 mod verify;
 
 pub(super) use verify::audit;
@@ -90,9 +91,21 @@ pub struct ExportEvidenceArgs {
     #[arg(long, short)]
     pub output: Option<String>,
 
-    /// Filter to specific skill
+    /// Filter to a stored skill ID
     #[arg(long)]
     pub skill: Option<String>,
+
+    /// Filter to a rule within the selected skill
+    #[arg(long, requires = "skill")]
+    pub rule: Option<String>,
+
+    /// Find rules citing this exact stored CASS session ID or path
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Keep citations covering this zero-based message in the selected session (inclusive)
+    #[arg(long, requires = "session")]
+    pub message: Option<u32>,
 }
 
 pub fn run(ctx: &AppContext, args: &EvidenceArgs) -> Result<()> {
@@ -318,26 +331,40 @@ fn run_list(ctx: &AppContext, args: &ListEvidenceArgs) -> Result<()> {
 }
 
 fn run_export(ctx: &AppContext, args: &ExportEvidenceArgs) -> Result<()> {
-    let all_evidence = ctx.db.list_all_evidence()?;
-
-    // Filter by skill if specified
-    let filtered: Vec<_> = if let Some(ref skill_id) = args.skill {
-        all_evidence
-            .into_iter()
-            .filter(|r| r.skill_id == *skill_id)
-            .collect()
-    } else {
-        all_evidence
+    let source = args
+        .session
+        .as_deref()
+        .map(|session| (session, args.message));
+    let render = |graph: graph::ProvenanceGraph<'_>| match args.format.as_str() {
+        "json" => Ok(serde_json::to_string_pretty(&graph)?),
+        "dot" => Ok(graph.to_dot()),
+        other => Err(MsError::Config(format!(
+            "unsupported export format: {other} (use json or dot)"
+        ))),
     };
-
-    let output = match args.format.as_str() {
-        "json" => export_json(&filtered)?,
-        "dot" => export_dot(&filtered)?,
-        other => {
-            return Err(MsError::Config(format!(
-                "unsupported export format: {other} (use json or dot)"
-            )));
-        }
+    let output = if let Some(skill) = args.skill.as_deref() {
+        let index = ctx.db.get_evidence(skill)?;
+        render(graph::ProvenanceGraph::build(
+            index
+                .rules
+                .iter()
+                .map(|(rule, refs)| (skill, rule.as_str(), refs.as_slice())),
+            args.rule.as_deref(),
+            source,
+        ))?
+    } else {
+        let records = ctx.db.list_all_evidence()?;
+        render(graph::ProvenanceGraph::build(
+            records.iter().map(|r| {
+                (
+                    r.skill_id.as_str(),
+                    r.rule_id.as_str(),
+                    r.evidence.as_slice(),
+                )
+            }),
+            None,
+            source,
+        ))?
     };
 
     if let Some(ref path) = args.output {
@@ -556,137 +583,6 @@ fn list_evidence_robot(records: &[crate::storage::sqlite::EvidenceRecord]) -> Re
     });
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
-}
-
-// =============================================================================
-// EXPORT FORMATS
-// =============================================================================
-
-fn export_json(records: &[crate::storage::sqlite::EvidenceRecord]) -> Result<String> {
-    let graph = serde_json::json!({
-        "format": "provenance_graph",
-        "version": "1.0",
-        "nodes": build_nodes(records),
-        "edges": build_edges(records),
-    });
-    serde_json::to_string_pretty(&graph)
-        .map_err(|e| MsError::Serialization(format!("JSON export failed: {e}")))
-}
-
-fn export_dot(records: &[crate::storage::sqlite::EvidenceRecord]) -> Result<String> {
-    let mut dot = String::new();
-    dot.push_str("digraph provenance {\n");
-    dot.push_str("  rankdir=LR;\n");
-    dot.push_str("  node [shape=box];\n\n");
-
-    // Collect unique skills and sessions
-    let mut skills = std::collections::HashSet::new();
-    let mut sessions = std::collections::HashSet::new();
-
-    for record in records {
-        skills.insert(&record.skill_id);
-        for eref in &record.evidence {
-            sessions.insert(&eref.session_id);
-        }
-    }
-
-    // Skill nodes (blue)
-    dot.push_str("  // Skills\n");
-    for skill in &skills {
-        dot.push_str(&format!(
-            "  \"skill:{skill}\" [label=\"{skill}\" color=blue style=filled fillcolor=lightblue];\n"
-        ));
-    }
-
-    // Session nodes (green)
-    dot.push_str("\n  // Sessions\n");
-    for session in &sessions {
-        let short_id = truncate_string(session, 12);
-        dot.push_str(&format!(
-            "  \"session:{session}\" [label=\"{short_id}\" color=green style=filled fillcolor=lightgreen];\n"
-        ));
-    }
-
-    // Edges
-    dot.push_str("\n  // Evidence links\n");
-    for record in records {
-        for eref in &record.evidence {
-            dot.push_str(&format!(
-                "  \"session:{}\" -> \"skill:{}\" [label=\"{} ({:.0}%)\" fontsize=10];\n",
-                eref.session_id,
-                record.skill_id,
-                record.rule_id,
-                eref.confidence * 100.0
-            ));
-        }
-    }
-
-    dot.push_str("}\n");
-    Ok(dot)
-}
-
-fn build_nodes(records: &[crate::storage::sqlite::EvidenceRecord]) -> Vec<serde_json::Value> {
-    let mut nodes = Vec::new();
-    let mut seen_skills = std::collections::HashSet::new();
-    let mut seen_sessions = std::collections::HashSet::new();
-
-    for record in records {
-        // Add skill node
-        if seen_skills.insert(&record.skill_id) {
-            nodes.push(serde_json::json!({
-                "id": format!("skill:{}", record.skill_id),
-                "type": "skill",
-                "label": record.skill_id,
-            }));
-        }
-
-        // Add rule node
-        nodes.push(serde_json::json!({
-            "id": format!("rule:{}:{}", record.skill_id, record.rule_id),
-            "type": "rule",
-            "label": record.rule_id,
-            "parent_skill": record.skill_id,
-        }));
-
-        // Add session nodes
-        for eref in &record.evidence {
-            if seen_sessions.insert(&eref.session_id) {
-                nodes.push(serde_json::json!({
-                    "id": format!("session:{}", eref.session_id),
-                    "type": "session",
-                    "label": eref.session_id,
-                }));
-            }
-        }
-    }
-
-    nodes
-}
-
-fn build_edges(records: &[crate::storage::sqlite::EvidenceRecord]) -> Vec<serde_json::Value> {
-    let mut edges = Vec::new();
-
-    for record in records {
-        // skill -> rule edge
-        edges.push(serde_json::json!({
-            "from": format!("skill:{}", record.skill_id),
-            "to": format!("rule:{}:{}", record.skill_id, record.rule_id),
-            "type": "contains",
-        }));
-
-        // rule -> session edges
-        for eref in &record.evidence {
-            edges.push(serde_json::json!({
-                "from": format!("rule:{}:{}", record.skill_id, record.rule_id),
-                "to": format!("session:{}", eref.session_id),
-                "type": "evidence",
-                "confidence": eref.confidence,
-                "message_range": [eref.message_range.0, eref.message_range.1],
-            }));
-        }
-    }
-
-    edges
 }
 
 /// Check whether the terminal supports rich output for evidence commands.
@@ -1038,29 +934,6 @@ mod tests {
         assert_eq!(records.len(), 100);
         let total_refs: usize = records.iter().map(|r| r.evidence.len()).sum();
         assert_eq!(total_refs, 100);
-    }
-
-    // ── 13. test_evidence_export_json ───────────────────────────────
-
-    #[test]
-    fn test_evidence_export_json() {
-        let records = vec![make_evidence_record("skill-a", "rule-1")];
-        let json = export_json(&records).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed["format"], "provenance_graph");
-        assert!(parsed["nodes"].is_array());
-        assert!(parsed["edges"].is_array());
-    }
-
-    // ── 14. test_evidence_export_dot ────────────────────────────────
-
-    #[test]
-    fn test_evidence_export_dot() {
-        let records = vec![make_evidence_record("skill-a", "rule-1")];
-        let dot = export_dot(&records).unwrap();
-        assert!(dot.contains("digraph provenance"));
-        assert!(dot.contains("skill:skill-a"));
-        assert!(dot.contains("session:sess-001"));
     }
 
     // ── 15. test_evidence_should_use_rich_returns_bool ──────────────
