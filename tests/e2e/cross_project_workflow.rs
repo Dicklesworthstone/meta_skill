@@ -1513,8 +1513,21 @@ fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<(
         })],
     )?;
     let suggest = ["--robot", "coverage", "suggest", "--min-sessions", "1"];
-    let output = run_with_cass(&mut fixture, &cass, &suggest);
-    fixture.assert_success(&output, "rank uncovered topics");
+    let env_only = run_with_cass(&mut fixture, &cass, &suggest);
+    fixture.assert_success(&env_only, "use the configured CASS by default");
+    assert!(env_only.json()["topics"][0]["build_argv"]
+        .as_array().unwrap().iter().all(|arg| !arg.as_str().unwrap().starts_with("--cass-path")));
+
+    let relative_binary = "tools with spaces/catalog-cass";
+    let executable = fixture.root.join(relative_binary);
+    fs::create_dir_all(executable.parent().unwrap())?;
+    fs::rename(cass, &executable)?;
+    let mut explicit = suggest.to_vec();
+    explicit.extend(["--cass-path", relative_binary]);
+    let wrong_binary = fixture.root.join("absent-cass");
+    let wrong_binary = wrong_binary.to_str().unwrap();
+    let output = fixture.run_ms_with_env(&explicit, &[("MS_CASS_PATH", wrong_binary)]);
+    fixture.assert_success(&output, "rank topics from the explicitly selected CASS");
     let report = output.json();
     assert_eq!(report["total_gaps"], 2);
     let recommendation = &report["topics"][0];
@@ -1525,6 +1538,7 @@ fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<(
     );
     let argv = recommendation["build_argv"].as_array().unwrap();
     assert_eq!(argv[0], "ms");
+    assert!(argv.contains(&json!(format!("--cass-path={}", executable.display()))));
     let mut build = vec!["--robot"];
     build.extend(argv[1..].iter().map(|arg| arg.as_str().unwrap()));
     // This fixture uses one small session. Production suggestions retain the
@@ -1539,10 +1553,42 @@ fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<(
         "--min-session-quality",
         "0.0",
     ]);
-    let built = run_with_cass(&mut fixture, &cass, &build);
-    fixture.assert_success(&built, "run the selected build");
-    assert_eq!(built.json()["status"], "complete", "{}", built.stdout);
-    let remaining = run_with_cass(&mut fixture, &cass, &suggest);
+    let elsewhere = fixture.root.join("separate build directory");
+    fs::create_dir_all(&elsewhere)?;
+    let run_build = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_ms"))
+            .args(args)
+            .current_dir(&elsewhere)
+            .env("HOME", &fixture.root)
+            .env("MS_ROOT", &fixture.ms_root)
+            .env("MS_CONFIG", &fixture.config_path)
+            .env("MS_CASS_PATH", wrong_binary)
+            .output()
+    };
+
+    // Interrupt the selected export after discovery. Resume must fetch it from
+    // the same executable even though neither the cwd nor the ambient CASS matches.
+    let transcript = fixture.root.join("stand_in_cass_data/alpha-1.json");
+    let parked = transcript.with_extension("parked");
+    fs::rename(&transcript, &parked)?;
+    let interrupted = run_build(&build)?;
+    assert!(!interrupted.status.success());
+    let checkpoints = fs::read_dir(fixture.ms_root.join("checkpoints"))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(checkpoints.len(), 1, "{}", String::from_utf8_lossy(&interrupted.stderr));
+    let checkpoint: ms::core::recovery::Checkpoint =
+        serde_json::from_slice(&fs::read(checkpoints[0].path())?)?;
+    let snapshot: serde_json::Value =
+        serde_json::from_str(checkpoint.get_state("auto_build_snapshot").unwrap())?;
+    assert_eq!(snapshot["options"]["cass_path"], json!(executable));
+    assert_eq!(snapshot["options"]["source_paths"], recommendation["source_paths"]);
+
+    fs::rename(parked, transcript)?;
+    let built = run_build(&["--robot", "build", "--resume", &checkpoint.operation_id])?;
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let published: serde_json::Value = serde_json::from_slice(&built.stdout)?;
+    assert_eq!(published["status"], "complete");
+    let remaining = fixture.run_ms_with_env(&explicit, &[("MS_CASS_PATH", wrong_binary)]);
     fixture.assert_success(&remaining, "read coverage after publishing");
     assert_eq!(remaining.json()["total_gaps"], 1);
     assert_eq!(remaining.json()["topics"][0]["topic"], "other");

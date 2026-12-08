@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::io::{self, IsTerminal, Write as IoWrite};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 use serde_json::json;
@@ -431,6 +431,12 @@ pub struct BuildArgs {
     #[arg(long)]
     pub from_cass: Option<String>,
 
+    /// Use this CASS executable for an automatic build and subsequent resumes
+    #[arg(long, value_name = "EXECUTABLE", requires_all = ["auto", "from_cass"],
+        conflicts_with_all = ["resolve_uncertainties", "redaction_report", "guided", "tui"])]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cass_path: Option<PathBuf>,
+
     /// Restrict automatic builds to these exact CASS catalog paths (repeatable).
     /// --from-cass supplies the build topic; the source list replaces query discovery.
     #[arg(long = "source", value_name = "CASS_PATH", requires_all = ["auto", "from_cass"],
@@ -481,7 +487,7 @@ pub struct BuildArgs {
 
     /// Resume saved inputs/options; only duration and checkpoint interval may change
     #[arg(long, conflicts_with_all = [
-        "from_cass", "source_paths", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
+        "from_cass", "cass_path", "source_paths", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
         "with_cm", "min_session_quality", "redaction_report", "no_redact",
         "no_antipatterns", "no_injection_filter", "generalize", "llm_critique",
         "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
@@ -1347,6 +1353,17 @@ pub fn parse_since_cutoff(since_str: &str) -> Result<chrono::DateTime<chrono::Ut
     };
 
     Ok(chrono::Utc::now() - delta)
+}
+
+/// Freeze explicit path and PATH-based selections before saving a reusable command.
+pub(super) fn resolve_cass_executable(path: &Path) -> Result<PathBuf> {
+    let binary = which::which(path).map_err(|error| {
+        MsError::CassUnavailable(format!(
+            "configured cass binary '{}' not found or not executable: {error}",
+            path.display()
+        ))
+    })?;
+    checkpoint::absolute_path(&binary)
 }
 
 fn build_cass_client(ctx: &AppContext, args: &BuildArgs) -> Result<CassClient> {
@@ -5377,6 +5394,7 @@ esac
     #[test]
     fn test_build_transformer_validates_generalize_method() {
         let mut args = BuildArgs {
+            cass_path: None,
             source_paths: Vec::new(),
             tags: Vec::new(),
             from_cass: Some("error handling".to_string()),

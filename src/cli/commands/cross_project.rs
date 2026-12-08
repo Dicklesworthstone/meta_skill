@@ -3,7 +3,7 @@
 //! Provides lightweight summaries across projects using CASS session metadata.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
@@ -1362,8 +1362,13 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
     let marks = load_session_marks(&ctx.ms_root)?;
 
     // Resolve CASS sources and marks together before counting topic coverage.
-    let configured_cass_path = explicit_cass_path(ctx, &args.cass_path);
-    let client = cass_client(ctx, &args.cass_path);
+    let cass_override = args
+        .cass_path
+        .as_deref()
+        .map(super::build::resolve_cass_executable)
+        .transpose()?;
+    let configured_cass_path = explicit_cass_path(ctx, &cass_override);
+    let client = cass_client(ctx, &cass_override);
     let cass_available = client.is_available();
     let mut sources = Vec::new();
     let cass_error = if cass_available {
@@ -1416,7 +1421,14 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
     }
 
     if args.view != CoverageView::Summary {
-        return report_build_opportunities(ctx, args, topic_evidence, &topic_skills, cass_error);
+        return report_build_opportunities(
+            ctx,
+            args,
+            topic_evidence,
+            &topic_skills,
+            cass_error,
+            cass_override.as_deref(),
+        );
     }
     let mut topics: Vec<TopicCoverageItem> = topic_evidence
         .into_iter()
@@ -1556,6 +1568,7 @@ fn report_build_opportunities(
     topics: HashMap<String, TopicEvidence>,
     skills: &HashMap<String, usize>,
     cass_error: Option<String>,
+    cass_override: Option<&Path>,
 ) -> Result<()> {
     use sha2::{Digest, Sha256};
     let mut items = build_opportunities(topics, skills, args.min_sessions);
@@ -1566,6 +1579,16 @@ fn report_build_opportunities(
         items.truncate(top);
     }
     if suggesting {
+        let build_dir = std::path::absolute(ctx.ms_root.join("builds"))?;
+        let cass_argument = cass_override
+            .map(|path| {
+                path.to_str()
+                    .map(|value| format!("--cass-path={value}"))
+                    .ok_or_else(|| MsError::ValidationFailed(
+                        "cannot represent a non-UTF-8 CASS executable in build_argv".into(),
+                    ))
+            })
+            .transpose()?;
         for item in &mut items {
             // Unicode- and punctuation-only topics also need a stable, distinct ID.
             let slug = crate::import::formatting::slugify(&item.topic);
@@ -1582,12 +1605,10 @@ fn report_build_opportunities(
                 format!("--from-cass={}", item.topic),
                 format!("--name={id}"),
                 format!("--tag={}", item.topic),
-                format!(
-                    "--output={}",
-                    ctx.ms_root.join("builds").join(&id).display()
-                ),
+                format!("--output={}", build_dir.join(&id).display()),
                 format!("--sessions={}", item.eligible_sessions),
             ];
+            argv.extend(cass_argument.iter().cloned());
             argv.extend(item.source_paths.iter().map(|p| format!("--source={p}")));
             item.build_argv = Some(argv);
         }

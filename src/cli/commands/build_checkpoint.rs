@@ -118,11 +118,16 @@ pub(super) struct AutoBuildCheckpoint {
 impl AutoBuildCheckpoint {
     pub fn new(
         session_id: String,
-        options: BuildArgs,
+        mut options: BuildArgs,
         output_dir: PathBuf,
         cass_config: crate::config::CassConfig,
         cm_context: Option<CmBuildContext>,
     ) -> Result<Self> {
+        options.cass_path = options
+            .cass_path
+            .as_deref()
+            .map(super::resolve_cass_executable)
+            .transpose()?;
         let since_cutoff = options
             .since
             .as_deref()
@@ -227,6 +232,14 @@ impl AutoBuildCheckpoint {
             return Err(invalid(
                 "checkpoint contains incompatible autonomous build options",
             ));
+        }
+        if self
+            .options
+            .cass_path
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(invalid("explicit CASS executable must be an absolute path"));
         }
         if !self.options.source_paths.is_empty() {
             let paths: std::collections::HashSet<_> = self
@@ -405,18 +418,20 @@ impl AutoBuildCheckpoint {
 
     /// No environment-dependent data directory lookup is performed on replay.
     pub fn cass_client(&self) -> Result<CassClient> {
-        let binary = self
-            .cass_config
-            .cass_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|path| !path.is_empty());
+        let binary = self.options.cass_path.as_deref().or_else(|| {
+            self.cass_config
+                .cass_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())
+                .map(Path::new)
+        });
         if binary.is_none() && !self.cass_config.auto_detect {
             return Err(MsError::CassUnavailable(
                 "CASS was disabled in the saved build configuration".into(),
             ));
         }
-        let mut client = CassClient::with_binary(binary.unwrap_or("cass"))
+        let mut client = CassClient::with_binary(binary.unwrap_or_else(|| Path::new("cass")))
             .with_session_pattern(&self.cass_config.session_pattern)
             .with_since(self.since_cutoff);
         if let Some(path) = &self.cass_data_dir {
@@ -447,6 +462,7 @@ mod tests {
     fn extracted_snapshot() -> AutoBuildCheckpoint {
         let output = std::env::temp_dir().join("ms-checkpoint-options-test");
         let options = BuildArgs {
+            cass_path: None,
             source_paths: Vec::new(),
             tags: Vec::new(),
             from_cass: Some("deploy: staging".into()),
