@@ -290,6 +290,11 @@ pub struct JfpCloudState {
     pub selection_fingerprint: Option<String>,
     #[serde(default)]
     pub skill_revisions: HashMap<String, i64>,
+    /// Local package snapshots at acknowledged cloud publication. Cloud payloads
+    /// omit companions and evidence, so their spec hashes cannot prove that a
+    /// later remote deletion is safe for the complete local package.
+    #[serde(default)]
+    pub local_package_hashes: HashMap<String, String>,
     #[serde(default)]
     pub pending_queue: Vec<JfpPendingChange>,
     /// Remote deletions that have not yet been accepted locally. These travel

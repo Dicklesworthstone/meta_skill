@@ -27,7 +27,15 @@ use super::jfp::{
 };
 
 /// Type alias for the tuple used in push operations.
-type PushItemTuple = (String, JfpPushItem, JfpChangeType, Option<i64>, bool);
+/// The package digest belongs to the exact snapshot used to construct the item.
+type PushItemTuple = (
+    String,
+    JfpPushItem,
+    JfpChangeType,
+    Option<i64>,
+    bool,
+    Option<String>,
+);
 use super::machine::MachineIdentity;
 use super::ru::{RuClient, RuExitCode, RuSyncOptions};
 use super::state::{SkillSyncState, SkillSyncStatus, SyncState};
@@ -943,7 +951,14 @@ impl SyncEngine {
                             continue;
                         }
                         ConflictStrategy::PreferRemote => {
-                            self.apply_jfp_payload(remote, payload, options, &tx_mgr, report)?;
+                            self.apply_jfp_payload(
+                                remote,
+                                payload,
+                                cloud_state,
+                                options,
+                                &tx_mgr,
+                                report,
+                            )?;
                             report.resolved.push(skill_id.clone());
                             total_pulled += 1;
                             continue;
@@ -986,7 +1001,7 @@ impl SyncEngine {
                     }
                 }
 
-                self.apply_jfp_payload(remote, payload, options, &tx_mgr, report)?;
+                self.apply_jfp_payload(remote, payload, cloud_state, options, &tx_mgr, report)?;
                 total_pulled += 1;
             }
 
@@ -1070,7 +1085,7 @@ impl SyncEngine {
                 continue;
             }
 
-            let local = (|| -> Result<Option<(String, Option<DateTime<Utc>>)>> {
+            let local = (|| -> Result<Option<(String, String, Option<DateTime<Utc>>)>> {
                 self.git.require_clean_skill_package(id)?;
                 if !self.git.skill_exists(id) {
                     if self.db.get_skill(id)?.is_some() {
@@ -1083,6 +1098,7 @@ impl SyncEngine {
                 let package = SkillPackage::read(&self.git, id)?;
                 Ok(Some((
                     hash_skill_spec(&package.spec)?,
+                    package.hash()?,
                     self.local_skill_modified_at(id),
                 )))
             })();
@@ -1098,7 +1114,7 @@ impl SyncEngine {
                     continue;
                 }
             };
-            let Some((local_hash, local_modified)) = local else {
+            let Some((local_hash, local_package_hash, local_modified)) = local else {
                 self.accept_jfp_deletion(remote, cloud_state, id);
                 report.skipped.push(id.clone());
                 continue;
@@ -1109,9 +1125,11 @@ impl SyncEngine {
                 .skill_states
                 .get(id)
                 .and_then(|state| state.remote_hashes.get(&remote.name));
-            // Without a common base, a same-ID local skill is not evidence that
-            // this machine accepted the remote version being deleted.
-            let conflict = base_hash != Some(&local_hash);
+            // A spec-only cloud base cannot authorize deleting local companion
+            // or evidence edits. Older checkpoints without a package baseline
+            // also require an explicit resolution before losing that content.
+            let conflict = base_hash != Some(&local_hash)
+                || cloud_state.local_package_hashes.get(id) != Some(&local_package_hash);
             let mut take_remote = !conflict && allow_pull;
             if conflict {
                 self.record_jfp_delete_conflict(remote, &tombstone, Some(local_hash));
@@ -1234,6 +1252,7 @@ impl SyncEngine {
     ) {
         cloud_state.pending_tombstones.remove(id);
         cloud_state.skill_revisions.remove(id);
+        cloud_state.local_package_hashes.remove(id);
         cloud_state
             .pending_queue
             .retain(|change| change.skill_id != id);
@@ -1261,8 +1280,7 @@ impl SyncEngine {
     ) -> Result<()> {
         let filter = remote.skill_filter()?;
         // Collect skills that need pushing (including queued offline changes)
-        let mut push_items: Vec<(String, JfpPushItem, JfpChangeType, Option<i64>, bool)> =
-            Vec::new();
+        let mut push_items: Vec<PushItemTuple> = Vec::new();
         let mut next_pending: Vec<JfpPendingChange> = Vec::new();
         let mut queued_deletions = Vec::new();
         let mut hold_deletions = !report.errors.is_empty();
@@ -1302,7 +1320,7 @@ impl SyncEngine {
                 }
             }
 
-            let item = match pending.change_type {
+            let (item, package_hash) = match pending.change_type {
                 JfpChangeType::Delete => {
                     // Other selected inputs may still fail to read. Defer all
                     // deletions until that safety decision is known.
@@ -1310,8 +1328,12 @@ impl SyncEngine {
                     continue;
                 }
                 JfpChangeType::Create | JfpChangeType::Update => {
-                    let spec = match self.git.read_skill(&pending.skill_id) {
-                        Ok(s) => s,
+                    let package = match self
+                        .git
+                        .require_clean_skill_package(&pending.skill_id)
+                        .and_then(|()| SkillPackage::read(&self.git, &pending.skill_id))
+                    {
+                        Ok(package) => package,
                         Err(e) => {
                             report.errors.push(format!(
                                 "Failed to read queued skill {}: {}",
@@ -1322,17 +1344,8 @@ impl SyncEngine {
                             continue;
                         }
                     };
-                    if spec.metadata.id != pending.skill_id {
-                        report.errors.push(format!(
-                            "queued skill {} has mismatched specification ID {}",
-                            pending.skill_id, spec.metadata.id
-                        ));
-                        hold_deletions = true;
-                        next_pending.push(pending);
-                        continue;
-                    }
-                    match create_push_item(&spec, pending.base_revision_id, false) {
-                        Ok(item) => item,
+                    match create_push_item(&package.spec, pending.base_revision_id, false) {
+                        Ok(item) => (item, package.hash()?),
                         Err(e) => {
                             report.errors.push(format!(
                                 "Failed to create queued push item for {}: {}",
@@ -1352,6 +1365,7 @@ impl SyncEngine {
                 pending.change_type,
                 pending.base_revision_id,
                 true,
+                Some(package_hash),
             ));
         }
 
@@ -1385,9 +1399,15 @@ impl SyncEngine {
                 .or_else(|| cloud_state.skill_revisions.get(skill_id))
                 .copied();
 
-            // Read current skill
-            let spec = match self.git.read_skill(skill_id) {
-                Ok(s) => s,
+            // Keep the complete committed snapshot used for this request. A
+            // later edit must not become acknowledged just because it lands
+            // before the HTTP response returns.
+            let package = match self
+                .git
+                .require_clean_skill_package(skill_id)
+                .and_then(|()| SkillPackage::read(&self.git, skill_id))
+            {
+                Ok(package) => package,
                 Err(e) => {
                     report
                         .errors
@@ -1396,17 +1416,8 @@ impl SyncEngine {
                     continue;
                 }
             };
-            if spec.metadata.id != *skill_id {
-                report.errors.push(format!(
-                    "skill {} has mismatched specification ID {}",
-                    skill_id, spec.metadata.id
-                ));
-                hold_deletions = true;
-                continue;
-            }
-
             // Create hash and check if changed
-            let current_hash = hash_skill_spec(&spec)?;
+            let current_hash = hash_skill_spec(&package.spec)?;
 
             // Check against remote hash in state
             let remote_hash = local_state
@@ -1420,7 +1431,7 @@ impl SyncEngine {
             }
 
             // Create push item
-            match create_push_item(&spec, base_revision, false) {
+            match create_push_item(&package.spec, base_revision, false) {
                 Ok(item) => push_items.push((
                     skill_id.clone(),
                     item,
@@ -1431,6 +1442,7 @@ impl SyncEngine {
                     },
                     base_revision,
                     false,
+                    Some(package.hash()?),
                 )),
                 Err(e) => {
                     report.errors.push(format!(
@@ -1464,6 +1476,7 @@ impl SyncEngine {
                 JfpChangeType::Delete,
                 pending.base_revision_id,
                 true,
+                None,
             ));
         }
 
@@ -1524,7 +1537,14 @@ impl SyncEngine {
                 skill_md: None,
                 deleted: Some(true),
             };
-            push_items.push((skill_id, item, JfpChangeType::Delete, base_revision, false));
+            push_items.push((
+                skill_id,
+                item,
+                JfpChangeType::Delete,
+                base_revision,
+                false,
+                None,
+            ));
         }
 
         if push_items.is_empty() {
@@ -1539,18 +1559,45 @@ impl SyncEngine {
         for chunk in push_items.chunks(BATCH_SIZE) {
             let items: Vec<JfpPushItem> = chunk
                 .iter()
-                .map(|(_, item, _, _, _): &PushItemTuple| item.clone())
+                .map(|(_, item, _, _, _, _): &PushItemTuple| item.clone())
                 .collect();
-            let push_response = match client.push_changes(items, options.dry_run) {
-                Ok(response) => response,
+            let push_results = match client.push_changes(items, options.dry_run).and_then(|response| {
+                let result_count = response.results.len();
+                let results: HashMap<_, _> = response
+                    .results
+                    .into_iter()
+                    .map(|result| (result.ms_skill_id.clone(), result))
+                    .collect();
+                let submitted_ids: HashSet<_> =
+                    chunk.iter().map(|entry| entry.0.as_str()).collect();
+                if result_count != chunk.len()
+                    || results.len() != chunk.len()
+                    || submitted_ids.len() != chunk.len()
+                    || chunk.iter().any(|(id, item, _, _, _, _)| {
+                        results.get(id).is_none_or(|result| {
+                            matches!(result.status, JfpPushStatus::Applied | JfpPushStatus::Skipped)
+                                && result
+                                    .content_hash
+                                    .as_deref()
+                                    .is_some_and(|hash| hash != item.content_hash.as_str())
+                        })
+                    })
+                {
+                    return Err(MsError::Config(
+                        "JFP Cloud returned incomplete, duplicate, or mismatched push acknowledgments".to_string(),
+                    ));
+                }
+                Ok(results)
+            }) {
+                Ok(results) => results,
                 Err(err) => {
                     report
                         .errors
                         .push(format!("JFP Cloud push failed: {}", err));
                     if !options.dry_run {
                         for entry in chunk {
-                            let (skill_id, item, change_type, base_revision_id, _): &PushItemTuple =
-                                entry;
+                            let (skill_id, item, change_type, base_revision_id, _, _):
+                                &PushItemTuple = entry;
                             next_pending.push(JfpPendingChange {
                                 skill_id: skill_id.clone(),
                                 change_type: *change_type,
@@ -1564,15 +1611,22 @@ impl SyncEngine {
                 }
             };
 
-            // Process results
-            for (result, entry) in push_response.results.iter().zip(chunk.iter()) {
-                let (skill_id, item, change_type, base_revision_id, _from_queue): &PushItemTuple =
-                    entry;
+            // Only a complete, validated response can acknowledge package
+            // snapshots. Correlate by ID because response order may differ.
+            for entry in chunk {
+                let (skill_id, item, change_type, base_revision_id, _from_queue, package_hash):
+                    &PushItemTuple = entry;
+                let result = push_results.get(skill_id).ok_or_else(|| {
+                    MsError::Config(format!(
+                        "missing validated cloud acknowledgment for {skill_id}"
+                    ))
+                })?;
                 match result.status {
                     JfpPushStatus::Applied => {
                         if *change_type == JfpChangeType::Delete {
                             report.pushed.push(format!("{} (deleted)", skill_id));
                             cloud_state.skill_revisions.remove(skill_id);
+                            cloud_state.local_package_hashes.remove(skill_id);
                             if let Some(mut state_entry) = self.state.skill_states.remove(skill_id)
                             {
                                 state_entry.remote_hashes.remove(&remote.name);
@@ -1585,6 +1639,15 @@ impl SyncEngine {
                             }
                         } else {
                             report.pushed.push(skill_id.clone());
+                            if !options.dry_run {
+                                if let Some(package_hash) = package_hash {
+                                    cloud_state
+                                        .local_package_hashes
+                                        .insert(skill_id.clone(), package_hash.clone());
+                                } else {
+                                    cloud_state.local_package_hashes.remove(skill_id);
+                                }
+                            }
 
                             if resurrections.contains_key(skill_id) {
                                 cloud_state.pending_tombstones.remove(skill_id);
@@ -1683,6 +1746,7 @@ impl SyncEngine {
         &mut self,
         remote: &RemoteConfig,
         payload: &JfpSkillPayload,
+        cloud_state: &mut JfpCloudState,
         options: &SyncOptions,
         tx_mgr: &TxManager,
         report: &mut SyncReport,
@@ -1691,9 +1755,21 @@ impl SyncEngine {
         let spec = payload_to_skill_spec(payload)?;
 
         if !options.dry_run {
+            // Bind the checkpoint to the exact published package while the
+            // writer lock excludes a subsequent companion or evidence edit.
+            let _lock = GlobalLock::acquire_timeout(&self.ms_root, Duration::from_secs(30))?
+                .ok_or_else(|| {
+                    MsError::TransactionFailed("timeout waiting for global lock".to_string())
+                })?;
+            tx_mgr.recover()?;
+            self.git.require_clean_skill_package(skill_id)?;
             self.queue_search_refresh([spec.metadata.id.clone()])?;
-            tx_mgr.write_skill_locked(&spec)?;
+            tx_mgr.write_skill_with_layer(&spec, SkillLayer::Project)?;
             report.changed_skill_ids.push(skill_id.clone());
+            cloud_state.local_package_hashes.insert(
+                skill_id.clone(),
+                SkillPackage::read(&self.git, skill_id)?.hash()?,
+            );
         }
         report.pulled.push(skill_id.clone());
 
@@ -1707,6 +1783,8 @@ impl SyncEngine {
         payload: &JfpSkillPayload,
         options: &SyncOptions,
     ) {
+        // Equal/history replay can establish the spec relationship, but cannot
+        // acknowledge local companions or initialize a missing package base.
         let skill_id = &payload.ms_skill_id;
         let remote_time = Self::parse_remote_updated_at(payload);
 

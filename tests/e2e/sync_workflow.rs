@@ -1702,6 +1702,7 @@ struct JfpService {
     pushed: Arc<Mutex<Vec<Value>>>,
     changes: Arc<Mutex<Value>>,
     push_result: Arc<Mutex<(&'static str, Option<i64>)>>,
+    push_response_mode: Arc<Mutex<&'static str>>,
 }
 
 impl JfpService {
@@ -1722,9 +1723,11 @@ impl JfpService {
         let responses = Arc::clone(&changes);
         let push_result = Arc::new(Mutex::new(("applied", None)));
         let result = Arc::clone(&push_result);
+        let push_response_mode = Arc::new(Mutex::new("ordered"));
+        let response_mode = Arc::clone(&push_response_mode);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                answer_jfp_request(stream, &log, &responses, &result);
+                answer_jfp_request(stream, &log, &responses, &result, &response_mode);
             }
         });
         Self {
@@ -1732,6 +1735,7 @@ impl JfpService {
             pushed,
             changes,
             push_result,
+            push_response_mode,
         }
     }
 
@@ -1741,6 +1745,13 @@ impl JfpService {
 
     fn set_push_result(&self, status: &'static str, revision: Option<i64>) {
         *self.push_result.lock().expect("cloud push result") = (status, revision);
+    }
+
+    fn set_push_response_mode(&self, mode: &'static str) {
+        *self
+            .push_response_mode
+            .lock()
+            .expect("cloud push response mode") = mode;
     }
 
     fn deleted(&self) -> Vec<String> {
@@ -1762,6 +1773,7 @@ fn answer_jfp_request(
     log: &Mutex<Vec<Value>>,
     changes: &Mutex<Value>,
     push_result: &Mutex<(&str, Option<i64>)>,
+    push_response_mode: &Mutex<&str>,
 ) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone service stream"));
     let mut request_line = String::new();
@@ -1802,16 +1814,31 @@ fn answer_jfp_request(
             let items = request["items"].as_array().expect("push items");
             log.lock().expect("push log").extend(items.iter().cloned());
             let (status, revision) = *push_result.lock().expect("cloud push result");
-            let results: Vec<Value> = items
+            let mut results: Vec<Value> = items
                 .iter()
                 .map(|item| {
                     json!({
                         "msSkillId": item["msSkillId"],
                         "status": status,
                         "revisionId": revision,
+                        "contentHash": item["contentHash"],
                     })
                 })
                 .collect();
+            match *push_response_mode.lock().expect("cloud push response mode") {
+                "reversed" => results.reverse(),
+                "missing" => {
+                    let _ = results.pop();
+                }
+                "duplicate" if results.len() > 1 => results[1] = results[0].clone(),
+                "wrong-id" if !results.is_empty() => {
+                    results[0]["msSkillId"] = json!("unrelated-skill");
+                }
+                "wrong-hash" if !results.is_empty() => {
+                    results[0]["contentHash"] = json!("different-content");
+                }
+                _ => {}
+            }
             json!({ "serverTime": now, "results": results })
         }
         other => panic!("unexpected request: {other}"),
@@ -1948,6 +1975,231 @@ fn configure_cloud_resolution(fixture: &mut E2EFixture, strategy: &str) {
         &[],
     );
     fixture.assert_success(&output, "configure cloud conflict strategy");
+}
+
+#[test]
+fn test_cloud_package_bases_require_complete_matching_acknowledgments() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("cloud_package_acknowledgment_binding")?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("beta-notes", SKILL_BETA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "publish packages for cloud acknowledgment");
+    let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+
+    for response_mode in ["missing", "duplicate", "wrong-id", "wrong-hash"] {
+        service.set_push_response_mode(response_mode);
+        let rejected = sync_cloud(&mut fixture, &["--push-only"]);
+        assert!(
+            !rejected.success,
+            "{response_mode} must not acknowledge local packages"
+        );
+        assert!(error_message(&rejected).contains("push acknowledgments"));
+        let cloud: ms::sync::jfp::JfpCloudState = serde_json::from_slice(&fs::read(&cloud_path)?)?;
+        assert!(cloud.local_package_hashes.is_empty());
+        let mut pending: Vec<_> = cloud
+            .pending_queue
+            .iter()
+            .map(|change| change.skill_id.as_str())
+            .collect();
+        pending.sort();
+        assert_eq!(pending, vec!["alpha-notes", "beta-notes"]);
+    }
+
+    service.set_push_response_mode("reversed");
+    let accepted = sync_cloud(&mut fixture, &["--push-only"]);
+    fixture.assert_success(
+        &accepted,
+        "match reordered acknowledgments to their submitted packages",
+    );
+    let cloud: ms::sync::jfp::JfpCloudState = serde_json::from_slice(&fs::read(&cloud_path)?)?;
+    assert!(cloud.pending_queue.is_empty());
+    assert_eq!(cloud.local_package_hashes.len(), 2);
+
+    service.set_changes(cloud_deletion_page(&fixture)?);
+    let deleted = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(&deleted, "delete only the unchanged acknowledged package");
+    assert_eq!(deleted.json()["reports"][0]["conflicts"], json!([]));
+    assert!(!local_spec(&fixture, "alpha-notes").exists());
+    assert!(local_spec(&fixture, "beta-notes").exists());
+    Ok(())
+}
+
+#[test]
+fn test_cloud_published_pull_records_the_package_base_for_unchanged_deletion() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("cloud_pulled_package_base")?;
+    let spec = ms::core::spec_lens::parse_markdown(SKILL_ALPHA)?;
+    let mut payload = ms::sync::jfp::skill_spec_to_payload(&spec, "remote")?;
+    payload.updated_at = Some("2026-10-30T00:00:00Z".to_string());
+    service.set_changes(json!({
+        "serverTime": "2026-10-30T00:00:00Z",
+        "hasMore": false,
+        "skills": [payload],
+    }));
+    let pulled = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(&pulled, "publish the initial cloud package");
+    let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+    let cloud: ms::sync::jfp::JfpCloudState = serde_json::from_slice(&fs::read(&cloud_path)?)?;
+    assert!(cloud.local_package_hashes["alpha-notes"].starts_with("package-v1:"));
+
+    service.set_changes(cloud_deletion_page(&fixture)?);
+    let deleted = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(
+        &deleted,
+        "accept deletion of an unchanged published package",
+    );
+    assert_eq!(deleted.json()["reports"][0]["conflicts"], json!([]));
+    assert_eq!(
+        deleted.json()["reports"][0]["pulled"],
+        json!(["alpha-notes (deleted)"])
+    );
+    assert!(!local_spec(&fixture, "alpha-notes").exists());
+    assert!(service.pushed.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_cloud_deletion_preserves_unacknowledged_companions_evidence_and_legacy_packages()
+-> Result<()> {
+    use ms::core::{EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillEvidenceIndex};
+    use sha2::{Digest, Sha256};
+
+    for change in ["companion", "evidence", "legacy-checkpoint"] {
+        let (mut fixture, service) =
+            synced_cloud_fixture(&format!("cloud_package_deletion_{change}"))?;
+        let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+        let mut cloud: Value = serde_json::from_slice(&fs::read(&cloud_path)?)?;
+        let acknowledged = cloud["localPackageHashes"]["alpha-notes"].clone();
+        assert!(acknowledged.as_str().unwrap().starts_with("package-v1:"));
+        let spec_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
+        let archive = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?;
+        let spec = archive.read_skill("alpha-notes")?;
+        let source = fixture.skills_dirs["project"].join("alpha-notes");
+
+        match change {
+            "companion" => {
+                fs::create_dir_all(source.join("scripts"))?;
+                fs::write(source.join("scripts/local.sh"), "echo retained-companion\n")?;
+            }
+            "evidence" => {
+                let block = spec
+                    .sections
+                    .iter()
+                    .flat_map(|section| &section.blocks)
+                    .next()
+                    .expect("alpha content block");
+                let evidence = SkillEvidenceIndex {
+                    rules: std::collections::BTreeMap::from([(
+                        block.id.clone(),
+                        vec![EvidenceRef {
+                            session_id: "local-evidence-session".to_string(),
+                            message_range: (2, 2),
+                            snippet_hash: hex::encode(Sha256::digest(block.content.as_bytes())),
+                            excerpt: Some(block.content.clone()),
+                            level: EvidenceLevel::Excerpt,
+                            confidence: 0.9,
+                        }],
+                    )]),
+                    coverage: EvidenceCoverage {
+                        total_rules: 1,
+                        rules_with_evidence: 1,
+                        avg_confidence: 0.9,
+                    },
+                };
+                fs::write(source.join("skill.spec.json"), serde_json::to_vec(&spec)?)?;
+                fs::write(
+                    source.join("SKILL.md"),
+                    ms::core::spec_lens::compile_markdown(&spec),
+                )?;
+                fs::write(source.join("evidence.json"), serde_json::to_vec(&evidence)?)?;
+            }
+            "legacy-checkpoint" => {
+                cloud.as_object_mut().unwrap().remove("localPackageHashes");
+                fs::write(&cloud_path, serde_json::to_vec_pretty(&cloud)?)?;
+            }
+            _ => unreachable!(),
+        }
+        drop(archive);
+        if change != "legacy-checkpoint" {
+            let indexed = fixture.run_ms(&["--robot", "index"]);
+            fixture.assert_success(&indexed, "commit package-only local edit");
+        }
+        assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
+        let archive = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?;
+        archive.require_clean_skill_package("alpha-notes")?;
+        let assets_before = serde_json::to_value(archive.read_committed_assets("alpha-notes")?)?;
+        let evidence_before =
+            serde_json::to_value(archive.read_committed_evidence("alpha-notes")?)?;
+        let head_before = archive.repo().head()?.target();
+        drop(archive);
+
+        // An equal spec is not a cloud acknowledgement of local package edits,
+        // and cannot manufacture a trustworthy base for an older checkpoint.
+        service.set_changes(json!({
+            "serverTime": "2026-10-30T00:00:00Z",
+            "hasMore": false,
+            "skills": [ms::sync::jfp::skill_spec_to_payload(&spec, "remote")?],
+        }));
+        let replay = sync_cloud(&mut fixture, &[]);
+        fixture.assert_success(&replay, "replay equal cloud specification");
+        let replayed: ms::sync::jfp::JfpCloudState =
+            serde_json::from_slice(&fs::read(&cloud_path)?)?;
+        if change == "legacy-checkpoint" {
+            assert!(!replayed.local_package_hashes.contains_key("alpha-notes"));
+        } else {
+            assert_eq!(
+                serde_json::to_value(&replayed.local_package_hashes["alpha-notes"])?,
+                acknowledged
+            );
+        }
+
+        service.set_changes(cloud_deletion_page(&fixture)?);
+        let held = sync_cloud(&mut fixture, &[]);
+        fixture.assert_success(&held, "hold deletion without an unchanged package base");
+        assert_eq!(
+            held.json()["reports"][0]["conflicts"],
+            json!(["alpha-notes"])
+        );
+        assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
+        let archive = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?;
+        archive.require_clean_skill_package("alpha-notes")?;
+        assert_eq!(archive.repo().head()?.target(), head_before);
+        assert_eq!(
+            serde_json::to_value(archive.read_committed_assets("alpha-notes")?)?,
+            assets_before
+        );
+        assert_eq!(
+            serde_json::to_value(archive.read_committed_evidence("alpha-notes")?)?,
+            evidence_before
+        );
+        drop(archive);
+        assert!(service.pushed.lock().unwrap().is_empty());
+
+        service.set_changes(cloud_after_deletion());
+        let retry = sync_cloud(&mut fixture, &["--pull-only"]);
+        fixture.assert_success(
+            &retry,
+            "retry held package deletion after the cursor advanced",
+        );
+        assert_eq!(
+            retry.json()["reports"][0]["conflicts"],
+            json!(["alpha-notes"])
+        );
+        let resolved = apply_skill_resolution(
+            &mut fixture,
+            "alpha-notes",
+            "prefer-remote",
+            Some("cloud"),
+            &[("JFP_CLOUD_TOKEN", "test-token")],
+        );
+        fixture.assert_success(&resolved, "explicitly accept deletion of the local package");
+        assert_eq!(resolved.json()["applied"], true);
+        assert!(!local_spec(&fixture, "alpha-notes").exists());
+        assert!(local_spec(&fixture, "beta-notes").exists());
+        let cloud: ms::sync::jfp::JfpCloudState = serde_json::from_slice(&fs::read(&cloud_path)?)?;
+        assert!(!cloud.local_package_hashes.contains_key("alpha-notes"));
+        assert!(!cloud.pending_tombstones.contains_key("alpha-notes"));
+    }
+    Ok(())
 }
 
 #[test]

@@ -882,9 +882,15 @@ resolution returns an error.
 Cloud delete/modify conflicts retain the remote deletion until it is resolved,
 even after later incremental pulls stop returning that event. Local edits and
 unreadable packages hold the deletion, and pending uploads cannot silently undo
-it. Choosing the remote version deletes the accepted local package through the
-normal publication transaction. Choosing the local version requires a conditional
-upload against the deletion revision and a successful server acknowledgment.
+it. Automatic deletion also requires a matching local package fingerprint from
+an acknowledged synchronization, so edits made only to evidence or companion
+files remain protected. Older checkpoints without that fingerprint require an
+explicit resolution. Choosing the remote version deletes the accepted local
+package through the normal publication transaction. Choosing the local version
+requires a conditional upload against the deletion revision and a successful
+server acknowledgment. Push results are matched by skill ID and checked against
+the submitted batch before acknowledging any package; incomplete or mismatched
+responses keep the batch queued for retry.
 
 #### RU (Repo Updater) Backend
 
