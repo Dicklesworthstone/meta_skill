@@ -1485,3 +1485,72 @@ fn test_cross_project_does_not_promote_tainted_patterns() -> Result<()> {
     );
     Ok(())
 }
+
+/// Feed the generated argv back through the CLI. A successful build should close
+/// this tag gap without a second indexing pass or a repeated topic search.
+#[test]
+#[cfg(unix)]
+fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<()> {
+    let mut fixture = setup_minimal("coverage_build_handoff")?;
+    let topic = "release engineering";
+    for (id, mark) in [
+        ("alpha-1", "--exemplary"),
+        ("beta-1", "--anti-pattern"),
+        ("not-in-this-scan", "--exemplary"),
+    ] {
+        let out = fixture.run_ms(&["--robot", "mark", id, mark, "--topics", topic]);
+        fixture.assert_success(&out, "mark source");
+    }
+    let cass = paginated_cass(
+        &fixture,
+        &[json!({
+            "hits": [
+                {"source_path":"/sessions/alpha-1.jsonl"},
+                {"source_path":"/sessions/beta-1.jsonl"},
+                {"source_path":"/sessions/gamma-1.jsonl","workspace":"other"}
+            ],
+            "_meta":{"next_cursor":null}
+        })],
+    )?;
+    let suggest = ["--robot", "coverage", "suggest", "--min-sessions", "1"];
+    let output = run_with_cass(&mut fixture, &cass, &suggest);
+    fixture.assert_success(&output, "rank uncovered topics");
+    let report = output.json();
+    assert_eq!(report["total_gaps"], 2);
+    let recommendation = &report["topics"][0];
+    assert_eq!(recommendation["topic"], topic);
+    assert_eq!(
+        recommendation["source_paths"],
+        json!(["/sessions/alpha-1.jsonl"])
+    );
+    let argv = recommendation["build_argv"].as_array().unwrap();
+    assert_eq!(argv[0], "ms");
+    let mut build = vec!["--robot"];
+    build.extend(argv[1..].iter().map(|arg| arg.as_str().unwrap()));
+    // This fixture uses one small session. Production suggestions retain the
+    // caller's ordinary quality gates, which require more evidence by default.
+    build.extend([
+        "--min-sessions",
+        "1",
+        "--min-patterns",
+        "1",
+        "--min-confidence",
+        "0.1",
+        "--min-session-quality",
+        "0.0",
+    ]);
+    let built = run_with_cass(&mut fixture, &cass, &build);
+    fixture.assert_success(&built, "run the selected build");
+    assert_eq!(built.json()["status"], "complete", "{}", built.stdout);
+    let remaining = run_with_cass(&mut fixture, &cass, &suggest);
+    fixture.assert_success(&remaining, "read coverage after publishing");
+    assert_eq!(remaining.json()["total_gaps"], 1);
+    assert_eq!(remaining.json()["topics"][0]["topic"], "other");
+    let exports = fs::read_to_string(fixture.root.join("stand_in_cass_data/export.log"))?;
+    assert!(
+        exports
+            .lines()
+            .all(|line| line == "/sessions/alpha-1.jsonl")
+    );
+    Ok(())
+}

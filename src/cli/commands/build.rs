@@ -438,6 +438,11 @@ pub struct BuildArgs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_paths: Vec<String>,
 
+    /// Attach a topic tag to the published skill (repeatable)
+    #[arg(long = "tag", value_name = "TAG", requires = "auto", conflicts_with_all = ["redaction_report", "resolve_uncertainties"])]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+
     /// Filter CASS sessions since a relative time or date (e.g., "7 days")
     #[arg(long)]
     pub since: Option<String>,
@@ -476,7 +481,7 @@ pub struct BuildArgs {
 
     /// Resume saved inputs/options; only duration and checkpoint interval may change
     #[arg(long, conflicts_with_all = [
-        "from_cass", "source_paths", "since", "bead_id", "close_bead_on_success", "name", "sessions",
+        "from_cass", "source_paths", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
         "with_cm", "min_session_quality", "redaction_report", "no_redact",
         "no_antipatterns", "no_injection_filter", "generalize", "llm_critique",
         "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
@@ -3471,6 +3476,17 @@ fn prepare_auto_build(
         saved.refinement_note.as_deref(),
     );
 
+    for tag in &args.tags {
+        let tag = tag.trim();
+        if !spec
+            .metadata
+            .tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            spec.metadata.tags.push(tag.to_owned());
+        }
+    }
     if let Some(context) = &saved.cm_context {
         context.add_to_spec(&mut spec);
     }
@@ -5362,6 +5378,7 @@ esac
     fn test_build_transformer_validates_generalize_method() {
         let mut args = BuildArgs {
             source_paths: Vec::new(),
+            tags: Vec::new(),
             from_cass: Some("error handling".to_string()),
             since: Some("7 days".to_string()),
             bead_id: None,

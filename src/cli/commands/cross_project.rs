@@ -1055,6 +1055,10 @@ fn print_gaps(report: &CrossProjectGapsReport) {
 /// Arguments for `ms coverage`
 #[derive(Args, Debug, Clone)]
 pub struct CoverageArgs {
+    /// Show all topics, uncovered topics, or a source-backed skill build recommendation
+    #[arg(value_enum, default_value = "summary")]
+    pub view: CoverageView,
+
     /// Minimum sessions required for a topic to be listed
     #[arg(long, default_value = "5")]
     pub min_sessions: usize,
@@ -1067,13 +1071,20 @@ pub struct CoverageArgs {
     #[arg(long, default_value = "500")]
     pub limit: usize,
 
-    /// Maximum topics to display
-    #[arg(long, default_value = "20")]
-    pub top: usize,
+    /// Maximum topics to display (0 = all; default 20, or 1 for suggest)
+    #[arg(long)]
+    pub top: Option<usize>,
 
     /// Override path to cass binary
     #[arg(long)]
     pub cass_path: Option<PathBuf>,
+}
+
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverageView {
+    Summary,
+    Gaps,
+    Suggest,
 }
 
 /// Arguments for `ms mark`
@@ -1203,11 +1214,17 @@ fn collect_topic_evidence(
                 .unwrap_or_default()
                 .to_lowercase();
             if !topic.is_empty() {
-                topics
-                    .entry(topic)
-                    .or_default()
-                    .sessions
-                    .insert(identity.clone());
+                let entry = topics.entry(topic).or_default();
+                entry.sessions.insert(identity.clone());
+                if source.excludes_positive_evidence(marks) {
+                    entry.anti_pattern.insert(identity.clone());
+                } else if source
+                    .mark_indices
+                    .iter()
+                    .any(|&i| marks[i].mark_type == "exemplary")
+                {
+                    entry.exemplary.insert(identity.clone());
+                }
             }
         }
         let source_marks: Vec<_> = source
@@ -1369,6 +1386,9 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
         let skills = ctx.db.list_skills(SKILL_PAGE_SIZE, offset)?;
         let count = skills.len();
         for skill in skills {
+            if skill.is_deprecated {
+                continue;
+            }
             if !skill.metadata_json.trim().is_empty() {
                 let meta: serde_json::Value =
                     serde_json::from_str(&skill.metadata_json).map_err(|err| {
@@ -1395,6 +1415,9 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
         offset += count;
     }
 
+    if args.view != CoverageView::Summary {
+        return report_build_opportunities(ctx, args, topic_evidence, &topic_skills, cass_error);
+    }
     let mut topics: Vec<TopicCoverageItem> = topic_evidence
         .into_iter()
         .filter(|(_, evidence)| evidence.sessions.len() >= args.min_sessions)
@@ -1412,8 +1435,10 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
             .cmp(&a.sessions)
             .then_with(|| a.topic.cmp(&b.topic))
     });
-    if args.top > 0 && topics.len() > args.top {
-        topics.truncate(args.top);
+    let total_topics = topics.len();
+    let top = args.top.unwrap_or(20);
+    if top > 0 {
+        topics.truncate(top);
     }
 
     let report = CoverageReport {
@@ -1425,7 +1450,7 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
         cass_available,
         cass_error,
         min_sessions: args.min_sessions,
-        total_topics: topics.len(),
+        total_topics,
         topics,
     };
 
@@ -1469,5 +1494,130 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
     }
 
     println!("{}", layout.build());
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct BuildOpportunity {
+    topic: String,
+    eligible_sessions: usize,
+    exemplary_sessions: usize,
+    source_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_argv: Option<Vec<String>>,
+}
+
+fn build_opportunities(
+    evidence: HashMap<String, TopicEvidence>,
+    skills: &HashMap<String, usize>,
+    min_sessions: usize,
+) -> Vec<BuildOpportunity> {
+    let mut gaps = Vec::new();
+    for (topic, evidence) in evidence {
+        if skills.get(&topic).copied().unwrap_or(0) > 0 {
+            continue;
+        }
+        // Unresolved marks can describe demand offline, but cannot authorize
+        // a concrete source selection. Only return paths from the CASS scan.
+        let mut sources: Vec<_> = evidence
+            .sessions
+            .iter()
+            .filter_map(|source| match source {
+                CoverageSource::Path(path) if !evidence.anti_pattern.contains(source) => {
+                    Some((!evidence.exemplary.contains(source), path.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        if sources.len() < min_sessions.max(1) {
+            continue;
+        }
+        sources.sort();
+        gaps.push(BuildOpportunity {
+            topic,
+            eligible_sessions: sources.len(),
+            exemplary_sessions: sources.iter().filter(|(ordinary, _)| !ordinary).count(),
+            source_paths: sources.into_iter().map(|(_, path)| path).collect(),
+            build_argv: None,
+        });
+    }
+    gaps.sort_by(|a, b| {
+        b.eligible_sessions
+            .cmp(&a.eligible_sessions)
+            .then_with(|| b.exemplary_sessions.cmp(&a.exemplary_sessions))
+            .then_with(|| a.topic.cmp(&b.topic))
+    });
+    gaps
+}
+
+fn report_build_opportunities(
+    ctx: &AppContext,
+    args: &CoverageArgs,
+    topics: HashMap<String, TopicEvidence>,
+    skills: &HashMap<String, usize>,
+    cass_error: Option<String>,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut items = build_opportunities(topics, skills, args.min_sessions);
+    let total = items.len();
+    let suggesting = args.view == CoverageView::Suggest;
+    let top = args.top.unwrap_or(if suggesting { 1 } else { 20 });
+    if top > 0 {
+        items.truncate(top);
+    }
+    if suggesting {
+        for item in &mut items {
+            // Unicode- and punctuation-only topics also need a stable, distinct ID.
+            let slug = crate::import::formatting::slugify(&item.topic);
+            let digest = hex::encode(Sha256::digest(item.topic.as_bytes()));
+            let id = format!(
+                "coverage-{}-{}",
+                slug.chars().take(36).collect::<String>(),
+                &digest[..12]
+            );
+            let mut argv = vec![
+                "ms".to_string(),
+                "build".to_string(),
+                "--auto".to_string(),
+                format!("--from-cass={}", item.topic),
+                format!("--name={id}"),
+                format!("--tag={}", item.topic),
+                format!(
+                    "--output={}",
+                    ctx.ms_root.join("builds").join(&id).display()
+                ),
+                format!("--sessions={}", item.eligible_sessions),
+            ];
+            argv.extend(item.source_paths.iter().map(|p| format!("--source={p}")));
+            item.build_argv = Some(argv);
+        }
+    }
+    if ctx.output_format != OutputFormat::Human {
+        return emit_json(&serde_json::json!({
+            "status": if cass_error.is_some() { "partial" } else { "ok" },
+            "view": if suggesting { "suggest" } else { "gaps" },
+            "coverage_basis": "active_indexed_skill_tag", "cass_available": cass_error.is_none(),
+            "cass_error": cass_error, "min_sessions": args.min_sessions, "total_gaps": total,
+            "topics": items,
+        }));
+    }
+    if let Some(error) = cass_error {
+        eprintln!("CASS coverage is incomplete: {error}");
+    }
+    println!("{total} topics with positive session evidence and no matching active skill tag.");
+    for item in items {
+        println!(
+            "{}  ({} eligible sessions, {} exemplary)",
+            item.topic, item.eligible_sessions, item.exemplary_sessions
+        );
+        if let Some(argv) = item.build_argv {
+            // JSON preserves each argument verbatim, including quotes or spaces in paths.
+            println!("  Build arguments: {}", serde_json::to_string(&argv)?);
+        } else {
+            for path in item.source_paths {
+                println!("  {path}");
+            }
+        }
+    }
     Ok(())
 }

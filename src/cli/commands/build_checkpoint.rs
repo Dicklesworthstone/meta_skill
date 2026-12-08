@@ -248,6 +248,9 @@ impl AutoBuildCheckpoint {
                 ));
             }
         }
+        if self.options.tags.iter().any(|tag| tag.trim().is_empty()) {
+            return Err(invalid("build tags must not be empty"));
+        }
         if self.options.sessions == 0
             || self.options.sessions.checked_mul(3).is_none()
             || !self.options.min_confidence.is_finite()
@@ -445,6 +448,7 @@ mod tests {
         let output = std::env::temp_dir().join("ms-checkpoint-options-test");
         let options = BuildArgs {
             source_paths: Vec::new(),
+            tags: Vec::new(),
             from_cass: Some("deploy: staging".into()),
             since: Some("2026-10-01".into()),
             bead_id: None,

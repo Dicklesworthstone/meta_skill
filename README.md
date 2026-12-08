@@ -693,6 +693,15 @@ ms cross-project gaps                         # Patterns with weak/no skill matc
 ms cross-project gaps --min-score 1.0         # Treat low-scoring matches as gaps
 ```
 
+`ms coverage gaps` lists topics with eligible CASS sessions and no active indexed
+skill carrying the topic tag. `ms --robot coverage suggest` ranks them by distinct
+eligible sessions, breaking ties by exemplary sessions and then topic. It returns
+the best topic by default. Use `--top 0` for all candidates. Each suggestion
+contains `source_paths` and `build_argv`, an argument array for running a build with
+those exact CASS paths. The build rechecks the catalog and session marks, uses
+the normal quality gates, and tags the published skill so it counts toward coverage.
+Unresolved offline marks remain visible in the coverage summary.
+
 Session counts and occurrence thresholds use distinct transcript paths, so repeated
 message hits do not inflate the evidence. Search cursors are followed to fill the
 requested source limit. Ignored sessions are excluded; anti-pattern sessions are
