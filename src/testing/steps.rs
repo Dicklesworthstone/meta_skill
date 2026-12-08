@@ -193,6 +193,7 @@ fn test_load_args(step: &LoadSkillStep, skill_id: &str) -> Result<LoadArgs> {
         skill: Some(skill_id.to_string()),
         auto: false,
         no_track: true,
+        session: None,
         threshold: None,
         max_skills: None,
         confirm: false,
@@ -1233,6 +1234,8 @@ mod tests {
             inheritance_chain: vec![],
             included_from: vec![],
             warnings: vec![],
+            usage_id: None,
+            session_id: None,
         };
         let minimal = loaded_skill_info(&result).unwrap();
         assert!(minimal.sections.is_empty());

@@ -79,6 +79,7 @@ pub fn run(ctx: &AppContext, args: &BrowseArgs) -> Result<()> {
             skill: Some(skill_id.clone()),
             auto: false,
             no_track: false,
+            session: None,
             threshold: None,
             max_skills: None,
             confirm: false,

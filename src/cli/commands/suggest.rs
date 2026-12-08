@@ -26,7 +26,10 @@ use crate::suggestions::bandit::features::{
     DefaultFeatureExtractor, FEATURE_DIM, FeatureExtractor, UserHistory,
 };
 use crate::suggestions::bandit::{SignalType, SignalWeights};
-use crate::suggestions::tracking::{FeedbackCollector, FeedbackContext, SignalAttribution};
+use crate::suggestions::tracking::{
+    FeedbackCollector, FeedbackContext, SignalAttribution, cooldown_path as session_cooldown_path,
+    resolve_session_id,
+};
 use crate::suggestions::{CooldownStatus, SuggestionCooldownCache};
 
 #[derive(Args, Debug)]
@@ -66,6 +69,10 @@ pub struct SuggestArgs {
     /// Working directory context
     #[arg(long)]
     pub cwd: Option<String>,
+
+    /// Isolate pending recommendations and cooldowns (defaults to MS_SESSION_ID)
+    #[arg(long)]
+    pub session: Option<String>,
 
     /// Active file for matching skill file patterns (relative to --cwd or absolute)
     #[arg(long)]
@@ -172,6 +179,7 @@ pub(crate) fn recommend(
         ));
     }
 
+    let session_id = resolve_session_id(args.session.as_deref())?;
     let query = args.query.as_deref().map(str::trim);
     if query == Some("") {
         return Err(MsError::ValidationFailed(
@@ -245,7 +253,7 @@ pub(crate) fn recommend(
     };
 
     // 2. Load cooldown cache (preserve corrupt files on disk unless --reset-cooldowns)
-    let cache_path = ctx.ms_root.join("cooldowns.json");
+    let cache_path = session_cooldown_path(&ctx.ms_root, session_id.as_deref());
     let mut cache_corrupt = false;
     let mut cache = if args.reset_cooldowns {
         SuggestionCooldownCache::new()
@@ -540,21 +548,31 @@ pub(crate) fn recommend(
     let mut remaining_budget = args.budget.filter(|_| !args.load);
     let mut select = |candidates: &mut Vec<Suggestion>, limit: usize| -> Result<()> {
         if let (Some(cap), Some(indexes)) = (args.pack, indexes.as_ref()) {
-            select_packed_suggestions(candidates, limit, cap, &mut remaining_budget, |id, budget| {
-                let load = suggestion_load_args(args, id, budget, true);
-                match super::load::load_skill_with_indexes(
-                    ctx, &load, id, &collected_context.cwd, Some(indexes),
-                ) {
-                    Ok(result) => Ok(Some(SuggestionPack {
-                        pack_budget: budget,
-                        packed_token_estimate: result.total_token_count(),
-                        slice_count: result.slices_included.unwrap_or(0),
-                        dependencies: result.dependencies_loaded,
-                    })),
-                    Err(MsError::ValidationFailed(_) | MsError::SkillNotFound(_)) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            })?;
+            select_packed_suggestions(
+                candidates,
+                limit,
+                cap,
+                &mut remaining_budget,
+                |id, budget| {
+                    let load = suggestion_load_args(args, id, budget, true);
+                    match super::load::load_skill_with_indexes(
+                        ctx,
+                        &load,
+                        id,
+                        &collected_context.cwd,
+                        Some(indexes),
+                    ) {
+                        Ok(result) => Ok(Some(SuggestionPack {
+                            pack_budget: budget,
+                            packed_token_estimate: result.total_token_count(),
+                            slice_count: result.slices_included.unwrap_or(0),
+                            dependencies: result.dependencies_loaded,
+                        })),
+                        Err(MsError::ValidationFailed(_) | MsError::SkillNotFound(_)) => Ok(None),
+                        Err(error) => Err(error),
+                    }
+                },
+            )?;
         } else if let Some(budget) = remaining_budget.as_mut() {
             *budget -= apply_suggestion_budget(candidates, &skill_map, *budget, limit);
         } else {
@@ -596,15 +614,20 @@ pub(crate) fn recommend(
 
     let Some(learning_guard) = learning_guard else {
         return Ok(build_recommendation(
-            ctx, args, fingerprint, &suggestions, &discovery_suggestions,
-            &[], &collected_context,
+            ctx,
+            args,
+            fingerprint,
+            &suggestions,
+            &discovery_suggestions,
+            &[],
+            &collected_context,
         ));
     };
 
     // 15. Record suggestions for closed-loop implicit bandit learning
     // (never overwrite corrupt tracking or bandit files on disk)
-    let tracking_path = FeedbackCollector::default_path(&ctx.ms_root);
-    let tracking = match FeedbackCollector::load_checked(&tracking_path) {
+    let tracking_path = FeedbackCollector::path_for_session(&ctx.ms_root, session_id.as_deref());
+    let tracking = match FeedbackCollector::load_for_session(&ctx.ms_root, session_id.as_deref()) {
         Ok(mut feedback_collector) => {
             let ignored_prior = feedback_collector.suggestions.end_tracking();
             if !ignored_prior.is_empty() && !args.no_bandit {
@@ -709,6 +732,7 @@ pub(crate) fn recommend(
         (!args.no_bandit && !signal_bandit_corrupt).then_some(signal_bandit),
         tracking,
         (!cache_corrupt).then_some(cache),
+        session_id.as_deref(),
     )?;
 
     // 15c. Auto-load top suggested skills if --load is requested
@@ -938,7 +962,9 @@ fn select_packed_suggestions(
         if !candidate.requirements.satisfied {
             continue;
         }
-        let Some(pack) = preview(&candidate.skill_id, budget)? else { continue };
+        let Some(pack) = preview(&candidate.skill_id, budget)? else {
+            continue;
+        };
         if let Some(balance) = remaining.as_mut() {
             *balance = balance.saturating_sub(pack.packed_token_estimate);
         }
@@ -962,6 +988,7 @@ fn suggestion_load_args(
         // for the effective skill and its prerequisite providers as well.
         auto: true,
         no_track,
+        session: args.session.clone(),
         threshold: None,
         max_skills: None,
         confirm: false,
@@ -1025,6 +1052,8 @@ fn auto_load_suggestions(
                     token_count: dependency.disclosed.token_estimate,
                     content: dependency.disclosed.body,
                     dependencies_loaded: dependency.dependencies_loaded,
+                    usage_id: dependency.usage_id,
+                    session_id: dependency.session_id,
                 });
             }
             loaded.push(LoadedSuggestionSkill {
@@ -1033,6 +1062,8 @@ fn auto_load_suggestions(
                 token_count: result.disclosed.token_estimate,
                 content: result.disclosed.body,
                 dependencies_loaded: result.dependencies_loaded,
+                usage_id: result.usage_id,
+                session_id: result.session_id,
             });
         }
     }
@@ -1467,7 +1498,14 @@ mod tests {
         select_packed_suggestions(&mut main, 1, 8, &mut balance, &mut preview).unwrap();
         let mut discovery = vec![candidate("discovery", true), candidate("over-budget", true)];
         select_packed_suggestions(&mut discovery, 3, 8, &mut balance, preview).unwrap();
-        assert_eq!(calls, [("too-large".into(), 8), ("main".into(), 8), ("discovery".into(), 4)]);
+        assert_eq!(
+            calls,
+            [
+                ("too-large".into(), 8),
+                ("main".into(), 8),
+                ("discovery".into(), 4)
+            ]
+        );
         assert_eq!(balance, Some(0));
         assert_eq!(main.len(), 1);
         assert_eq!(main[0].skill_id, "main");
@@ -1817,6 +1855,8 @@ mod tests {
     fn test_suggest_output_with_loaded_skills_json_and_human() {
         let mut output = SuggestionOutput::new().with_loaded_skills(vec![LoadedSuggestionSkill {
             dependencies_loaded: Vec::new(),
+            usage_id: Some("load-receipt".to_string()),
+            session_id: Some("agent-a".to_string()),
             skill_id: "loaded-1".to_string(),
             name: "Loaded One".to_string(),
             token_count: 42,
@@ -1828,6 +1868,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["loaded_skills"][0]["skill_id"], "loaded-1");
         assert_eq!(parsed["loaded_skills"][0]["token_count"], 42);
+        assert_eq!(parsed["loaded_skills"][0]["usage_id"], "load-receipt");
+        assert_eq!(parsed["loaded_skills"][0]["session_id"], "agent-a");
 
         let human_str = output.format(OutputFormat::Human);
         assert!(human_str.contains("Auto-loaded skills:"));

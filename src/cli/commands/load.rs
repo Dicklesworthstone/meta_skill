@@ -36,8 +36,9 @@ use crate::meta_skills::{
 };
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::{
-    ContextualBandit, DefaultFeatureExtractor, FeatureExtractor, SkillFeedback, UserHistory,
+    ContextualBandit, DefaultFeatureExtractor, FeatureExtractor, UserHistory,
 };
+use crate::suggestions::learning::{LoadObservation, UsageReceipt};
 
 /// Dependency loading strategy
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -127,6 +128,10 @@ pub struct LoadArgs {
     #[arg(long)]
     pub no_track: bool,
 
+    /// Session for usage and feedback attribution (defaults to MS_SESSION_ID)
+    #[arg(long)]
+    pub session: Option<String>,
+
     /// Minimum relevance score (defaults to auto_load.threshold)
     #[arg(long)]
     pub threshold: Option<f32>,
@@ -208,9 +213,26 @@ pub struct LoadResult {
     pub inheritance_chain: Vec<String>,
     pub included_from: Vec<String>,
     pub warnings: Vec<String>,
+    /// Durable receipt identifying this exact tracked load, if recording succeeded.
+    pub usage_id: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl LoadResult {
+    fn attach_usage(&mut self, receipt: Result<UsageReceipt>) {
+        match receipt {
+            Ok(receipt) => {
+                self.usage_id = Some(receipt.usage_id);
+                self.session_id = receipt.session_id;
+            }
+            Err(error) => {
+                tracing::warn!(%error, skill_id = %self.skill_id, "usage attribution could not be published");
+                self.warnings
+                    .push(format!("Usage attribution could not be published: {error}"));
+            }
+        }
+    }
+
     pub(crate) fn total_token_count(&self) -> usize {
         self.dependencies
             .iter()
@@ -236,6 +258,8 @@ impl LoadResult {
                     "references": dependency.disclosed.references,
                     "assets": dependency.disclosed.assets,
                     "warnings": dependency.warnings,
+                    "usage_id": dependency.usage_id,
+                    "session_id": dependency.session_id,
                 })
             })
             .collect()
@@ -244,6 +268,7 @@ impl LoadResult {
 
 pub fn run(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     debug!(target: "load", mode = ?ctx.output_format, "output mode selected");
+    crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
 
     // Handle auto mode
     if args.auto {
@@ -1096,6 +1121,8 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult) -> Result<()> {
                     "dependencies_loaded": l.dependencies_loaded,
                     "dependencies": l.dependency_payloads(),
                     "warnings": l.warnings,
+                    "usage_id": l.usage_id,
+                    "session_id": l.session_id,
                 })
             }).collect::<Vec<_>>(),
             "skipped": result.skipped,
@@ -1320,6 +1347,7 @@ fn load_skill_with_batch(
     indexes: Option<&DependencyIndexes>,
     batch: Option<&AutoLoadBatch>,
 ) -> Result<LoadResult> {
+    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     // Resolve skill by ID or alias
     let reference = resolve_skill(ctx, skill_ref)?;
     let skill = reference.skill;
@@ -1525,7 +1553,7 @@ fn load_skill_with_batch(
         }
     }
 
-    let result = LoadResult {
+    let mut result = LoadResult {
         skill_id: skill.id.clone(),
         name: spec.metadata.name.clone(),
         disclosed,
@@ -1535,6 +1563,8 @@ fn load_skill_with_batch(
         inheritance_chain: resolved.inheritance_chain,
         included_from: resolved.included_from,
         warnings,
+        usage_id: None,
+        session_id: None,
     };
 
     if let Some(budget) = total_budget {
@@ -1548,26 +1578,28 @@ fn load_skill_with_batch(
 
     // Tracking begins only after the complete load has passed validation.
     if !args.no_track && !args.dry_run {
-        for dependency in &result.dependencies {
-            record_usage(
+        for dependency in &mut result.dependencies {
+            let receipt = record_usage(
                 ctx,
                 &dependency.skill_id,
                 &DisclosurePlan::Level(dependency.disclosed.level),
                 working_dir,
-                None,
+                session_id.as_deref(),
                 None,
                 !args.auto,
             );
+            dependency.attach_usage(receipt);
         }
-        record_usage(
+        let receipt = record_usage(
             ctx,
             &skill.id,
             &disclosure_plan,
             working_dir,
-            experiment_usage.experiment_id.as_deref(),
-            experiment_usage.variant_id.as_deref(),
+            session_id.as_deref(),
+            Some(&experiment_usage),
             !args.auto,
         );
+        result.attach_usage(receipt);
     }
 
     Ok(result)
@@ -1591,6 +1623,15 @@ pub struct MetaSkillLoadResultWrapper {
     pub source_skill_ids: Vec<String>,
     pub packed_content: String,
     pub warnings: Vec<String>,
+    pub usage_receipts: Vec<MetaSourceUsageReceipt>,
+}
+
+/// A meta-skill attributes its disclosed content to each canonical source.
+#[derive(Debug, serde::Serialize)]
+pub struct MetaSourceUsageReceipt {
+    pub skill_id: String,
+    pub usage_id: String,
+    pub session_id: Option<String>,
 }
 
 /// Try to load as a meta-skill. Returns None if not found as a meta-skill.
@@ -1610,6 +1651,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
     skill_ref: &str,
     working_dir: &Path,
 ) -> Result<Option<MetaSkillLoadResultWrapper>> {
+    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     let mut registry = MetaSkillRegistry::new();
     let meta_skill_paths = get_meta_skill_paths(&ctx.ms_root, working_dir);
 
@@ -1647,9 +1689,19 @@ pub(crate) fn try_load_meta_skill_in_dir(
     let result =
         manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = meta_source_skill_ids(&result);
-    if !args.no_track && !args.dry_run {
-        record_meta_usage(ctx, &source_skill_ids, working_dir, !args.auto);
-    }
+    let (usage_receipts, tracking_warnings) = if !args.no_track && !args.dry_run {
+        record_meta_usage_in_session(
+            ctx,
+            &source_skill_ids,
+            working_dir,
+            !args.auto,
+            session_id.as_deref(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut warnings = result.warnings;
+    warnings.extend(tracking_warnings);
 
     Ok(Some(MetaSkillLoadResultWrapper {
         meta_skill_id: result.meta_skill_id,
@@ -1659,7 +1711,8 @@ pub(crate) fn try_load_meta_skill_in_dir(
         slices_skipped: result.skipped.len(),
         source_skill_ids,
         packed_content: result.packed_content,
-        warnings: result.warnings,
+        warnings,
+        usage_receipts,
     }))
 }
 
@@ -1684,17 +1737,48 @@ pub(super) fn record_meta_usage(
     working_dir: &Path,
     learn_from_selection: bool,
 ) {
+    let (_, warnings) = record_meta_usage_in_session(
+        ctx,
+        source_skill_ids,
+        working_dir,
+        learn_from_selection,
+        None,
+    );
+    for warning in warnings {
+        tracing::warn!(%warning, "meta-skill usage attribution could not be published");
+    }
+}
+
+fn record_meta_usage_in_session(
+    ctx: &AppContext,
+    source_skill_ids: &[String],
+    working_dir: &Path,
+    learn_from_selection: bool,
+    session_id: Option<&str>,
+) -> (Vec<MetaSourceUsageReceipt>, Vec<String>) {
+    let mut receipts = Vec::new();
+    let mut warnings = Vec::new();
     for skill_id in source_skill_ids {
-        record_usage(
+        match record_usage(
             ctx,
             skill_id,
             &DisclosurePlan::Level(DisclosureLevel::Standard),
             working_dir,
-            None,
+            session_id,
             None,
             learn_from_selection,
-        );
+        ) {
+            Ok(receipt) => receipts.push(MetaSourceUsageReceipt {
+                skill_id: skill_id.clone(),
+                usage_id: receipt.usage_id,
+                session_id: receipt.session_id,
+            }),
+            Err(error) => warnings.push(format!(
+                "Usage attribution for '{skill_id}' could not be published: {error}"
+            )),
+        }
     }
+    (receipts, warnings)
 }
 
 /// Get meta-skill directories
@@ -1777,6 +1861,13 @@ fn output_human_meta(
 
     // Content
     println!("{}", result.packed_content);
+    for receipt in &result.usage_receipts {
+        print_usage_receipt(
+            &receipt.skill_id,
+            &receipt.usage_id,
+            receipt.session_id.as_deref(),
+        );
+    }
 
     Ok(())
 }
@@ -1799,6 +1890,7 @@ fn output_robot_meta(
             "slices_loaded": result.slices_loaded,
             "slices_skipped": result.slices_skipped,
             "source_skill_ids": result.source_skill_ids,
+            "usage_receipts": result.usage_receipts,
             "content": result.packed_content,
         },
         "warnings": result.warnings
@@ -1985,56 +2077,16 @@ fn record_usage(
     skill_id: &str,
     plan: &DisclosurePlan,
     working_dir: &Path,
-    experiment_id: Option<&str>,
-    variant_id: Option<&str>,
+    session_id: Option<&str>,
+    experiment: Option<&ExperimentUsage>,
     learn_from_selection: bool,
-) {
-    let _guard = match crate::suggestions::learning::LearningGuard::acquire(ctx) {
-        Ok(guard) => guard,
-        Err(err) => {
-            tracing::warn!(error = %err, "could not recover learning state; skipping usage recording");
-            return;
-        }
-    };
+) -> Result<UsageReceipt> {
     let disclosure_level = match plan {
         DisclosurePlan::Level(level) => level.level_num(),
         DisclosurePlan::Pack(_) => DisclosureLevel::Standard.level_num(),
     };
     let project_path = working_dir.to_string_lossy();
 
-    if let Err(err) = ctx.db.record_skill_usage(
-        skill_id,
-        Some(project_path.as_ref()),
-        disclosure_level,
-        None,
-        experiment_id,
-        variant_id,
-    ) {
-        if ctx.verbosity > 0 {
-            eprintln!("warning: failed to record skill usage: {err}");
-        }
-    }
-
-    // Closed-loop implicit feedback: record skill load & mark pending suggestion as selected.
-    // Never overwrite a corrupt tracking or bandit state file on disk.
-    let tracking_path = crate::suggestions::tracking::FeedbackCollector::default_path(&ctx.ms_root);
-    let mut collector =
-        match crate::suggestions::tracking::FeedbackCollector::load_checked(&tracking_path) {
-            Ok(collector) => collector,
-            Err(err) => {
-                tracing::warn!(
-                    path = %tracking_path.display(),
-                    error = %err,
-                    "preserving corrupt suggestion tracking file; skipping implicit feedback save"
-                );
-                return;
-            }
-        };
-    let was_pending_suggestion = collector
-        .suggestions
-        .pending_suggestions()
-        .iter()
-        .any(|r| r.skill_id == skill_id);
     let load_context = match ContextCollector::new(ContextCollectorConfig::default())
         .collect(working_dir)
         .and_then(|collected| Ok((collected, UserHistory::from_database(&ctx.db)?)))
@@ -2051,49 +2103,19 @@ fn record_usage(
             None
         }
     };
-    collector.on_skill_load(skill_id, load_context);
-    collector.session.record_interaction(
-        skill_id,
-        crate::suggestions::tracking::InteractionType::LoadedAtLevel {
-            level: disclosure_level.to_string(),
-        },
-    );
-    collector.session.record_interaction(
-        skill_id,
-        crate::suggestions::tracking::InteractionType::ContentViewed,
-    );
-    if was_pending_suggestion {
-        collector.session.record_interaction(
+    crate::suggestions::learning::record_load(
+        ctx,
+        LoadObservation {
             skill_id,
-            crate::suggestions::tracking::InteractionType::Searched,
-        );
-    }
-    // An automatically selected skill is still awaiting an observed outcome.
-    // Do not count that selection as a second reward before explicit feedback.
-    if was_pending_suggestion && learn_from_selection {
-        let bandit_path = default_bandit_path(&ctx.ms_root);
-        match ContextualBandit::load(&bandit_path) {
-            Ok(mut bandit) => {
-                bandit.register_skill(skill_id);
-                let features = crate::suggestions::bandit::features::ContextFeatures::default();
-                collector.update_bandit_for_skill(
-                    &mut bandit,
-                    skill_id,
-                    &SkillFeedback::LoadedOnly,
-                    &features,
-                );
-                let _ = bandit.save(&bandit_path);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %bandit_path.display(),
-                    error = %err,
-                    "preserving corrupt contextual bandit file; skipping implicit update"
-                );
-            }
-        }
-    }
-    let _ = collector.save(&tracking_path);
+            project_path: Some(project_path.as_ref()),
+            disclosure_level,
+            experiment_id: experiment.and_then(|usage| usage.experiment_id.as_deref()),
+            variant_id: experiment.and_then(|usage| usage.variant_id.as_deref()),
+            context: load_context,
+            session_id,
+            learn_from_selection,
+        },
+    )
 }
 
 #[derive(Default)]
@@ -2712,8 +2734,18 @@ fn output_human_skill(result: &LoadResult) -> Result<()> {
         result.total_token_count(),
         disclosed.level.name()
     );
+    if let Some(usage_id) = &result.usage_id {
+        print_usage_receipt(&result.skill_id, usage_id, result.session_id.as_deref());
+    }
 
     Ok(())
+}
+
+fn print_usage_receipt(skill_id: &str, usage_id: &str, session_id: Option<&str>) {
+    println!("Usage receipt: {usage_id} (skill: {skill_id})");
+    if let Some(session_id) = session_id {
+        println!("Session: {session_id}");
+    }
 }
 
 fn output_robot(ctx: &AppContext, result: &LoadResult, args: &LoadArgs) -> Result<()> {
@@ -2768,6 +2800,8 @@ pub(crate) fn build_robot_payload(result: &LoadResult, args: &LoadArgs) -> serde
         "version": env!("CARGO_PKG_VERSION"),
         "data": {
             "skill_id": result.skill_id,
+            "usage_id": result.usage_id,
+            "session_id": result.session_id,
             "name": result.name,
             "disclosure_level": disclosed.level.name(),
             "token_count": result.total_token_count(),
@@ -3033,6 +3067,8 @@ mod tests {
             inheritance_chain: vec!["test-skill".to_string()],
             included_from: vec![],
             warnings: vec![],
+            usage_id: None,
+            session_id: None,
         };
 
         assert_eq!(result.skill_id, "test-skill");
@@ -3089,6 +3125,8 @@ mod tests {
             inheritance_chain: vec![name.to_string()],
             included_from: vec![],
             warnings: vec![],
+            usage_id: None,
+            session_id: None,
         }
     }
 
@@ -3277,6 +3315,7 @@ mod tests {
             skill: Some("test".to_string()),
             auto: false,
             no_track: false,
+            session: None,
             threshold: None,
             max_skills: None,
             confirm: false,

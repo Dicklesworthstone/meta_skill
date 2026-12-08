@@ -41,6 +41,14 @@ pub struct FeedbackAddArgs {
     /// Optional comment
     #[arg(long)]
     pub comment: Option<String>,
+
+    /// Session that received the skill (defaults to MS_SESSION_ID)
+    #[arg(long)]
+    pub session: Option<String>,
+
+    /// Exact usage receipt returned by load; supports delayed feedback
+    #[arg(long)]
+    pub usage: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -76,22 +84,30 @@ fn run_add(ctx: &AppContext, args: &FeedbackAddArgs) -> Result<()> {
         }
     }
 
-    let record = crate::suggestions::learning::record_feedback(
+    let result = crate::suggestions::learning::record_feedback(
         ctx,
         &args.skill,
         &feedback_type,
         args.rating,
         args.comment.as_deref(),
+        crate::suggestions::learning::FeedbackTarget {
+            session_id: args.session.as_deref(),
+            usage_id: args.usage.as_deref(),
+        },
     )?;
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
             "status": "ok",
-            "record": record,
+            "record": result.record,
+            "usage_id": result.usage_id,
+            "session_id": result.session_id,
+            "replayed": result.replayed,
         });
         return emit_json(&payload);
     }
 
+    let record = result.record;
     let mut layout = HumanLayout::new();
     layout
         .title("Feedback Recorded")
@@ -107,6 +123,12 @@ fn run_add(ctx: &AppContext, args: &FeedbackAddArgs) -> Result<()> {
             "Comment",
             &record.comment.clone().unwrap_or_else(|| "-".to_string()),
         );
+    if let Some(usage_id) = &result.usage_id {
+        layout.kv("Usage", usage_id);
+    }
+    if let Some(session_id) = &result.session_id {
+        layout.kv("Session", session_id);
+    }
     crate::cli::output::emit_human(layout);
     Ok(())
 }
@@ -209,6 +231,10 @@ mod tests {
             "5",
             "--comment",
             "nice",
+            "--session",
+            "agent-a",
+            "--usage",
+            "load-receipt",
         ]);
         let TestCommand::Feedback(args) = parsed.cmd;
         match args.command {
@@ -218,6 +244,8 @@ mod tests {
                 assert!(!add.negative);
                 assert_eq!(add.rating, Some(5));
                 assert_eq!(add.comment.as_deref(), Some("nice"));
+                assert_eq!(add.session.as_deref(), Some("agent-a"));
+                assert_eq!(add.usage.as_deref(), Some("load-receipt"));
             }
             _ => panic!("expected add"),
         }
@@ -245,6 +273,8 @@ mod tests {
             negative: false,
             rating: None,
             comment: None,
+            session: None,
+            usage: None,
         };
         assert!(select_feedback_type(&base).is_err());
 
@@ -254,6 +284,8 @@ mod tests {
             negative: false,
             rating: None,
             comment: None,
+            session: None,
+            usage: None,
         };
         assert_eq!(select_feedback_type(&positive).unwrap(), "positive");
 
@@ -263,6 +295,8 @@ mod tests {
             negative: true,
             rating: None,
             comment: None,
+            session: None,
+            usage: None,
         };
         assert_eq!(select_feedback_type(&negative).unwrap(), "negative");
 
@@ -272,6 +306,8 @@ mod tests {
             negative: false,
             rating: Some(3),
             comment: None,
+            session: None,
+            usage: None,
         };
         assert_eq!(select_feedback_type(&rating).unwrap(), "rating");
 
@@ -281,6 +317,8 @@ mod tests {
             negative: true,
             rating: None,
             comment: None,
+            session: None,
+            usage: None,
         };
         assert!(select_feedback_type(&both).is_err());
     }

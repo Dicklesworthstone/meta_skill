@@ -163,6 +163,39 @@ pub struct SkillFeedbackRecord {
     pub created_at: String,
 }
 
+/// A prepared load carries its identity and attribution through journal replay.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SkillLoadRecord {
+    pub id: String,
+    pub skill_id: String,
+    pub session_id: Option<String>,
+    pub project_path: Option<String>,
+    pub used_at: String,
+    pub disclosure_level: u8,
+    pub experiment_id: Option<String>,
+    pub variant_id: Option<String>,
+    pub context_json: Option<String>,
+    pub signal_attribution_json: Option<String>,
+}
+
+/// Exact usage row and immutable learning snapshots behind a public receipt.
+#[derive(Debug, Clone)]
+pub(crate) struct SkillUsageReceipt {
+    pub id: String,
+    pub usage_id: i64,
+    pub skill_id: String,
+    pub session_id: Option<String>,
+    pub context_json: Option<String>,
+    pub signal_attribution_json: Option<String>,
+    pub outcome_id: Option<String>,
+    pub feedback_id: Option<String>,
+    pub success: Option<bool>,
+    pub used_at: String,
+    pub disclosure_level: i64,
+    pub experiment_id: Option<String>,
+    pub variant_id: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UserPreferenceRecord {
     pub id: String,
@@ -488,6 +521,84 @@ impl Database {
         Ok(())
     }
 
+    /// Insert the summary and its durable receipt together. Replaying a load
+    /// after a filesystem publication failure never creates another usage row.
+    pub(crate) fn store_skill_load(&self, record: &SkillLoadRecord) -> Result<()> {
+        self.with_transaction(|db| {
+            if let Some(existing) = db.get_usage_receipt(&record.id)? {
+                if existing.skill_id != record.skill_id || existing.session_id != record.session_id {
+                    return Err(MsError::ValidationFailed(
+                        "usage receipt does not match the prepared load".to_string(),
+                    ));
+                }
+                return Ok(());
+            }
+            db.conn.execute_compat(
+                "INSERT INTO skill_usage (skill_id, project_path, used_at, disclosure_level, context_keywords, success_signal, experiment_id, variant_id)
+                 VALUES (?, ?, ?, ?, NULL, NULL, ?, ?)",
+                params![record.skill_id, record.project_path, record.used_at, i64::from(record.disclosure_level), record.experiment_id, record.variant_id],
+            )?;
+            let usage_id = db.conn.last_insert_rowid()?;
+            db.conn.execute_compat(
+                "INSERT INTO skill_usage_receipts (id, usage_id, skill_id, session_id, context_json, signal_attribution_json)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                params![record.id, usage_id, record.skill_id, record.session_id, record.context_json, record.signal_attribution_json],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn get_usage_receipt(&self, id: &str) -> Result<Option<SkillUsageReceipt>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id
+                 FROM skill_usage_receipts r JOIN skill_usage u ON u.id = r.usage_id WHERE r.id = ?",
+                params![id],
+                Self::decode_usage_receipt,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// A missing session is a real unnamed scope, never a wildcard.
+    pub(crate) fn latest_usage_receipt(
+        &self,
+        skill_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Option<SkillUsageReceipt>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id
+                 FROM skill_usage_receipts r JOIN skill_usage u ON u.id = r.usage_id
+                 WHERE r.skill_id = ? AND (r.session_id = ? OR (r.session_id IS NULL AND ? IS NULL))
+                 ORDER BY u.used_at DESC, u.id DESC LIMIT 1",
+                params![skill_id, session_id, session_id],
+                Self::decode_usage_receipt,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn decode_usage_receipt(row: &Row) -> RowResult<SkillUsageReceipt> {
+        Ok(SkillUsageReceipt {
+            id: row.get_typed(0)?,
+            usage_id: row.get_typed(1)?,
+            skill_id: row.get_typed(2)?,
+            session_id: row.get_typed(3)?,
+            context_json: row.get_typed(4)?,
+            signal_attribution_json: row.get_typed(5)?,
+            outcome_id: row.get_typed(6)?,
+            feedback_id: row.get_typed(7)?,
+            success: row.get_typed::<Option<i64>>(8)?.map(|value| value != 0),
+            used_at: row.get_typed(9)?,
+            disclosure_level: row.get_typed(10)?,
+            experiment_id: row.get_typed(11)?,
+            variant_id: row.get_typed(12)?,
+        })
+    }
+
     /// Count evidence records for a skill.
     pub fn count_skill_evidence(&self, skill_id: &str) -> Result<u64> {
         let count: i64 = self.conn.query_row_map(
@@ -593,6 +704,7 @@ impl Database {
                 "DELETE FROM skill_slices WHERE skill_id = ?",
                 "DELETE FROM skill_evidence WHERE skill_id = ?",
                 "DELETE FROM skill_rules WHERE skill_id = ?",
+                "DELETE FROM skill_usage_receipts WHERE skill_id = ?",
                 "DELETE FROM skill_usage WHERE skill_id = ?",
                 "DELETE FROM skill_usage_events WHERE skill_id = ?",
                 "DELETE FROM rule_outcomes WHERE skill_id = ?",
@@ -1727,33 +1839,19 @@ impl Database {
         Ok(count)
     }
 
+    /// Legacy/manual observations cannot target a newer, session-owned load.
+    /// Interactive callers use the journaled learning service with a receipt.
     pub fn record_skill_outcome(&self, skill_id: &str, success: bool) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let created_at = chrono::Utc::now().to_rfc3339();
-        let success_signal = i32::from(success);
-        let updated = self.conn.execute_compat(
-            "UPDATE skill_usage
-             SET success_signal = ?
-             WHERE id = (
-                 SELECT id FROM skill_usage
-                 WHERE skill_id = ?
-                 ORDER BY used_at DESC
-                 LIMIT 1
-             )",
-            params![success_signal, skill_id],
-        )?;
-
-        // Append a detailed event record for analysis even when we update summary usage.
-        self.conn.execute_compat(
-            "INSERT INTO skill_usage_events (id, skill_id, session_id, loaded_at, disclosure_level, discovery_method, outcome, feedback)
-             VALUES (?, ?, 'manual', ?, 'full', 'manual', ?, 'null')",
-            params![id, skill_id, created_at, if success { "success" } else { "failure" }],
-        )?;
-
-        if updated == 0 {
-            // No usage row existed; we still recorded an event above.
-        }
-        Ok(())
+        self.store_skill_outcome(
+            &id,
+            skill_id,
+            self.latest_legacy_skill_usage_id(skill_id)?,
+            success,
+            &created_at,
+            None,
+        )
     }
 
     pub fn record_skill_feedback(
@@ -1785,11 +1883,77 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn get_skill_feedback(&self, id: &str) -> Result<Option<SkillFeedbackRecord>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT id, skill_id, feedback_type, rating, comment, created_at FROM skill_feedback WHERE id = ?",
+                params![id],
+                |row| {
+                    Ok(SkillFeedbackRecord {
+                        id: row.get_typed(0)?,
+                        skill_id: row.get_typed(1)?,
+                        feedback_type: row.get_typed(2)?,
+                        rating: row.get_typed(3)?,
+                        comment: row.get_typed(4)?,
+                        created_at: row.get_typed(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn store_receipt_feedback(
+        &self,
+        record: &SkillFeedbackRecord,
+        receipt_id: &str,
+    ) -> Result<()> {
+        self.with_transaction(|db| {
+            let receipt = db.get_usage_receipt(receipt_id)?.ok_or_else(|| {
+                MsError::ValidationFailed(format!("usage receipt not found: {receipt_id}"))
+            })?;
+            if receipt.skill_id != record.skill_id
+                || receipt
+                    .feedback_id
+                    .as_deref()
+                    .is_some_and(|id| id != record.id)
+            {
+                return Err(MsError::ValidationFailed(
+                    "usage receipt already has different feedback or belongs to another skill"
+                        .into(),
+                ));
+            }
+            db.store_skill_feedback(record)?;
+            db.conn.execute_compat(
+                "UPDATE skill_usage_receipts SET feedback_id = ? WHERE id = ?",
+                params![record.id, receipt_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn latest_skill_usage_id(&self, skill_id: &str) -> Result<Option<i64>> {
         use fsqlite::compat::OptionalExtension;
         self.conn
             .query_row_map(
                 "SELECT id FROM skill_usage WHERE skill_id = ? ORDER BY used_at DESC, id DESC LIMIT 1",
+                params![skill_id],
+                |row| row.get_typed(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Legacy rows have no recoverable session identity. Only the unnamed
+    /// compatibility scope may target them, excluding every receipted load.
+    pub(crate) fn latest_legacy_skill_usage_id(&self, skill_id: &str) -> Result<Option<i64>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT u.id FROM skill_usage u LEFT JOIN skill_usage_receipts r ON r.usage_id = u.id
+                 WHERE u.skill_id = ? AND r.id IS NULL ORDER BY u.used_at DESC, u.id DESC LIMIT 1",
                 params![skill_id],
                 |row| row.get_typed(0),
             )
@@ -1805,19 +1969,54 @@ impl Database {
         usage_id: Option<i64>,
         success: bool,
         created_at: &str,
+        receipt_id: Option<&str>,
     ) -> Result<()> {
-        self.conn.execute_compat(
-            "INSERT OR IGNORE INTO skill_usage_events (id, skill_id, session_id, loaded_at, disclosure_level, discovery_method, outcome, feedback)
-             VALUES (?, ?, 'manual', ?, 'full', 'manual', ?, 'null')",
-            params![id, skill_id, created_at, if success { "success" } else { "failure" }],
-        )?;
-        if let Some(usage_id) = usage_id {
-            self.conn.execute_compat(
-                "UPDATE skill_usage SET success_signal = ? WHERE id = ? AND skill_id = ?",
-                params![i32::from(success), usage_id, skill_id],
+        self.with_transaction(|db| {
+            let receipt = receipt_id.map(|receipt_id| {
+                db.get_usage_receipt(receipt_id)?.ok_or_else(|| {
+                    MsError::ValidationFailed(format!("usage receipt not found: {receipt_id}"))
+                })
+            }).transpose()?;
+            if let Some(receipt) = &receipt {
+                if receipt.skill_id != skill_id
+                    || Some(receipt.usage_id) != usage_id
+                    || receipt.outcome_id.as_deref().is_some_and(|existing| existing != id)
+                {
+                    return Err(MsError::ValidationFailed(
+                        "outcome does not match its usage receipt".to_string(),
+                    ));
+                }
+            }
+            let session_id = receipt.as_ref().and_then(|receipt| receipt.session_id.as_deref());
+            let loaded_at = receipt.as_ref().map_or(created_at, |receipt| receipt.used_at.as_str());
+            let disclosure = receipt.as_ref().map_or("full", |receipt| match receipt.disclosure_level {
+                0 => "minimal",
+                1 => "overview",
+                2 => "standard",
+                4 => "complete",
+                _ => "full",
+            });
+            let experiment_id = receipt.as_ref().and_then(|receipt| receipt.experiment_id.as_deref());
+            let variant_id = receipt.as_ref().and_then(|receipt| receipt.variant_id.as_deref());
+            db.conn.execute_compat(
+                "INSERT OR IGNORE INTO skill_usage_events (id, skill_id, session_id, loaded_at, disclosure_level, discovery_method, experiment_id, variant_id, outcome, feedback)
+                 VALUES (?, ?, ?, ?, ?, 'manual', ?, ?, ?, 'null')",
+                params![id, skill_id, session_id.unwrap_or("manual"), loaded_at, disclosure, experiment_id, variant_id, if success { "success" } else { "failure" }],
             )?;
-        }
-        Ok(())
+            if let Some(usage_id) = usage_id {
+                db.conn.execute_compat(
+                    "UPDATE skill_usage SET success_signal = ? WHERE id = ? AND skill_id = ?",
+                    params![i32::from(success), usage_id, skill_id],
+                )?;
+            }
+            if let Some(receipt_id) = receipt_id {
+                db.conn.execute_compat(
+                    "UPDATE skill_usage_receipts SET outcome_id = ? WHERE id = ?",
+                    params![id, receipt_id],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn list_skill_feedback(
@@ -2544,6 +2743,7 @@ mod tests {
             "injection_quarantine_reviews",
             "command_safety_events",
             "skill_usage",
+            "skill_usage_receipts",
             "skill_usage_events",
             "rule_outcomes",
             "ubs_reports",
@@ -3375,6 +3575,117 @@ mod tests {
     }
 
     #[test]
+    fn receipt_storage_is_scoped_replayable_and_keeps_original_load_metadata() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("observed")).unwrap();
+        db.record_skill_usage("observed", None, 3, None, None, None)
+            .unwrap();
+        let legacy = db
+            .latest_legacy_skill_usage_id("observed")
+            .unwrap()
+            .unwrap();
+        let record = SkillLoadRecord {
+            id: "receipt-a".into(),
+            skill_id: "observed".into(),
+            session_id: Some("agent-a".into()),
+            project_path: Some("/original".into()),
+            used_at: "2026-02-01T10:00:00Z".into(),
+            disclosure_level: 1,
+            experiment_id: Some("experiment-a".into()),
+            variant_id: Some("variant-a".into()),
+            context_json: Some("{\"captured\":true}".into()),
+            signal_attribution_json: None,
+        };
+        db.store_skill_load(&record).unwrap();
+        db.store_skill_load(&record).unwrap();
+        assert_eq!(db.count_skill_usage("observed").unwrap(), 2);
+        assert!(db.latest_usage_receipt("observed", None).unwrap().is_none());
+        assert!(
+            db.latest_usage_receipt("observed", Some("agent-b"))
+                .unwrap()
+                .is_none()
+        );
+        let receipt = db
+            .latest_usage_receipt("observed", Some("agent-a"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.id, record.id);
+        assert_eq!(receipt.context_json, record.context_json);
+        assert_eq!(
+            db.latest_legacy_skill_usage_id("observed").unwrap(),
+            Some(legacy)
+        );
+
+        db.record_skill_outcome("observed", false).unwrap();
+        assert_eq!(
+            db.get_usage_receipt(&record.id).unwrap().unwrap().success,
+            None
+        );
+        let legacy_success: i64 = db
+            .conn
+            .query_row_map(
+                "SELECT success_signal FROM skill_usage WHERE id = ?",
+                params![legacy],
+                |row| row.get_typed(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_success, 0);
+
+        for _ in 0..2 {
+            db.store_skill_outcome(
+                "outcome-a",
+                "observed",
+                Some(receipt.usage_id),
+                true,
+                "2026-03-01T12:00:00Z",
+                Some(&record.id),
+            )
+            .unwrap();
+        }
+        let restored = db.get_usage_receipt(&record.id).unwrap().unwrap();
+        assert_eq!(restored.success, Some(true));
+        assert_eq!(restored.outcome_id.as_deref(), Some("outcome-a"));
+        let metadata: (String, String, String, String, String) = db
+            .conn
+            .query_row_map(
+                "SELECT session_id, loaded_at, disclosure_level, experiment_id, variant_id
+             FROM skill_usage_events WHERE id = ?",
+                params!["outcome-a"],
+                |row| {
+                    Ok((
+                        row.get_typed(0)?,
+                        row.get_typed(1)?,
+                        row.get_typed(2)?,
+                        row.get_typed(3)?,
+                        row.get_typed(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            metadata,
+            (
+                "agent-a".into(),
+                record.used_at.clone(),
+                "overview".into(),
+                "experiment-a".into(),
+                "variant-a".into()
+            )
+        );
+
+        let feedback = db
+            .record_skill_feedback("observed", "positive", None, None)
+            .unwrap();
+        db.store_receipt_feedback(&feedback, &record.id).unwrap();
+        db.store_receipt_feedback(&feedback, &record.id).unwrap();
+        assert_eq!(db.count_skill_feedback("observed").unwrap(), 1);
+        db.delete_skill("observed").unwrap();
+        assert!(db.get_usage_receipt(&record.id).unwrap().is_none());
+        assert_eq!(db.count_skill_usage("observed").unwrap(), 0);
+    }
+
+    #[test]
     fn outcome_replay_updates_only_the_original_usage() {
         let dir = tempdir().unwrap();
         let db = Database::open(dir.path().join("test.db")).unwrap();
@@ -3396,6 +3707,7 @@ mod tests {
                 captured,
                 true,
                 "2026-01-01T00:00:00Z",
+                None,
             )
             .unwrap();
         }

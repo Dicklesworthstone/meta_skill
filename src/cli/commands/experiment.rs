@@ -520,6 +520,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
         skill: Some(skill_id.to_string()),
         auto: false,
         no_track: false,
+        session: args.session.clone(),
         threshold: None,
         max_skills: None,
         confirm: false,

@@ -81,8 +81,13 @@ pub struct SuggestionPack {
 
 impl std::fmt::Display for SuggestionPack {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} of {} tokens, {} root slices, {} prerequisites",
-            self.packed_token_estimate, self.pack_budget, self.slice_count, self.dependencies.len()
+        write!(
+            f,
+            "{} of {} tokens, {} root slices, {} prerequisites",
+            self.packed_token_estimate,
+            self.pack_budget,
+            self.slice_count,
+            self.dependencies.len()
         )
     }
 }
@@ -143,6 +148,12 @@ pub struct LoadedSuggestionSkill {
     /// Prerequisite IDs satisfied, including content already emitted for another root.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dependencies_loaded: Vec<String>,
+    /// Durable receipt for feedback on this exact automatic load.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_id: Option<String>,
+    /// Named agent session, when supplied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     /// Disclosed skill content
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,

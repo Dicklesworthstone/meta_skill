@@ -115,6 +115,7 @@ impl McpClient {
             .env("MS_ROOT", &fixture.ms_root)
             .env("MS_CONFIG", &fixture.config_path)
             .env("MS_PLAIN_OUTPUT", "1")
+            .env_remove("MS_SESSION_ID")
             .current_dir(&fixture.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1269,7 +1270,10 @@ required = true
 
     let mut client = McpClient::spawn(&fixture, false)?;
     client.initialize()?;
-    let response = client.call_tool("load", json!({"skill": "rust-kit"}))?;
+    let response = client.call_tool(
+        "load",
+        json!({"skill": "rust-kit", "session_id": "meta-agent"}),
+    )?;
     assert!(!response.tool_is_error(), "{}", response.raw);
     let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
     assert_eq!(loaded["type"], "meta_skill");
@@ -1279,11 +1283,180 @@ required = true
     assert!(content.contains("test_example"));
     assert!(loaded["token_estimate"].as_u64().unwrap() <= 2000);
     assert!(loaded["slices_included"].as_u64().unwrap() > 0);
+    let receipts = loaded["usage_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    for receipt in receipts {
+        assert_eq!(receipt["session_id"], "meta-agent");
+        assert!(
+            receipt["usage_id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+        assert!(
+            loaded["source_skill_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&receipt["skill_id"])
+        );
+    }
 
     let rejected = client.call_tool("load", json!({"skill": "rust-kit", "pack": 1}))?;
     assert!(rejected.tool_is_error());
     assert!(!rejected.tool_text().unwrap().contains("test_example"));
     client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_receipts_isolate_sessions_and_target_delayed_feedback() -> Result<()> {
+    fn payload(response: McpResponse) -> Value {
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        serde_json::from_str(response.tool_text().unwrap()).expect("tool JSON")
+    }
+    fn outcome(db_path: &std::path::Path, receipt: &str) -> Option<i64> {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open receipt database");
+        db.query_row(
+            "SELECT u.success_signal FROM skill_usage_receipts r
+             JOIN skill_usage u ON u.id = r.usage_id WHERE r.id = ?1",
+            [receipt],
+            |row| row.get(0),
+        )
+        .expect("inspect exact usage outcome")
+    }
+    fn receipt_count(db_path: &std::path::Path) -> i64 {
+        let db = rusqlite::Connection::open_with_flags(
+            db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open receipt database");
+        db.query_row("SELECT COUNT(*) FROM skill_usage_receipts", [], |row| {
+            row.get(0)
+        })
+        .expect("count usage receipts")
+    }
+
+    let fixture = setup_mcp_fixture("mcp_session_receipts")?;
+    let db_path = fixture.ms_root.join("ms.db");
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut receipts = Vec::new();
+    for session in ["agent-a", "agent-b", "agent-a"] {
+        let loaded = payload(client.call_tool(
+            "load",
+            json!({"skill": "rust-error-handling", "session_id": session}),
+        )?);
+        assert_eq!(loaded["session_id"], session);
+        receipts.push(
+            loaded["usage_id"]
+                .as_str()
+                .expect("tracked receipt")
+                .to_owned(),
+        );
+    }
+    assert_ne!(receipts[0], receipts[1]);
+    assert_ne!(receipts[0], receipts[2]);
+    assert_eq!(receipt_count(&db_path), 3);
+
+    let preview = payload(client.call_tool(
+        "load",
+        json!({
+            "skill": "rust-error-handling", "session_id": "preview-agent", "no_track": true
+        }),
+    )?);
+    assert_eq!(preview["usage_id"], Value::Null);
+    assert_eq!(preview["session_id"], Value::Null);
+    payload(client.call_tool(
+        "pack",
+        json!({
+            "skill_ids": ["rust-error-handling", "rust-testing"], "budget_tokens": 2000
+        }),
+    )?);
+    assert_eq!(
+        receipt_count(&db_path),
+        3,
+        "planning must not create usage receipts"
+    );
+
+    for invalid in [
+        json!({"skill_id": "rust-error-handling", "helpful": true,
+            "session_id": "agent-a", "usage_id": receipts[1]}),
+        json!({"skill_id": "rust-testing", "helpful": true,
+            "session_id": "agent-a", "usage_id": receipts[0]}),
+        json!({"skill_id": "rust-error-handling", "helpful": "true"}),
+        json!({"skill_id": "rust-error-handling", "helpful": true, "session_id": " "}),
+    ] {
+        let rejected = client.call_tool("feedback", invalid)?;
+        assert!(rejected.tool_is_error(), "{}", rejected.raw);
+    }
+    let feedback = json!({
+        "skill_id": "rust-error-handling", "helpful": true,
+        "session_id": "agent-a", "usage_id": receipts[0], "comment": "Earlier task"
+    });
+    let recorded = payload(client.call_tool("feedback", feedback.clone())?);
+    assert_eq!(recorded["usage_id"], receipts[0]);
+    assert_eq!(recorded["session_id"], "agent-a");
+    assert_eq!(recorded["replayed"], false);
+    let retried = payload(client.call_tool("feedback", feedback)?);
+    assert_eq!(retried["feedback_id"], recorded["feedback_id"]);
+    assert_eq!(retried["replayed"], true);
+
+    // A portable receipt finds its original session even when the reporting
+    // request omits a session, and never closes that agent's newer load.
+    let report = json!({
+        "skill_id": "rust-error-handling", "success": true, "usage_id": receipts[0]
+    });
+    let recorded = payload(client.call_tool("outcome", report.clone())?);
+    assert_eq!(recorded["session_id"], "agent-a");
+    assert_eq!(recorded["usage_id"], receipts[0]);
+    assert_eq!(recorded["replayed"], false);
+    let retried = payload(client.call_tool("outcome", report)?);
+    assert_eq!(retried["replayed"], true);
+    assert_eq!(outcome(&db_path, &receipts[0]), Some(1));
+    assert_eq!(outcome(&db_path, &receipts[1]), None);
+    assert_eq!(outcome(&db_path, &receipts[2]), None);
+
+    for (session, receipt) in [("agent-b", &receipts[1]), ("agent-a", &receipts[2])] {
+        let recorded = payload(client.call_tool(
+            "outcome",
+            json!({
+                "skill_id": "rust-error-handling", "success": false, "session_id": session
+            }),
+        )?);
+        assert_eq!(recorded["usage_id"], receipt.as_str());
+        assert_eq!(outcome(&db_path, receipt), Some(0));
+    }
+    let conflict = client.call_tool(
+        "outcome",
+        json!({
+            "skill_id": "rust-error-handling", "success": false, "usage_id": receipts[0]
+        }),
+    )?;
+    assert!(conflict.tool_is_error(), "{}", conflict.raw);
+    let wrong_scope = client.call_tool(
+        "outcome",
+        json!({
+            "skill_id": "rust-error-handling", "success": true,
+            "session_id": "agent-a", "usage_id": receipts[1]
+        }),
+    )?;
+    assert!(wrong_scope.tool_is_error(), "{}", wrong_scope.raw);
+    let invalid = client.call_tool(
+        "outcome",
+        json!({
+            "skill_id": "rust-error-handling", "success": "true", "usage_id": receipts[0]
+        }),
+    )?;
+    assert!(invalid.tool_is_error(), "{}", invalid.raw);
+    client.kill();
+
+    let db = ms::storage::Database::open_readonly(&db_path)?;
+    assert_eq!(db.count_skill_usage("rust-error-handling")?, 3);
+    assert_eq!(db.count_skill_feedback("rust-error-handling")?, 1);
+    assert_eq!(receipt_count(&db_path), 3);
     Ok(())
 }
 
@@ -2755,7 +2928,12 @@ esac
         let mut fixture = setup_mcp_fixture("mcp_evidence_verify")?;
         let directory = evidence_cass(&fixture)?;
         record(&fixture, "reachable", (2, 2), Some(SECRET.into()))?;
-        record(&fixture, "stale", (31, 34), Some("obsolete transcript".into()))?;
+        record(
+            &fixture,
+            "stale",
+            (31, 34),
+            Some("obsolete transcript".into()),
+        )?;
         let cli = fixture.run_ms(&["--robot", "evidence", "verify", "rust-error-handling"]);
         assert_ne!(cli.exit_code, 0);
 
@@ -2773,7 +2951,9 @@ esac
         assert!(!response.raw.contains("obsolete transcript"));
         assert!(!response.raw.contains("SOURCE_MESSAGE"));
         assert_eq!(
-            fs::read_to_string(directory.join("exports.log"))?.lines().count(),
+            fs::read_to_string(directory.join("exports.log"))?
+                .lines()
+                .count(),
             2
         );
 
@@ -2803,7 +2983,9 @@ esac
             assert!(client.call_tool("evidence", args)?.tool_is_error());
         }
         assert_eq!(
-            fs::read_to_string(directory.join("exports.log"))?.lines().count(),
+            fs::read_to_string(directory.join("exports.log"))?
+                .lines()
+                .count(),
             3
         );
         client.kill();
@@ -4236,6 +4418,7 @@ fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() 
     client.initialize()?;
     let mut args = json!({
         "cwd": project,
+        "session_id": "suggest-agent",
         "domain": "composed",
         "threshold": 0.0,
         "no_bandit": true,
@@ -4280,6 +4463,10 @@ fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() 
     assert_eq!(loaded.len(), 2, "{payload}");
     assert_eq!(loaded[0]["skill_id"], "rust-error-handling");
     assert_eq!(loaded[1]["skill_id"], "composed-task");
+    for skill in loaded {
+        assert_eq!(skill["session_id"], "suggest-agent");
+        assert!(skill["usage_id"].as_str().is_some_and(|id| !id.is_empty()));
+    }
     assert!(
         loaded[0]["content"]
             .as_str()
@@ -4314,10 +4501,13 @@ fn test_mcp_suggest_loads_dependencies_with_shared_budget_and_request_context() 
     // A subsequent request without cwd still uses the server's directory.
     // Loading with explicit context must not change the process directory.
     args.as_object_mut().unwrap().remove("cwd");
+    args.as_object_mut().unwrap().remove("session_id");
     let response = client.call_tool("suggest", args)?;
     assert!(!response.tool_is_error(), "{}", response.raw);
     let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
     assert_eq!(payload["cwd"], fixture.root.to_string_lossy().as_ref());
+    assert_eq!(payload["loaded_skills"][0]["session_id"], Value::Null);
+    assert_eq!(payload["loaded_skills"][1]["session_id"], Value::Null);
     let content = payload["loaded_skills"][1]["content"].as_str().unwrap();
     assert!(content.contains("SERVER_CONTEXT_GUIDANCE"), "{content}");
     assert!(!content.contains("REQUEST_CONTEXT_GUIDANCE"), "{content}");

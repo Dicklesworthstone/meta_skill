@@ -564,6 +564,34 @@ ms load rust-error-handling --experiment-id <experiment-id> --variant-id control
 ms experiment conclude <experiment-id> --winner control
 ```
 
+Tracked loads return a UUID `usage_id` and their `session_id`. Give concurrent
+agents distinct sessions, then target the returned receipt when reporting a
+delayed result:
+
+```bash
+ms --robot load rust-error-handling --session agent-a
+ms --robot outcome rust-error-handling --success --session agent-a --usage <UUID>
+ms --robot feedback add rust-error-handling --positive --session agent-a --usage <UUID>
+```
+
+`--session` overrides `MS_SESSION_ID`; `suggest --session` uses the same scope.
+A receipt preserves the context and signal attribution from that exact load,
+so a later load or another agent cannot claim its result. Without `--usage`,
+lookup stays within the selected session. An explicit receipt can identify its
+original session when no session is supplied; a supplied session must match.
+Delayed results do not settle a newer active load. Repeating the same observation
+returns `replayed: true`; conflicting retries are rejected.
+
+Named sessions keep separate pending suggestions and cooldowns while sharing the
+learned recommendation model. Existing unassigned usage remains in the unnamed
+compatibility scope. `--no-track`, dry runs, and the MCP `pack` tool create no
+receipts. In MCP, `load` and `suggest` accept `session_id`; `feedback` and
+`outcome` accept both `session_id` and `usage_id`. For example:
+
+```json
+{"skill_id":"rust-error-handling","success":true,"session_id":"agent-a","usage_id":"<UUID>"}
+```
+
 Quality scoring reads canonical indexed packages, including archive-only skills.
 Successful uses, failed uses, and explicit feedback affect the usage component;
 loads without an outcome remain unknown. `ms quality --update` stores the new

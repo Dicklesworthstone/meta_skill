@@ -93,7 +93,8 @@ fn resolve_skill_id(ctx: &AppContext, input: &str) -> Result<String> {
 }
 
 fn add_hidden(ctx: &AppContext, skill: &str) -> Result<()> {
-    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
+    let session_id = crate::suggestions::tracking::resolve_session_id(None)?;
+    let guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     let skill_id = resolve_skill_id(ctx, skill)?;
 
     // Check if already hidden
@@ -116,14 +117,19 @@ fn add_hidden(ctx: &AppContext, skill: &str) -> Result<()> {
     let record = ctx.db.set_user_preference(&skill_id, "hidden")?;
 
     // Record hidden outcome in suggestion tracker and bandit (preserving corrupt files)
-    let tracking_path = crate::suggestions::tracking::FeedbackCollector::default_path(&ctx.ms_root);
-    if let Ok(mut collector) =
-        crate::suggestions::tracking::FeedbackCollector::load_checked(&tracking_path)
-    {
+    let tracking_path = crate::suggestions::tracking::FeedbackCollector::path_for_session(
+        &ctx.ms_root,
+        session_id.as_deref(),
+    );
+    if let Ok(mut collector) = crate::suggestions::tracking::FeedbackCollector::load_for_session(
+        &ctx.ms_root,
+        session_id.as_deref(),
+    ) {
         collector.suggestions.on_suggestion_hidden(&skill_id);
-        let _ = collector.save(&tracking_path);
         let bandit_path = ctx.ms_root.join("contextual_bandit.json");
-        if let Ok(mut bandit) = crate::suggestions::bandit::ContextualBandit::load(&bandit_path) {
+        let contextual = if let Ok(mut bandit) =
+            crate::suggestions::bandit::ContextualBandit::load(&bandit_path)
+        {
             let features = crate::suggestions::bandit::features::ContextFeatures::default();
             collector.update_bandit_for_skill(
                 &mut bandit,
@@ -131,8 +137,18 @@ fn add_hidden(ctx: &AppContext, skill: &str) -> Result<()> {
                 &crate::suggestions::bandit::rewards::SkillFeedback::Ignored,
                 &features,
             );
-            let _ = bandit.save(&bandit_path);
-        }
+            Some(bandit)
+        } else {
+            None
+        };
+        guard.publish_recommendations(
+            ctx,
+            contextual,
+            None,
+            Some(collector),
+            None,
+            session_id.as_deref(),
+        )?;
     } else {
         tracing::warn!(
             path = %tracking_path.display(),

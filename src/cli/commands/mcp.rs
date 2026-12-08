@@ -508,6 +508,11 @@ fn define_tools() -> Vec<Tool> {
                         "description": "Load without recording usage, feedback, or resolution-cache updates",
                         "default": false
                     },
+                    "session_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Agent session for usage and feedback attribution; defaults to MS_SESSION_ID. Tracked loads return a usage_id receipt."
+                    },
                     "deps": {
                         "type": "string",
                         "enum": ["auto", "full", "off"],
@@ -884,6 +889,11 @@ fn define_tools() -> Vec<Tool> {
                         "description": "Allow recently shown suggestions to appear again",
                         "default": false
                     },
+                    "session_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Agent session for independent suggestion exposure, cooldowns, and load receipts; defaults to MS_SESSION_ID"
+                    },
                     "no_bandit": {
                         "type": "boolean",
                         "description": "Use deterministic ranking without bandit exploration",
@@ -899,9 +909,10 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "feedback".to_string(),
-            description: "Record feedback for a skill (helpful/not helpful)".to_string(),
+            description: "Record feedback for a skill (helpful/not helpful). Supply the load's usage_id to attribute delayed feedback to that exact disclosure; identical retries are idempotent.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                     "skill_id": {
                         "type": "string",
@@ -917,10 +928,41 @@ fn define_tools() -> Vec<Tool> {
                     },
                     "context": {
                         "type": "object",
-                        "description": "Optional context about how skill was used"
+                        "description": "Legacy client metadata; attribution uses the context captured at load time"
+                    },
+                    "session_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Session that received the skill; defaults to MS_SESSION_ID or the selected receipt's session"
+                    },
+                    "usage_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Exact receipt returned by load or suggest; otherwise use this session's latest tracked load"
                     }
                 },
                 "required": ["skill_id", "helpful"]
+            }),
+        },
+        Tool {
+            name: "outcome".to_string(),
+            description: "Record whether a loaded skill succeeded. A usage_id selects the exact disclosure across delayed or concurrent agent work; identical retries are idempotent.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill_id": {"type": "string", "minLength": 1, "description": "Skill ID or alias"},
+                    "success": {"type": "boolean", "description": "Whether using the skill succeeded"},
+                    "session_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "Session that received the skill; defaults to MS_SESSION_ID or the selected receipt's session"
+                    },
+                    "usage_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "Exact receipt returned by load or suggest; otherwise use this session's latest tracked load"
+                    }
+                },
+                "required": ["skill_id", "success"]
             }),
         },
         Tool {
@@ -1783,6 +1825,7 @@ fn handle_tools_call(
         "lint" => handle_tool_lint(ctx, &arguments),
         "suggest" => handle_tool_suggest(ctx, &arguments),
         "feedback" => handle_tool_feedback(ctx, &arguments),
+        "outcome" => handle_tool_outcome(ctx, &arguments),
         "index" => handle_tool_index(ctx, &arguments),
         "validate" => handle_tool_validate(ctx, &arguments),
         "config" => handle_tool_config(ctx, &arguments),
@@ -1956,6 +1999,7 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[derive(Deserialize)]
 struct LoadToolArgs {
     skill: String,
+    session_id: Option<String>,
     cwd: Option<String>,
     #[serde(default)]
     full: bool,
@@ -1973,6 +2017,7 @@ struct LoadToolArgs {
 }
 
 fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std::path::PathBuf)> {
+    let session = crate::suggestions::tracking::resolve_session_id(args.session_id.as_deref())?;
     let mode = args
         .mode
         .as_deref()
@@ -2043,6 +2088,7 @@ fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std:
         skill: Some(args.skill.clone()),
         auto: false,
         no_track: args.no_track,
+        session,
         threshold: None,
         max_skills: None,
         confirm: false,
@@ -2082,6 +2128,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
             "slices_included": meta.slices_loaded,
             "slices_skipped": meta.slices_skipped,
             "source_skill_ids": meta.source_skill_ids,
+            "usage_receipts": meta.usage_receipts,
             "warnings": meta.warnings,
         });
         return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
@@ -2097,6 +2144,8 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let output = serde_json::json!({
         "cwd": working_dir.display().to_string(),
         "skill_id": loaded.skill_id,
+        "usage_id": loaded.usage_id,
+        "session_id": loaded.session_id,
         "name": loaded.name,
         "description": skill.description,
         "content": loaded.disclosed.body.unwrap_or_default(),
@@ -2139,6 +2188,7 @@ fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         .map_err(|err| MsError::ValidationFailed(format!("Invalid pack parameters: {err}")))?;
     let options = LoadToolArgs {
         skill: String::new(),
+        session_id: None,
         cwd: args.cwd,
         full: false,
         level: None,
@@ -2460,6 +2510,7 @@ fn handle_tool_lint(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[serde(deny_unknown_fields)]
 struct SuggestToolArgs {
     cwd: Option<String>,
+    session_id: Option<String>,
     file: Option<std::path::PathBuf>,
     query: Option<String>,
     limit: Option<usize>,
@@ -2509,6 +2560,7 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let threshold = args.threshold.unwrap_or(0.3);
     let suggest_args = super::suggest::SuggestArgs {
         query: args.query,
+        session: args.session_id,
         limit: args.limit.unwrap_or(5),
         discover: args.discover,
         personal: args.personal,
@@ -2604,35 +2656,77 @@ fn suggestion_tool_item(
     item
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedbackToolArgs {
+    skill_id: String,
+    helpful: bool,
+    comment: Option<String>,
+    session_id: Option<String>,
+    usage_id: Option<String>,
+    #[serde(rename = "context")]
+    _legacy_context: Option<serde_json::Map<String, Value>>,
+}
+
 fn handle_tool_feedback(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
-    let skill_id = args
-        .get("skill_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            MsError::ValidationFailed("Missing required parameter: skill_id".to_string())
-        })?;
-
-    let helpful = args
-        .get("helpful")
-        .and_then(serde_json::Value::as_bool)
-        .ok_or_else(|| {
-            MsError::ValidationFailed("Missing required parameter: helpful".to_string())
-        })?;
-
-    let comment = args.get("comment").and_then(|v| v.as_str());
-
-    let feedback_type = if helpful { "positive" } else { "negative" };
-    let record =
-        crate::suggestions::learning::record_feedback(ctx, skill_id, feedback_type, None, comment)?;
+    let args: FeedbackToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid feedback parameters: {err}")))?;
+    let feedback_type = if args.helpful { "positive" } else { "negative" };
+    let result = crate::suggestions::learning::record_feedback(
+        ctx,
+        &args.skill_id,
+        feedback_type,
+        None,
+        args.comment.as_deref(),
+        crate::suggestions::learning::FeedbackTarget {
+            session_id: args.session_id.as_deref(),
+            usage_id: args.usage_id.as_deref(),
+        },
+    )?;
 
     let output = serde_json::json!({
         "recorded": true,
-        "skill_id": record.skill_id,
-        "feedback_id": record.id,
-        "helpful": helpful,
-        "comment": comment,
+        "skill_id": result.record.skill_id,
+        "feedback_id": result.record.id,
+        "helpful": args.helpful,
+        "comment": args.comment,
+        "usage_id": result.usage_id,
+        "session_id": result.session_id,
+        "replayed": result.replayed,
     });
 
+    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutcomeToolArgs {
+    skill_id: String,
+    success: bool,
+    session_id: Option<String>,
+    usage_id: Option<String>,
+}
+
+fn handle_tool_outcome(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: OutcomeToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid outcome parameters: {err}")))?;
+    let result = crate::suggestions::learning::record_outcome(
+        ctx,
+        &args.skill_id,
+        args.success,
+        crate::suggestions::learning::FeedbackTarget {
+            session_id: args.session_id.as_deref(),
+            usage_id: args.usage_id.as_deref(),
+        },
+    )?;
+    let output = serde_json::json!({
+        "recorded": true,
+        "skill_id": result.skill_id,
+        "success": args.success,
+        "usage_id": result.usage_id,
+        "session_id": result.session_id,
+        "replayed": result.replayed,
+    });
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 

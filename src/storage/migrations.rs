@@ -4,7 +4,7 @@ use crate::storage::conn::Connection;
 
 use crate::error::{MsError, Result};
 
-const MIGRATIONS: [&str; 14] = [
+const MIGRATIONS: [&str; 15] = [
     include_str!("../../migrations/001_initial_schema.sql"),
     include_str!("../../migrations/002_add_fts.sql"),
     include_str!("../../migrations/003_add_vectors.sql"),
@@ -19,6 +19,7 @@ const MIGRATIONS: [&str; 14] = [
     include_str!("../../migrations/012_add_resolution_warnings.sql"),
     include_str!("../../migrations/013_fix_fts.sql"),
     include_str!("../../migrations/014_add_skill_origins.sql"),
+    include_str!("../../migrations/015_add_usage_receipts.sql"),
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -76,8 +77,43 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_14() {
-        assert_eq!(SCHEMA_VERSION, 14);
+    fn schema_version_is_15() {
+        assert_eq!(SCHEMA_VERSION, 15);
+    }
+
+    #[test]
+    fn receipt_migration_preserves_legacy_usage_without_inventing_attribution() {
+        let conn = Connection::open(":memory:").unwrap();
+        for sql in &MIGRATIONS[..14] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO skills (id, name, description, source_path, source_layer, content_hash,
+                body, metadata_json, assets_json, token_count, quality_score, indexed_at, modified_at)
+             VALUES ('legacy', 'Legacy', 'Retained history', '/legacy', 'project', 'hash',
+                'body', '{}', '{}', 1, 0.5, '2026-01-01', '2026-01-01');
+             INSERT INTO skill_usage (id, skill_id, used_at, disclosure_level, success_signal)
+             VALUES (42, 'legacy', '2026-01-02', 2, 1);
+             PRAGMA user_version = 14;",
+        ).unwrap();
+
+        assert_eq!(run_migrations(&conn).unwrap(), 15);
+        assert_eq!(
+            count_via_query(
+                &conn,
+                "SELECT count(*) FROM skill_usage WHERE id = 42 AND success_signal = 1"
+            ),
+            1
+        );
+        assert_eq!(
+            count_via_query(&conn, "SELECT count(*) FROM skill_usage_receipts"),
+            0
+        );
+        assert_eq!(run_migrations(&conn).unwrap(), 15);
+        assert_eq!(
+            count_via_query(&conn, "SELECT count(*) FROM skill_usage_receipts"),
+            0
+        );
     }
 
     #[test]

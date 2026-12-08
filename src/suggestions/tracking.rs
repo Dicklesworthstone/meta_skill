@@ -8,12 +8,50 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::suggestions::bandit::features::ContextFeatures;
 use crate::suggestions::bandit::rewards::SkillFeedback;
 use crate::suggestions::bandit::{
     ContextualBandit, Reward, SignalBandit, SignalType, SuggestionContext,
 };
+
+/// Resolve a request's session once. MCP callers pass their own selector; CLI
+/// callers can use MS_SESSION_ID without changing another request's scope.
+pub(crate) fn resolve_session_id(explicit: Option<&str>) -> crate::error::Result<Option<String>> {
+    if let Some(explicit) = explicit {
+        let session = explicit.trim();
+        if session.is_empty() {
+            return Err(crate::error::MsError::ValidationFailed(
+                "session id cannot be empty".to_string(),
+            ));
+        }
+        return Ok(Some(session.to_owned()));
+    }
+    Ok(std::env::var("MS_SESSION_ID")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty()))
+}
+
+fn session_directory(ms_root: &std::path::Path, session_id: Option<&str>) -> std::path::PathBuf {
+    session_id.map_or_else(
+        || ms_root.to_path_buf(),
+        |session| {
+            ms_root
+                .join("learning_sessions")
+                .join(format!("{:x}", Sha256::digest(session.as_bytes())))
+        },
+    )
+}
+
+#[must_use]
+pub(crate) fn cooldown_path(
+    ms_root: &std::path::Path,
+    session_id: Option<&str>,
+) -> std::path::PathBuf {
+    session_directory(ms_root, session_id).join("cooldowns.json")
+}
 
 /// The context in which a recommendation was shown or a skill was loaded.
 /// Feedback can arrive from another directory or much later, so learning must
@@ -126,6 +164,10 @@ pub struct SessionTracker {
 pub struct SkillSession {
     /// Skill ID.
     pub skill_id: String,
+
+    /// Durable receipt for this particular disclosure, absent on legacy loads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_id: Option<String>,
 
     /// When the skill was loaded.
     pub loaded_at: DateTime<Utc>,
@@ -240,6 +282,7 @@ impl SessionTracker {
             skill_id.to_string(),
             SkillSession {
                 skill_id: skill_id.to_string(),
+                usage_id: None,
                 loaded_at: now,
                 unloaded_at: None,
                 interactions: vec![],
@@ -596,18 +639,42 @@ impl FeedbackCollector {
         ms_root.join("suggestion_tracking.json")
     }
 
-    fn default_for_env() -> Self {
-        std::env::var("MS_SESSION_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map_or_else(Self::new, Self::with_session_id)
+    /// Named sessions use a stable, path-safe directory. The unnamed scope
+    /// retains its historical location without assigning old records a session.
+    #[must_use]
+    pub fn path_for_session(
+        ms_root: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> std::path::PathBuf {
+        session_directory(ms_root, session_id).join("suggestion_tracking.json")
+    }
+
+    /// Read the requested session without consulting process environment. This
+    /// also makes recovery safe when a different agent replays a journal.
+    pub fn load_for_session(
+        ms_root: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> crate::error::Result<Self> {
+        let path = Self::path_for_session(ms_root, session_id);
+        if !path.exists() {
+            return Ok(session_id.map_or_else(Self::new, |id| Self::with_session_id(id.to_owned())));
+        }
+        let collector = Self::load_checked(&path)?;
+        if let Some(expected) = session_id
+            && collector.session_id() != expected
+        {
+            return Err(crate::error::MsError::ValidationFailed(format!(
+                "suggestion tracking session does not match '{expected}'"
+            )));
+        }
+        Ok(collector)
     }
 
     /// Load a `FeedbackCollector` from disk, returning an error if an existing file
     /// cannot be read or parsed so callers do not silently overwrite corrupt state.
     pub fn load_checked(path: &std::path::Path) -> crate::error::Result<Self> {
         if !path.exists() {
-            return Ok(Self::default_for_env());
+            return Ok(Self::new());
         }
         let raw = std::fs::read_to_string(path)?;
         serde_json::from_str(&raw).map_err(|err| {
@@ -621,7 +688,7 @@ impl FeedbackCollector {
     /// Load a `FeedbackCollector` from disk, falling back to a new instance.
     #[must_use]
     pub fn load(path: &std::path::Path) -> Self {
-        Self::load_checked(path).unwrap_or_else(|_| Self::default_for_env())
+        Self::load_checked(path).unwrap_or_else(|_| Self::new())
     }
 
     /// Save the `FeedbackCollector` to disk.
@@ -653,6 +720,19 @@ impl FeedbackCollector {
         }
         // If this skill was suggested, mark it as selected
         self.suggestions.on_suggestion_selected(skill_id);
+    }
+
+    /// Attach a receipt after capturing the pending suggestion's attribution.
+    pub fn on_skill_load_with_receipt(
+        &mut self,
+        skill_id: &str,
+        context: Option<FeedbackContext>,
+        usage_id: &str,
+    ) {
+        self.on_skill_load(skill_id, context);
+        if let Some(session) = self.session.loaded_skills.get_mut(skill_id) {
+            session.usage_id = Some(usage_id.to_owned());
+        }
     }
 
     /// Record skill unload event.
@@ -730,6 +810,29 @@ impl FeedbackCollector {
     pub fn on_explicit_feedback(&mut self, skill_id: &str) {
         let _ = self.session.on_skill_unload(skill_id);
         if let Some(record) = self.suggestions.shown_suggestions.get_mut(skill_id) {
+            record.outcome = SuggestionOutcome::FeedbackProvided;
+        }
+    }
+
+    /// A delayed observation must not settle a later load or a suggestion shown
+    /// after the targeted load. Receiptless legacy observations retain their
+    /// historical behavior in the unnamed/session-selected tracker only.
+    pub fn on_explicit_feedback_for_usage(&mut self, skill_id: &str, usage_id: Option<&str>) {
+        let Some(usage_id) = usage_id else {
+            self.on_explicit_feedback(skill_id);
+            return;
+        };
+        let Some(session) = self.session.loaded_skills.get(skill_id) else {
+            return;
+        };
+        if session.usage_id.as_deref() != Some(usage_id) {
+            return;
+        }
+        let loaded_at = session.loaded_at;
+        let _ = self.session.on_skill_unload(skill_id);
+        if let Some(record) = self.suggestions.shown_suggestions.get_mut(skill_id)
+            && record.shown_at <= loaded_at
+        {
             record.outcome = SuggestionOutcome::FeedbackProvided;
         }
     }
@@ -935,6 +1038,68 @@ mod tests {
     fn test_feedback_collector_session_id() {
         let collector = FeedbackCollector::with_session_id("test-session-123".to_string());
         assert_eq!(collector.session_id(), "test-session-123");
+    }
+
+    #[test]
+    fn named_sessions_have_isolated_safe_paths_and_preserve_legacy_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut legacy = FeedbackCollector::with_session_id("old-file-identity".into());
+        legacy.on_suggestions_shown(&["legacy".into()], None, None);
+        let legacy_path = FeedbackCollector::default_path(temp.path());
+        legacy.save(&legacy_path).unwrap();
+        let legacy_bytes = std::fs::read(&legacy_path).unwrap();
+
+        for id in ["agent-a", "agent-b", "../../escape/agent", "agent:λ"] {
+            let path = FeedbackCollector::path_for_session(temp.path(), Some(id));
+            assert!(path.starts_with(temp.path().join("learning_sessions")));
+            assert_eq!(path.parent().unwrap().file_name().unwrap().len(), 64);
+            assert_eq!(
+                path,
+                FeedbackCollector::path_for_session(temp.path(), Some(id))
+            );
+            let collector = FeedbackCollector::load_for_session(temp.path(), Some(id)).unwrap();
+            assert_eq!(collector.session_id(), id);
+            assert!(collector.suggestions.pending_suggestions().is_empty());
+            collector.save(&path).unwrap();
+        }
+        assert_ne!(
+            FeedbackCollector::path_for_session(temp.path(), Some("agent-a")),
+            FeedbackCollector::path_for_session(temp.path(), Some("agent-b"))
+        );
+        assert_eq!(std::fs::read(legacy_path).unwrap(), legacy_bytes);
+        assert!(resolve_session_id(Some("  ")).is_err());
+        assert_eq!(
+            resolve_session_id(Some(" agent-a ")).unwrap().as_deref(),
+            Some("agent-a")
+        );
+    }
+
+    #[test]
+    fn receipt_feedback_keeps_newer_recommendations_pending() {
+        let mut collector = FeedbackCollector::with_session_id("agent-a".into());
+        collector.on_suggestions_shown(&["subject".into()], None, None);
+        collector.on_skill_load_with_receipt("subject", None, "original-load");
+        collector.on_suggestions_shown(&["subject".into()], None, None);
+        let loaded_at = collector.session.loaded_skills["subject"].loaded_at;
+        collector
+            .suggestions
+            .shown_suggestions
+            .get_mut("subject")
+            .unwrap()
+            .shown_at = loaded_at + chrono::Duration::seconds(1);
+        collector.on_explicit_feedback_for_usage("subject", Some("original-load"));
+        assert!(!collector.session.is_skill_loaded("subject"));
+        assert_eq!(collector.suggestions.pending_suggestions().len(), 1);
+
+        collector.on_skill_load_with_receipt("subject", None, "newer-load");
+        collector.on_explicit_feedback_for_usage("subject", Some("original-load"));
+        assert!(collector.session.is_skill_loaded("subject"));
+        assert_eq!(
+            collector.session.loaded_skills["subject"]
+                .usage_id
+                .as_deref(),
+            Some("newer-load")
+        );
     }
 
     #[test]
