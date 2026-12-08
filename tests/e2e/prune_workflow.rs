@@ -9,6 +9,412 @@
 use super::fixture::E2EFixture;
 use ms::error::Result;
 
+mod merge_publication {
+    use super::*;
+    use ms::core::spec_lens::compile_markdown;
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use ms::storage::{Database, GitArchive};
+    use std::path::PathBuf;
+
+    fn setup(name: &str) -> Result<(E2EFixture, Vec<SkillSpec>)> {
+        let mut fixture = E2EFixture::new(name);
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize canonical merge fixture");
+        let mut originals = Vec::new();
+        for (id, label, marker) in [
+            ("merge-alpha", "alpha", "primarynebula"),
+            ("merge-beta", "beta", "donorastrolabe"),
+        ] {
+            let mut spec = SkillSpec::new(id, format!("Merge {label}"));
+            spec.metadata.description = format!("Reviewed {label} publication workflow");
+            spec.metadata.tags = vec!["publication".into(), "review".into()];
+            spec.sections = vec![SkillSection {
+                id: "rules".into(),
+                title: "Rules".into(),
+                blocks: vec![
+                    SkillBlock {
+                        id: "policy-guard".into(),
+                        block_type: BlockType::Rule,
+                        content: format!("Preserve {marker} before publishing the workflow."),
+                    },
+                    SkillBlock {
+                        id: "followup".into(),
+                        block_type: BlockType::Text,
+                        content: format!(
+                            "::: requires policy-guard :::\nFinalize the {label} workflow."
+                        ),
+                    },
+                ],
+            }];
+            fixture.create_skill(id, &compile_markdown(&spec))?;
+            let directory = fixture.skills_dirs["project"].join(id);
+            std::fs::write(
+                directory.join("skill.spec.json"),
+                serde_json::to_vec_pretty(&spec)?,
+            )?;
+            let evidence = SkillEvidenceIndex {
+                rules: std::collections::BTreeMap::from([(
+                    "policy-guard".into(),
+                    vec![EvidenceRef {
+                        session_id: format!("evidence-{label}"),
+                        message_range: (1, 2),
+                        snippet_hash: "a".repeat(64),
+                        excerpt: None,
+                        level: EvidenceLevel::Pointer,
+                        confidence: 0.9,
+                    }],
+                )]),
+                coverage: EvidenceCoverage {
+                    total_rules: 1,
+                    rules_with_evidence: 1,
+                    avg_confidence: 0.9,
+                },
+            };
+            std::fs::write(
+                directory.join("evidence.json"),
+                serde_json::to_vec_pretty(&evidence)?,
+            )?;
+            std::fs::create_dir_all(directory.join("references"))?;
+            std::fs::write(
+                directory.join(format!("references/{label}.md")),
+                format!("CAPTURED_COMPANION_{label}"),
+            )?;
+            originals.push(spec);
+        }
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index both canonical merge sources");
+        Ok((fixture, originals))
+    }
+
+    fn proposal(fixture: &mut E2EFixture) -> serde_json::Value {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "proposals",
+            "--similarity",
+            "0",
+            "--limit",
+            "1",
+        ]);
+        fixture.assert_success(&output, "prepare a faithful canonical merge draft");
+        let proposals = output.json()["proposals"]["merge"]
+            .as_array()
+            .expect("merge proposals")
+            .clone();
+        assert_eq!(proposals.len(), 1);
+        proposals[0].clone()
+    }
+
+    fn source_ids(proposal: &serde_json::Value) -> Vec<String> {
+        proposal["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn reviewed_merge_publishes_full_packages_and_survives_reindex() -> Result<()> {
+        let (mut fixture, originals) = setup("reviewed_merge_publication")?;
+        // Portable string order differs from Path component order here.
+        // Both individually valid packages must remain valid when combined.
+        for (id, path, marker) in [
+            ("merge-alpha", "scripts/run.sh", "TOP_LEVEL_MERGE_SCRIPT"),
+            ("merge-beta", "scripts/run/check.sh", "NESTED_MERGE_SCRIPT"),
+        ] {
+            let file = fixture.skills_dirs["project"].join(id).join(path);
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, format!("#!/bin/sh\necho {marker}\n"))?;
+        }
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(
+            &indexed,
+            "capture companions with differing path sort order",
+        );
+        let alias = fixture.run_ms(&[
+            "--robot",
+            "alias",
+            "add",
+            "donor-short",
+            "--target",
+            "merge-beta",
+        ]);
+        fixture.assert_success(&alias, "alias the original donor before merging");
+        let proposed = proposal(&mut fixture);
+        let target = proposed["target_id"].as_str().unwrap().to_owned();
+        let sources = source_ids(&proposed);
+        assert_eq!(target, format!("{}-merged", sources[0]));
+        let request = format!("merge:{}", sources.join(","));
+        let draft = PathBuf::from(proposed["draft_path"].as_str().unwrap());
+        let original_draft = std::fs::read_to_string(&draft)?;
+        assert!(original_draft.contains("primarynebula"));
+        assert!(original_draft.contains("donorastrolabe"));
+        let reviewed = original_draft.replace(
+            "Finalize the alpha workflow.",
+            "Finalize reviewedmergequasar with the alpha workflow.",
+        );
+        assert_ne!(reviewed, original_draft);
+        std::fs::write(&draft, &reviewed)?;
+        let repeated = proposal(&mut fixture);
+        assert_eq!(repeated["draft_path"], proposed["draft_path"]);
+        assert_eq!(std::fs::read_to_string(&draft)?, reviewed);
+
+        fixture.create_skill(
+            "merge-dependent",
+            "---\nid: merge-dependent\nname: Merge Dependent\ndescription: Uses donor instructions\nextends: merge-beta\n---\n\n## Child Rules\n\nKeep the dependent workflow intact.\n",
+        )?;
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index a dependent of the retiring donor");
+        let preview = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "--dry-run",
+            "apply",
+            &request,
+            "--target",
+            &target,
+        ]);
+        fixture.assert_success(&preview, "preview the reviewed merge without publishing");
+        assert_eq!(preview.json()["result"]["published"], false);
+        assert!(preview.stdout.contains("reviewedmergequasar"));
+        assert!(
+            Database::open(fixture.ms_root.join("ms.db"))?
+                .get_skill(&target)?
+                .is_none()
+        );
+
+        let applied = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            &request,
+            "--target",
+            &target,
+            "--approve",
+        ]);
+        fixture.assert_success(&applied, "publish reviewed merge and retire all originals");
+        assert_eq!(applied.json()["result"]["published"], true);
+        assert_eq!(applied.json()["result"]["already_applied"], false);
+        assert_eq!(std::fs::read_to_string(&draft)?, reviewed);
+        {
+            let db = Database::open(fixture.ms_root.join("ms.db"))?;
+            let archive = GitArchive::open(fixture.ms_root.join("archive"))?;
+            assert!(db.get_skill_origin(&target)?.is_none());
+            for original in &originals {
+                let id = &original.metadata.id;
+                assert!(db.get_skill(id)?.unwrap().is_deprecated);
+                assert_eq!(db.resolve_alias(id)?.unwrap().canonical_id, target);
+                assert_eq!(
+                    serde_json::to_value(archive.read_committed_skill(id)?.unwrap())?,
+                    serde_json::to_value(original)?,
+                );
+                assert_eq!(
+                    std::fs::read_to_string(
+                        fixture.skills_dirs["project"].join(id).join("SKILL.md")
+                    )?,
+                    compile_markdown(original),
+                );
+            }
+            assert_eq!(
+                db.resolve_alias("donor-short")?.unwrap().canonical_id,
+                target
+            );
+            let merged = archive.read_committed_skill(&target)?.unwrap();
+            let blocks = &merged.sections[0].blocks;
+            assert_eq!(blocks.len(), 4);
+            let donor = &sources[1];
+            let followup = blocks
+                .iter()
+                .find(|block| block.id == format!("followup--from-{donor}"))
+                .expect("colliding source block ID retained with its namespace");
+            assert!(
+                followup
+                    .content
+                    .contains(&format!("policy-guard--from-{donor}"))
+            );
+            let evidence = archive.read_committed_evidence(&target)?.unwrap();
+            assert_eq!(evidence.coverage.rules_with_evidence, 2);
+            let sessions: std::collections::HashSet<_> = evidence
+                .rules
+                .values()
+                .flatten()
+                .map(|reference| reference.session_id.as_str())
+                .collect();
+            assert_eq!(
+                sessions,
+                std::collections::HashSet::from(["evidence-alpha", "evidence-beta"])
+            );
+            assert_eq!(
+                archive.read_committed_assets(&target)?.unwrap().files.len(),
+                4
+            );
+        }
+        let loaded = fixture.run_ms(&["--robot", "load", &target, "--complete", "--no-track"]);
+        fixture.assert_success(&loaded, "load the complete reviewed merged package");
+        for marker in [
+            "primarynebula",
+            "donorastrolabe",
+            "reviewedmergequasar",
+            "CAPTURED_COMPANION_alpha",
+            "CAPTURED_COMPANION_beta",
+            "TOP_LEVEL_MERGE_SCRIPT",
+            "NESTED_MERGE_SCRIPT",
+        ] {
+            assert!(
+                loaded.stdout.contains(marker),
+                "missing merged content: {marker}"
+            );
+        }
+        let search = fixture.run_ms(&["--robot", "search", "donorastrolabe"]);
+        fixture.assert_success(&search, "search finds merged instructions immediately");
+        assert!(search.stdout.contains(&target));
+        let dependent =
+            fixture.run_ms(&["--robot", "load", "merge-dependent", "--full", "--no-track"]);
+        fixture.assert_success(&dependent, "composed dependent follows donor retirement");
+        assert!(dependent.stdout.contains("primarynebula"));
+        assert!(dependent.stdout.contains("donorastrolabe"));
+
+        let reindexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&reindexed, "ordinary reindex preserves the new result");
+        for reference in [&target, &sources[0], &sources[1]] {
+            let loaded =
+                fixture.run_ms(&["--robot", "load", reference, "--complete", "--no-track"]);
+            fixture.assert_success(
+                &loaded,
+                "load merged result through every retired reference",
+            );
+            assert!(loaded.stdout.contains("reviewedmergequasar"));
+            assert!(loaded.stdout.contains("CAPTURED_COMPANION_beta"));
+        }
+        let repeated = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            &request,
+            "--target",
+            &target,
+            "--approve",
+        ]);
+        fixture.assert_success(&repeated, "repeat the exact reviewed merge safely");
+        assert_eq!(repeated.json()["result"]["already_applied"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_merge_is_reported_without_losing_other_proposals() -> Result<()> {
+        let (mut fixture, _) = setup("merge_blocked_companion_conflict")?;
+        for id in ["merge-alpha", "merge-beta"] {
+            std::fs::write(
+                fixture.skills_dirs["project"]
+                    .join(id)
+                    .join("references/shared.md"),
+                format!("Different source-owned companion from {id}"),
+            )?;
+        }
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index conflicting source companions");
+        let output = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "proposals",
+            "--similarity",
+            "0",
+            "--limit",
+            "1",
+        ]);
+        fixture.assert_success(&output, "report a blocked merge with other proposals");
+        let proposals = output.json();
+        assert_eq!(proposals["stats"]["blocked_merges"], 1);
+        let blocked = &proposals["proposals"]["merge"][0];
+        assert!(
+            blocked["blocked_reason"]
+                .as_str()
+                .unwrap()
+                .contains("companion")
+        );
+        assert!(blocked.get("draft_path").is_none());
+        assert!(
+            !proposals["proposals"]["deprecate"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        for id in ["merge-alpha", "merge-beta"] {
+            assert!(!db.get_skill(id)?.unwrap().is_deprecated);
+            assert!(db.resolve_alias(id)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_sources_invalid_reviews_and_target_collisions_leave_sources_active() -> Result<()> {
+        for failure in ["source-drift", "missing-prerequisite", "target-collision"] {
+            let (mut fixture, _) = setup(&format!("merge_reject_{failure}"))?;
+            let proposed = proposal(&mut fixture);
+            let target = proposed["target_id"].as_str().unwrap().to_owned();
+            let sources = source_ids(&proposed);
+            let request = format!("merge:{}", sources.join(","));
+            let draft = PathBuf::from(proposed["draft_path"].as_str().unwrap());
+            match failure {
+                "source-drift" => {
+                    std::fs::write(
+                        fixture.skills_dirs["project"].join("merge-alpha/references/alpha.md"),
+                        "A later source companion revision",
+                    )?;
+                    let indexed = fixture.run_ms(&["--robot", "index"]);
+                    fixture.assert_success(&indexed, "index a real source change after review");
+                }
+                "missing-prerequisite" => {
+                    let edited = std::fs::read_to_string(&draft)?
+                        .replace("requires policy-guard :::", "requires missing-setup :::");
+                    std::fs::write(&draft, edited)?;
+                }
+                _ => {
+                    fixture.create_skill(
+                        &target,
+                        &format!("---\nid: {target}\nname: Existing Owner\ndescription: Another author\n---\n\n## Rules\n\nPreserve the existing target package.\n"),
+                    )?;
+                    let indexed = fixture.run_ms(&["--robot", "index"]);
+                    fixture.assert_success(&indexed, "publish an unrelated target collision");
+                }
+            }
+            let reviewed = std::fs::read(&draft)?;
+            let applied = fixture.run_ms(&[
+                "--robot",
+                "prune",
+                "apply",
+                &request,
+                "--target",
+                &target,
+                "--approve",
+            ]);
+            assert!(!applied.success, "{failure} must fail before retirement");
+            assert_eq!(std::fs::read(&draft)?, reviewed);
+            let db = Database::open(fixture.ms_root.join("ms.db"))?;
+            for source in &sources {
+                assert!(!db.get_skill(source)?.unwrap().is_deprecated);
+                assert!(db.resolve_alias(source)?.is_none());
+            }
+            if failure != "target-collision" {
+                assert!(db.get_skill(&target)?.is_none());
+            } else {
+                assert!(
+                    db.get_skill(&target)?
+                        .unwrap()
+                        .body
+                        .contains("existing target package")
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 mod retirement_publication {
     use super::*;
     use ms::search::SearchIndex;

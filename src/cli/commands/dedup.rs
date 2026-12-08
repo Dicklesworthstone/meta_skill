@@ -352,14 +352,15 @@ fn run_review(ctx: &AppContext, args: &ReviewArgs) -> Result<()> {
     Ok(())
 }
 
-struct MergePackage {
-    spec: SkillSpec,
-    evidence: SkillEvidenceIndex,
-    assets: AssetSnapshot,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct MergePackage {
+    pub(super) spec: SkillSpec,
+    pub(super) evidence: SkillEvidenceIndex,
+    pub(super) assets: AssetSnapshot,
 }
 
 #[derive(Default)]
-struct MergeSummary {
+pub(super) struct MergeSummary {
     sections: usize,
     blocks: usize,
     tags: usize,
@@ -374,7 +375,7 @@ fn validate_merge_markdown(markdown: &str) -> Result<()> {
     Ok(())
 }
 
-fn load_package_for_merge(
+pub(super) fn load_package_for_merge(
     ctx: &AppContext,
     record: &crate::storage::sqlite::SkillRecord,
 ) -> Result<MergePackage> {
@@ -383,9 +384,9 @@ fn load_package_for_merge(
     validate_merge_markdown(&record.body)?;
     ctx.git.require_clean_skill_package(&record.id)?;
     let repository = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
-    let spec = repository
-        .get(&record.id)?
-        .ok_or_else(|| MsError::SkillNotFound(record.id.clone()))?;
+    // A resumed merge must inspect the preserved donor, even after its ID
+    // became a retirement alias for the result.
+    let spec = repository.load_indexed_spec(record.clone())?;
     let evidence = match ctx.git.read_committed_evidence(&record.id)? {
         Some(evidence) => evidence,
         None => ctx.db.get_evidence(&record.id)?,
@@ -417,7 +418,7 @@ fn load_package_for_merge(
     Ok(package)
 }
 
-fn validate_merge_package(package: &MergePackage) -> Result<()> {
+pub(super) fn validate_merge_package(package: &MergePackage) -> Result<()> {
     package.assets.validate()?;
     let spec_json = serde_json::to_string(&package.spec)?;
     let evidence_json = serde_json::to_string(&package.evidence)?;
@@ -588,7 +589,7 @@ fn merge_metadata(primary: &mut SkillSpec, secondary: &SkillSpec) -> Result<usiz
     Ok(primary.metadata.tags.len() - tags_before)
 }
 
-fn merge_packages(
+pub(super) fn merge_packages(
     mut primary: MergePackage,
     secondary: &MergePackage,
 ) -> Result<(MergePackage, MergeSummary)> {
@@ -750,10 +751,12 @@ fn merge_packages(
             primary.assets.files.push(file.clone());
         }
     }
-    primary
-        .assets
-        .files
-        .sort_by(|first, second| first.path.cmp(&second.path));
+    primary.assets.files.sort_by(|first, second| {
+        first
+            .path
+            .to_string_lossy()
+            .cmp(&second.path.to_string_lossy())
+    });
     validate_merge_package(&primary)?;
     Ok((primary, summary))
 }
@@ -773,7 +776,7 @@ impl SkillRepository for MergeRepository<'_> {
     }
 }
 
-fn merge_layer(record: &crate::storage::sqlite::SkillRecord) -> Result<SkillLayer> {
+pub(super) fn merge_layer(record: &crate::storage::sqlite::SkillRecord) -> Result<SkillLayer> {
     match record.source_layer.to_ascii_lowercase().as_str() {
         "base" | "system" => Ok(SkillLayer::Base),
         "org" | "global" => Ok(SkillLayer::Org),

@@ -1034,7 +1034,7 @@ ms prune analyze                     # Analyze pruning candidates
 ms prune proposals                   # Propose merge/deprecate actions
 ms prune proposals --emit-beads      # Emit beads issues for proposals
 ms prune review                      # Interactive proposal review
-ms prune apply merge:a,b --approve   # Apply a proposal (merge/deprecate/split)
+ms prune apply merge:a,b --approve   # Publish an approved merge
 ms prune purge all --older-than 30 --approve
 ms validate rust-error-handling      # Schema validation
 ms validate rust-error-handling --ubs  # With static analysis
@@ -1043,6 +1043,27 @@ ms requirements --all --format json  # Diagnose the catalog; nonzero on unmet re
 ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
+
+Merge proposals include a canonical snapshot and an editable Markdown draft.
+Review the reported `draft_path`, then use the proposal's source IDs and target to
+preview and publish the reviewed result:
+
+```bash
+ms prune --dry-run apply merge:a,b --target a-merged
+ms prune apply merge:a,b --target a-merged --approve
+ms load a-merged --complete
+```
+
+The target is a new skill ID, defaulting to `<first-source>-merged`. Publication
+preserves distinct guidance from sections with the same title, reconciles source
+evidence with your draft edits, and captures all compatible companion files.
+Original packages remain available as retired sources, with their IDs and aliases
+redirected to the result. Search and complete loads use the published package,
+including after reindexing. Repeated proposal generation preserves your draft;
+an interrupted publication can resume with the same apply command. Changed
+sources, changed results, incompatible companions, and broken dependencies or
+composition block publication instead of being silently overwritten. Split
+proposals currently produce review drafts only.
 
 Retire a skill with `ms prune apply deprecate:old-skill --replacement new-skill
 --approve`. Replacement aliases resolve to their canonical target. Retirement

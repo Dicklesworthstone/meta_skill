@@ -2301,6 +2301,29 @@ pub(super) struct DependencyReferences {
 }
 
 impl DependencyReferences {
+    /// Reuse ordinary load's exact-name and capability rules while reviewing
+    /// a retirement whose canonical redirects have not been committed yet.
+    pub(super) fn after_retirement(
+        ctx: &AppContext,
+        records: &[SkillRecord],
+        sources: &[String],
+        target: &str,
+    ) -> Result<Self> {
+        let mut references = Self::read(ctx, records)?;
+        for canonical in references.canonical.values_mut() {
+            if sources.contains(canonical) {
+                *canonical = target.to_owned();
+            }
+        }
+        for name in sources.iter().map(String::as_str).chain([target]) {
+            references.unavailable.remove(name);
+            references
+                .canonical
+                .insert(name.to_owned(), target.to_owned());
+        }
+        Ok(references)
+    }
+
     fn read(ctx: &AppContext, records: &[SkillRecord]) -> Result<Self> {
         let mut names: HashSet<_> = records.iter().map(|record| record.id.clone()).collect();
         names.extend(

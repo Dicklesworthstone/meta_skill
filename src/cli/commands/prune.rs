@@ -5,6 +5,8 @@
 //! skill pruning analysis to surface low-usage, low-quality, and high-similarity
 //! candidates (proposal-first; no destructive actions).
 
+mod merge;
+
 use clap::{Args, Subcommand};
 use colored::Colorize;
 use serde_json::{Value, json};
@@ -134,7 +136,7 @@ pub struct ApplyArgs {
     #[arg(long)]
     pub replacement: Option<String>,
 
-    /// Override target skill (for merge)
+    /// New result skill ID for merge (defaults to <first-source>-merged)
     #[arg(long)]
     pub target: Option<String>,
 
@@ -365,6 +367,8 @@ struct MergeProposal {
     rationale: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     draft_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,6 +485,17 @@ fn run_analyze(ctx: &AppContext, args: &AnalyzeArgs) -> Result<()> {
     Ok(())
 }
 
+fn merge_proposal_blocker(error: &MsError) -> bool {
+    matches!(
+        error,
+        MsError::ValidationFailed(_)
+            | MsError::InvalidSkill(_)
+            | MsError::SkillNotFound(_)
+            | MsError::CyclicInheritance { .. }
+            | MsError::ParentSkillNotFound { .. }
+    )
+}
+
 fn build_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Result<ProposalSet> {
     let analysis = analyze_candidates(ctx, args)?;
     let mut rationale_map: HashMap<String, Vec<String>> = HashMap::new();
@@ -537,15 +552,20 @@ fn build_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Resul
 
     let mut merge = Vec::new();
     for pair in &analysis.similarity_pairs {
-        let (target_id, target_name) = pick_merge_target(
+        let (preferred_id, target_name) = pick_merge_target(
             pair,
             &analysis.usage_map,
             &analysis.quality_map,
             &analysis.name_map,
         );
+        let other_id = if preferred_id == pair.skill_a {
+            &pair.skill_b
+        } else {
+            &pair.skill_a
+        };
         merge.push(MergeProposal {
-            sources: vec![pair.skill_a.clone(), pair.skill_b.clone()],
-            target_id,
+            sources: vec![preferred_id.clone(), other_id.clone()],
+            target_id: format!("{preferred_id}-merged"),
             target_name,
             similarity: pair.similarity,
             rationale: format!(
@@ -553,6 +573,7 @@ fn build_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Resul
                 pair.similarity, args.similarity
             ),
             draft_path: None,
+            blocked_reason: None,
         });
         candidate_ids.insert(pair.skill_a.clone());
         candidate_ids.insert(pair.skill_b.clone());
@@ -566,20 +587,18 @@ fn build_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Resul
         merge.truncate(args.limit);
     }
     for proposal in &mut merge {
-        let draft_path = merge_draft_path(&ctx.ms_root, &proposal.target_id, &proposal.sources);
-        proposal.draft_path = Some(draft_path.display().to_string());
-        if !dry_run {
-            let mut records = Vec::new();
-            for source in &proposal.sources {
-                let Some(skill) = ctx.db.get_skill(source)? else {
-                    return Err(MsError::SkillNotFound(format!("skill not found: {source}")));
-                };
-                records.push(skill);
+        match merge::prepare(
+            ctx,
+            &proposal.sources,
+            &proposal.target_id,
+            Some(&proposal.rationale),
+            dry_run,
+        ) {
+            Ok(path) => proposal.draft_path = Some(path.display().to_string()),
+            Err(error) if merge_proposal_blocker(&error) => {
+                proposal.blocked_reason = Some(error.to_string());
             }
-            let spec =
-                merge_spec_from_records(&records, &proposal.target_id, Some(&proposal.rationale))?;
-            let draft = compile_markdown(&spec);
-            write_draft(&draft_path, &draft)?;
+            Err(error) => return Err(error),
         }
     }
 
@@ -654,6 +673,11 @@ fn run_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Result<
                 "total_skills": proposals.total_skills,
                 "candidates": proposals.candidate_count,
                 "merge_proposals": proposals.merge.len(),
+                "blocked_merges": proposals
+                    .merge
+                    .iter()
+                    .filter(|proposal| proposal.blocked_reason.is_some())
+                    .count(),
                 "deprecate_proposals": proposals.deprecate.len(),
                 "split_proposals": proposals.split.len(),
             },
@@ -721,6 +745,9 @@ fn run_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Result<
             if let Some(path) = &proposal.draft_path {
                 line.push_str(&format!(" (draft: {path})"));
             }
+            if let Some(reason) = &proposal.blocked_reason {
+                line.push_str(&format!(" (blocked: {reason})"));
+            }
             layout.bullet(&line);
         }
     }
@@ -759,12 +786,20 @@ fn run_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Result<
     Ok(())
 }
 
+fn review_source_is_active(ctx: &AppContext, id: &str) -> Result<bool> {
+    Ok(ctx
+        .db
+        .get_skill(id)?
+        .is_some_and(|skill| !skill.is_deprecated)
+        && ctx.db.resolve_alias(id)?.is_none())
+}
+
 fn run_review(ctx: &AppContext, args: &ReviewArgs, dry_run: bool) -> Result<()> {
     if ctx.output_format != OutputFormat::Human || args.no_prompt {
         return run_proposals(ctx, &args.analyze, true);
     }
 
-    let proposals = build_proposals(ctx, &args.analyze, true)?;
+    let proposals = build_proposals(ctx, &args.analyze, dry_run)?;
     if proposals.deprecate.is_empty() && proposals.merge.is_empty() && proposals.split.is_empty() {
         println!("No proposals to review.");
         return Ok(());
@@ -775,7 +810,68 @@ fn run_review(ctx: &AppContext, args: &ReviewArgs, dry_run: bool) -> Result<()> 
         if dry_run { " (dry-run)" } else { "" }
     );
 
+    for proposal in &proposals.merge {
+        if let Some(reason) = &proposal.blocked_reason {
+            println!("\nMerge {}: blocked: {reason}", proposal.sources.join(", "));
+            continue;
+        }
+        let mut unavailable = Vec::new();
+        for source in &proposal.sources {
+            if !review_source_is_active(ctx, source)? {
+                unavailable.push(source.as_str());
+            }
+        }
+        if !unavailable.is_empty() {
+            println!(
+                "\nSkipping merge {}: sources already retired or redirected: {}",
+                proposal.sources.join(", "),
+                unavailable.join(", ")
+            );
+            continue;
+        }
+        println!(
+            "\nMerge: {} + {} -> {} ({})\n  Rationale: {}",
+            proposal.sources[0],
+            proposal.sources[1],
+            proposal.target_id,
+            proposal.target_name,
+            proposal.rationale
+        );
+        let preview = match apply_merge(
+            ctx,
+            &proposal.sources,
+            Some(&proposal.target_id),
+            None,
+            false,
+            true,
+        ) {
+            Ok(preview) => preview,
+            Err(error) if merge_proposal_blocker(&error) => {
+                println!("  Blocked: {error}");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        print_apply_outcome(&preview);
+        if prompt_yes_no("Apply merge? [y/N] ")? {
+            let outcome = apply_merge(
+                ctx,
+                &proposal.sources,
+                Some(&proposal.target_id),
+                None,
+                true,
+                dry_run,
+            )?;
+            print_apply_outcome(&outcome);
+        }
+    }
+
+    // Accepted merges already retired their sources. Do not prompt for a
+    // second, contradictory operation on those same packages.
     for proposal in &proposals.deprecate {
+        if !review_source_is_active(ctx, &proposal.skill_id)? {
+            continue;
+        }
         println!(
             "\nDeprecate: {} ({})\n  Rationale: {}",
             proposal.name, proposal.skill_id, proposal.rationale
@@ -795,30 +891,10 @@ fn run_review(ctx: &AppContext, args: &ReviewArgs, dry_run: bool) -> Result<()> 
         }
     }
 
-    for proposal in &proposals.merge {
-        println!(
-            "\nMerge: {} + {} -> {} ({})\n  Rationale: {}",
-            proposal.sources[0],
-            proposal.sources[1],
-            proposal.target_id,
-            proposal.target_name,
-            proposal.rationale
-        );
-        if prompt_yes_no("Apply merge? [y/N] ")? {
-            let target_override = prompt_optional("Target skill id (optional): ")?;
-            let outcome = apply_merge(
-                ctx,
-                &proposal.sources,
-                target_override.as_deref().or(Some(&proposal.target_id)),
-                Some(proposal.rationale.as_str()),
-                true,
-                dry_run,
-            )?;
-            print_apply_outcome(&outcome);
-        }
-    }
-
     for proposal in &proposals.split {
+        if !review_source_is_active(ctx, &proposal.skill_id)? {
+            continue;
+        }
         println!(
             "\nSplit: {} ({})\n  Rationale: {}",
             proposal.name, proposal.skill_id, proposal.rationale
@@ -882,6 +958,7 @@ fn run_apply(ctx: &AppContext, args: &ApplyArgs, dry_run: bool) -> Result<()> {
             "dry_run": outcome.dry_run,
             "message": outcome.message,
             "warnings": outcome.warnings,
+            "result": outcome.details,
             "drafts": outcome
                 .drafts
                 .iter()
@@ -902,6 +979,7 @@ struct ApplyOutcome {
     message: String,
     drafts: Vec<PathBuf>,
     warnings: Vec<String>,
+    details: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -956,63 +1034,6 @@ fn parse_proposal_spec(input: &str) -> Result<ProposalSpec> {
             "unknown proposal type: {other}"
         ))),
     }
-}
-
-fn merge_spec_from_records(
-    records: &[crate::storage::sqlite::SkillRecord],
-    target_id: &str,
-    reason: Option<&str>,
-) -> Result<crate::core::SkillSpec> {
-    let target_idx = records
-        .iter()
-        .position(|r| r.id == target_id)
-        .ok_or_else(|| MsError::ValidationFailed(format!("merge target not found: {target_id}")))?;
-
-    let mut target_spec = parse_markdown(&records[target_idx].body).map_err(|e| {
-        MsError::ValidationFailed(format!("failed to parse {}: {}", records[target_idx].id, e))
-    })?;
-    let mut title_set: HashSet<String> = target_spec
-        .sections
-        .iter()
-        .map(|s| s.title.trim().to_lowercase())
-        .collect();
-
-    for (idx, record) in records.iter().enumerate() {
-        if idx == target_idx {
-            continue;
-        }
-        let spec = parse_markdown(&record.body).map_err(|e| {
-            MsError::ValidationFailed(format!("failed to parse {}: {}", record.id, e))
-        })?;
-        for section in spec.sections {
-            let key = section.title.trim().to_lowercase();
-            if title_set.insert(key) {
-                target_spec.sections.push(section);
-            }
-        }
-        for tag in spec.metadata.tags {
-            if !target_spec.metadata.tags.contains(&tag) {
-                target_spec.metadata.tags.push(tag);
-            }
-        }
-    }
-
-    if let Some(note) = reason {
-        let note = note.trim();
-        if !note.is_empty() {
-            if target_spec.metadata.description.is_empty() {
-                target_spec.metadata.description = note.to_string();
-            } else {
-                target_spec.metadata.description = format!(
-                    "{}\n\nMerge note: {}",
-                    target_spec.metadata.description.trim_end(),
-                    note
-                );
-            }
-        }
-    }
-
-    Ok(target_spec)
 }
 
 fn split_specs_from_skill(
@@ -1136,6 +1157,7 @@ fn apply_deprecate(
         ),
         drafts: Vec::new(),
         warnings,
+        details: None,
     })
 }
 
@@ -1147,47 +1169,13 @@ fn apply_merge(
     _approve: bool,
     dry_run: bool,
 ) -> Result<ApplyOutcome> {
-    let mut records = Vec::new();
-    for source in sources {
-        let Some(skill) = ctx.db.get_skill(source)? else {
-            return Err(MsError::SkillNotFound(format!("skill not found: {source}")));
-        };
-        records.push(skill);
-    }
-
-    if let Some(target) = target_override {
-        if !sources.iter().any(|id| id == target) {
-            return Err(MsError::ValidationFailed(format!(
-                "merge target must be one of the sources: {target}"
-            )));
-        }
-    }
-
-    let target_id = target_override
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| sources[0].clone());
-
-    let target_spec = merge_spec_from_records(&records, &target_id, reason)?;
-
-    let draft = compile_markdown(&target_spec);
-    let draft_path = merge_draft_path(&ctx.ms_root, &target_id, sources);
-
-    if !dry_run {
-        write_draft(&draft_path, &draft)?;
-    }
-
-    Ok(ApplyOutcome {
-        action: "merge".to_string(),
-        dry_run,
-        message: if dry_run {
-            format!("Would create merge draft for {target_id}")
-        } else {
-            format!("Created merge draft for {target_id}")
-        },
-        drafts: vec![draft_path],
-        warnings: Vec::new(),
-    })
+    let first = sources.first().ok_or_else(|| {
+        MsError::ValidationFailed("merge requires at least two distinct sources".into())
+    })?;
+    let target = target_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{first}-merged"));
+    merge::apply(ctx, sources, &target, reason, dry_run)
 }
 
 fn apply_split(
@@ -1233,6 +1221,7 @@ fn apply_split(
         },
         drafts,
         warnings: Vec::new(),
+        details: Some(json!({"published": false, "draft_only": true})),
     })
 }
 
@@ -1314,6 +1303,15 @@ fn prompt_optional(prompt: &str) -> Result<Option<String>> {
 
 fn print_apply_outcome(outcome: &ApplyOutcome) {
     println!("{}", outcome.message);
+    if outcome.dry_run
+        && let Some(content) = outcome
+            .details
+            .as_ref()
+            .and_then(|details| details.get("content"))
+            .and_then(Value::as_str)
+    {
+        println!("\n{content}");
+    }
     for warning in &outcome.warnings {
         println!("  Warning: {warning}");
     }
@@ -1427,7 +1425,7 @@ fn load_all_skills(db: &Database) -> Result<Vec<crate::storage::sqlite::SkillRec
         if batch.is_empty() {
             break;
         }
-        results.extend(batch);
+        results.extend(batch.into_iter().filter(|skill| !skill.is_deprecated));
         offset += limit;
     }
     Ok(results)
@@ -1447,7 +1445,12 @@ fn analyze_similarity(
     name_map: &HashMap<String, String>,
     args: &AnalyzeArgs,
 ) -> Result<Vec<SimilarityCandidate>> {
-    let embeddings = ctx.db.get_all_embeddings()?;
+    let embeddings: Vec<_> = ctx
+        .db
+        .get_all_embeddings()?
+        .into_iter()
+        .filter(|(id, _)| name_map.contains_key(id))
+        .collect();
     if embeddings.len() < 2 {
         return Ok(Vec::new());
     }
@@ -1661,6 +1664,9 @@ fn emit_beads(
     let mut index = 1usize;
 
     for proposal in merge {
+        if proposal.blocked_reason.is_some() {
+            continue;
+        }
         let title = format!(
             "ms-prune-{:03}: Merge {} + {}",
             index, proposal.sources[0], proposal.sources[1]
