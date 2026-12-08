@@ -1789,6 +1789,310 @@ fn coordinated_updates_reject_incompatible_versions_and_preserve_source_pins() -
 }
 
 #[test]
+fn coordinated_updates_expand_unchanged_selective_prerequisites_without_reinstalling_them()
+-> Result<()> {
+    use ms::bundler::{BundleInfo, BundleManifest, BundlePackage, BundledSkill};
+
+    fn write_base(
+        directory: &std::path::Path,
+        specs: &[ms::core::SkillSpec],
+        dependencies: Vec<ms::bundler::BundleDependency>,
+    ) -> Result<std::path::PathBuf> {
+        std::fs::create_dir_all(directory)?;
+        let manifest = BundleManifest {
+            bundle: BundleInfo {
+                id: "pinned-base".into(),
+                name: "Pinned base".into(),
+                version: "1.0.0".into(),
+                description: None,
+                authors: Vec::new(),
+                license: None,
+                repository: None,
+                keywords: Vec::new(),
+                ms_version: None,
+            },
+            skills: specs
+                .iter()
+                .map(|spec| BundledSkill {
+                    name: spec.metadata.id.clone(),
+                    path: std::path::Path::new("skills/by-id").join(&spec.metadata.id),
+                    version: Some(spec.metadata.version.clone()),
+                    hash: None,
+                    optional: false,
+                })
+                .collect(),
+            dependencies,
+            checksum: None,
+            signatures: Vec::new(),
+        };
+        let files = specs
+            .iter()
+            .map(|spec| {
+                Ok((
+                    spec.metadata.id.clone(),
+                    vec![
+                        (
+                            std::path::PathBuf::from("SKILL.md"),
+                            ms::core::spec_lens::compile_markdown(spec).into_bytes(),
+                        ),
+                        (
+                            std::path::PathBuf::from("skill.spec.json"),
+                            serde_json::to_vec_pretty(spec)?,
+                        ),
+                    ],
+                ))
+            })
+            .collect::<Result<std::collections::HashMap<_, _>>>()?;
+        let package = BundlePackage::build_from_files(manifest, &files)?;
+        let path = directory.join("pinned-base.msb");
+        std::fs::write(&path, package.to_bytes()?)?;
+        Ok(path)
+    }
+
+    let mut fixture = E2EFixture::new("coordinated_unchanged_selection");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "initialize unchanged prerequisite expansion");
+    let directory = fixture.root.join("packages");
+    let specs = [
+        portable_bundle_spec("chosen"),
+        portable_bundle_spec("needed"),
+        portable_bundle_spec("unrelated"),
+    ];
+    let base_source = write_base(&directory, &specs, vec![])?;
+    let original_package = std::fs::read(&base_source)?;
+    let installed = fixture.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        base_source.to_str().unwrap(),
+        "--skills",
+        "chosen",
+    ]);
+    fixture.assert_success(&installed, "select only the original prerequisite member");
+    assert_eq!(installed.json()["installed"], serde_json::json!(["chosen"]));
+    let consumer_source = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        None,
+        vec![],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", consumer_source.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install first consumer generation");
+
+    let archive = fixture.ms_root.join("archive");
+    let registry_path = archive.join("bundles/installed_bundles.json");
+    let registry_before = std::fs::read(&registry_path)?;
+    let base_before = ms::bundler::BundleRegistry::open(&archive)?
+        .get("pinned-base")
+        .unwrap()
+        .clone();
+    let chosen_path = archive.join("skills/by-id/chosen/SKILL.md");
+    let mut local_edit = std::fs::read(&chosen_path)?;
+    local_edit.extend_from_slice(b"\nKeep this local selected-member edit.\n");
+    std::fs::write(&chosen_path, &local_edit)?;
+    let consumer_path = archive.join("skills/by-id/consumer-rules/SKILL.md");
+    let consumer_before = std::fs::read(&consumer_path)?;
+    let repository = git2::Repository::open(&archive)?;
+    let head_before = repository.head()?.peel_to_commit()?.id();
+    let chosen_tree_before = repository
+        .find_commit(head_before)?
+        .tree()?
+        .get_path(std::path::Path::new("skills/by-id/chosen"))?
+        .id();
+    let dependencies = vec![bundle_dependency(
+        "pinned-base",
+        "^1",
+        Some("nonexistent-alternate-source.msb"),
+        false,
+    )];
+    write_dependency_bundle(
+        &directory,
+        "consumer",
+        "2.0.0",
+        "consumer-rules",
+        Some("needed"),
+        dependencies.clone(),
+    )?;
+
+    // The recorded package identity protects missing-member expansion even
+    // when a configured file source has been repacked without a new version.
+    let mut repacked = specs.clone();
+    repacked[1].sections[0].blocks[0].content = "Unexpected repacked instructions".into();
+    write_base(&directory, &repacked, vec![])?;
+    let rejected = fixture.run_ms(&["--robot", "bundle", "update", "--all", "--force"]);
+    assert!(!rejected.success);
+    assert!(
+        format!("{}{}", rejected.stdout, rejected.stderr)
+            .contains("changed without a version change")
+    );
+    assert_eq!(std::fs::read(&registry_path)?, registry_before);
+    assert_eq!(std::fs::read(&chosen_path)?, local_edit);
+    assert_eq!(std::fs::read(&consumer_path)?, consumer_before);
+    assert!(!archive.join("skills/by-id/needed").exists());
+    assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+    std::fs::write(&base_source, original_package)?;
+
+    // A legacy registration without an original package identity must also
+    // refuse same-version expansion, including when --force is requested.
+    let mut legacy = base_before.clone();
+    legacy.checksum = None;
+    ms::bundler::BundleRegistry::open(&archive)?.register(legacy)?;
+    let legacy_registry = std::fs::read(&registry_path)?;
+    let rejected = fixture.run_ms(&["--robot", "bundle", "update", "--all", "--force"]);
+    assert!(!rejected.success);
+    assert!(
+        format!("{}{}", rejected.stdout, rejected.stderr)
+            .contains("without a recorded package checksum")
+    );
+    assert_eq!(std::fs::read(&registry_path)?, legacy_registry);
+    assert_eq!(std::fs::read(&chosen_path)?, local_edit);
+    assert_eq!(std::fs::read(&consumer_path)?, consumer_before);
+    assert!(!archive.join("skills/by-id/needed").exists());
+    assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+    std::fs::write(&registry_path, &registry_before)?;
+
+    for options in [vec![], vec!["--all", "--check"], vec!["--all", "--dry-run"]] {
+        let mut command = vec!["--robot", "bundle", "update"];
+        command.extend(options);
+        let preview = fixture.run_ms(&command);
+        fixture.assert_success(
+            &preview,
+            "preview additional same-version prerequisite member",
+        );
+        let report = preview.json();
+        let updates = report["updates"].as_array().unwrap();
+        let base = updates
+            .iter()
+            .find(|item| item["bundle_id"] == "pinned-base")
+            .unwrap();
+        assert_eq!(base["update_available"], false);
+        assert_eq!(base["applied"], false);
+        let consumer = updates
+            .iter()
+            .find(|item| item["bundle_id"] == "consumer")
+            .unwrap();
+        assert!(
+            consumer["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dependency| {
+                    dependency["bundle_id"] == "pinned-base"
+                        && dependency["action"] == "expand_selection"
+                        && dependency["applied"] == false
+                })
+        );
+        assert_eq!(std::fs::read(&registry_path)?, registry_before);
+        assert_eq!(std::fs::read(&chosen_path)?, local_edit);
+        assert_eq!(std::fs::read(&consumer_path)?, consumer_before);
+        assert!(!archive.join("skills/by-id/needed").exists());
+        assert!(!archive.join("skills/by-id/unrelated").exists());
+        assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+    }
+
+    // No --force: existing selected bytes are not part of this publication.
+    let applied = fixture.run_ms(&["--robot", "bundle", "update", "--all"]);
+    fixture.assert_success(
+        &applied,
+        "add the needed member from the original pinned release",
+    );
+    let report = applied.json();
+    let updates = report["updates"].as_array().unwrap();
+    let base = updates
+        .iter()
+        .find(|item| item["bundle_id"] == "pinned-base")
+        .unwrap();
+    assert_eq!(base["update_available"], false);
+    assert_eq!(base["applied"], true);
+    let registry = ms::bundler::BundleRegistry::open(&archive)?;
+    let expanded = registry.get("pinned-base").unwrap();
+    assert_eq!(expanded.version, "1.0.0");
+    assert_eq!(expanded.source.to_string(), base_before.source.to_string());
+    assert_eq!(expanded.checksum, base_before.checksum);
+    assert_eq!(expanded.skills, ["chosen", "needed"]);
+    assert!(expanded.selected_skills_only);
+    assert_eq!(std::fs::read(&chosen_path)?, local_edit);
+    assert!(!archive.join("skills/by-id/unrelated").exists());
+    let needed_path = archive.join("skills/by-id/needed/SKILL.md");
+    let needed_before = std::fs::read(&needed_path)?;
+    let head_after = repository.head()?.peel_to_commit()?;
+    assert_eq!(head_after.parent_count(), 1);
+    assert_eq!(head_after.parent_id(0)?, head_before);
+    assert_eq!(
+        head_after
+            .tree()?
+            .get_path(std::path::Path::new("skills/by-id/chosen"))?
+            .id(),
+        chosen_tree_before,
+        "the batch must not commit unrelated local selected-member edits"
+    );
+    let expanded_record = serde_json::to_value(expanded)?;
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer-rules",
+        "--complete",
+        "--no-track",
+    ]);
+    fixture.assert_success(&loaded, "resolve the newly installed prerequisite member");
+    assert!(
+        loaded
+            .stdout
+            .contains("Follow the portable needed procedure.")
+    );
+
+    // Once all referenced members exist, reuse current committed specs and the
+    // installed dependency graph. Repacked unused input must not cause a
+    // reinstall, change registry metadata, or introduce new dependencies.
+    repacked[1].extends = Some("unavailable-repacked-parent".into());
+    write_base(
+        &directory,
+        &repacked,
+        vec![bundle_dependency(
+            "unwanted",
+            "^1",
+            Some("missing.msb"),
+            false,
+        )],
+    )?;
+    write_dependency_bundle(
+        &directory,
+        "consumer",
+        "3.0.0",
+        "consumer-rules",
+        Some("needed"),
+        dependencies,
+    )?;
+    let updated = fixture.run_ms(&["--robot", "bundle", "update", "--all"]);
+    fixture.assert_success(
+        &updated,
+        "reuse the complete existing selective prerequisite",
+    );
+    let report = updated.json();
+    let base = report["updates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["bundle_id"] == "pinned-base")
+        .unwrap();
+    assert_eq!(base["update_available"], false);
+    assert_eq!(base["applied"], false);
+    let registry = ms::bundler::BundleRegistry::open(&archive)?;
+    assert_eq!(
+        serde_json::to_value(registry.get("pinned-base").unwrap())?,
+        expanded_record
+    );
+    assert_eq!(registry.get("consumer").unwrap().version, "3.0.0");
+    assert_eq!(std::fs::read(&chosen_path)?, local_edit);
+    assert_eq!(std::fs::read(&needed_path)?, needed_before);
+    assert!(!archive.join("skills/by-id/unrelated").exists());
+    assert!(registry.get("unwanted").is_none());
+    Ok(())
+}
+
+#[test]
 fn coordinated_updates_stop_the_entire_set_on_local_conflicts() -> Result<()> {
     let mut fixture = E2EFixture::new("coordinated_local_conflicts");
     let initialized = fixture.init();

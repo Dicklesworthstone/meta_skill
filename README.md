@@ -814,6 +814,11 @@ prerequisites while leaving unrelated members uninstalled. Newly introduced
 prerequisites are included on update. All-skills installs and updates also
 validate every member's prerequisites before publication. Existing signature
 checks, ownership checks, local-change conflicts, and dry-run behavior still apply.
+When an updated dependent needs another member of an unchanged selective
+prerequisite bundle, coordinated updates add the required members while preserving
+that bundle's installed files, including local edits. This expansion uses the
+configured source and checks its saved package checksum to reject changed content
+under the installed version.
 
 An unnamed update preview and `update --all` resolve the final dependency graph
 using each installed bundle's configured source. A prerequisite and its dependent

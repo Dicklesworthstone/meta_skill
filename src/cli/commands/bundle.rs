@@ -1224,11 +1224,28 @@ impl DependencyPlanner<'_> {
         }
         self.versions.insert(info.id.clone(), version);
         self.visiting.push(info.id.clone());
-        self.visit_dependencies(
-            &candidate.package.manifest.dependencies,
-            &candidate.dependency_base,
-            &info.id,
-        )?;
+        if let Some(installed) = installed
+            .as_ref()
+            .filter(|installed| !validate_all_skills && installed.version == info.version)
+        {
+            // Reusing an installed release must not adopt repacked upstream
+            // metadata. Its original package identity is checked if the skill
+            // closure actually needs to add a missing member from that release.
+            self.visit_dependencies(
+                &installed.dependencies,
+                installed
+                    .dependency_base
+                    .as_ref()
+                    .unwrap_or(&installed.source),
+                &info.id,
+            )?;
+        } else {
+            self.visit_dependencies(
+                &candidate.package.manifest.dependencies,
+                &candidate.dependency_base,
+                &info.id,
+            )?;
+        }
         self.visiting.pop();
         self.plan.reports.push(DependencyReport {
             bundle_id: info.id.clone(),
@@ -1677,7 +1694,7 @@ fn expand_bundle_skill_selection(
     } else {
         selected.to_vec()
     };
-    let closure = expand_bundle_package_selection(ctx, &packages, &initial)?;
+    let closure = expand_bundle_package_selection(ctx, &packages, &initial, &HashSet::new())?;
     if selected.is_empty() {
         Ok(Vec::new())
     } else {
@@ -1700,6 +1717,7 @@ fn expand_bundle_package_selection(
     ctx: &AppContext,
     packages: &[&BundlePackage],
     selected: &[String],
+    preserve_committed: &HashSet<String>,
 ) -> Result<BTreeSet<String>> {
     use crate::core::dependencies::{
         DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel,
@@ -1720,6 +1738,11 @@ fn expand_bundle_package_selection(
                     "multiple candidate bundles provide skill {}",
                     skill.name
                 )));
+            }
+            // Unchanged selective prerequisites contribute missing members,
+            // while their existing selections retain the current committed spec.
+            if preserve_committed.contains(&skill.name) {
+                continue;
             }
             match bundle_skill_spec(package, skill) {
                 Ok(spec) => {
@@ -2829,22 +2852,25 @@ fn coordinated_updates(
             skipped_reason: None,
             error: None,
         });
-        if newer {
+        if newer || (installed.selected_skills_only && version == &installed.version) {
             candidates.insert(installed.id.clone(), candidate);
         }
     }
-    if candidates.is_empty() {
-        return Ok(updates);
-    }
-    let roots: Vec<_> = candidates
+    // Same-version selective candidates are available only to a newer root's
+    // dependency traversal; they must not trigger a reinstall on their own.
+    let roots: Vec<_> = updates
         .iter()
-        .map(|(id, candidate)| crate::bundler::BundleDependency {
-            id: id.clone(),
-            version: format!("={}", candidate.package.manifest.bundle.version),
+        .filter(|item| item.update_available)
+        .map(|item| crate::bundler::BundleDependency {
+            id: item.bundle_id.clone(),
+            version: format!("={}", item.available_version.as_deref().unwrap()),
             optional: false,
             source: None,
         })
         .collect();
+    if roots.is_empty() {
+        return Ok(updates);
+    }
     let mut planner = DependencyPlanner {
         ctx,
         registry,
@@ -2859,7 +2885,7 @@ fn coordinated_updates(
     for root in roots {
         planner.visit_dependency(&root, &registry.get(&root.id).unwrap().source, "update_all")?;
     }
-    let plan = planner.plan;
+    let mut plan = planner.plan;
     let changed = plan
         .pending
         .iter()
@@ -2876,13 +2902,18 @@ fn coordinated_updates(
         .collect();
     let mut initial = Vec::new();
     let mut selective = Vec::new();
+    let mut preserve_committed = HashSet::new();
     for entry in &plan.pending {
         let preserve_selection = entry.installed.as_ref().is_some_and(|installed| {
             installed.selected_skills_only && selected_roots.contains(installed.id.as_str())
         });
         selective.push(preserve_selection);
         if preserve_selection {
-            initial.extend(entry.installed.as_ref().unwrap().skills.iter().cloned());
+            let installed = entry.installed.as_ref().unwrap();
+            initial.extend(installed.skills.iter().cloned());
+            if installed.version == entry.candidate.package.manifest.bundle.version {
+                preserve_committed.extend(installed.skills.iter().cloned());
+            }
         } else {
             initial.extend(
                 entry
@@ -2900,16 +2931,17 @@ fn coordinated_updates(
         .iter()
         .map(|entry| &entry.candidate.package)
         .collect::<Vec<_>>();
-    let closure = expand_bundle_package_selection(ctx, &packages, &initial)?;
+    let closure = expand_bundle_package_selection(ctx, &packages, &initial, &preserve_committed)?;
     let selections = plan
         .pending
         .iter()
         .zip(&selective)
         .map(|(entry, selective)| {
             if !selective {
-                return Vec::new();
+                return Ok(Vec::new());
             }
-            let mut selected = entry.installed.as_ref().unwrap().skills.clone();
+            let installed = entry.installed.as_ref().unwrap();
+            let mut selected = installed.skills.clone();
             selected.extend(
                 entry
                     .candidate
@@ -2922,15 +2954,62 @@ fn coordinated_updates(
             );
             selected.sort();
             selected.dedup();
-            selected
+            if installed.version == entry.candidate.package.manifest.bundle.version {
+                selected.retain(|id| !installed.skills.contains(id));
+                if !selected.is_empty() {
+                    let checksum = installed.checksum.as_ref().ok_or_else(|| {
+                        MsError::ValidationFailed(format!(
+                            "cannot expand bundle {} without a recorded package checksum. Publish a new bundle version",
+                            installed.id
+                        ))
+                    })?;
+                    if Some(checksum) != entry.candidate.package.manifest.checksum.as_ref() {
+                        return Err(MsError::ValidationFailed(format!(
+                            "bundle {} changed without a version change; cannot expand its installed selection. Publish a new bundle version",
+                            installed.id
+                        )));
+                    }
+                }
+            }
+            Ok(selected)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // An empty selection normally means all package members. Exclude unchanged
+    // no-ops before that sentinel can accidentally reinstall the entire bundle.
+    let active = plan
+        .pending
+        .iter()
+        .zip(&selections)
+        .filter(|(entry, selected)| {
+            !selected.is_empty()
+                || !entry.installed.as_ref().is_some_and(|installed| {
+                    installed.version == entry.candidate.package.manifest.bundle.version
+                })
         })
         .collect::<Vec<_>>();
+    let changed: HashSet<_> = active
+        .iter()
+        .map(|(entry, _)| entry.candidate.package.manifest.bundle.id.clone())
+        .collect();
+    for report in &mut plan.reports {
+        if report.action == "update"
+            && registry.get(&report.bundle_id).is_some_and(|installed| {
+                report.version.as_deref() == Some(installed.version.as_str())
+            })
+        {
+            report.action = if changed.contains(&report.bundle_id) {
+                "expand_selection"
+            } else {
+                "already_installed"
+            };
+        }
+    }
 
     let mut owners = HashMap::new();
     let mut destinations = installed_bundle_destinations(ctx, registry)?;
     let mut prepared = Vec::new();
     let mut blocked = false;
-    for (entry, selection) in plan.pending.iter().zip(&selections) {
+    for (entry, selection) in &active {
         validate_bundle_destinations(
             ctx,
             registry,
@@ -2940,10 +3019,19 @@ fn coordinated_updates(
             &mut owners,
             &mut destinations,
         )?;
-        let update = match &entry.installed {
+        let mut update = match &entry.installed {
             Some(installed) => prepare_bundle_update(ctx, installed, &entry.candidate, selection)?,
             None => prepare_new_bundle(ctx, &entry.candidate, selection)?,
         };
+        if let Some(installed) = entry.installed.as_ref().filter(|installed| {
+            installed.version == entry.candidate.package.manifest.bundle.version
+        }) {
+            // The dependency graph was planned from the installed release.
+            // Expanding its selection must preserve those exact selectors.
+            update.bundle.source = installed.source.clone();
+            update.bundle.dependencies = installed.dependencies.clone();
+            update.bundle.dependency_base = installed.dependency_base.clone();
+        }
         let explicitly_selected = selected_roots.contains(update.bundle.id.as_str());
         blocked |= !update.conflicts.is_empty() && !(args.force && explicitly_selected);
         if let Some(item) = updates
@@ -2955,10 +3043,8 @@ fn coordinated_updates(
         }
         prepared.push(update);
     }
-    let resolution = plan
-        .pending
+    let resolution = active
         .iter()
-        .zip(&selections)
         .map(|(entry, selected)| (&entry.candidate.package, selected.as_slice()))
         .collect::<Vec<_>>();
     preflight_bundle_resolution(ctx, &resolution)?;
@@ -2967,7 +3053,7 @@ fn coordinated_updates(
     }
     if blocked || args.check || args.dry_run || !args.all {
         for item in &mut updates {
-            if item.update_available {
+            if changed.contains(&item.bundle_id) {
                 item.skipped_reason = Some(
                     if blocked {
                         if item.conflicts.is_empty() {
@@ -2987,7 +3073,7 @@ fn coordinated_updates(
 
     ctx.require_writable_search()?;
     let mut publications = Vec::new();
-    for (entry, update) in plan.pending.iter().zip(prepared) {
+    for ((entry, _), update) in active.iter().zip(prepared) {
         let layer = if entry.installed.is_none() {
             Some(coordinated_dependency_layer(
                 ctx,
@@ -3012,9 +3098,9 @@ fn coordinated_updates(
     publication.seal()?;
     resume_publication(ctx, publication)?;
     for item in &mut updates {
-        item.applied = item.update_available;
+        item.applied = changed.contains(&item.bundle_id);
         for dependency in &mut item.dependencies {
-            dependency.applied = changed.contains_key(&dependency.bundle_id);
+            dependency.applied = changed.contains(&dependency.bundle_id);
         }
     }
     Ok(updates)
@@ -3035,7 +3121,16 @@ fn coordinated_dependency_reports(
             .pending
             .iter()
             .find(|entry| entry.candidate.package.manifest.bundle.id == id)
-            .map(|entry| entry.candidate.package.manifest.dependencies.as_slice())
+            .map(|entry| {
+                entry
+                    .installed
+                    .as_ref()
+                    .filter(|installed| {
+                        installed.version == entry.candidate.package.manifest.bundle.version
+                    })
+                    .map(|installed| installed.dependencies.as_slice())
+                    .unwrap_or_else(|| entry.candidate.package.manifest.dependencies.as_slice())
+            })
             .or_else(|| {
                 registry
                     .get(&id)
