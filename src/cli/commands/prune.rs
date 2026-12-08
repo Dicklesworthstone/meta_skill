@@ -6,6 +6,7 @@
 //! candidates (proposal-first; no destructive actions).
 
 mod merge;
+mod split;
 
 use clap::{Args, Subcommand};
 use colored::Colorize;
@@ -19,7 +20,7 @@ use crate::app::AppContext;
 use crate::beads::{BeadsClient, CreateIssueRequest, IssueType, Priority};
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_human};
-use crate::core::spec_lens::{compile_markdown, parse_markdown};
+use crate::core::spec_lens::parse_markdown;
 use crate::error::{MsError, Result};
 use crate::search::embeddings::VectorIndex;
 use crate::security::SafetyGate;
@@ -61,7 +62,7 @@ pub enum PruneCommand {
     /// Analyze skills for pruning candidates
     Analyze(AnalyzeArgs),
 
-    /// Propose prune actions (merge/deprecate)
+    /// Propose prune actions (merge/deprecate/split)
     Proposals(AnalyzeArgs),
 
     /// Review proposals interactively
@@ -139,6 +140,10 @@ pub struct ApplyArgs {
     /// New result skill ID for merge (defaults to <first-source>-merged)
     #[arg(long)]
     pub target: Option<String>,
+
+    /// Number of children for a new split (a saved proposal keeps its count)
+    #[arg(long)]
+    pub children: Option<usize>,
 
     /// Optional reason override
     #[arg(long)]
@@ -388,6 +393,8 @@ struct SplitProposal {
     children: Vec<SplitChildDraft>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     draft_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -608,27 +615,24 @@ fn build_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Resul
         split.truncate(args.limit);
     }
     for proposal in &mut split {
-        let draft_paths =
-            split_draft_paths(&ctx.ms_root, &proposal.skill_id, proposal.children.len());
-        proposal.draft_paths = draft_paths
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-        if !dry_run {
-            let Some(skill) = ctx.db.get_skill(&proposal.skill_id)? else {
-                return Err(MsError::SkillNotFound(format!(
-                    "skill not found: {}",
-                    proposal.skill_id
-                )));
-            };
-            let specs =
-                split_specs_from_skill(&skill, proposal.children.len(), Some(&proposal.rationale))?;
-            for (idx, spec) in specs.into_iter().enumerate() {
-                let draft = compile_markdown(&spec);
-                if let Some(path) = draft_paths.get(idx) {
-                    write_draft(path, &draft)?;
-                }
+        match split::prepare(
+            ctx,
+            &proposal.skill_id,
+            proposal.children.len(),
+            Some(&proposal.rationale),
+            dry_run,
+        ) {
+            Ok((children, drafts)) => {
+                proposal.children = children;
+                proposal.draft_paths = drafts
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
             }
+            Err(error) if merge_proposal_blocker(&error) => {
+                proposal.blocked_reason = Some(error.to_string());
+            }
+            Err(error) => return Err(error),
         }
     }
     for proposal in &split {
@@ -767,6 +771,9 @@ fn run_proposals(ctx: &AppContext, args: &AnalyzeArgs, dry_run: bool) -> Result<
             if let Some(path) = proposal.draft_paths.first() {
                 line.push_str(&format!(" (draft: {path})"));
             }
+            if let Some(reason) = &proposal.blocked_reason {
+                line.push_str(&format!(" (blocked: {reason})"));
+            }
             layout.bullet(&line);
         }
     }
@@ -892,6 +899,10 @@ fn run_review(ctx: &AppContext, args: &ReviewArgs, dry_run: bool) -> Result<()> 
     }
 
     for proposal in &proposals.split {
+        if let Some(reason) = &proposal.blocked_reason {
+            println!("\nSplit {}: blocked: {reason}", proposal.skill_id);
+            continue;
+        }
         if !review_source_is_active(ctx, &proposal.skill_id)? {
             continue;
         }
@@ -900,12 +911,28 @@ fn run_review(ctx: &AppContext, args: &ReviewArgs, dry_run: bool) -> Result<()> 
             proposal.name, proposal.skill_id, proposal.rationale
         );
         println!("  Children: {}", proposal.children.len());
+        let preview = match apply_split(
+            ctx,
+            &proposal.skill_id,
+            Some(proposal.children.len()),
+            None,
+            false,
+            true,
+        ) {
+            Ok(preview) => preview,
+            Err(error) if merge_proposal_blocker(&error) => {
+                println!("  Blocked: {error}");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        print_apply_outcome(&preview);
         if prompt_yes_no("Apply split? [y/N] ")? {
             let outcome = apply_split(
                 ctx,
                 &proposal.skill_id,
                 Some(proposal.children.len()),
-                Some(proposal.rationale.as_str()),
+                None,
                 true,
                 dry_run,
             )?;
@@ -924,6 +951,11 @@ fn run_apply(ctx: &AppContext, args: &ApplyArgs, dry_run: bool) -> Result<()> {
     }
 
     let spec = parse_proposal_spec(&args.proposal)?;
+    if args.children.is_some() && !matches!(&spec, ProposalSpec::Split { .. }) {
+        return Err(MsError::ValidationFailed(
+            "--children is only valid for split proposals".into(),
+        ));
+    }
     let outcome = match spec {
         ProposalSpec::Merge { sources } => apply_merge(
             ctx,
@@ -944,7 +976,7 @@ fn run_apply(ctx: &AppContext, args: &ApplyArgs, dry_run: bool) -> Result<()> {
         ProposalSpec::Split { skill_id } => apply_split(
             ctx,
             &skill_id,
-            None,
+            args.children,
             args.reason.as_deref(),
             args.approve,
             dry_run,
@@ -1034,40 +1066,6 @@ fn parse_proposal_spec(input: &str) -> Result<ProposalSpec> {
             "unknown proposal type: {other}"
         ))),
     }
-}
-
-fn split_specs_from_skill(
-    skill: &crate::storage::sqlite::SkillRecord,
-    child_count: usize,
-    reason: Option<&str>,
-) -> Result<Vec<crate::core::SkillSpec>> {
-    let spec = parse_markdown(&skill.body)
-        .map_err(|e| MsError::ValidationFailed(format!("failed to parse {}: {}", skill.id, e)))?;
-    if spec.sections.len() < 2 {
-        return Err(MsError::ValidationFailed(
-            "not enough sections to split".to_string(),
-        ));
-    }
-
-    let child_count = child_count.max(2).min(spec.sections.len());
-    let chunk_size = spec.sections.len().div_ceil(child_count);
-    let mut specs = Vec::new();
-    for (idx, chunk) in spec.sections.chunks(chunk_size).enumerate() {
-        let mut child_spec = spec.clone();
-        child_spec.sections = chunk.to_vec();
-        child_spec.metadata.id = format!("{}-part-{}", skill.id, idx + 1);
-        child_spec.metadata.name = format!("{} (Part {})", skill.name, idx + 1);
-        let mut description = format!("Split from {}", skill.id);
-        if let Some(note) = reason {
-            let note = note.trim();
-            if !note.is_empty() {
-                description = format!("{description}. {note}");
-            }
-        }
-        child_spec.metadata.description = description;
-        specs.push(child_spec);
-    }
-    Ok(specs)
 }
 
 fn apply_deprecate(
@@ -1186,43 +1184,7 @@ fn apply_split(
     _approve: bool,
     dry_run: bool,
 ) -> Result<ApplyOutcome> {
-    let Some(skill) = ctx.db.get_skill(skill_id)? else {
-        return Err(MsError::SkillNotFound(format!(
-            "skill not found: {skill_id}"
-        )));
-    };
-    let mut drafts = Vec::new();
-    let section_count = parse_markdown(&skill.body)
-        .map_err(|e| MsError::ValidationFailed(format!("failed to parse {skill_id}: {e}")))?
-        .sections
-        .len();
-    let child_count = child_count_override
-        .filter(|c| *c >= 2)
-        .unwrap_or_else(|| split_child_count(section_count, 3));
-    let child_specs = split_specs_from_skill(&skill, child_count, reason)?;
-    let draft_paths = split_draft_paths(&ctx.ms_root, skill_id, child_specs.len());
-    for (idx, child_spec) in child_specs.into_iter().enumerate() {
-        let draft = compile_markdown(&child_spec);
-        if let Some(path) = draft_paths.get(idx) {
-            if !dry_run {
-                write_draft(path, &draft)?;
-            }
-            drafts.push(path.clone());
-        }
-    }
-
-    Ok(ApplyOutcome {
-        action: "split".to_string(),
-        dry_run,
-        message: if dry_run {
-            format!("Would create {} split drafts", drafts.len())
-        } else {
-            format!("Created {} split drafts", drafts.len())
-        },
-        drafts,
-        warnings: Vec::new(),
-        details: Some(json!({"published": false, "draft_only": true})),
-    })
+    split::apply(ctx, skill_id, child_count_override, reason, dry_run)
 }
 
 fn proposals_dir(ms_root: &PathBuf) -> PathBuf {
@@ -1245,17 +1207,6 @@ fn split_draft_paths(ms_root: &PathBuf, skill_id: &str, count: usize) -> Vec<Pat
         paths.push(proposals_dir(ms_root).join(draft_name));
     }
     paths
-}
-
-fn write_draft(path: &PathBuf, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            MsError::Config(format!("create proposals dir {}: {err}", parent.display()))
-        })?;
-    }
-    std::fs::write(path, content)
-        .map_err(|err| MsError::Config(format!("write proposal {}: {err}", path.display())))?;
-    Ok(())
 }
 
 fn safe_filename(input: &str) -> String {
@@ -1527,6 +1478,7 @@ fn analyze_splits(
             rationale,
             children,
             draft_paths: Vec::new(),
+            blocked_reason: None,
         });
     }
     Ok(proposals)

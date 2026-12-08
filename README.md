@@ -1052,10 +1052,11 @@ ms version restore rust-error-handling <revision> --approve # Restore that compl
 ms migrate                           # Upgrade skill spec versions
 ms prune list                        # List prunable data
 ms prune analyze                     # Analyze pruning candidates
-ms prune proposals                   # Propose merge/deprecate actions
+ms prune proposals                   # Propose merge/deprecate/split actions
 ms prune proposals --emit-beads      # Emit beads issues for proposals
 ms prune review                      # Interactive proposal review
 ms prune apply merge:a,b --approve   # Publish an approved merge
+ms prune apply split:broad-skill --approve # Publish reviewed, focused children
 ms prune purge all --older-than 30 --approve
 ms validate rust-error-handling      # Schema validation
 ms validate rust-error-handling --ubs  # With static analysis
@@ -1083,8 +1084,31 @@ redirected to the result. Search and complete loads use the published package,
 including after reindexing. Repeated proposal generation preserves your draft;
 an interrupted publication can resume with the same apply command. Changed
 sources, changed results, incompatible companions, and broken dependencies or
-composition block publication instead of being silently overwritten. Split
-proposals currently produce review drafts only.
+composition block publication instead of being silently overwritten.
+
+Split proposals also include frozen canonical snapshots and editable Markdown
+drafts. Review the reported child drafts, then publish the entire set together:
+
+```bash
+ms prune proposals
+ms prune --dry-run apply split:broad-skill
+ms prune apply split:broad-skill --approve
+ms load broad-skill-part-1 --complete
+```
+
+For a new split, `--children 4` requests four focused packages; a saved proposal
+keeps its original child count. Children retain prerequisite instructions, policy
+guards, inherited composition, applicable evidence, and companion files. Their
+capabilities can be reviewed independently. Publication validates all children
+and their dependency graph before committing them in one transaction, then
+refreshes search. Source or composition changes, occupied child IDs, and invalid
+review drafts block the batch. Interrupted publication resumes the frozen batch;
+retries preserve later edits and never recreate deliberately deleted children.
+
+The original skill stays active, so its aliases and existing dependents keep
+working. JSON reports `source_retained: true` and the published child IDs. After
+migrating consumers to the focused children, use the separate retirement command
+when an appropriate single replacement exists.
 
 Retire a skill with `ms prune apply deprecate:old-skill --replacement new-skill
 --approve`. Replacement aliases resolve to their canonical target. Retirement

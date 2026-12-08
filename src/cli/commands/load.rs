@@ -2301,6 +2301,21 @@ pub(super) struct DependencyReferences {
 }
 
 impl DependencyReferences {
+    /// Reuse exact-name and alias rules while reviewing new canonical packages
+    /// that will be published together and are not yet present in the index.
+    pub(super) fn after_publication(
+        ctx: &AppContext,
+        records: &[SkillRecord],
+        targets: &[String],
+    ) -> Result<Self> {
+        let mut references = Self::read(ctx, records)?;
+        for target in targets {
+            references.unavailable.remove(target);
+            references.canonical.insert(target.clone(), target.clone());
+        }
+        Ok(references)
+    }
+
     /// Reuse ordinary load's exact-name and capability rules while reviewing
     /// a retirement whose canonical redirects have not been committed yet.
     pub(super) fn after_retirement(

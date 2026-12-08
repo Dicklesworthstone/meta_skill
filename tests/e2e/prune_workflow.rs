@@ -9,6 +9,469 @@
 use super::fixture::E2EFixture;
 use ms::error::Result;
 
+mod split_publication {
+    use super::*;
+    use ms::core::spec_lens::compile_markdown;
+    use ms::core::{
+        BlockType, EvidenceCoverage, EvidenceLevel, EvidenceRef, SkillBlock, SkillEvidenceIndex,
+        SkillSection, SkillSpec,
+    };
+    use ms::storage::{Database, GitArchive};
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+
+    const SOURCE: &str = "broad-workflow";
+
+    fn write_spec(fixture: &mut E2EFixture, spec: &SkillSpec) -> Result<()> {
+        fixture.create_skill(&spec.metadata.id, &compile_markdown(spec))?;
+        fs::write(
+            fixture.skills_dirs["project"]
+                .join(&spec.metadata.id)
+                .join("skill.spec.json"),
+            serde_json::to_vec_pretty(spec)?,
+        )?;
+        Ok(())
+    }
+
+    fn setup(scenario: &str) -> Result<(E2EFixture, SkillSpec)> {
+        let mut fixture = E2EFixture::new(scenario);
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize split fixture");
+        fixture.create_skill(
+            "external-rulebook",
+            "---\nid: external-rulebook\nname: External Rulebook\ndescription: Prerequisite workflow\n---\n\n## Rules\n\n- Follow the external publication contract.\n",
+        )?;
+        let mut spec = SkillSpec::new(SOURCE, "Broad Workflow");
+        spec.metadata.description = "Prepare, extract, publish, recover, and audit skills".into();
+        spec.metadata.requires = vec!["external-rulebook".into()];
+        spec.metadata.provides = vec!["complete-broad-workflow".into()];
+        for (section, id, content) in [
+            (
+                "Safety",
+                "policy-guard",
+                "Preserve guardnebula before changing any package.",
+            ),
+            (
+                "Preparation",
+                "rule-prepare",
+                "::: requires policy-guard :::\nPrepare prerequisiteastrolabe before publication.",
+            ),
+            (
+                "Extraction",
+                "rule-extract",
+                "Extract extractionquasar from the original sessions.",
+            ),
+            (
+                "Publication",
+                "rule-publish",
+                "::: requires rule-prepare :::\nPublish publicationorion with its captured evidence.",
+            ),
+            (
+                "Recovery",
+                "rule-recover",
+                "::: requires rule-publish :::\nRecover recoverylyra from a durable checkpoint.",
+            ),
+            (
+                "Audit",
+                "rule-audit",
+                "Inspect originalauditnova after publishing the package.",
+            ),
+        ] {
+            spec.sections.push(SkillSection {
+                id: section.to_ascii_lowercase(),
+                title: section.into(),
+                blocks: vec![SkillBlock {
+                    id: id.into(),
+                    block_type: BlockType::Rule,
+                    content: content.into(),
+                }],
+            });
+        }
+        write_spec(&mut fixture, &spec)?;
+        let evidence = SkillEvidenceIndex {
+            rules: spec
+                .sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .map(|block| {
+                    (
+                        block.id.clone(),
+                        vec![EvidenceRef {
+                            session_id: format!("source-{}", block.id),
+                            message_range: (1, 2),
+                            snippet_hash: "a".repeat(64),
+                            excerpt: None,
+                            level: EvidenceLevel::Pointer,
+                            confidence: 0.9,
+                        }],
+                    )
+                })
+                .collect::<BTreeMap<_, _>>(),
+            coverage: EvidenceCoverage {
+                total_rules: 6,
+                rules_with_evidence: 6,
+                avg_confidence: 0.9,
+            },
+        };
+        let source = fixture.skills_dirs["project"].join(SOURCE);
+        fs::write(
+            source.join("evidence.json"),
+            serde_json::to_vec_pretty(&evidence)?,
+        )?;
+        fs::create_dir_all(source.join("scripts"))?;
+        fs::write(
+            source.join("scripts/publish.sh"),
+            "echo CAPTURED_SPLIT_COMPANION\n",
+        )?;
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(
+            &indexed,
+            "publish canonical split source and its prerequisite",
+        );
+        Ok((fixture, spec))
+    }
+
+    fn proposal(fixture: &mut E2EFixture) -> serde_json::Value {
+        let proposed = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "proposals",
+            "--split-min-sections",
+            "6",
+            "--min-usage",
+            "0",
+            "--max-quality",
+            "0",
+            "--similarity",
+            "1",
+        ]);
+        fixture.assert_success(&proposed, "prepare frozen split review drafts");
+        proposed.json()["proposals"]["split"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|proposal| proposal["skill_id"] == SOURCE)
+            .unwrap()
+            .clone()
+    }
+
+    fn drafts(proposal: &serde_json::Value) -> Vec<PathBuf> {
+        proposal["draft_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| PathBuf::from(path.as_str().unwrap()))
+            .collect()
+    }
+
+    fn apply(fixture: &mut E2EFixture) -> super::super::fixture::CommandOutput {
+        fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "split:broad-workflow",
+            "--approve",
+        ])
+    }
+
+    #[test]
+    fn reviewed_splits_publish_complete_focused_packages_and_preserve_existing_references()
+    -> Result<()> {
+        let (mut fixture, original) = setup("reviewed_split_publication")?;
+        let alias = fixture.run_ms(&["--robot", "alias", "add", "broad-short", "--target", SOURCE]);
+        fixture.assert_success(&alias, "alias the original broad skill");
+        fixture.create_skill(
+            "broad-dependent",
+            "---\nid: broad-dependent\nname: Broad Dependent\ndescription: Existing composed dependent\nextends: broad-short\n---\n\n## Dependent\n\nKeep the existing composed workflow.\n",
+        )?;
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index an existing dependent");
+        let proposed = proposal(&mut fixture);
+        assert!(proposed["blocked_reason"].is_null());
+        assert_eq!(proposed["children"].as_array().unwrap().len(), 2);
+        let drafts = drafts(&proposed);
+        let review =
+            fs::read_to_string(&drafts[1])?.replace("originalauditnova", "reviewedauditnova");
+        fs::write(&drafts[1], &review)?;
+        let repeated = proposal(&mut fixture);
+        assert_eq!(repeated["draft_paths"], proposed["draft_paths"]);
+        assert_eq!(fs::read_to_string(&drafts[1])?, review);
+
+        let preview = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "--dry-run",
+            "apply",
+            "split:broad-workflow",
+        ]);
+        fixture.assert_success(
+            &preview,
+            "preview reviewed split without publishing children",
+        );
+        assert_eq!(preview.json()["result"]["published"], false);
+        assert_eq!(preview.json()["result"]["source_retained"], true);
+        assert!(preview.stdout.contains("reviewedauditnova"));
+        assert!(
+            Database::open(fixture.ms_root.join("ms.db"))?
+                .get_skill("broad-workflow-part-1")?
+                .is_none()
+        );
+
+        let published = apply(&mut fixture);
+        fixture.assert_success(&published, "publish all reviewed children atomically");
+        assert_eq!(published.json()["result"]["published"], true);
+        assert_eq!(published.json()["result"]["source_retained"], true);
+        assert_eq!(published.json()["result"]["already_applied"], false);
+        let head = {
+            let db = Database::open(fixture.ms_root.join("ms.db"))?;
+            let archive = GitArchive::open(fixture.ms_root.join("archive"))?;
+            assert!(!db.get_skill(SOURCE)?.unwrap().is_deprecated);
+            assert_eq!(
+                db.resolve_alias("broad-short")?.unwrap().canonical_id,
+                SOURCE
+            );
+            assert_eq!(
+                serde_json::to_value(archive.read_committed_skill(SOURCE)?)?,
+                serde_json::to_value(Some(&original))?
+            );
+            let original_assets = serde_json::to_value(archive.read_committed_assets(SOURCE)?)?;
+            for id in ["broad-workflow-part-1", "broad-workflow-part-2"] {
+                assert!(!db.get_skill(id)?.unwrap().is_deprecated);
+                assert!(db.get_skill_origin(id)?.is_none());
+                let child = archive.read_committed_skill(id)?.unwrap();
+                assert!(child.metadata.provides.is_empty());
+                assert_eq!(child.metadata.requires, original.metadata.requires);
+                assert_eq!(
+                    serde_json::to_value(archive.read_committed_assets(id)?)?,
+                    original_assets
+                );
+                let evidence = archive.read_committed_evidence(id)?.unwrap();
+                assert_eq!(
+                    evidence.rules["policy-guard"][0].session_id,
+                    "source-policy-guard"
+                );
+                if id.ends_with('2') {
+                    assert!(evidence.rules["rule-audit"].is_empty());
+                    assert!(!evidence.rules["rule-prepare"].is_empty());
+                    assert!(!evidence.rules["rule-publish"].is_empty());
+                    assert!(!evidence.rules.contains_key("rule-extract"));
+                } else {
+                    assert!(!evidence.rules.contains_key("rule-audit"));
+                }
+            }
+            archive.repo().head()?.target()
+        };
+        let loaded = fixture.run_ms(&["--robot", "load", "broad-workflow-part-2", "--complete"]);
+        fixture.assert_success(
+            &loaded,
+            "load a focused child with guard, prerequisites, and companions",
+        );
+        for marker in [
+            "guardnebula",
+            "prerequisiteastrolabe",
+            "publicationorion",
+            "reviewedauditnova",
+            "CAPTURED_SPLIT_COMPANION",
+        ] {
+            assert!(loaded.stdout.contains(marker), "missing {marker}");
+        }
+        assert!(!loaded.stdout.contains("extractionquasar"));
+        for id in ["broad-short", "broad-dependent"] {
+            let loaded = fixture.run_ms(&["--robot", "load", id, "--complete"]);
+            fixture.assert_success(&loaded, "keep existing broad references intact");
+            assert!(loaded.stdout.contains("originalauditnova"));
+            assert!(!loaded.stdout.contains("reviewedauditnova"));
+        }
+        let search = fixture.run_ms(&["--robot", "search", "reviewedauditnova"]);
+        fixture.assert_success(
+            &search,
+            "find the reviewed child immediately after publication",
+        );
+        assert!(search.stdout.contains("broad-workflow-part-2"));
+
+        let retry = apply(&mut fixture);
+        fixture.assert_success(&retry, "repeat a completed split without republishing");
+        assert_eq!(retry.json()["result"]["already_applied"], true);
+        assert_eq!(
+            GitArchive::open(fixture.ms_root.join("archive"))?
+                .repo()
+                .head()?
+                .target(),
+            head
+        );
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(
+            &indexed,
+            "reindex with published children and preserved source",
+        );
+        let loaded = fixture.run_ms(&["--robot", "load", "broad-workflow-part-2", "--complete"]);
+        fixture.assert_success(&loaded, "preserve reviewed children through reindex");
+        assert!(loaded.stdout.contains("reviewedauditnova"));
+        assert_eq!(fs::read_to_string(&drafts[1])?, review);
+        Ok(())
+    }
+
+    #[test]
+    fn split_refuses_changed_sources_occupied_targets_and_invalid_review_before_publication()
+    -> Result<()> {
+        for failure in [
+            "source",
+            "companion",
+            "target",
+            "missing-block",
+            "dependency-cycle",
+            "child-id",
+            "whole-source-capability",
+        ] {
+            let (mut fixture, mut source) = setup(&format!("split_preflight_{failure}"))?;
+            let proposed = proposal(&mut fixture);
+            let paths = drafts(&proposed);
+            let plan: serde_json::Value = serde_json::from_slice(&fs::read(
+                fixture
+                    .ms_root
+                    .join("proposals/split-broad-workflow.plan.json"),
+            )?)?;
+            match failure {
+                "source" => {
+                    source.sections[0].blocks[0]
+                        .content
+                        .push_str(" Preserve laterauthorchange.");
+                    write_spec(&mut fixture, &source)?;
+                    let indexed = fixture.run_ms(&["--robot", "index"]);
+                    fixture.assert_success(&indexed, "publish a later source edit");
+                }
+                "companion" => {
+                    fs::write(
+                        fixture.skills_dirs["project"]
+                            .join(SOURCE)
+                            .join("scripts/publish.sh"),
+                        "echo later-companion\n",
+                    )?;
+                    let indexed = fixture.run_ms(&["--robot", "index"]);
+                    fixture.assert_success(&indexed, "publish a later companion-only edit");
+                }
+                "target" => {
+                    fixture.create_skill("broad-workflow-part-2", "---\nid: broad-workflow-part-2\nname: Existing unrelated package\ndescription: Preserve this package\n---\n\n## Rules\n\n- Keep unrelatedchildmarker.\n")?;
+                    let indexed = fixture.run_ms(&["--robot", "index"]);
+                    fixture.assert_success(&indexed, "publish a conflicting child ID");
+                }
+                _ => {
+                    let mut first: SkillSpec =
+                        serde_json::from_value(plan["children"][0]["spec"].clone())?;
+                    match failure {
+                        "missing-block" => {
+                            first.sections[0].blocks[0].content =
+                                "::: requires absent-block :::\nFollow this incomplete instruction."
+                                    .into()
+                        }
+                        "dependency-cycle" => {
+                            first.metadata.requires = vec!["broad-workflow-part-2".into()];
+                            let mut second: SkillSpec =
+                                serde_json::from_value(plan["children"][1]["spec"].clone())?;
+                            second.metadata.requires = vec!["broad-workflow-part-1".into()];
+                            fs::write(&paths[1], compile_markdown(&second))?;
+                        }
+                        "child-id" => first.metadata.id = "unexpected-child-id".into(),
+                        "whole-source-capability" => {
+                            first.metadata.provides = source.metadata.provides.clone()
+                        }
+                        _ => unreachable!(),
+                    }
+                    fs::write(&paths[0], compile_markdown(&first))?;
+                }
+            }
+            let before: Vec<_> = paths.iter().map(fs::read).collect::<std::io::Result<_>>()?;
+            let refused = apply(&mut fixture);
+            assert!(!refused.success, "{failure} must fail before publication");
+            let db = Database::open(fixture.ms_root.join("ms.db"))?;
+            assert!(db.get_skill("broad-workflow-part-1")?.is_none());
+            if failure != "target" {
+                assert!(db.get_skill("broad-workflow-part-2")?.is_none());
+            } else {
+                assert!(
+                    db.get_skill("broad-workflow-part-2")?
+                        .unwrap()
+                        .body
+                        .contains("unrelatedchildmarker")
+                );
+            }
+            assert!(!db.get_skill(SOURCE)?.unwrap().is_deprecated);
+            for (path, expected) in paths.iter().zip(before) {
+                assert_eq!(fs::read(path)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_uses_an_exact_requested_count_and_keeps_its_frozen_review() -> Result<()> {
+        let (mut fixture, _) = setup("split_explicit_count")?;
+        let preview = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "--dry-run",
+            "apply",
+            "split:broad-workflow",
+            "--children",
+            "4",
+        ]);
+        fixture.assert_success(&preview, "preview four non-empty focused children");
+        assert_eq!(
+            preview.json()["result"]["skill_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert!(!fixture.ms_root.join("proposals").exists());
+        let published = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "split:broad-workflow",
+            "--children",
+            "4",
+            "--approve",
+        ]);
+        fixture.assert_success(
+            &published,
+            "publish exactly four children from six sections",
+        );
+        assert_eq!(
+            published.json()["result"]["skill_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        let wrong_count = fixture.run_ms(&[
+            "--robot",
+            "prune",
+            "apply",
+            "split:broad-workflow",
+            "--children",
+            "2",
+            "--approve",
+        ]);
+        assert!(!wrong_count.success);
+        let retry = apply(&mut fixture);
+        fixture.assert_success(
+            &retry,
+            "honor the frozen four-child proposal when no count is given",
+        );
+        assert_eq!(retry.json()["result"]["already_applied"], true);
+        assert_eq!(
+            retry.json()["result"]["skill_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        Ok(())
+    }
+}
+
 mod merge_publication {
     use super::*;
     use ms::core::spec_lens::compile_markdown;
