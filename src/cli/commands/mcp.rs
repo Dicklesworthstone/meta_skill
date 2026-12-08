@@ -745,6 +745,18 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "build_status".to_string(),
+            description: "Inspect a saved autonomous or guided build, or list saved builds when session_id is omitted. Validates checkpoint integrity and reports progress, cached-work counts and resume arguments without running CASS or exposing saved source content. This is a checkpoint snapshot, not a process-liveness check.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "session_id": { "type": "string", "minLength": 1, "description": "Exact saved build session ID; omit to discover builds" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 20 },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "List pagination only; must be zero for an exact session" }
+                }
+            }),
+        },
+        Tool {
             name: "version_check".to_string(),
             description: "Plan a local archived skill upgrade. Reports ordered releases, breaking-change notes and steps requiring review.".to_string(),
             input_schema: serde_json::json!({
@@ -1726,14 +1738,18 @@ fn handle_request(
     };
     let notification = request.id.is_none();
 
-    // Protocol discovery and ping remain usable while a rebuild is in progress,
-    // but no tool may read stale data or mutate an orphaned store.
+    // Protocol discovery and checkpoint inspection remain usable while a
+    // rebuild is in progress. Store-backed tools must never use stale handles.
     if request.method == "tools/call"
-        && request.params.get("name").and_then(Value::as_str) != Some("doctor")
+        && !matches!(
+            request.params.get("name").and_then(Value::as_str),
+            Some("doctor" | "build_status")
+        )
     {
         // Doctor validates its request and opens an isolated, strictly read-only
-        // view of the current stores. Generic reopening can initialize stores
-        // or replay journals, so it must not precede a diagnostic-only request.
+        // view of the current stores; build_status reads only checkpoint files.
+        // Generic reopening can initialize stores or replay journals, so it
+        // must not precede either inspection request.
         if let Err(error) = maybe_reopen_stores(ctx, opened, debug) {
             return (!notification).then(|| {
                 JsonRpcResponse::error(
@@ -1847,6 +1863,7 @@ fn handle_tools_call(
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
         "version_history" => handle_tool_version_history(ctx, &arguments),
+        "build_status" => handle_tool_build_status(ctx, &arguments),
         "version_diff" => handle_tool_version_diff(ctx, &arguments),
         "version_check" => handle_tool_version_check(ctx, &arguments),
         "doctor" => handle_tool_doctor(ctx, &arguments),
@@ -2402,6 +2419,27 @@ fn handle_tool_version_history(ctx: &AppContext, args: &Value) -> Result<ToolRes
         MsError::ValidationFailed(format!("Invalid version_history parameters: {err}"))
     })?;
     let report = super::version::history(&ctx.git, &args.skill, args.limit.unwrap_or(20))?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildStatusToolArgs {
+    session_id: Option<String>,
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+fn handle_tool_build_status(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: BuildStatusToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid build_status parameters: {err}"))
+    })?;
+    let report = super::build::status::inspect(
+        &ctx.ms_root,
+        args.session_id.as_deref(),
+        args.limit.unwrap_or(20),
+        args.offset.unwrap_or(0),
+    )?;
     Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 

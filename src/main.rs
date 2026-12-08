@@ -73,6 +73,13 @@ fn run(cli: &Cli) -> Result<()> {
     if let Commands::Compile(args) = &cli.command {
         return ms::cli::commands::compile::run(cli.output_format(), args);
     }
+    if let Commands::Build(args) = &cli.command
+        && let Some(command) = &args.command
+    {
+        // Inspect saved state without opening stores or replaying publications.
+        let (ms_root, _) = AppContext::paths_from_cli(cli)?;
+        return ms::cli::commands::build::run_inspection(&ms_root, cli.output_format(), command);
+    }
     if let Commands::Diff(args) = &cli.command
         && let Some(result) = ms::cli::commands::diff::run_local(cli.output_format(), args)
     {

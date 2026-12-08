@@ -766,7 +766,7 @@ impl Checkpoint {
 
     /// Sanitize an operation ID for safe use in filenames.
     /// Rejects IDs containing path traversal or invalid characters.
-    fn sanitize_operation_id(operation_id: &str) -> Result<&str> {
+    pub(crate) fn sanitize_operation_id(operation_id: &str) -> Result<&str> {
         if operation_id.is_empty() {
             return Err(MsError::ValidationFailed(
                 "operation_id cannot be empty".to_string(),
@@ -788,7 +788,7 @@ impl Checkpoint {
         Ok(operation_id)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         Self::sanitize_operation_id(&self.operation_id)?;
         if self.operation_type.trim().is_empty() {
             return Err(MsError::ValidationFailed(

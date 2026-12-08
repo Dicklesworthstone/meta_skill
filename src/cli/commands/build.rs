@@ -36,12 +36,15 @@ use crate::core::recovery::{Checkpoint, atomic_write};
 mod checkpoint;
 #[path = "build_publication.rs"]
 pub(super) mod publication;
+#[path = "build_status.rs"]
+pub(super) mod status;
 use crate::error::{MsError, Result};
 use crate::tui::build_tui::run_build_tui_with_wizard;
 use checkpoint::{
     AutoBuildCheckpoint, BuildCandidate, CounterexampleSource, PreparedBuild, QualifiedSource,
 };
 use publication::{BuildPackage, PublicationState};
+pub use status::{BuildCommand, run_inspection};
 
 // =============================================================================
 // BuildSession State Machine
@@ -425,8 +428,14 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
 }
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize)]
+#[command(args_conflicts_with_subcommands = true)]
 #[serde(deny_unknown_fields)]
 pub struct BuildArgs {
+    /// Discover saved builds or inspect one before resuming
+    #[command(subcommand)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<BuildCommand>,
+
     /// Build from matching CASS sessions; "*" scans new or changed sources in --auto mode
     #[arg(long)]
     pub from_cass: Option<String>,
@@ -1410,6 +1419,9 @@ fn configured_model_refiner(
 }
 
 pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
+    if let Some(command) = &args.command {
+        return run_inspection(&ctx.ms_root, ctx.output_format, command);
+    }
     debug!(target: "build", mode = ?ctx.output_format, "output mode selected");
 
     // Validate incompatible options
@@ -1756,6 +1768,7 @@ impl GuidedBuildSettings {
         let settings: Self = serde_json::from_value(saved.context.clone())?;
         let args = &settings.options;
         if !args.guided
+            || args.command.is_some()
             || args.auto
             || args.resume.is_some()
             || args.redaction_report
@@ -5394,6 +5407,7 @@ esac
     #[test]
     fn test_build_transformer_validates_generalize_method() {
         let mut args = BuildArgs {
+            command: None,
             cass_path: None,
             source_paths: Vec::new(),
             tags: Vec::new(),

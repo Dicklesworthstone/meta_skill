@@ -16,6 +16,64 @@ use std::path::PathBuf;
 use super::fixture::E2EFixture;
 use ms::error::Result;
 
+#[test]
+fn test_build_inspection_discovers_guided_sessions_without_opening_stores() -> Result<()> {
+    let mut fixture = E2EFixture::new("build_inspection_without_stores");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let destination = fixture.root.join("saved-guided-build");
+    let started = fixture.run_ms(&[
+        "--robot",
+        "build",
+        "--guided",
+        "--from-cass",
+        "durable recovery",
+        "--name",
+        "saved-guided-build",
+        "--output",
+        destination.to_str().unwrap(),
+    ]);
+    fixture.assert_success(&started, "create guided checkpoint without CASS");
+    let started = started.json();
+    assert_eq!(started["status"], "wizard_started");
+    let id = started["checkpoint_id"].as_str().unwrap();
+    let checkpoint = fixture
+        .ms_root
+        .join("checkpoints")
+        .join(format!("{id}.json"));
+    let original = fs::read(&checkpoint)?;
+    let broken_config = b"this is not valid TOML [";
+    let broken_database = b"this is not a SQLite database";
+    fs::write(&fixture.config_path, broken_config)?;
+    fs::write(fixture.ms_root.join("ms.db"), broken_database)?;
+    let listed = fixture.run_ms(&["--robot", "build", "list", "--limit", "1"]);
+    fixture.assert_success(&listed, "discover builds without opening broken stores");
+    let catalog = listed.json();
+    assert_eq!(catalog["total"], 1);
+    assert_eq!(catalog["builds"][0]["session_id"], id);
+    let inspected = fixture.run_ms(&["--robot", "build", "status", id]);
+    fixture.assert_success(&inspected, "inspect guided checkpoint without CASS");
+    let report = inspected.json();
+    let build = &report["builds"][0];
+    assert_eq!(build["mode"], "guided");
+    assert_eq!(build["phase"], started["phase"]);
+    assert_eq!(build["topic"], "durable recovery");
+    assert_eq!(build["name"], "saved-guided-build");
+    assert_eq!(build["resume_supported"], true);
+    assert!(build["progress"].is_null());
+    assert_eq!(
+        build["resume"]["args"],
+        serde_json::json!(["build", "--resume", id])
+    );
+    assert_eq!(fs::read(&checkpoint)?, original);
+    assert_eq!(fs::read(&fixture.config_path)?, broken_config);
+    assert_eq!(fs::read(fixture.ms_root.join("ms.db"))?, broken_database);
+    assert!(!destination.join("SKILL.md").exists());
+    let missing = fixture.run_ms(&["--robot", "build", "status", "missing-build"]);
+    assert!(!missing.success);
+    Ok(())
+}
+
 #[cfg(unix)]
 const SESSION_PATH: &str = "/sessions/one.jsonl";
 
@@ -270,6 +328,18 @@ exit 0
         "timeout must not retire the checkpoint as a no-op"
     );
     assert_eq!(fs::read_to_string(built.join("SKILL.md"))?, PREVIOUS);
+
+    let saved_before_inspection = fs::read(&checkpoint_path)?;
+    let listed = fixture.run_ms(&["--robot", "build", "list", "--limit", "1"]);
+    fixture.assert_success(&listed, "discover timed-out autonomous build");
+    assert_eq!(listed.json()["builds"][0]["session_id"], id);
+    let inspected = fixture.run_ms(&["--robot", "build", "status", &id]);
+    fixture.assert_success(&inspected, "inspect autonomous discovery progress");
+    let inspected = inspected.json();
+    assert_eq!(inspected["builds"][0]["mode"], "auto");
+    assert_eq!(inspected["builds"][0]["phase"], "search_sessions");
+    assert_eq!(inspected["builds"][0]["resume_supported"], true);
+    assert_eq!(fs::read(&checkpoint_path)?, saved_before_inspection);
 
     // Each resume receives a new attempt budget while retaining the saved inputs.
     fs::write(fixture.root.join("stall"), "export")?;

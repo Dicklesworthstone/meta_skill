@@ -240,6 +240,26 @@ budget. Later exclusion aliases retract earlier candidates, and discovery or
 export failures remain explicit errors instead of becoming insufficient-evidence
 results. Command recipes still require observed invocations in the exact order.
 
+#### Inspect and resume saved builds
+
+```bash
+ms --robot build list --limit 20
+ms --robot build status SESSION_ID
+ms build --resume SESSION_ID
+```
+
+Inspection validates the saved checkpoint and reports its phase, cached-work
+counts, output destination, diagnostics, and separate resume arguments and
+environment. Automatic builds include weighted saved progress; guided builds
+report their actual step. Invalid or legacy checkpoints remain visible in the
+catalog with diagnostics. Use `--offset` to page through the newest saved builds.
+
+CLI inspection works without initializing stores, reading build configuration,
+or contacting CASS, so a broken database does not prevent checkpoint discovery.
+Reports exclude cached source text and generated publication payloads. They
+describe saved state; process activity is not tracked, and completed builds
+normally remove their checkpoint. Resume revalidates publication conditions.
+
 #### Model review of generalizations
 
 `--generalize llm` and `--llm-critique` use an explicitly configured model to review the proposed guidance and its observations. Configure a Chat Completions endpoint that supports JSON-object responses in your user configuration, or in a file selected with `--config`:
@@ -387,6 +407,17 @@ ms suggest --cwd /path/to/project    # Explicit context
 ms suggest --file ui/new.tsx         # Rank skills for the active file, including unsaved files
 ms suggest --query "review the database migration" --explain
 ```
+
+Package version predicates use the nearest `Cargo.toml` or `package.json` and
+include guidance only when every matching dependency declaration guarantees the
+comparison. Cargo requirements follow Cargo semver rules. npm requirements
+support exact and partial versions, comparison operators, caret and tilde ranges,
+wildcards, hyphen ranges, whitespace conjunctions, and `||` alternatives.
+Ambiguous ranges, missing dependencies, and unsupported nonversion sources do
+not enable a slice. Cargo members resolve explicitly inherited workspace
+dependencies and Rust editions, including renamed and development/build
+dependencies. These checks describe manifest constraints rather than a version
+selected from a lockfile.
 
 ### Composing Skills
 
@@ -747,6 +778,8 @@ ms bundle list
 ms bundle show my-bundle
 ms bundle conflicts                  # Check for local modifications
 ms bundle update --check             # Preview updates
+ms bundle update --all --dry-run      # Preview the coordinated upgrade
+ms bundle update --all               # Apply compatible releases together
 ms bundle update my-bundle --force   # Apply with backup
 ```
 
@@ -781,6 +814,20 @@ prerequisites while leaving unrelated members uninstalled. Newly introduced
 prerequisites are included on update. All-skills installs and updates also
 validate every member's prerequisites before publication. Existing signature
 checks, ownership checks, local-change conflicts, and dry-run behavior still apply.
+
+An unnamed update preview and `update --all` resolve the final dependency graph
+using each installed bundle's configured source. A prerequisite and its dependent
+can move to compatible new major versions together, regardless of their names.
+Incompatible requirements or source pins reject the complete plan before staging;
+local conflicts block every selected update unless explicitly overridden with
+`--force`. Forced replacements retain the original directories in backup and
+still enforce version compatibility and ownership.
+
+Coordinated updates publish all selected canonical skill packages in one
+transaction. A durable group journal records the exact packages and deployment
+state so interrupted directory and registry updates can finish on recovery without
+downloading a different release. Recovery preserves files edited after the
+interruption and reports the conflict instead of overwriting them.
 
 ### Multi-Machine Sync
 
@@ -885,6 +932,12 @@ their diagnostics while successful roots remain available; partial results set
 `isError: true`. Optional `cwd`, `deps`, and packing contracts use the same loading
 rules as `load`. Packing does not record usage, train suggestions, or write the
 resolution cache. Use `load` for meta-skills.
+
+Agents can discover saved builds with `build_status` and `{}`, or inspect one with
+`{"session_id":"SESSION_ID"}`. List arguments `limit` (1–1000) and `offset` provide
+pagination. Exact status rejects a nonzero offset. The tool uses the same
+checkpoint validation and summaries as `ms build status`, without running CASS or
+returning saved source content.
 
 Agents can inspect a skill before loading it with `deps` and `requirements`.
 Call `deps` with `{"skill":"my-skill","graph":true}` to get the canonical

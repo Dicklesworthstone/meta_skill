@@ -15,6 +15,92 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[test]
+fn test_mcp_build_status_discovers_and_validates_saved_builds() -> Result<()> {
+    let mut fixture = E2EFixture::new("mcp_build_status");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let output = fixture.root.join("mcp-saved-build");
+    let started = fixture.run_ms(&[
+        "--robot",
+        "build",
+        "--guided",
+        "--from-cass",
+        "durable recovery",
+        "--name",
+        "mcp-saved-build",
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    fixture.assert_success(&started, "create guided checkpoint");
+    let started = started.json();
+    let id = started["checkpoint_id"].as_str().unwrap();
+    let checkpoint = fixture
+        .ms_root
+        .join("checkpoints")
+        .join(format!("{id}.json"));
+    let original = std::fs::read(&checkpoint)?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    assert!(client.initialize()?.is_success());
+    let tools = client.list_tools()?;
+    assert!(
+        tools.result().unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "build_status")
+    );
+    // Checkpoint inspection must remain available without replaying an unrelated
+    // interrupted publication or opening a new store generation.
+    let transaction = fixture
+        .ms_root
+        .join("archive/bundles/transactions/status-inspection");
+    std::fs::create_dir_all(&transaction)?;
+    let journal = transaction.join("publication.json");
+    std::fs::write(&journal, b"{invalid publication journal")?;
+    let listed = client.call_tool("build_status", json!({"limit": 1}))?;
+    assert!(!listed.tool_is_error(), "{}", listed.raw);
+    let catalog: Value = serde_json::from_str(listed.tool_text().unwrap())?;
+    assert_eq!(catalog["total"], 1);
+    assert_eq!(catalog["builds"][0]["session_id"], id);
+    let exact = client.call_tool("build_status", json!({"session_id": id}))?;
+    assert!(!exact.tool_is_error(), "{}", exact.raw);
+    let report: Value = serde_json::from_str(exact.tool_text().unwrap())?;
+    assert_eq!(report["builds"][0]["mode"], "guided");
+    assert_eq!(report["builds"][0]["phase"], started["phase"]);
+    assert_eq!(report["builds"][0]["resume_supported"], true);
+    assert_eq!(
+        report["builds"][0]["resume"]["args"],
+        json!(["build", "--resume", id])
+    );
+    assert_eq!(std::fs::read(&checkpoint)?, original);
+    assert_eq!(std::fs::read(&journal)?, b"{invalid publication journal");
+    assert!(!output.join("SKILL.md").exists());
+    for arguments in [
+        json!({"session_id": "../outside"}),
+        json!({"session_id": id, "offset": 1}),
+        json!({"limit": 0}),
+        json!({"limit": 1001}),
+        json!({"limit": "10"}),
+        json!({"unknown": true}),
+    ] {
+        let invalid = client.call_tool("build_status", arguments)?;
+        assert!(invalid.tool_is_error(), "{}", invalid.raw);
+    }
+    let mut damaged: Value = serde_json::from_slice(&original)?;
+    damaged["state"]["wizard_snapshot"] = json!("{}");
+    std::fs::write(&checkpoint, serde_json::to_vec(&damaged)?)?;
+    let exact = client.call_tool("build_status", json!({"session_id": id}))?;
+    assert!(exact.tool_is_error(), "{}", exact.raw);
+    let listed = client.call_tool("build_status", json!({}))?;
+    assert!(!listed.tool_is_error(), "{}", listed.raw);
+    let catalog: Value = serde_json::from_str(listed.tool_text().unwrap())?;
+    assert_eq!(catalog["builds"][0]["state"], "invalid");
+    assert_eq!(catalog["builds"][0]["resume_supported"], false);
+    assert_eq!(std::fs::read(&journal)?, b"{invalid publication journal");
+    Ok(())
+}
+
 // ============================================================================
 // Test Skills
 // ============================================================================

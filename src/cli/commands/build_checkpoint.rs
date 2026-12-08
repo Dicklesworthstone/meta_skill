@@ -223,6 +223,7 @@ impl AutoBuildCheckpoint {
             return Err(invalid("checkpoint is missing the build identity or query"));
         }
         if !self.options.auto
+            || self.options.command.is_some()
             || self.options.guided
             || self.options.tui
             || self.options.resume.is_some()
@@ -462,6 +463,7 @@ mod tests {
     fn extracted_snapshot() -> AutoBuildCheckpoint {
         let output = std::env::temp_dir().join("ms-checkpoint-options-test");
         let options = BuildArgs {
+            command: None,
             cass_path: None,
             source_paths: Vec::new(),
             tags: Vec::new(),
