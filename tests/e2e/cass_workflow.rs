@@ -112,7 +112,9 @@ impl AutoReviewServer {
                     }
                     Err(error) => panic!("model fixture listener: {error}"),
                 };
-                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
                 let request = {
                     let mut reader = std::io::BufReader::new(&mut stream);
                     let mut length = None;
@@ -133,7 +135,8 @@ impl AutoReviewServer {
                     serde_json::from_slice::<serde_json::Value>(&body).unwrap()
                 };
                 let candidate: serde_json::Value =
-                    serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+                    serde_json::from_str(request["messages"][1]["content"].as_str().unwrap())
+                        .unwrap();
                 let sequence = {
                     let mut inputs = recorded.lock().unwrap();
                     inputs.push(candidate.clone());
@@ -142,7 +145,9 @@ impl AutoReviewServer {
                 let (status, body) = if sequence == 2 {
                     ("503 Service Unavailable", "{}".to_string())
                 } else {
-                    let rejected = candidate["description"].as_str().unwrap()
+                    let rejected = candidate["description"]
+                        .as_str()
+                        .unwrap()
                         .contains("candidate_reject_marker");
                     let critique = serde_json::json!({
                         "summary": if rejected {
@@ -154,25 +159,35 @@ impl AutoReviewServer {
                         "suggested_refinements":[],
                         "critique_confidence":0.9
                     });
-                    ("200 OK", serde_json::json!({
-                        "choices":[{
-                            "finish_reason":"stop",
-                            "message":{"content":critique.to_string()}
-                        }]
-                    }).to_string())
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "choices":[{
+                                "finish_reason":"stop",
+                                "message":{"content":critique.to_string()}
+                            }]
+                        })
+                        .to_string(),
+                    )
                 };
                 write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 stream.flush().unwrap();
             }
         });
-        Ok(Self { endpoint, inputs, stopping, thread: Some(thread) })
+        Ok(Self {
+            endpoint,
+            inputs,
+            stopping,
+            thread: Some(thread),
+        })
     }
 }
 
 #[cfg(unix)]
 impl Drop for AutoReviewServer {
     fn drop(&mut self) {
-        self.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             thread.join().expect("model fixture completed");
         }
@@ -210,18 +225,41 @@ fn test_auto_model_review_covers_all_guidance_and_resumes_after_provider_failure
     fs::write(&user_config, toml::to_string(&config).unwrap())?;
     let environment = [("MS_CONFIG", user_config.to_str().unwrap())];
     let destination = fixture.root.join("reviewed-auto-skill");
-    let interrupted = fixture.run_ms_with_env(&[
-        "--robot", "build", "--auto", "--from-cass", "workspace review",
-        "--sessions", "1", "--min-sessions", "1", "--min-patterns", "1",
-        "--min-session-quality", "0", "--min-confidence", "0",
-        "--with-cm", "--generalize", "llm", "--name", "reviewed-auto-skill",
-        "--output", destination.to_str().unwrap(),
-    ], &environment);
-    assert!(!interrupted.success, "a provider failure must leave the review unfinished");
+    let interrupted = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "workspace review",
+            "--sessions",
+            "1",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0",
+            "--with-cm",
+            "--generalize",
+            "llm",
+            "--name",
+            "reviewed-auto-skill",
+            "--output",
+            destination.to_str().unwrap(),
+        ],
+        &environment,
+    );
+    assert!(
+        !interrupted.success,
+        "a provider failure must leave the review unfinished"
+    );
     assert!(interrupted.stderr.contains("503"), "{}", interrupted.stderr);
     assert!(!destination.join("SKILL.md").exists());
-    let checkpoints = fs::read_dir(fixture.ms_root.join("checkpoints"))?
-        .collect::<std::io::Result<Vec<_>>>()?;
+    let checkpoints =
+        fs::read_dir(fixture.ms_root.join("checkpoints"))?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(checkpoints.len(), 1);
     let checkpoint_path = checkpoints[0].path();
     let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&checkpoint_path)?)?;
@@ -230,79 +268,135 @@ fn test_auto_model_review_covers_all_guidance_and_resumes_after_provider_failure
     let id = saved["session_id"].as_str().unwrap();
     assert_eq!(saved["phase"], "ExtractPatterns");
     assert_eq!(saved["refinement_done"], false);
-    assert_eq!(saved["model_review"]["reviews"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        saved["model_review"]["reviews"].as_object().unwrap().len(),
+        1
+    );
     assert!(saved["prepared"].is_null());
     let first_verdict = saved["model_review"]["reviews"].clone();
 
     let checkpoint_before_inspection = fs::read(&checkpoint_path)?;
-    let inspected = fixture.run_ms_with_env(
-        &["--robot", "build", "status", id],
-        &environment,
-    );
+    let inspected = fixture.run_ms_with_env(&["--robot", "build", "status", id], &environment);
     fixture.assert_success(&inspected, "inspect interrupted per-rule review");
     let status = inspected.json();
     let counts = &status["builds"][0]["counts"];
     assert_eq!(counts["model_decisions"], 1);
-    let first_accepted = first_verdict.as_object().unwrap().values().filter(|verdict| {
-        verdict["review"]["critique"]["flags_overgeneralization"] == false
-    }).count();
+    let first_accepted = first_verdict
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|verdict| verdict["review"]["critique"]["flags_overgeneralization"] == false)
+        .count();
     assert_eq!(counts["model_accepted"], serde_json::json!(first_accepted));
-    assert_eq!(counts["model_deferred"], serde_json::json!(1 - first_accepted));
+    assert_eq!(
+        counts["model_deferred"],
+        serde_json::json!(1 - first_accepted)
+    );
     assert!(counts["model_guidance_total"].as_u64().unwrap() > 1);
     assert_eq!(fs::read(&checkpoint_path)?, checkpoint_before_inspection);
-    assert_eq!(provider.inputs.lock().unwrap().len(), 2, "inspection must not repeat model requests");
+    assert_eq!(
+        provider.inputs.lock().unwrap().len(),
+        2,
+        "inspection must not repeat model requests"
+    );
 
     // Only the unfinished provider request may run again. Frozen source
     // observations and CM provenance do not depend on external tools on resume.
     let unexpected = fixture.root.join("unexpected-source-refresh");
-    let unavailable = format!("#!/bin/sh\nprintf 'called\\n' >> '{}'\nexit 99\n", unexpected.display());
+    let unavailable = format!(
+        "#!/bin/sh\nprintf 'called\\n' >> '{}'\nexit 99\n",
+        unexpected.display()
+    );
     fs::write(&cass, &unavailable)?;
     fs::write(&cm, &unavailable)?;
-    let resumed = fixture.run_ms_with_env(
-        &["--robot", "build", "--resume", id],
-        &environment,
+    let resumed = fixture.run_ms_with_env(&["--robot", "build", "--resume", id], &environment);
+    fixture.assert_success(
+        &resumed,
+        "resume remaining model reviews and publish accepted guidance",
     );
-    fixture.assert_success(&resumed, "resume remaining model reviews and publish accepted guidance");
     assert_eq!(resumed.json()["status"], "complete");
-    assert!(!unexpected.exists(), "resume must not call CASS or CM again");
-    assert!(!checkpoint_path.exists(), "successful publication retires its checkpoint");
+    assert!(
+        !unexpected.exists(),
+        "resume must not call CASS or CM again"
+    );
+    assert!(
+        !checkpoint_path.exists(),
+        "successful publication retires its checkpoint"
+    );
 
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(destination.join("build-manifest.json"))?)?;
     assert_eq!(manifest["model_refinement"]["coverage"], "complete");
     let reviews = manifest["model_refinement"]["reviews"].as_object().unwrap();
     for (rule, verdict) in first_verdict.as_object().unwrap() {
-        assert_eq!(&reviews[rule], verdict, "completed verdicts must survive provider recovery unchanged");
+        assert_eq!(
+            &reviews[rule], verdict,
+            "completed verdicts must survive provider recovery unchanged"
+        );
     }
     let spec: ms::core::SkillSpec =
         serde_json::from_slice(&fs::read(destination.join("skill.spec.json"))?)?;
     for block in spec.sections.iter().flat_map(|section| &section.blocks) {
         assert_eq!(reviews[&block.id]["status"], "reviewed");
-        assert_eq!(reviews[&block.id]["review"]["critique"]["flags_overgeneralization"], false);
+        assert_eq!(
+            reviews[&block.id]["review"]["critique"]["flags_overgeneralization"],
+            false
+        );
         assert!(!block.content.contains("candidate_reject_marker"));
     }
     for section_id in ["cm-rules", "cm-pitfalls"] {
-        assert!(spec.sections.iter().any(|section| section.id == section_id), "{section_id} must pass through review too");
+        assert!(
+            spec.sections.iter().any(|section| section.id == section_id),
+            "{section_id} must pass through review too"
+        );
     }
     let evidence: ms::core::SkillEvidenceIndex =
         serde_json::from_slice(&fs::read(destination.join("evidence.json"))?)?;
-    for block in spec.sections.iter().filter(|section| section.id == "cm-rules")
+    for block in spec
+        .sections
+        .iter()
+        .filter(|section| section.id == "cm-rules")
         .flat_map(|section| &section.blocks)
     {
-        assert!(evidence.rules[&block.id].is_empty(), "external validation is not CASS evidence");
+        assert!(
+            evidence.rules[&block.id].is_empty(),
+            "external validation is not CASS evidence"
+        );
         assert_eq!(reviews[&block.id]["review"]["source_instances"], 0);
     }
-    let deferred: Vec<ms::cass::UncertaintyItem> =
-        serde_json::from_slice(&fs::read(fixture.ms_root.join(".ms").join("uncertainties.json"))?)?;
-    assert!(deferred.iter().any(|item| {
-        item.critique.as_ref().is_some_and(|critique| critique.flags_overgeneralization)
-            && ms::cass::Pattern::from_extracted(&item.pattern_candidate).content.contains("candidate_reject_marker")
-    }), "the rejected rule must remain available for evidence gathering and human review");
+    let deferred: Vec<ms::cass::UncertaintyItem> = serde_json::from_slice(&fs::read(
+        fixture.ms_root.join(".ms").join("uncertainties.json"),
+    )?)?;
+    assert!(
+        deferred.iter().any(|item| {
+            item.critique
+                .as_ref()
+                .is_some_and(|critique| critique.flags_overgeneralization)
+                && ms::cass::Pattern::from_extracted(&item.pattern_candidate)
+                    .content
+                    .contains("candidate_reject_marker")
+        }),
+        "the rejected rule must remain available for evidence gathering and human review"
+    );
     let inputs = provider.inputs.lock().unwrap();
-    let reviewed_count = reviews.values().filter(|review| review["status"] == "reviewed").count();
-    assert_eq!(inputs.len(), reviewed_count + 1, "only the interrupted request is retried");
-    assert_eq!(inputs[1], inputs[2], "resume must retry the exact unfinished rule");
-    assert_eq!(inputs.iter().filter(|input| *input == &inputs[0]).count(), 1, "the first completed review must not repeat");
+    let reviewed_count = reviews
+        .values()
+        .filter(|review| review["status"] == "reviewed")
+        .count();
+    assert_eq!(
+        inputs.len(),
+        reviewed_count + 1,
+        "only the interrupted request is retried"
+    );
+    assert_eq!(
+        inputs[1], inputs[2],
+        "resume must retry the exact unfinished rule"
+    );
+    assert_eq!(
+        inputs.iter().filter(|input| *input == &inputs[0]).count(),
+        1,
+        "the first completed review must not repeat"
+    );
     drop(inputs);
     let _ = assert_registered_build(&mut fixture, &destination, "workspace")?;
     Ok(())

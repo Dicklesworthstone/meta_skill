@@ -195,6 +195,8 @@ pub struct SyncEngine {
     db: Arc<Database>,
     ms_root: PathBuf,
     ru_config: RuConfig,
+    /// An operation scope, never a persisted remote configuration change.
+    selected_skill: Option<String>,
 }
 
 impl SyncEngine {
@@ -215,6 +217,7 @@ impl SyncEngine {
             db,
             ms_root,
             ru_config,
+            selected_skill: None,
         }
     }
 
@@ -231,6 +234,67 @@ impl SyncEngine {
     #[must_use]
     pub const fn machine(&self) -> &MachineIdentity {
         &self.machine
+    }
+
+    /// Restrict this engine to an exact skill while respecting each remote's
+    /// configured selection. Disabled and excluded remotes remain untouched.
+    pub fn scope_to_skill(&mut self, skill_id: &str, remote_name: Option<&str>) -> Result<()> {
+        self.git.skill_path(skill_id).ok_or_else(|| {
+            MsError::ValidationFailed(format!("invalid archived skill ID: {skill_id}"))
+        })?;
+        if !self.config.sync.sync_skills {
+            return Err(MsError::Config("skill sync is disabled".to_string()));
+        }
+        if let Some(name) = remote_name {
+            validate_remote_name(name)?;
+            if !self.config.remotes.iter().any(|remote| remote.name == name) {
+                return Err(MsError::Config(format!("remote not found: {name}")));
+            }
+        }
+        let mut scoped = self.config.clone();
+        let mut selected = 0;
+        for remote in &mut scoped.remotes {
+            let requested = remote_name.map_or(remote.enabled, |name| remote.name == name);
+            remote.enabled = false;
+            if !requested {
+                continue;
+            }
+            if remote.remote_type == RemoteType::Ru {
+                if remote_name.is_some() {
+                    return Err(MsError::Config(format!(
+                        "remote {} synchronizes whole repositories and cannot resolve a single skill",
+                        remote.name
+                    )));
+                }
+                continue;
+            }
+            if !remote.skill_filter()?.matches(skill_id) {
+                if remote_name.is_some() {
+                    return Err(MsError::Config(format!(
+                        "skill {skill_id} is excluded by remote {}'s configured selection",
+                        remote.name
+                    )));
+                }
+                continue;
+            }
+            // Valid archive IDs contain no glob metacharacters. This narrows
+            // the existing allowlist; it does not override an exclusion.
+            remote.include_patterns = vec![skill_id.to_string()];
+            remote.enabled = true;
+            selected += 1;
+        }
+        if selected == 0 {
+            return Err(MsError::Config(format!(
+                "no enabled skill-sync remote selects {skill_id}"
+            )));
+        }
+        self.git.require_clean_skill_package(skill_id)?;
+        if self.git.skill_exists(skill_id) {
+            SkillPackage::read(&self.git, skill_id)?;
+        }
+        self.config = scoped;
+        self.selected_skill = Some(skill_id.to_string());
+        Ok(())
     }
 
     /// Write ahead of local mutations: a transaction may commit its source
@@ -276,6 +340,12 @@ impl SyncEngine {
             return Err(MsError::Config(format!("remote not found: {remote_name}")));
         };
 
+        if self.selected_skill.is_some() && !remote.enabled {
+            return Err(MsError::Config(format!(
+                "remote {remote_name} is outside the selected skill's sync scope"
+            )));
+        }
+
         let start = Instant::now();
         let mut report = SyncReport {
             remote: remote_name.to_string(),
@@ -302,9 +372,11 @@ impl SyncEngine {
             self.state.pending_search_updates.sort();
             self.state.pending_search_updates.dedup();
             if result.is_ok() {
-                self.state
-                    .last_full_sync
-                    .insert(remote.name.clone(), Utc::now());
+                if self.selected_skill.is_none() {
+                    self.state
+                        .last_full_sync
+                        .insert(remote.name.clone(), Utc::now());
+                }
                 self.machine.record_sync(&remote.name);
             }
             // Even a partially failed pull may have committed earlier skills.
@@ -603,6 +675,20 @@ impl SyncEngine {
         }
         let mut cloud_state = stored.state;
 
+        // A one-skill resolution must inspect that skill even if an earlier
+        // incremental pull passed its conflict, but must not advance or reset
+        // the checkpoint belonging to the remote's full configured selection.
+        let pull_checkpoint = if allow_pull && self.selected_skill.is_some() {
+            Some((
+                cloud_state.last_cursor.take(),
+                cloud_state.last_etag.take(),
+                cloud_state.selection_fingerprint.take(),
+                cloud_state.last_server_time.take(),
+            ))
+        } else {
+            None
+        };
+
         // Get token from environment or stored JFP credentials
         let token_env = match &remote.auth {
             Some(RemoteAuth::Token { token_env, .. }) => token_env.clone(),
@@ -680,6 +766,15 @@ impl SyncEngine {
             )?;
         }
 
+        self.observe_scoped_jfp_result(remote, report)?;
+
+        if let Some((cursor, etag, selection, server_time)) = pull_checkpoint {
+            cloud_state.last_cursor = cursor;
+            cloud_state.last_etag = etag;
+            cloud_state.selection_fingerprint = selection;
+            cloud_state.last_server_time = server_time;
+        }
+
         // Save cloud state
         if !options.dry_run {
             save_jfp_cloud_state(&stored.path, &cloud_state)?;
@@ -717,8 +812,28 @@ impl SyncEngine {
                     report.skipped.push(skill_id.clone());
                     continue;
                 }
-                // A later live payload supersedes a previously held deletion.
-                // Delay processing tombstones until every page has been read.
+                if let Some(deletion) = cloud_state.pending_tombstones.get(skill_id) {
+                    let live_time = Self::parse_remote_updated_at(payload);
+                    let deleted_at = DateTime::parse_from_rfc3339(&deletion.deleted_at)
+                        .ok()
+                        .map(|time| time.with_timezone(&Utc));
+                    match (live_time, deleted_at) {
+                        (Some(live), Some(deleted)) if live < deleted => {
+                            // A scoped history replay must not forget a newer
+                            // deletion just because it also returns the old base.
+                            report.skipped.push(skill_id.clone());
+                            continue;
+                        }
+                        (Some(live), Some(deleted)) if live > deleted => {}
+                        _ => {
+                            return Err(MsError::Config(format!(
+                                "cannot order the live cloud version and held deletion of {skill_id}; both need distinct valid timestamps before either can be applied"
+                            )));
+                        }
+                    }
+                }
+                // Only a demonstrably later live version supersedes a held
+                // deletion. Newly received tombstones are handled after all pages.
                 cloud_state.pending_tombstones.remove(skill_id);
                 let local_exists = self.git.skill_exists(skill_id);
 
@@ -751,30 +866,51 @@ impl SyncEngine {
                     None
                 };
 
+                if local_exists && local_hash.is_none() {
+                    self.record_jfp_conflict(
+                        remote,
+                        skill_id,
+                        None,
+                        Self::parse_remote_updated_at(payload),
+                    );
+                    report.conflicts.push(skill_id.clone());
+                    continue;
+                }
+
                 if let Some(local_hash) = &local_hash {
                     if local_hash == &payload.content_hash {
+                        self.record_jfp_payload_state(remote, payload, options);
                         report.skipped.push(skill_id.clone());
                         continue;
                     }
                 }
 
-                let has_conflict = if local_exists {
-                    match base_hash.as_ref() {
-                        Some(base) => {
-                            let local_diverged =
-                                local_hash.as_ref().map(|h| h != base).unwrap_or(true);
-                            let remote_diverged = payload.content_hash != *base;
-                            local_diverged
-                                && remote_diverged
-                                && local_hash.as_deref() != Some(payload.content_hash.as_str())
-                        }
-                        None => local_hash.as_deref() != Some(payload.content_hash.as_str()),
+                // A full replay may include the unchanged common ancestor.
+                // Preserve local edits and deletions; the push phase handles
+                // those when its direction permits, rather than pulling the
+                // old base over them.
+                if base_hash.as_ref() == Some(&payload.content_hash) {
+                    report.skipped.push(skill_id.clone());
+                    continue;
+                }
+
+                let has_conflict = match base_hash.as_ref() {
+                    Some(base) => {
+                        // Absence after a known common version is a local
+                        // deletion, and conflicts with a changed remote version.
+                        local_hash.as_deref() != Some(base.as_str())
+                            && payload.content_hash != *base
                     }
-                } else {
-                    false
+                    None => local_exists,
                 };
 
                 if has_conflict {
+                    self.record_jfp_conflict(
+                        remote,
+                        skill_id,
+                        local_hash.clone(),
+                        Self::parse_remote_updated_at(payload),
+                    );
                     if !options.force {
                         report.conflicts.push(skill_id.clone());
                         continue;
@@ -917,10 +1053,9 @@ impl SyncEngine {
             None
         } else {
             Some(
-                GlobalLock::acquire_timeout(&self.ms_root, Duration::from_secs(30))?
-                    .ok_or_else(|| {
-                        MsError::TransactionFailed("timeout waiting for global lock".to_string())
-                    })?,
+                GlobalLock::acquire_timeout(&self.ms_root, Duration::from_secs(30))?.ok_or_else(
+                    || MsError::TransactionFailed("timeout waiting for global lock".to_string()),
+                )?,
             )
         };
         let tx_mgr = TxManager::new(self.db.clone(), self.git.clone(), self.ms_root.clone())?;
@@ -1050,12 +1185,30 @@ impl SyncEngine {
         tombstone: &JfpSkillTombstone,
         local_hash: Option<String>,
     ) {
+        self.record_jfp_conflict(
+            remote,
+            &tombstone.ms_skill_id,
+            local_hash,
+            DateTime::parse_from_rfc3339(&tombstone.deleted_at)
+                .ok()
+                .map(|time| time.with_timezone(&Utc)),
+        );
+    }
+
+    fn record_jfp_conflict(
+        &mut self,
+        remote: &RemoteConfig,
+        skill_id: &str,
+        local_hash: Option<String>,
+        remote_modified: Option<DateTime<Utc>>,
+    ) {
+        let local_modified = self.local_skill_modified_at(skill_id);
         let entry = self
             .state
             .skill_states
-            .entry(tombstone.ms_skill_id.clone())
+            .entry(skill_id.to_string())
             .or_insert_with(|| SkillSyncState {
-                skill_id: tombstone.ms_skill_id.clone(),
+                skill_id: skill_id.to_string(),
                 local_hash: None,
                 remote_hashes: HashMap::new(),
                 local_modified: None,
@@ -1063,13 +1216,12 @@ impl SyncEngine {
                 status: SkillSyncStatus::Conflict,
                 last_modified_by: None,
             });
-        if let Some(hash) = local_hash {
-            entry.local_hash = Some(hash);
-        }
-        if let Ok(deleted_at) = DateTime::parse_from_rfc3339(&tombstone.deleted_at) {
+        entry.local_hash = local_hash;
+        entry.local_modified = local_modified;
+        if let Some(remote_modified) = remote_modified {
             entry
                 .remote_modified
-                .insert(remote.name.clone(), deleted_at.with_timezone(&Utc));
+                .insert(remote.name.clone(), remote_modified);
         }
         entry.status = SkillSyncStatus::Conflict;
     }
@@ -1082,7 +1234,9 @@ impl SyncEngine {
     ) {
         cloud_state.pending_tombstones.remove(id);
         cloud_state.skill_revisions.remove(id);
-        cloud_state.pending_queue.retain(|change| change.skill_id != id);
+        cloud_state
+            .pending_queue
+            .retain(|change| change.skill_id != id);
         if let Some(mut entry) = self.state.skill_states.remove(id) {
             entry.remote_hashes.remove(&remote.name);
             entry.remote_modified.remove(&remote.name);
@@ -1111,7 +1265,7 @@ impl SyncEngine {
             Vec::new();
         let mut next_pending: Vec<JfpPendingChange> = Vec::new();
         let mut queued_deletions = Vec::new();
-        let mut hold_deletions = false;
+        let mut hold_deletions = !report.errors.is_empty();
 
         let queued = if options.dry_run {
             cloud_state.pending_queue.clone()
@@ -1129,7 +1283,15 @@ impl SyncEngine {
                 next_pending.push(pending);
                 continue;
             }
-            if cloud_state.pending_tombstones.contains_key(&pending.skill_id) {
+            if report.conflicts.contains(&pending.skill_id) {
+                report.skipped.push(pending.skill_id.clone());
+                next_pending.push(pending);
+                continue;
+            }
+            if cloud_state
+                .pending_tombstones
+                .contains_key(&pending.skill_id)
+            {
                 if let Some(revision) = resurrections.get(&pending.skill_id) {
                     pending.change_type = JfpChangeType::Update;
                     pending.base_revision_id = Some(*revision);
@@ -1205,6 +1367,10 @@ impl SyncEngine {
             if queued_ids.contains(skill_id) {
                 continue;
             }
+            if report.conflicts.contains(skill_id) {
+                report.skipped.push(skill_id.clone());
+                continue;
+            }
             if cloud_state.pending_tombstones.contains_key(skill_id)
                 && !resurrections.contains_key(skill_id)
             {
@@ -1249,6 +1415,7 @@ impl SyncEngine {
 
             if remote_hash == Some(&current_hash) && !resurrections.contains_key(skill_id) {
                 // Already synced
+                report.skipped.push(skill_id.clone());
                 continue;
             }
 
@@ -1312,7 +1479,10 @@ impl SyncEngine {
         let mut deleted_ids: Vec<String> = previously_synced_ids
             .into_iter()
             .filter(|id| {
-                filter.matches(id) && !skill_ids_set.contains(id) && !queued_ids.contains(id)
+                filter.matches(id)
+                    && !skill_ids_set.contains(id)
+                    && !queued_ids.contains(id)
+                    && !report.conflicts.contains(id)
             })
             .collect();
         deleted_ids.sort();
@@ -1527,6 +1697,17 @@ impl SyncEngine {
         }
         report.pulled.push(skill_id.clone());
 
+        self.record_jfp_payload_state(remote, payload, options);
+        Ok(())
+    }
+
+    fn record_jfp_payload_state(
+        &mut self,
+        remote: &RemoteConfig,
+        payload: &JfpSkillPayload,
+        options: &SyncOptions,
+    ) {
+        let skill_id = &payload.ms_skill_id;
         let remote_time = Self::parse_remote_updated_at(payload);
 
         let mut state_entry = self
@@ -1559,7 +1740,55 @@ impl SyncEngine {
         self.state
             .skill_states
             .insert(skill_id.clone(), state_entry);
+    }
 
+    /// A scoped pull may return no events. Distinguish a known unchanged target
+    /// from local work that its direction or the server did not let us apply.
+    fn observe_scoped_jfp_result(
+        &mut self,
+        remote: &RemoteConfig,
+        report: &mut SyncReport,
+    ) -> Result<()> {
+        let Some(id) = self.selected_skill.clone() else {
+            return Ok(());
+        };
+        let deleted = format!("{id} (deleted)");
+        if report.conflicts.contains(&id)
+            || report.pulled.contains(&id)
+            || report.pulled.contains(&deleted)
+            || report.pushed.contains(&id)
+            || report.pushed.contains(&deleted)
+        {
+            return Ok(());
+        }
+        // A configured choice alone is not an acknowledgement from the server.
+        report.resolved.retain(|resolved| resolved != &id);
+        self.git.require_clean_skill_package(&id)?;
+        let local_hash = if self.git.skill_exists(&id) {
+            Some(hash_skill_spec(&SkillPackage::read(&self.git, &id)?.spec)?)
+        } else {
+            None
+        };
+        let base_hash = self
+            .state
+            .skill_states
+            .get(&id)
+            .and_then(|state| state.remote_hashes.get(&remote.name))
+            .cloned();
+        if local_hash.is_none() && base_hash.is_none() {
+            // A missing target stays unobserved unless the tombstone path
+            // already reported that both sides accepted its absence.
+            return Ok(());
+        }
+        if local_hash.is_some() && local_hash == base_hash {
+            if !report.skipped.contains(&id) {
+                report.skipped.push(id);
+            }
+            return Ok(());
+        }
+
+        self.record_jfp_conflict(remote, &id, local_hash, None);
+        report.conflicts.push(id);
         Ok(())
     }
 

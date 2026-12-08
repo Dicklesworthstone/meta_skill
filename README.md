@@ -871,6 +871,21 @@ Set `sync_skills = false` under `[sync]` in `sync.toml` to pause skill sync befo
 contacting a remote. Cloud cursors, revisions, and offline queues belong to a
 remote name and URL; use a new remote name when switching cloud destinations.
 
+`conflicts resolve SKILL --strategy prefer-local --apply` applies the strategy to
+that exact skill across the enabled remotes that select it. Add `--remote NAME`
+to choose one remote. Resolution respects each remote's selection and direction,
+refreshes search after local publication, and preserves unrelated pending work
+and cloud sync positions. JSON output reports `applied` and the actual `outcome`;
+an unchanged skill is not reported as newly applied, and an unresolved or blocked
+resolution returns an error.
+
+Cloud delete/modify conflicts retain the remote deletion until it is resolved,
+even after later incremental pulls stop returning that event. Local edits and
+unreadable packages hold the deletion, and pending uploads cannot silently undo
+it. Choosing the remote version deletes the accepted local package through the
+normal publication transaction. Choosing the local version requires a conditional
+upload against the deletion revision and a successful server acknowledgment.
+
 #### RU (Repo Updater) Backend
 
 If you use `ru` for repo sync, configure it in `config.toml`:

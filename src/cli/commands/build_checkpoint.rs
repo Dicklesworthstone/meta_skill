@@ -400,28 +400,43 @@ impl AutoBuildCheckpoint {
                 || self.refinement_critique.is_some()
                 || !self.refinement_evidence.is_empty()
             {
-                return Err(invalid("per-rule model review cannot reuse a singular refinement note or verdict"));
+                return Err(invalid(
+                    "per-rule model review cannot reuse a singular refinement note or verdict",
+                ));
             }
             if let Some(review) = &self.model_review {
-                if matches!(self.phase, BuildPhase::SearchSessions | BuildPhase::QualityFilter)
-                    || self.extraction_cursor != self.sources.len()
+                if matches!(
+                    self.phase,
+                    BuildPhase::SearchSessions | BuildPhase::QualityFilter
+                ) || self.extraction_cursor != self.sources.len()
                 {
-                    return Err(invalid("model review began before the source observations were complete"));
+                    return Err(invalid(
+                        "model review began before the source observations were complete",
+                    ));
                 }
                 review.validate(self.refinement_done)?;
                 if serde_json::to_value(&self.filtered_patterns)?
                     != serde_json::to_value(review.accepted_patterns()?)?
                 {
-                    return Err(invalid("filtered patterns differ from the recorded model acceptances"));
+                    return Err(invalid(
+                        "filtered patterns differ from the recorded model acceptances",
+                    ));
                 }
                 if let Some(prepared) = &self.prepared {
                     review.validate_prepared(prepared)?;
                 }
-            } else if self.refinement_done || self.prepared.is_some() || !self.filtered_patterns.is_empty() {
-                return Err(invalid("checkpoint claims model refinement without a frozen publication draft and rule verdicts"));
+            } else if self.refinement_done
+                || self.prepared.is_some()
+                || !self.filtered_patterns.is_empty()
+            {
+                return Err(invalid(
+                    "checkpoint claims model refinement without a frozen publication draft and rule verdicts",
+                ));
             }
         } else if self.model_review.is_some() {
-            return Err(invalid("a heuristic build cannot claim saved model-review decisions"));
+            return Err(invalid(
+                "a heuristic build cannot claim saved model-review decisions",
+            ));
         }
         if self.phase == BuildPhase::Complete && self.prepared.is_none() {
             return Err(invalid("completed checkpoint has no publication artifacts"));
@@ -630,7 +645,8 @@ mod tests {
             super::super::gates_from_args(&saved.options),
         );
         session.session_id = saved.session_id.clone();
-        let draft = super::super::assemble_auto_build(&session, &saved, &saved.filtered_patterns).unwrap();
+        let draft =
+            super::super::assemble_auto_build(&session, &saved, &saved.filtered_patterns).unwrap();
         let mut review = AutoModelReview::new(draft).unwrap();
         for candidate in review.candidates().unwrap() {
             let verdict = candidate.record(Some(crate::cass::RefinementCritique {
@@ -733,7 +749,11 @@ mod tests {
         checkpoint.set_state(SNAPSHOT_KEY, &json);
         checkpoint.set_state(CHECKSUM_KEY, hex::encode(Sha256::digest(json.as_bytes())));
         let error = AutoBuildCheckpoint::restore(&checkpoint).unwrap_err();
-        assert!(error.to_string().contains("predates complete per-rule model review"));
+        assert!(
+            error
+                .to_string()
+                .contains("predates complete per-rule model review")
+        );
 
         // Ordinary heuristic checkpoints remain compatible; they never promised
         // a model review and must not acquire a new configuration requirement.
@@ -753,7 +773,12 @@ mod tests {
         let mut saved = model_snapshot();
         let restored = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
         assert_eq!(restored.model_review.as_ref().unwrap().reviews.len(), 2);
-        saved.model_review.as_mut().unwrap().reviews.remove("reviewed-source-block");
+        saved
+            .model_review
+            .as_mut()
+            .unwrap()
+            .reviews
+            .remove("reviewed-source-block");
         assert!(
             saved
                 .validate()
@@ -766,7 +791,12 @@ mod tests {
         // checkpoint, allowing the same captured inputs to be retried.
         saved.phase = BuildPhase::ExtractPatterns;
         saved.refinement_done = false;
-        saved.filtered_patterns = saved.model_review.as_ref().unwrap().accepted_patterns().unwrap();
+        saved.filtered_patterns = saved
+            .model_review
+            .as_ref()
+            .unwrap()
+            .accepted_patterns()
+            .unwrap();
         AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
     }
 
@@ -774,10 +804,22 @@ mod tests {
     fn singular_model_checkpoints_cannot_claim_all_rule_coverage() {
         let mut saved = model_snapshot();
         saved.model_refinement_version = 1;
-        assert!(saved.validate().unwrap_err().to_string().contains("predates complete per-rule model review"));
+        assert!(
+            saved
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("predates complete per-rule model review")
+        );
         saved.model_refinement_version = 2;
         saved.model_review = None;
-        assert!(saved.validate().unwrap_err().to_string().contains("without a frozen publication draft"));
+        assert!(
+            saved
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("without a frozen publication draft")
+        );
     }
 
     #[test]

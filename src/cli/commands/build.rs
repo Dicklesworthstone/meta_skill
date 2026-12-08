@@ -2787,7 +2787,8 @@ fn run_auto_session_inner(
     let needs_cass = matches!(
         session.phase,
         BuildPhase::SearchSessions | BuildPhase::QualityFilter
-    ) || (session.phase == BuildPhase::ExtractPatterns && !model_refinement_requested(&args));
+    ) || (session.phase == BuildPhase::ExtractPatterns
+        && !model_refinement_requested(&args));
     let mut cass_client = if needs_cass {
         let mut client = saved.cass_client()?;
         if let Some(deadline) = deadline {
@@ -3053,7 +3054,11 @@ fn run_auto_session_inner(
             saved.patterns.extend(source.patterns.iter().cloned());
             saved.extraction_cursor += 1;
             session.phase_progress = saved.extraction_cursor as f64 / saved.sources.len() as f64
-                * if model_refinement_requested(&args) { 0.5 } else { 1.0 };
+                * if model_refinement_requested(&args) {
+                    0.5
+                } else {
+                    1.0
+                };
             if session.should_checkpoint() {
                 session.save_auto_checkpoint(&ctx.ms_root, saved)?;
             }
@@ -3103,15 +3108,23 @@ fn run_auto_session_inner(
             review.validate(true)?;
             review.accepted_patterns()?
         } else {
-            saved.patterns.iter().filter(|pattern| {
-                pattern.confidence >= args.min_confidence
-                    && (args.no_injection_filter || pattern.taint_label.is_none())
-            }).cloned().collect()
+            saved
+                .patterns
+                .iter()
+                .filter(|pattern| {
+                    pattern.confidence >= args.min_confidence
+                        && (args.no_injection_filter || pattern.taint_label.is_none())
+                })
+                .cloned()
+                .collect()
         };
         persist_auto_uncertainties(ctx, session, saved)?;
         session.state.patterns_filtered = saved.filtered_patterns.len();
         let quality = if saved.model_review.as_ref().is_some_and(|review| {
-            !review.reviews.values().any(review::AutoRuleReview::accepted)
+            !review
+                .reviews
+                .values()
+                .any(review::AutoRuleReview::accepted)
         }) {
             Err("No accepted guidance remains after model review; deferred candidates are saved in the uncertainty queue".into())
         } else {
@@ -3182,10 +3195,15 @@ fn run_auto_model_review(
         saved.refinement_note = None;
         saved.refinement_evidence.clear();
         saved.refinement_critique = None;
-        let candidates: Vec<_> = saved.patterns.iter().filter(|pattern| {
-            pattern.confidence >= saved.options.min_confidence
-                && (saved.options.no_injection_filter || pattern.taint_label.is_none())
-        }).cloned().collect();
+        let candidates: Vec<_> = saved
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                pattern.confidence >= saved.options.min_confidence
+                    && (saved.options.no_injection_filter || pattern.taint_label.is_none())
+            })
+            .cloned()
+            .collect();
         persist_auto_uncertainties(ctx, session, saved)?;
         let draft = assemble_auto_build(session, saved, &candidates)?;
         saved.model_review = Some(review::AutoModelReview::new(draft)?);
@@ -3193,17 +3211,28 @@ fn run_auto_model_review(
         session.phase_progress = 0.5;
         session.save_auto_checkpoint(&ctx.ms_root, saved)?;
     }
-    let candidates = saved.model_review.as_ref().expect("frozen model draft").candidates()?;
+    let candidates = saved
+        .model_review
+        .as_ref()
+        .expect("frozen model draft")
+        .candidates()?;
     let total = candidates.len();
     let mut refiner = None;
     for candidate in candidates {
-        let prior = saved.model_review.as_ref().expect("frozen model draft")
-            .reviews.get(&candidate.id).cloned();
+        let prior = saved
+            .model_review
+            .as_ref()
+            .expect("frozen model draft")
+            .reviews
+            .get(&candidate.id)
+            .cloned();
         let decision = if let Some(prior) = prior {
             prior
         } else {
             if session.is_timed_out() {
-                return Err(MsError::Timeout("Automatic model review exceeded the build duration".into()));
+                return Err(MsError::Timeout(
+                    "Automatic model review exceeded the build duration".into(),
+                ));
             }
             let critique = if candidate.has_reviewable_evidence() {
                 // A fully reviewed publication retry does not need a provider
@@ -3211,31 +3240,39 @@ fn run_auto_model_review(
                 if refiner.is_none() {
                     refiner = configured_model_refiner(&saved.options, &saved.cass_config)?;
                 }
-                Some(refiner.as_ref().expect("explicit model build")
-                    .review(&candidate.input)
-                    .map_err(crate::cass::transformation::model_refinement_error)?)
+                Some(
+                    refiner
+                        .as_ref()
+                        .expect("explicit model build")
+                        .review(&candidate.input)
+                        .map_err(crate::cass::transformation::model_refinement_error)?,
+                )
             } else {
                 None
             };
             let decision = candidate.record(critique);
             let review = saved.model_review.as_mut().expect("frozen model draft");
-            review.reviews.insert(candidate.id.clone(), decision.clone());
+            review
+                .reviews
+                .insert(candidate.id.clone(), decision.clone());
             saved.filtered_patterns = review.accepted_patterns()?;
             session.phase_progress = 0.5 + 0.5 * review.reviews.len() as f64 / total as f64;
             // Save the judgment before queue persistence or another request.
             session.save_auto_checkpoint(&ctx.ms_root, saved)?;
             decision
         };
-        if let Some(item) = candidate.uncertainty(
-            &session.session_id,
-            saved.options.min_confidence,
-            &decision,
-        ) {
+        if let Some(item) =
+            candidate.uncertainty(&session.session_id, saved.options.min_confidence, &decision)
+        {
             // Replay retains an existing human decision for this exact input.
             super::uncertainties::merge_deferred(ctx, vec![item])?;
         }
     }
-    saved.model_review.as_ref().expect("frozen model draft").validate(true)
+    saved
+        .model_review
+        .as_ref()
+        .expect("frozen model draft")
+        .validate(true)
 }
 
 fn run_auto_heuristic_refinement(
@@ -3248,15 +3285,23 @@ fn run_auto_heuristic_refinement(
     saved.refinement_note = None;
     saved.refinement_evidence.clear();
     saved.refinement_critique = None;
-    let eligible: Vec<_> = saved.patterns.iter().filter(|pattern| {
-        pattern.confidence >= saved.options.min_confidence && pattern.taint_label.is_none()
-    }).collect();
-    let Some((pattern, source)) = eligible.iter().find_map(|pattern| {
-        pattern.evidence.first().map(|source| (*pattern, source))
-    }) else {
+    let eligible: Vec<_> = saved
+        .patterns
+        .iter()
+        .filter(|pattern| {
+            pattern.confidence >= saved.options.min_confidence && pattern.taint_label.is_none()
+        })
+        .collect();
+    let Some((pattern, source)) = eligible
+        .iter()
+        .find_map(|pattern| pattern.evidence.first().map(|source| (*pattern, source)))
+    else {
         return Ok(());
     };
-    let simple: Vec<_> = eligible.iter().map(|pattern| crate::cass::Pattern::from_extracted(pattern)).collect();
+    let simple: Vec<_> = eligible
+        .iter()
+        .map(|pattern| crate::cass::Pattern::from_extracted(pattern))
+        .collect();
     let draft = crate::cass::synthesis::synthesize_skill(&simple)?;
     let uncertainties = crate::cass::UncertaintyQueue::with_defaults();
     let transformer = build_transformer(cass_client, &saved.options, &saved.cass_config)?
@@ -3279,7 +3324,9 @@ fn run_auto_heuristic_refinement(
         is_counter_example: false,
     };
     let commands = match &pattern.pattern_type {
-        crate::cass::mining::PatternType::CommandPattern { commands, .. } => Some(commands.as_slice()),
+        crate::cass::mining::PatternType::CommandPattern { commands, .. } => {
+            Some(commands.as_slice())
+        }
         _ => None,
     };
     let outcome = transformer.transform_with_evidence(&instance, commands);
@@ -3287,7 +3334,10 @@ fn run_auto_heuristic_refinement(
     for item in &mut deferred {
         use sha2::{Digest, Sha256};
         let fingerprint = hex::encode(Sha256::digest(serde_json::to_vec(&item.pattern_candidate)?));
-        item.id = format!("{}:refinement:{}:{fingerprint}", session.session_id, instance.id);
+        item.id = format!(
+            "{}:refinement:{}:{fingerprint}",
+            session.session_id, instance.id
+        );
     }
     super::uncertainties::merge_deferred(ctx, deferred)?;
     match outcome {
@@ -3495,8 +3545,14 @@ fn prepare_auto_build(
     saved: &AutoBuildCheckpoint,
 ) -> Result<PreparedBuild> {
     if model_refinement_requested(&saved.options) {
-        return saved.model_review.as_ref()
-            .ok_or_else(|| MsError::ValidationFailed("Automatic build has no frozen model-reviewed draft".into()))?
+        return saved
+            .model_review
+            .as_ref()
+            .ok_or_else(|| {
+                MsError::ValidationFailed(
+                    "Automatic build has no frozen model-reviewed draft".into(),
+                )
+            })?
             .finish();
     }
     assemble_auto_build(session, saved, &saved.filtered_patterns)

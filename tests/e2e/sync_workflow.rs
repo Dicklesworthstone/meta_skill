@@ -740,6 +740,242 @@ fn publish_search_skill(pair: &SyncedPair, marker: &str) -> Result<()> {
     Ok(())
 }
 
+fn apply_skill_resolution(
+    fixture: &mut E2EFixture,
+    skill_id: &str,
+    strategy: &str,
+    remote: Option<&str>,
+    env: &[(&str, &str)],
+) -> CommandOutput {
+    let mut args = vec![
+        "--robot",
+        "conflicts",
+        "resolve",
+        skill_id,
+        "--strategy",
+        strategy,
+        "--apply",
+    ];
+    if let Some(remote) = remote {
+        args.extend(["--remote", remote]);
+    }
+    run_in_home(fixture, &args, env)
+}
+
+#[test]
+fn test_conflict_apply_changes_only_the_selected_skill_and_refreshes_search() -> Result<()> {
+    for explicit_remote in [true, false] {
+        let scenario = if explicit_remote {
+            "conflict_apply_one_remote"
+        } else {
+            "conflict_apply_all_remotes"
+        };
+        let mut pair = SyncedPair::new(scenario)?;
+        pair.fixture.create_skill(
+            "alpha-notes",
+            &SKILL_ALPHA.replace("Alpha content", "localasteroid content"),
+        )?;
+        pair.fixture.create_skill(
+            "beta-notes",
+            &SKILL_BETA.replace("Beta content", "localmeteor content"),
+        )?;
+        let indexed = pair.fixture.run_ms(&["--robot", "index"]);
+        pair.fixture
+            .assert_success(&indexed, "publish local conflict versions");
+        let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+        remote.write_skill(&ms::core::spec_lens::parse_markdown(
+            &SKILL_ALPHA.replace("Alpha content", "remotequasar content"),
+        )?)?;
+        remote.write_skill(&ms::core::spec_lens::parse_markdown(
+            &SKILL_BETA.replace("Beta content", "remotegalaxy content"),
+        )?)?;
+        let observed = pair.sync(&[]);
+        pair.fixture
+            .assert_success(&observed, "record two independent conflicts");
+        assert_eq!(
+            observed.json()["reports"][0]["conflicts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // These one-sided changes must also remain pending while alpha alone
+        // is resolved. A forced full sync would transfer them and resolve beta.
+        remote.write_skill(&ms::core::spec_lens::parse_markdown(SKILL_GAMMA)?)?;
+        pair.fixture.create_skill(
+            "local-delta",
+            "---\nid: local-delta\nname: Local Delta\ndescription: Pending local work\n---\n\n## Rules\n\n- Keep this pending locally.\n",
+        )?;
+        let indexed = pair.fixture.run_ms(&["--robot", "index"]);
+        pair.fixture
+            .assert_success(&indexed, "publish another pending local skill");
+        let beta_local = fs::read(pair.local_spec("beta-notes"))?;
+        let beta_remote = fs::read(pair.remote_spec("beta-notes"))?;
+        let state_before = ms::sync::SyncState::load(&pair.fixture.ms_root)?;
+        let beta_state = serde_json::to_value(&state_before.skill_states["beta-notes"])?;
+        let remote_head = remote.repo().head()?.target();
+        let previous_embedding =
+            ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+                .get_embedding("alpha-notes")?
+                .expect("local alpha embedding");
+
+        let applied = apply_skill_resolution(
+            &mut pair.fixture,
+            "alpha-notes",
+            "prefer-remote",
+            explicit_remote.then_some("shared"),
+            &[],
+        );
+        pair.fixture.assert_success(&applied, "resolve only alpha");
+        assert_eq!(applied.json()["applied"], true);
+        assert_eq!(applied.json()["outcome"], "applied");
+        assert_eq!(
+            applied.json()["sync"]["reports"][0]["resolved"],
+            json!(["alpha-notes"])
+        );
+        assert_eq!(
+            applied.json()["sync"]["reports"][0]["pulled"],
+            json!(["alpha-notes"])
+        );
+        assert_eq!(fs::read(pair.local_spec("beta-notes"))?, beta_local);
+        assert_eq!(fs::read(pair.remote_spec("beta-notes"))?, beta_remote);
+        assert_eq!(remote.repo().head()?.target(), remote_head);
+        assert!(!pair.local_spec("gamma-notes").exists());
+        assert!(!pair.remote_spec("local-delta").exists());
+        let state_after = ms::sync::SyncState::load(&pair.fixture.ms_root)?;
+        assert_eq!(
+            serde_json::to_value(&state_after.skill_states["beta-notes"])?,
+            beta_state
+        );
+        assert_eq!(state_after.last_full_sync, state_before.last_full_sync);
+        assert!(state_after.pending_search_updates.is_empty());
+        assert_search_ids(&mut pair.fixture, "remotequasar", &["alpha-notes"]);
+        assert_search_ids(&mut pair.fixture, "localasteroid", &[]);
+        assert_search_ids(&mut pair.fixture, "localmeteor", &["beta-notes"]);
+        let current_embedding =
+            ms::storage::Database::open_readonly(pair.fixture.ms_root.join("ms.db"))?
+                .get_embedding("alpha-notes")?
+                .expect("resolved alpha embedding");
+        assert_ne!(
+            previous_embedding.content_hash,
+            current_embedding.content_hash
+        );
+
+        let unchanged = apply_skill_resolution(
+            &mut pair.fixture,
+            "alpha-notes",
+            "prefer-remote",
+            Some("shared"),
+            &[],
+        );
+        pair.fixture
+            .assert_success(&unchanged, "report already synchronized target");
+        assert_eq!(unchanged.json()["applied"], false);
+        assert_eq!(unchanged.json()["outcome"], "unchanged");
+    }
+    Ok(())
+}
+
+#[test]
+fn test_conflict_apply_reports_blocked_missing_and_excluded_targets() -> Result<()> {
+    let mut pair = SyncedPair::new("conflict_apply_guards")?;
+    pair.fixture.create_skill(
+        "alpha-notes",
+        &SKILL_ALPHA.replace("Alpha content", "localguard content"),
+    )?;
+    let indexed = pair.fixture.run_ms(&["--robot", "index"]);
+    pair.fixture
+        .assert_success(&indexed, "publish local conflict");
+    let remote = ms::storage::GitArchive::open(pair.remote.path())?;
+    remote.write_skill(&ms::core::spec_lens::parse_markdown(
+        &SKILL_ALPHA.replace("Alpha content", "remoteguard content"),
+    )?)?;
+    let local_before = fs::read(pair.local_spec("alpha-notes"))?;
+    let config_path = pair.sync_config_path();
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.remotes[0].direction = ms::sync::SyncDirection::PushOnly;
+    config.save_to(&config_path)?;
+    let blocked = apply_skill_resolution(
+        &mut pair.fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("shared"),
+        &[],
+    );
+    assert!(
+        !blocked.success,
+        "a direction-blocked conflict is not applied"
+    );
+    assert!(error_message(&blocked).contains("remains unresolved"));
+    assert_ne!(blocked.json()["applied"], true);
+    assert_eq!(fs::read(pair.local_spec("alpha-notes"))?, local_before);
+
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.remotes[0].direction = ms::sync::SyncDirection::Bidirectional;
+    config.remotes[0].include_patterns = vec!["beta-*".into()];
+    config.save_to(&config_path)?;
+    let excluded = apply_skill_resolution(
+        &mut pair.fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("shared"),
+        &[],
+    );
+    assert!(
+        !excluded.success,
+        "an explicit target does not bypass the remote allowlist"
+    );
+    assert!(error_message(&excluded).contains("excluded"));
+    assert_eq!(fs::read(pair.local_spec("alpha-notes"))?, local_before);
+
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.remotes[0].include_patterns.clear();
+    config.save_to(&config_path)?;
+    let missing = apply_skill_resolution(
+        &mut pair.fixture,
+        "missing-skill",
+        "prefer-remote",
+        Some("shared"),
+        &[],
+    );
+    assert!(
+        !missing.success,
+        "an absent skill is not an applied resolution"
+    );
+    assert_ne!(missing.json()["applied"], true);
+    assert_eq!(fs::read(pair.local_spec("alpha-notes"))?, local_before);
+
+    let writer = ms::search::Bm25Index::open(pair.fixture.ms_root.join("index"))?;
+    let busy = apply_skill_resolution(
+        &mut pair.fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("shared"),
+        &[],
+    );
+    assert!(
+        !busy.success,
+        "search preflight must run before a chosen version is published"
+    );
+    assert!(error_message(&busy).contains("Cannot write to the search index"));
+    assert_eq!(fs::read(pair.local_spec("alpha-notes"))?, local_before);
+    drop(writer);
+    let retry = apply_skill_resolution(
+        &mut pair.fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("shared"),
+        &[],
+    );
+    pair.fixture.assert_success(
+        &retry,
+        "retry selected resolution after search writer releases",
+    );
+    assert_search_ids(&mut pair.fixture, "remoteguard", &["alpha-notes"]);
+    Ok(())
+}
+
 fn search_ids(fixture: &mut E2EFixture, query: &str) -> Vec<String> {
     let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
     fixture.assert_success(&output, "search synchronized content");
@@ -1702,7 +1938,12 @@ fn configure_cloud_resolution(fixture: &mut E2EFixture, strategy: &str) {
     let output = run_in_home(
         fixture,
         &[
-            "--robot", "conflicts", "resolve", "alpha-notes", "--strategy", strategy,
+            "--robot",
+            "conflicts",
+            "resolve",
+            "alpha-notes",
+            "--strategy",
+            strategy,
         ],
         &[],
     );
@@ -1713,7 +1954,10 @@ fn configure_cloud_resolution(fixture: &mut E2EFixture, strategy: &str) {
 fn test_cloud_delete_modify_conflict_survives_cursor_and_queued_upload() -> Result<()> {
     let (mut fixture, service) = synced_cloud_fixture("sync_cloud_delete_modify_retry")?;
     service.set_changes(cloud_deletion_page(&fixture)?);
-    fixture.create_skill("alpha-notes", &SKILL_ALPHA.replace("Alpha content", "localnebula content"))?;
+    fixture.create_skill(
+        "alpha-notes",
+        &SKILL_ALPHA.replace("Alpha content", "localnebula content"),
+    )?;
     let indexed = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&indexed, "publish local edit after cloud sync");
     let spec_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
@@ -1731,9 +1975,15 @@ fn test_cloud_delete_modify_conflict_survives_cursor_and_queued_upload() -> Resu
 
     let output = sync_cloud(&mut fixture, &[]);
     fixture.assert_success(&output, "retain cloud delete/modify conflict");
-    assert_eq!(output.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert_eq!(
+        output.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes"])
+    );
     assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
-    assert!(service.pushed.lock().unwrap().is_empty(), "a queued edit must not silently undo the remote deletion");
+    assert!(
+        service.pushed.lock().unwrap().is_empty(),
+        "a queued edit must not silently undo the remote deletion"
+    );
     assert_search_ids(&mut fixture, "localnebula", &["alpha-notes"]);
     let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
     assert_eq!(cloud["lastCursor"], "after-alpha-deletion");
@@ -1748,19 +1998,28 @@ fn test_cloud_delete_modify_conflict_survives_cursor_and_queued_upload() -> Resu
     service.set_changes(cloud_after_deletion());
     let retry = sync_cloud(&mut fixture, &["--pull-only"]);
     fixture.assert_success(&retry, "replay held deletion without a new remote event");
-    assert_eq!(retry.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert_eq!(
+        retry.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes"])
+    );
     configure_cloud_resolution(&mut fixture, "prefer-remote");
     let cloud_before = fs::read(&cloud_path)?;
     let state_before = fs::read(fixture.ms_root.join("sync/state.json"))?;
     let preview = sync_cloud(&mut fixture, &["--force", "--pull-only", "--dry-run"]);
     fixture.assert_success(&preview, "preview accepting cloud deletion");
     assert_eq!(fs::read(&cloud_path)?, cloud_before);
-    assert_eq!(fs::read(fixture.ms_root.join("sync/state.json"))?, state_before);
+    assert_eq!(
+        fs::read(fixture.ms_root.join("sync/state.json"))?,
+        state_before
+    );
     assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
 
     let resolved = sync_cloud(&mut fixture, &["--force", "--pull-only"]);
     fixture.assert_success(&resolved, "accept previously held cloud deletion");
-    assert_eq!(resolved.json()["reports"][0]["resolved"], json!(["alpha-notes"]));
+    assert_eq!(
+        resolved.json()["reports"][0]["resolved"],
+        json!(["alpha-notes"])
+    );
     assert!(!local_spec(&fixture, "alpha-notes").exists());
     assert!(local_spec(&fixture, "beta-notes").exists());
     assert_search_ids(&mut fixture, "localnebula", &[]);
@@ -1777,13 +2036,19 @@ fn test_cloud_delete_modify_conflict_survives_cursor_and_queued_upload() -> Resu
 fn test_cloud_deleted_skill_requires_allowed_and_acknowledged_resurrection() -> Result<()> {
     let (mut fixture, service) = synced_cloud_fixture("sync_cloud_delete_modify_keep_local")?;
     service.set_changes(cloud_deletion_page(&fixture)?);
-    fixture.create_skill("alpha-notes", &SKILL_ALPHA.replace("Alpha content", "localcomet content"))?;
+    fixture.create_skill(
+        "alpha-notes",
+        &SKILL_ALPHA.replace("Alpha content", "localcomet content"),
+    )?;
     let indexed = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&indexed, "publish local edit");
     let spec_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
     let output = sync_cloud(&mut fixture, &[]);
     fixture.assert_success(&output, "hold deletion and unqueued upload");
-    assert_eq!(output.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert_eq!(
+        output.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes"])
+    );
     assert!(service.pushed.lock().unwrap().is_empty());
 
     service.set_changes(cloud_after_deletion());
@@ -1791,15 +2056,24 @@ fn test_cloud_deleted_skill_requires_allowed_and_acknowledged_resurrection() -> 
     let blocked = sync_cloud(&mut fixture, &["--force", "--pull-only"]);
     fixture.assert_success(&blocked, "keep-local respects pull-only direction");
     assert_eq!(blocked.json()["reports"][0]["resolved"], json!([]));
-    assert_eq!(blocked.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert_eq!(
+        blocked.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes"])
+    );
     assert!(service.pushed.lock().unwrap().is_empty());
     let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
 
     service.set_push_result("conflict", None);
     let rejected = sync_cloud(&mut fixture, &["--force"]);
-    fixture.assert_success(&rejected, "preserve deletion when conditional resurrection conflicts");
+    fixture.assert_success(
+        &rejected,
+        "preserve deletion when conditional resurrection conflicts",
+    );
     assert_eq!(rejected.json()["reports"][0]["resolved"], json!([]));
-    assert_eq!(rejected.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert_eq!(
+        rejected.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes"])
+    );
     let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
     assert_eq!(cloud["pendingTombstones"]["alpha-notes"]["revisionId"], 31);
     {
@@ -1813,12 +2087,328 @@ fn test_cloud_deleted_skill_requires_allowed_and_acknowledged_resurrection() -> 
     service.set_push_result("applied", Some(32));
     let applied = sync_cloud(&mut fixture, &["--force"]);
     fixture.assert_success(&applied, "conditionally restore local version to cloud");
-    assert_eq!(applied.json()["reports"][0]["resolved"], json!(["alpha-notes"]));
+    assert_eq!(
+        applied.json()["reports"][0]["resolved"],
+        json!(["alpha-notes"])
+    );
     assert_eq!(applied.json()["reports"][0]["conflicts"], json!([]));
     assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
     let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
     assert!(cloud["pendingTombstones"].as_object().unwrap().is_empty());
     assert_eq!(cloud["skillRevisions"]["alpha-notes"], 32);
+    Ok(())
+}
+
+#[test]
+fn test_cloud_scoped_resolution_distinguishes_unchanged_from_blocked_local_edits() -> Result<()> {
+    let (mut fixture, service) = jfp_fixture("cloud_scoped_replay_and_no_events")?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("beta-notes", SKILL_BETA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index independently matching cloud content");
+    let archive = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?;
+    let original = archive.read_skill("alpha-notes")?;
+    let payload = ms::sync::jfp::skill_spec_to_payload(&original, "remote")?;
+    let remote_page = json!({
+        "serverTime": "2026-10-31T00:00:00Z",
+        "hasMore": false,
+        "skills": [payload],
+    });
+    service.set_changes(remote_page.clone());
+    let head_before = archive.repo().head()?.target();
+    let matching = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    fixture.assert_success(
+        &matching,
+        "recognize an equal payload without republishing it",
+    );
+    assert_eq!(matching.json()["applied"], false);
+    assert_eq!(matching.json()["outcome"], "unchanged");
+    assert_eq!(archive.repo().head()?.target(), head_before);
+    assert!(service.pushed.lock().unwrap().is_empty());
+
+    service.set_changes(cloud_after_deletion());
+    let no_events = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    fixture.assert_success(
+        &no_events,
+        "recognize a synchronized cloud target without new events",
+    );
+    assert_eq!(no_events.json()["applied"], false);
+    assert_eq!(no_events.json()["outcome"], "unchanged");
+
+    let base = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+    let config_path = fixture.root.join(base).join("ms/sync.toml");
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.remotes[0].direction = ms::sync::SyncDirection::PullOnly;
+    config.save_to(&config_path)?;
+    let pull_only = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    fixture.assert_success(
+        &pull_only,
+        "a pull-only no-event result is still observable",
+    );
+    assert_eq!(pull_only.json()["outcome"], "unchanged");
+
+    fixture.create_skill(
+        "alpha-notes",
+        &SKILL_ALPHA.replace("Alpha content", "aheadmeteor content"),
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(
+        &indexed,
+        "publish local work after the common cloud version",
+    );
+    let local_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
+    for changes in [cloud_after_deletion(), remote_page] {
+        service.set_changes(changes);
+        let blocked = apply_skill_resolution(
+            &mut fixture,
+            "alpha-notes",
+            "prefer-local",
+            Some("cloud"),
+            &[("JFP_CLOUD_TOKEN", "test-token")],
+        );
+        assert!(
+            !blocked.success,
+            "local work cannot be applied through a pull-only remote"
+        );
+        assert!(error_message(&blocked).contains("remains unresolved"));
+        assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, local_before);
+        assert!(service.pushed.lock().unwrap().is_empty());
+        assert_search_ids(&mut fixture, "aheadmeteor", &["alpha-notes"]);
+    }
+
+    let mut config = SyncConfig::load_from(&config_path)?;
+    config.remotes[0].direction = ms::sync::SyncDirection::Bidirectional;
+    config.save_to(&config_path)?;
+    let applied = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-local",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    fixture.assert_success(
+        &applied,
+        "push the preserved local edit when direction permits",
+    );
+    assert_eq!(applied.json()["applied"], true);
+    assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, local_before);
+    assert_eq!(service.pushed.lock().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn test_cloud_modified_remote_does_not_resurrect_a_local_deletion_without_resolution() -> Result<()>
+{
+    let (mut fixture, service) = synced_cloud_fixture("cloud_local_delete_remote_modify")?;
+    let remote_spec = ms::core::spec_lens::parse_markdown(
+        &SKILL_ALPHA.replace("Alpha content", "remotenova content"),
+    )?;
+    service.set_changes(json!({
+        "serverTime": "2026-10-31T00:00:00Z",
+        "hasMore": false,
+        "skills": [ms::sync::jfp::skill_spec_to_payload(&remote_spec, "remote")?],
+    }));
+    {
+        let db = Arc::new(ms::storage::Database::open(fixture.ms_root.join("ms.db"))?);
+        let archive = Arc::new(ms::storage::GitArchive::open(
+            fixture.ms_root.join("archive"),
+        )?);
+        let tx = ms::storage::TxManager::new(db, archive, fixture.ms_root.clone())?;
+        tx.delete_skill_locked("alpha-notes")?;
+    }
+    let observed = sync_cloud(&mut fixture, &[]);
+    fixture.assert_success(&observed, "hold local-delete remote-modify conflict");
+    assert_eq!(
+        observed.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes"])
+    );
+    assert!(!local_spec(&fixture, "alpha-notes").exists());
+    assert!(
+        service.pushed.lock().unwrap().is_empty(),
+        "unresolved live conflicts must not upload a deletion"
+    );
+    let listed = run_in_home(&mut fixture, &["--robot", "conflicts", "list"], &[]);
+    fixture.assert_success(&listed, "list persisted live cloud conflict");
+    assert_eq!(listed.json()["conflicts"], json!(["alpha-notes"]));
+
+    service.set_push_result("conflict", None);
+    let blocked = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-local",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    assert!(
+        !blocked.success,
+        "a rejected conditional deletion remains unresolved"
+    );
+    assert!(error_message(&blocked).contains("remains unresolved"));
+    assert!(!local_spec(&fixture, "alpha-notes").exists());
+    {
+        let pushed = service.pushed.lock().unwrap();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["msSkillId"], "alpha-notes");
+        assert_eq!(pushed[0]["deleted"], true);
+        assert_eq!(pushed[0]["baseRevisionId"], 3);
+    }
+
+    let restored = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    fixture.assert_success(&restored, "explicitly accept the changed remote version");
+    assert_eq!(restored.json()["applied"], true);
+    assert!(local_spec(&fixture, "alpha-notes").exists());
+    assert_search_ids(&mut fixture, "remotenova", &["alpha-notes"]);
+    assert!(local_spec(&fixture, "beta-notes").exists());
+    Ok(())
+}
+
+#[test]
+fn test_cloud_conflict_apply_preserves_other_conflicts_and_full_pull_checkpoint() -> Result<()> {
+    let (mut fixture, service) = synced_cloud_fixture("cloud_conflict_apply_scope")?;
+    let baseline = ms::sync::SyncState::load(&fixture.ms_root)?;
+    let original = ms::storage::GitArchive::open(fixture.ms_root.join("archive"))?
+        .read_skill("alpha-notes")?;
+    let mut historical = ms::sync::jfp::skill_spec_to_payload(&original, "remote")?;
+    let mut page = cloud_deletion_page(&fixture)?;
+    page["tombstones"].as_array_mut().unwrap().push(json!({
+        "msSkillId": "beta-notes",
+        "deletedAt": "2026-10-31T00:00:00Z",
+        "contentHash": baseline.skill_states["beta-notes"].remote_hashes["cloud"],
+        "revisionId": 41,
+    }));
+    service.set_changes(page);
+    fixture.create_skill(
+        "alpha-notes",
+        &SKILL_ALPHA.replace("Alpha content", "alphalocal content"),
+    )?;
+    fixture.create_skill(
+        "beta-notes",
+        &SKILL_BETA.replace("Beta content", "betalocal content"),
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "publish two independent cloud edits");
+    let observed = sync_cloud(&mut fixture, &[]);
+    fixture.assert_success(&observed, "record two cloud deletion conflicts");
+    assert_eq!(
+        observed.json()["reports"][0]["conflicts"],
+        json!(["alpha-notes", "beta-notes"])
+    );
+    assert!(service.pushed.lock().unwrap().is_empty());
+    let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+    let mut cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    cloud["pendingQueue"] = json!([{
+        "skillId": "beta-notes",
+        "changeType": "update",
+        "contentHash": "pending-beta-edit",
+        "queuedAt": "2026-10-31T00:00:00Z",
+        "baseRevisionId": 4,
+    }]);
+    fs::write(&cloud_path, serde_json::to_vec_pretty(&cloud)?)?;
+    let state_before = ms::sync::SyncState::load(&fixture.ms_root)?;
+    let beta_state = serde_json::to_value(&state_before.skill_states["beta-notes"])?;
+    let beta_package = fs::read(local_spec(&fixture, "beta-notes"))?;
+    let alpha_package = fs::read(local_spec(&fixture, "alpha-notes"))?;
+    historical.updated_at = None;
+    let mut replay = cloud_after_deletion();
+    replay["skills"] = serde_json::to_value([historical.clone()])?;
+    service.set_changes(replay);
+    let ambiguous = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    assert!(
+        !ambiguous.success,
+        "an unordered live version cannot replace a held deletion"
+    );
+    assert!(error_message(&ambiguous).contains("cannot order"));
+    assert_eq!(
+        fs::read(local_spec(&fixture, "alpha-notes"))?,
+        alpha_package
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&cloud_path)?)?,
+        cloud
+    );
+
+    // The older common-base payload may appear in a full-history replay after
+    // the incremental cursor has already passed the deletion itself.
+    historical.updated_at = Some("2026-10-30T00:00:00Z".into());
+    let mut replay = cloud_after_deletion();
+    replay["skills"] = serde_json::to_value([historical])?;
+    service.set_changes(replay);
+
+    let applied = apply_skill_resolution(
+        &mut fixture,
+        "alpha-notes",
+        "prefer-remote",
+        Some("cloud"),
+        &[("JFP_CLOUD_TOKEN", "test-token")],
+    );
+    fixture.assert_success(&applied, "apply only alpha's held cloud deletion");
+    assert_eq!(applied.json()["applied"], true);
+    assert!(!local_spec(&fixture, "alpha-notes").exists());
+    assert_eq!(fs::read(local_spec(&fixture, "beta-notes"))?, beta_package);
+    assert!(service.pushed.lock().unwrap().is_empty());
+    let after: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    for field in [
+        "lastCursor",
+        "lastEtag",
+        "selectionFingerprint",
+        "lastServerTime",
+        "pendingQueue",
+    ] {
+        assert_eq!(
+            after[field], cloud[field],
+            "preserve full-sync state field {field}"
+        );
+    }
+    assert_eq!(
+        after["pendingTombstones"]["beta-notes"],
+        cloud["pendingTombstones"]["beta-notes"]
+    );
+    assert_eq!(
+        after["skillRevisions"]["beta-notes"],
+        cloud["skillRevisions"]["beta-notes"]
+    );
+    assert!(after["pendingTombstones"]["alpha-notes"].is_null());
+    let state_after = ms::sync::SyncState::load(&fixture.ms_root)?;
+    assert_eq!(
+        serde_json::to_value(&state_after.skill_states["beta-notes"])?,
+        beta_state
+    );
+    assert_eq!(state_after.last_full_sync, state_before.last_full_sync);
+    assert_search_ids(&mut fixture, "betalocal", &["beta-notes"]);
     Ok(())
 }
 
@@ -1831,9 +2421,16 @@ fn test_cloud_deletion_cannot_overwrite_unreadable_local_package_even_when_force
     let committed = fs::read(&path)?;
     fs::write(&path, "{ unreadable local edit")?;
     let output = sync_cloud(&mut fixture, &["--force", "--pull-only"]);
-    assert!(!output.success, "an unreadable local package must hold the deletion");
+    assert!(
+        !output.success,
+        "an unreadable local package must hold the deletion"
+    );
     assert_eq!(fs::read_to_string(&path)?, "{ unreadable local edit");
-    assert!(ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?.get_skill("alpha-notes")?.is_some());
+    assert!(
+        ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?
+            .get_skill("alpha-notes")?
+            .is_some()
+    );
     let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
     let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
     assert_eq!(cloud["pendingTombstones"]["alpha-notes"]["revisionId"], 31);

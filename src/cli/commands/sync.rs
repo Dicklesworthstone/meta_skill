@@ -39,11 +39,41 @@ pub struct SyncArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
+    run_into(ctx, args, None, None)
+}
+
+/// The same publication and search-repair lifecycle serves ordinary sync and
+/// an explicitly scoped conflict resolution. Capturing the report avoids
+/// emitting a second JSON document from a command that embeds sync results.
+pub(super) fn run_into(
+    ctx: &AppContext,
+    args: &SyncArgs,
+    selected_skill: Option<&str>,
+    captured: Option<&mut serde_json::Value>,
+) -> Result<()> {
     if args.status {
         return status(ctx, args);
     }
 
     let config = SyncConfig::load()?;
+    let machine = MachineIdentity::load_or_generate_with_name(
+        config.machine.name.clone(),
+        config.machine.description.clone(),
+    )?;
+    let state = SyncState::load(&ctx.ms_root)?;
+    let mut engine = SyncEngine::new(
+        config,
+        machine,
+        state,
+        ctx.git.clone(),
+        ctx.db.clone(),
+        ctx.ms_root.clone(),
+        ctx.config.ru.clone(),
+    );
+    if let Some(skill_id) = selected_skill {
+        engine.scope_to_skill(skill_id, args.remote.as_deref())?;
+    }
+    let config = engine.config();
     let refresh_registry = config.sync.sync_skills
         && !args.dry_run
         && !args.push_only
@@ -68,29 +98,14 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
                 .map_or(remote.enabled, |name| remote.name == name);
             selected && remote.remote_type == crate::sync::config::RemoteType::Ru
         });
-    let machine = MachineIdentity::load_or_generate_with_name(
-        config.machine.name.clone(),
-        config.machine.description.clone(),
-    )?;
-    let state = SyncState::load(&ctx.ms_root)?;
     if refresh_registry
         || may_import_ru
-        || (!args.dry_run && !state.pending_search_updates.is_empty())
+        || (!args.dry_run && !engine.state().pending_search_updates.is_empty())
     {
         // Check before committing pulled content, so a held writer lock cannot
         // leave an otherwise successful sync with an outdated search index.
         ctx.require_writable_search()?;
     }
-    let mut engine = SyncEngine::new(
-        config,
-        machine,
-        state,
-        ctx.git.clone(),
-        ctx.db.clone(),
-        ctx.ms_root.clone(),
-        ctx.config.ru.clone(),
-    );
-
     let options = SyncOptions {
         push_only: args.push_only,
         pull_only: args.pull_only,
@@ -156,7 +171,7 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
 
     let held_back = held_back_error(&reports);
 
-    if ctx.output_format != OutputFormat::Human {
+    if captured.is_some() || ctx.output_format != OutputFormat::Human {
         let mut payload = serde_json::json!({
             "status": "ok",
             "reports": reports,
@@ -188,7 +203,14 @@ pub fn run(ctx: &AppContext, args: &SyncArgs) -> Result<()> {
 
         match held_back {
             Some(err) => Err(err),
-            None => emit_json(&payload),
+            None => {
+                if let Some(captured) = captured {
+                    *captured = payload;
+                    Ok(())
+                } else {
+                    emit_json(&payload)
+                }
+            }
         }
     } else {
         let mut layout = HumanLayout::new();

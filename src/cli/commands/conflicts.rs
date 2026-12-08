@@ -4,10 +4,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_human, emit_json};
 use crate::error::{MsError, Result};
-use crate::sync::{
-    ConflictStrategy, MachineIdentity, SkillSyncStatus, SyncConfig, SyncEngine, SyncOptions,
-    SyncState,
-};
+use crate::sync::{ConflictStrategy, SkillSyncStatus, SyncConfig, SyncState};
 
 #[derive(Args, Debug)]
 pub struct ConflictsArgs {
@@ -31,7 +28,7 @@ pub struct ConflictsResolveArgs {
     #[arg(long)]
     pub strategy: String,
 
-    /// Apply immediately by syncing with --force
+    /// Apply this skill's strategy immediately, preserving unrelated skills
     #[arg(long)]
     pub apply: bool,
 
@@ -84,55 +81,112 @@ fn list(ctx: &AppContext) -> Result<()> {
 
 fn resolve(ctx: &AppContext, args: &ConflictsResolveArgs) -> Result<()> {
     let strategy = parse_strategy(&args.strategy)?;
+    let skill_id = if ctx.db.get_skill(&args.skill)?.is_some() {
+        args.skill.clone()
+    } else if let Some(reference) =
+        crate::core::resolution::resolve_skill_reference(&ctx.db, &args.skill)?
+    {
+        reference.skill.id
+    } else {
+        args.skill.clone()
+    };
+    ctx.git.skill_path(&skill_id).ok_or_else(|| {
+        MsError::ValidationFailed(format!("invalid archived skill ID: {skill_id}"))
+    })?;
     let mut config = SyncConfig::load()?;
     config
         .conflict_strategies
-        .insert(args.skill.clone(), strategy);
+        .insert(skill_id.clone(), strategy);
     config.save()?;
 
-    if args.apply {
-        let machine = MachineIdentity::load_or_generate_with_name(
-            config.machine.name.clone(),
-            config.machine.description.clone(),
-        )?;
-        let state = SyncState::load(&ctx.ms_root)?;
-        let mut engine = SyncEngine::new(
-            config.clone(),
-            machine,
-            state,
-            ctx.git.clone(),
-            ctx.db.clone(),
-            ctx.ms_root.clone(),
-            ctx.config.ru.clone(),
-        );
-        let options = SyncOptions {
+    let mut sync_report = serde_json::Value::Null;
+    let (applied, outcome) = if args.apply {
+        let sync_args = super::sync::SyncArgs {
+            remote: args.remote.clone(),
             force: true,
             ..Default::default()
         };
-        if let Some(remote) = args.remote.as_deref() {
-            engine.sync_remote(remote, &options)?;
-        } else {
-            engine.sync_all(&options)?;
+        super::sync::run_into(ctx, &sync_args, Some(&skill_id), Some(&mut sync_report))?;
+        let reports = sync_report["reports"].as_array().ok_or_else(|| {
+            MsError::Config("scoped sync did not return a resolution report".to_string())
+        })?;
+        let unresolved: Vec<_> = reports
+            .iter()
+            .filter(|report| sync_report_has_skill(report, "conflicts", &skill_id))
+            .filter_map(|report| report["remote"].as_str())
+            .collect();
+        let changed: Vec<_> = reports
+            .iter()
+            .filter(|report| {
+                sync_report_has_skill(report, "pulled", &skill_id)
+                    || sync_report_has_skill(report, "pushed", &skill_id)
+                    || (sync_report_has_skill(report, "resolved", &skill_id)
+                        && !sync_report_has_skill(report, "conflicts", &skill_id))
+            })
+            .filter_map(|report| report["remote"].as_str())
+            .collect();
+        if !unresolved.is_empty() {
+            let progress = if changed.is_empty() {
+                String::new()
+            } else {
+                format!("; applied on {}", changed.join(", "))
+            };
+            return Err(MsError::Config(format!(
+                "conflict for {skill_id} remains unresolved on {}; check the strategy and remote sync direction{progress}",
+                unresolved.join(", ")
+            )));
         }
-    }
+        let applied = !changed.is_empty();
+        let observed = applied
+            || reports
+                .iter()
+                .any(|report| sync_report_has_skill(report, "skipped", &skill_id));
+        if !observed {
+            return Err(MsError::SkillNotFound(skill_id));
+        }
+        (applied, if applied { "applied" } else { "unchanged" })
+    } else {
+        (false, "strategy_saved")
+    };
 
     if ctx.output_format != OutputFormat::Human {
-        emit_json(&serde_json::json!({
+        let mut payload = serde_json::json!({
             "status": "ok",
-            "skill": args.skill,
+            "skill": skill_id,
             "strategy": args.strategy,
-            "applied": args.apply,
-        }))
+            "applied": applied,
+            "outcome": outcome,
+        });
+        if args.apply {
+            payload["sync"] = sync_report;
+        }
+        emit_json(&payload)
     } else {
         let mut layout = HumanLayout::new();
         layout
-            .title("Conflict Strategy Updated")
-            .kv("Skill", &args.skill)
+            .title(if args.apply {
+                "Conflict Resolution"
+            } else {
+                "Conflict Strategy Updated"
+            })
+            .kv("Skill", &skill_id)
             .kv("Strategy", &args.strategy)
-            .kv("Applied", &args.apply.to_string());
+            .kv("Applied", &applied.to_string())
+            .kv("Outcome", outcome);
         emit_human(layout);
         Ok(())
     }
+}
+
+fn sync_report_has_skill(report: &serde_json::Value, field: &str, skill_id: &str) -> bool {
+    let deleted = format!("{skill_id} (deleted)");
+    report[field].as_array().is_some_and(|values| {
+        values.iter().any(|value| {
+            value
+                .as_str()
+                .is_some_and(|id| id == skill_id || id == deleted.as_str())
+        })
+    })
 }
 
 fn parse_strategy(raw: &str) -> Result<ConflictStrategy> {

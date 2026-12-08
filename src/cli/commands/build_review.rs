@@ -99,7 +99,9 @@ impl AutoReviewCandidate {
             },
             None => AutoRuleReview::Deferred {
                 input_sha256: self.input_sha256.clone(),
-                reason: self.deferral_reason().expect("only unreviewable guidance is deferred without a model verdict"),
+                reason: self
+                    .deferral_reason()
+                    .expect("only unreviewable guidance is deferred without a model verdict"),
                 recorded_at: Utc::now(),
             },
         }
@@ -121,7 +123,10 @@ impl AutoReviewCandidate {
                 },
                 Some(review.critique.clone()),
             ),
-            AutoRuleReview::Deferred { reason: AutoReviewDeferral::MissingEvidence, .. } => (
+            AutoRuleReview::Deferred {
+                reason: AutoReviewDeferral::MissingEvidence,
+                ..
+            } => (
                 UncertaintyReason::InsufficientInstances {
                     have: 0,
                     need: 1,
@@ -129,7 +134,10 @@ impl AutoReviewCandidate {
                 },
                 None,
             ),
-            AutoRuleReview::Deferred { reason: AutoReviewDeferral::GuidanceTooLong, .. } => (
+            AutoRuleReview::Deferred {
+                reason: AutoReviewDeferral::GuidanceTooLong,
+                ..
+            } => (
                 UncertaintyReason::UnclearPreconditions {
                     candidates: vec![format!(
                         "This guidance exceeds the model's {MAX_CANDIDATE_DESCRIPTION_CHARS}-character input limit. Split it into complete reviewable rules or review it explicitly before publishing."
@@ -145,9 +153,13 @@ impl AutoReviewCandidate {
             confidence: self.pattern.confidence,
             threshold,
             suggested_queries: Vec::new(),
-            status: if matches!(decision, AutoRuleReview::Deferred {
-                reason: AutoReviewDeferral::GuidanceTooLong, ..
-            }) {
+            status: if matches!(
+                decision,
+                AutoRuleReview::Deferred {
+                    reason: AutoReviewDeferral::GuidanceTooLong,
+                    ..
+                }
+            ) {
                 UncertaintyStatus::NeedsHuman {
                     reason: "The complete guidance does not fit the model review input; no truncated review was accepted.".into(),
                     escalated_at: decision.recorded_at(),
@@ -181,7 +193,9 @@ impl AutoModelReview {
         let spec: SkillSpec = serde_json::from_str(&self.draft.spec_json)?;
         crate::core::validation::validate(&spec)?;
         if self.draft.markdown != crate::core::spec_lens::compile_markdown(&spec) {
-            return Err(invalid("frozen model-review draft does not match its compiled skill"));
+            return Err(invalid(
+                "frozen model-review draft does not match its compiled skill",
+            ));
         }
         let evidence: SkillEvidenceIndex = serde_json::from_str(&self.draft.evidence_json)?;
         let patterns: Vec<ExtractedPattern> = serde_json::from_str(&self.draft.patterns_json)?;
@@ -194,7 +208,9 @@ impl AutoModelReview {
                     || block.content.trim().is_empty()
                     || !ids.insert(block.id.as_str())
                 {
-                    return Err(invalid("model review requires distinct, nonempty guidance blocks"));
+                    return Err(invalid(
+                        "model review requires distinct, nonempty guidance blocks",
+                    ));
                 }
                 let references = evidence.rules.get(&block.id).cloned().unwrap_or_default();
                 let external = external_source(&manifest, &block.id);
@@ -207,11 +223,20 @@ impl AutoModelReview {
                         || !reference.confidence.is_finite()
                         || !(0.0..=1.0).contains(&reference.confidence)
                     {
-                        return Err(invalid("model-review evidence has an invalid source reference"));
+                        return Err(invalid(
+                            "model-review evidence has an invalid source reference",
+                        ));
                     }
-                    if let Some(excerpt) = reference.excerpt.as_deref().filter(|text| !text.trim().is_empty()) {
-                        if reference.snippet_hash != hex::encode(Sha256::digest(excerpt.as_bytes())) {
-                            return Err(invalid("model-review evidence excerpt does not match its hash"));
+                    if let Some(excerpt) = reference
+                        .excerpt
+                        .as_deref()
+                        .filter(|text| !text.trim().is_empty())
+                    {
+                        if reference.snippet_hash != hex::encode(Sha256::digest(excerpt.as_bytes()))
+                        {
+                            return Err(invalid(
+                                "model-review evidence excerpt does not match its hash",
+                            ));
                         }
                         sessions.insert(reference.session_id.as_str());
                         if excerpts.insert((reference.session_id.as_str(), excerpt)) {
@@ -224,7 +249,10 @@ impl AutoModelReview {
                     }
                 }
                 let mut context_conditions = vec![
-                    format!("Skill topic: {}", manifest["query"].as_str().unwrap_or(&spec.metadata.name)),
+                    format!(
+                        "Skill topic: {}",
+                        manifest["query"].as_str().unwrap_or(&spec.metadata.name)
+                    ),
                     format!("Guidance section: {}", section.title),
                 ];
                 if let Some(external) = &external {
@@ -253,7 +281,8 @@ impl AutoModelReview {
                     .iter()
                     .find(|pattern| {
                         pattern.id == block.id
-                            && crate::cass::Pattern::from_extracted(pattern).content == block.content
+                            && crate::cass::Pattern::from_extracted(pattern).content
+                                == block.content
                     })
                     .cloned()
                     .unwrap_or_else(|| ExtractedPattern {
@@ -262,7 +291,9 @@ impl AutoModelReview {
                             steps: vec![WorkflowStep {
                                 order: 1,
                                 action: block.content.clone(),
-                                description: "Proposed guidance; applicability needs evidence or review".into(),
+                                description:
+                                    "Proposed guidance; applicability needs evidence or review"
+                                        .into(),
                                 optional: false,
                                 conditions: Vec::new(),
                             }],
@@ -273,16 +304,25 @@ impl AutoModelReview {
                             .iter()
                             .map(|reference| crate::cass::mining::EvidenceRef {
                                 session_id: reference.session_id.clone(),
-                                message_indices: if reference.message_range.0 == reference.message_range.1 {
+                                message_indices: if reference.message_range.0
+                                    == reference.message_range.1
+                                {
                                     vec![reference.message_range.0 as usize]
                                 } else {
-                                    vec![reference.message_range.0 as usize, reference.message_range.1 as usize]
+                                    vec![
+                                        reference.message_range.0 as usize,
+                                        reference.message_range.1 as usize,
+                                    ]
                                 },
                                 relevance: reference.confidence,
                                 snippet: reference.excerpt.clone(),
                             })
                             .collect(),
-                        confidence: references.iter().map(|reference| reference.confidence).reduce(f32::min).unwrap_or(0.5),
+                        confidence: references
+                            .iter()
+                            .map(|reference| reference.confidence)
+                            .reduce(f32::min)
+                            .unwrap_or(0.5),
                         frequency: sessions.len(),
                         tags: vec!["automatic-model-review".into()],
                         description: Some(block.content.clone()),
@@ -298,7 +338,9 @@ impl AutoModelReview {
             }
         }
         if candidates.is_empty() || evidence.rules.keys().any(|id| !ids.contains(id.as_str())) {
-            return Err(invalid("model-review draft has no guidance or contains orphan evidence"));
+            return Err(invalid(
+                "model-review draft has no guidance or contains orphan evidence",
+            ));
         }
         Ok(candidates)
     }
@@ -312,7 +354,9 @@ impl AutoModelReview {
         }
         let candidates = self.candidates()?;
         for (id, decision) in &self.reviews {
-            let candidate = candidates.iter().find(|candidate| &candidate.id == id)
+            let candidate = candidates
+                .iter()
+                .find(|candidate| &candidate.id == id)
                 .ok_or_else(|| invalid("model review refers to a missing guidance block"))?;
             match decision {
                 AutoRuleReview::Reviewed { review } => {
@@ -325,20 +369,39 @@ impl AutoModelReview {
                         || !critique.critique_confidence.is_finite()
                         || !(0.0..=1.0).contains(&critique.critique_confidence)
                         || critique.suggested_refinements.len() > 16
-                        || critique.suggested_refinements.iter().any(|text| text.trim().is_empty() || text.chars().count() > 1024)
+                        || critique
+                            .suggested_refinements
+                            .iter()
+                            .any(|text| text.trim().is_empty() || text.chars().count() > 1024)
                     {
-                        return Err(invalid("saved model verdict is invalid or belongs to different rule inputs"));
+                        return Err(invalid(
+                            "saved model verdict is invalid or belongs to different rule inputs",
+                        ));
                     }
                 }
-                AutoRuleReview::Deferred { input_sha256, reason, .. } => {
-                    if candidate.deferral_reason() != Some(*reason) || input_sha256 != &candidate.input_sha256 {
-                        return Err(invalid("saved evidence deferral belongs to different rule inputs"));
+                AutoRuleReview::Deferred {
+                    input_sha256,
+                    reason,
+                    ..
+                } => {
+                    if candidate.deferral_reason() != Some(*reason)
+                        || input_sha256 != &candidate.input_sha256
+                    {
+                        return Err(invalid(
+                            "saved evidence deferral belongs to different rule inputs",
+                        ));
                     }
                 }
             }
         }
-        if complete && candidates.iter().any(|candidate| !self.reviews.contains_key(&candidate.id)) {
-            return Err(invalid("model review has not covered every publication guidance block"));
+        if complete
+            && candidates
+                .iter()
+                .any(|candidate| !self.reviews.contains_key(&candidate.id))
+        {
+            return Err(invalid(
+                "model review has not covered every publication guidance block",
+            ));
         }
         Ok(())
     }
@@ -349,13 +412,25 @@ impl AutoModelReview {
 
     pub(super) fn accepted_patterns(&self) -> Result<Vec<ExtractedPattern>> {
         let patterns: Vec<ExtractedPattern> = serde_json::from_str(&self.draft.patterns_json)?;
-        Ok(patterns.into_iter().filter(|pattern| self.accepted(&pattern.id)).collect())
+        Ok(patterns
+            .into_iter()
+            .filter(|pattern| self.accepted(&pattern.id))
+            .collect())
     }
 
     /// (Total candidates, recorded decisions, accepted rules, deferred rules).
     pub(super) fn counts(&self) -> Result<(usize, usize, usize, usize)> {
-        let accepted = self.reviews.values().filter(|review| review.accepted()).count();
-        Ok((self.candidates()?.len(), self.reviews.len(), accepted, self.reviews.len() - accepted))
+        let accepted = self
+            .reviews
+            .values()
+            .filter(|review| review.accepted())
+            .count();
+        Ok((
+            self.candidates()?.len(),
+            self.reviews.len(),
+            accepted,
+            self.reviews.len() - accepted,
+        ))
     }
 
     /// Derive the final package solely by removing deferred blocks from the
@@ -380,9 +455,21 @@ impl AutoModelReview {
         let reference_count: usize = evidence.rules.values().map(Vec::len).sum();
         evidence.coverage = EvidenceCoverage {
             total_rules: evidence.rules.len(),
-            rules_with_evidence: evidence.rules.values().filter(|references| !references.is_empty()).count(),
-            avg_confidence: if reference_count == 0 { 0.0 } else {
-                evidence.rules.values().flatten().map(|reference| reference.confidence).sum::<f32>() / reference_count as f32
+            rules_with_evidence: evidence
+                .rules
+                .values()
+                .filter(|references| !references.is_empty())
+                .count(),
+            avg_confidence: if reference_count == 0 {
+                0.0
+            } else {
+                evidence
+                    .rules
+                    .values()
+                    .flatten()
+                    .map(|reference| reference.confidence)
+                    .sum::<f32>()
+                    / reference_count as f32
             },
         };
         let patterns = self.accepted_patterns()?;
@@ -398,11 +485,17 @@ impl AutoModelReview {
         if let Some(cm) = manifest.get_mut("cm").filter(|cm| cm.is_object()) {
             for field in ["rules", "pitfalls"] {
                 if let Some(entries) = cm.get_mut(field).and_then(serde_json::Value::as_array_mut) {
-                    entries.retain(|entry| entry["block_id"].as_str().is_some_and(|id| self.accepted(id)));
+                    entries.retain(|entry| {
+                        entry["block_id"]
+                            .as_str()
+                            .is_some_and(|id| self.accepted(id))
+                    });
                 }
             }
             let used = ["rules", "pitfalls", "queries_used"].iter().any(|field| {
-                cm[field].as_array().is_some_and(|entries| !entries.is_empty())
+                cm[field]
+                    .as_array()
+                    .is_some_and(|entries| !entries.is_empty())
             });
             cm["used"] = json!(used);
             manifest["cm_context_used"] = json!(used);
@@ -429,7 +522,9 @@ impl AutoModelReview {
             || serde_json::to_value(prepared.publication.as_ref().map(|state| &state.assets))?
                 != serde_json::to_value(expected.publication.as_ref().map(|state| &state.assets))?
         {
-            return Err(invalid("prepared publication differs from the exact model-reviewed package"));
+            return Err(invalid(
+                "prepared publication differs from the exact model-reviewed package",
+            ));
         }
         Ok(())
     }
@@ -437,11 +532,18 @@ impl AutoModelReview {
 
 fn external_source(manifest: &serde_json::Value, id: &str) -> Option<serde_json::Value> {
     ["rules", "pitfalls"].into_iter().find_map(|field| {
-        manifest["cm"][field].as_array()?.iter().find(|entry| {
-            entry["block_id"].as_str() == Some(id)
-                && entry["cass_evidence"] == false
-                && matches!(entry["validation"].as_str(), Some("cm_validate_reported_valid" | "external_advisory"))
-        }).cloned()
+        manifest["cm"][field]
+            .as_array()?
+            .iter()
+            .find(|entry| {
+                entry["block_id"].as_str() == Some(id)
+                    && entry["cass_evidence"] == false
+                    && matches!(
+                        entry["validation"].as_str(),
+                        Some("cm_validate_reported_valid" | "external_advisory")
+                    )
+            })
+            .cloned()
     })
 }
 
@@ -473,9 +575,15 @@ mod tests {
         EvidenceRef {
             session_id: id.into(),
             message_range: (2, 4),
-            snippet_hash: hex::encode(Sha256::digest(excerpt.unwrap_or("source fingerprint").as_bytes())),
+            snippet_hash: hex::encode(Sha256::digest(
+                excerpt.unwrap_or("source fingerprint").as_bytes(),
+            )),
             excerpt: excerpt.map(str::to_string),
-            level: if excerpt.is_some() { EvidenceLevel::Excerpt } else { EvidenceLevel::Pointer },
+            level: if excerpt.is_some() {
+                EvidenceLevel::Excerpt
+            } else {
+                EvidenceLevel::Pointer
+            },
             confidence: 0.8,
         }
     }
@@ -487,8 +595,18 @@ mod tests {
         let mut patterns = Vec::new();
         let mut blocks = Vec::new();
         for (id, command, source, excerpt) in [
-            ("checked", "cargo test --workspace", "source-one", Some("cargo test --workspace passed")),
-            ("overbroad", "deploy --all", "source-two", Some("deploy --all failed in production")),
+            (
+                "checked",
+                "cargo test --workspace",
+                "source-one",
+                Some("cargo test --workspace passed"),
+            ),
+            (
+                "overbroad",
+                "deploy --all",
+                "source-two",
+                Some("deploy --all failed in production"),
+            ),
             ("missing", "recover --force", "source-three", None),
         ] {
             let reference = reference(source, excerpt);
@@ -545,7 +663,10 @@ mod tests {
         });
         evidence.rules.insert(
             "pitfall".into(),
-            vec![reference("source-four", Some("The retry duplicated the write without an idempotency key."))],
+            vec![reference(
+                "source-four",
+                Some("The retry duplicated the write without an idempotency key."),
+            )],
         );
         let manifest = json!({
             "query":"deployment",
@@ -579,7 +700,10 @@ mod tests {
         let mut state = AutoModelReview::new(draft()).unwrap();
         for candidate in state.candidates().unwrap() {
             let decision = if candidate.has_reviewable_evidence() {
-                candidate.record(Some(critique(matches!(candidate.id.as_str(), "overbroad" | "external"))))
+                candidate.record(Some(critique(matches!(
+                    candidate.id.as_str(),
+                    "overbroad" | "external"
+                ))))
             } else {
                 candidate.record(None)
             };
@@ -592,15 +716,38 @@ mod tests {
     fn all_guidance_including_external_rules_and_pitfalls_requires_a_decision() {
         let state = AutoModelReview::new(draft()).unwrap();
         let candidates = state.candidates().unwrap();
-        assert_eq!(candidates.iter().map(|candidate| candidate.id.as_str()).collect::<Vec<_>>(),
-            ["checked", "overbroad", "missing", "external", "pitfall"]);
-        let external = candidates.iter().find(|candidate| candidate.id == "external").unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect::<Vec<_>>(),
+            ["checked", "overbroad", "missing", "external", "pitfall"]
+        );
+        let external = candidates
+            .iter()
+            .find(|candidate| candidate.id == "external")
+            .unwrap();
         assert!(external.has_reviewable_evidence());
         assert_eq!(external.input.total_instances, 0);
-        assert!(external.input.examples.is_empty(), "CM validation is not an observed session");
-        let missing = candidates.iter().find(|candidate| candidate.id == "missing").unwrap();
-        assert!(!missing.has_reviewable_evidence(), "a pointer alone cannot be assessed by the model");
-        assert!(state.validate(true).unwrap_err().to_string().contains("every publication guidance block"));
+        assert!(
+            external.input.examples.is_empty(),
+            "CM validation is not an observed session"
+        );
+        let missing = candidates
+            .iter()
+            .find(|candidate| candidate.id == "missing")
+            .unwrap();
+        assert!(
+            !missing.has_reviewable_evidence(),
+            "a pointer alone cannot be assessed by the model"
+        );
+        assert!(
+            state
+                .validate(true)
+                .unwrap_err()
+                .to_string()
+                .contains("every publication guidance block")
+        );
     }
 
     #[test]
@@ -609,19 +756,34 @@ mod tests {
         state.validate(true).unwrap();
         let prepared = state.finish().unwrap();
         let spec: SkillSpec = serde_json::from_str(&prepared.spec_json).unwrap();
-        assert_eq!(spec.sections.iter().flat_map(|section| &section.blocks).map(|block| block.id.as_str()).collect::<Vec<_>>(),
-            ["checked", "pitfall"]);
-        let patterns: Vec<ExtractedPattern> = serde_json::from_str(&prepared.patterns_json).unwrap();
+        assert_eq!(
+            spec.sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .map(|block| block.id.as_str())
+                .collect::<Vec<_>>(),
+            ["checked", "pitfall"]
+        );
+        let patterns: Vec<ExtractedPattern> =
+            serde_json::from_str(&prepared.patterns_json).unwrap();
         assert_eq!(patterns.len(), 1);
         assert_eq!(patterns[0].id, "checked");
         let evidence: SkillEvidenceIndex = serde_json::from_str(&prepared.evidence_json).unwrap();
-        let original: SkillEvidenceIndex = serde_json::from_str(&state.draft.evidence_json).unwrap();
+        let original: SkillEvidenceIndex =
+            serde_json::from_str(&state.draft.evidence_json).unwrap();
         for id in ["checked", "pitfall"] {
-            assert_eq!(serde_json::to_value(&evidence.rules[id]).unwrap(), serde_json::to_value(&original.rules[id]).unwrap());
+            assert_eq!(
+                serde_json::to_value(&evidence.rules[id]).unwrap(),
+                serde_json::to_value(&original.rules[id]).unwrap()
+            );
         }
         assert_eq!(evidence.coverage.total_rules, 2);
         assert_eq!(evidence.coverage.rules_with_evidence, 2);
-        assert_eq!(evidence.rules.values().map(Vec::len).sum::<usize>(), 2, "review verdicts never add source observations");
+        assert_eq!(
+            evidence.rules.values().map(Vec::len).sum::<usize>(),
+            2,
+            "review verdicts never add source observations"
+        );
         let manifest: serde_json::Value = serde_json::from_str(&prepared.manifest_json).unwrap();
         assert_eq!(manifest["model_refinement"]["coverage"], "complete");
         assert_eq!(manifest["model_refinement"]["decisions"], 5);
@@ -629,7 +791,11 @@ mod tests {
         assert_eq!(manifest["model_refinement"]["deferred"], 3);
         assert_eq!(manifest["cm_context_used"], false);
         assert_eq!(manifest["cm"]["rules"], json!([]));
-        assert!(!prepared.markdown.contains("Keep the observed precondition explicit."));
+        assert!(
+            !prepared
+                .markdown
+                .contains("Keep the observed precondition explicit.")
+        );
         state.validate_prepared(&prepared).unwrap();
     }
 
@@ -644,7 +810,10 @@ mod tests {
         let mut resumed: AutoModelReview = serde_json::from_str(&snapshot).unwrap();
         resumed.validate(false).unwrap();
         assert!(resumed.validate(true).is_err());
-        assert_eq!(serde_json::to_value(&resumed.reviews[&first.id]).unwrap(), serde_json::to_value(&original).unwrap());
+        assert_eq!(
+            serde_json::to_value(&resumed.reviews[&first.id]).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
         for candidate in resumed.candidates().unwrap().into_iter().skip(1) {
             let decision = if candidate.has_reviewable_evidence() {
                 candidate.record(Some(critique(candidate.id == "overbroad")))
@@ -652,8 +821,17 @@ mod tests {
                 candidate.record(None)
             };
             if let Some(item) = candidate.uncertainty("build-fixed", 0.8, &decision) {
-                assert_eq!(serde_json::to_value(&item.pattern_candidate).unwrap(), serde_json::to_value(&candidate.pattern).unwrap());
-                assert_eq!(item.id, candidate.uncertainty("build-fixed", 0.8, &decision).unwrap().id);
+                assert_eq!(
+                    serde_json::to_value(&item.pattern_candidate).unwrap(),
+                    serde_json::to_value(&candidate.pattern).unwrap()
+                );
+                assert_eq!(
+                    item.id,
+                    candidate
+                        .uncertainty("build-fixed", 0.8, &decision)
+                        .unwrap()
+                        .id
+                );
                 assert_eq!(item.confidence, candidate.pattern.confidence);
                 assert!(item.assessment.is_none());
                 assert_eq!(item.critique.is_some(), candidate.id == "overbroad");
@@ -661,7 +839,10 @@ mod tests {
             resumed.reviews.insert(candidate.id, decision);
         }
         resumed.validate(true).unwrap();
-        assert_eq!(serde_json::to_value(&resumed.reviews[&first.id]).unwrap(), serde_json::to_value(&original).unwrap());
+        assert_eq!(
+            serde_json::to_value(&resumed.reviews[&first.id]).unwrap(),
+            serde_json::to_value(&original).unwrap()
+        );
     }
 
     #[test]
@@ -669,16 +850,32 @@ mod tests {
         let original = decided();
         let mut changed = original.clone();
         let mut spec: SkillSpec = serde_json::from_str(&changed.draft.spec_json).unwrap();
-        spec.sections[0].blocks[0].content.push_str("\nThen deploy without further checks.");
+        spec.sections[0].blocks[0]
+            .content
+            .push_str("\nThen deploy without further checks.");
         changed.draft.spec_json = serde_json::to_string_pretty(&spec).unwrap();
         changed.draft.markdown = crate::core::spec_lens::compile_markdown(&spec);
-        assert!(changed.validate(true).unwrap_err().to_string().contains("different rule inputs"));
+        assert!(
+            changed
+                .validate(true)
+                .unwrap_err()
+                .to_string()
+                .contains("different rule inputs")
+        );
 
         let mut changed = original.clone();
-        let mut evidence: SkillEvidenceIndex = serde_json::from_str(&changed.draft.evidence_json).unwrap();
-        evidence.rules.get_mut("checked").unwrap()[0] = reference("different-source", Some("different observation"));
+        let mut evidence: SkillEvidenceIndex =
+            serde_json::from_str(&changed.draft.evidence_json).unwrap();
+        evidence.rules.get_mut("checked").unwrap()[0] =
+            reference("different-source", Some("different observation"));
         changed.draft.evidence_json = serde_json::to_string_pretty(&evidence).unwrap();
-        assert!(changed.validate(true).unwrap_err().to_string().contains("different rule inputs"));
+        assert!(
+            changed
+                .validate(true)
+                .unwrap_err()
+                .to_string()
+                .contains("different rule inputs")
+        );
 
         let mut changed = original.clone();
         if let AutoRuleReview::Reviewed { review } = changed.reviews.get_mut("checked").unwrap() {
@@ -709,7 +906,13 @@ mod tests {
         });
         prepared.spec_json = serde_json::to_string_pretty(&spec).unwrap();
         prepared.markdown = crate::core::spec_lens::compile_markdown(&spec);
-        assert!(state.validate_prepared(&prepared).unwrap_err().to_string().contains("exact model-reviewed package"));
+        assert!(
+            state
+                .validate_prepared(&prepared)
+                .unwrap_err()
+                .to_string()
+                .contains("exact model-reviewed package")
+        );
     }
 
     #[test]
@@ -717,10 +920,18 @@ mod tests {
         let mut state = AutoModelReview::new(draft()).unwrap();
         for candidate in state.candidates().unwrap() {
             let verdict = candidate.has_reviewable_evidence().then(|| critique(true));
-            state.reviews.insert(candidate.id.clone(), candidate.record(verdict));
+            state
+                .reviews
+                .insert(candidate.id.clone(), candidate.record(verdict));
         }
         state.validate(true).unwrap();
-        assert!(state.finish().unwrap_err().to_string().contains("no accepted guidance"));
+        assert!(
+            state
+                .finish()
+                .unwrap_err()
+                .to_string()
+                .contains("no accepted guidance")
+        );
         assert!(state.accepted_patterns().unwrap().is_empty());
     }
 
@@ -736,9 +947,14 @@ mod tests {
         assert_eq!(candidate.input.total_instances, 1);
         assert!(!candidate.has_reviewable_evidence());
         let decision = candidate.record(None);
-        let item = candidate.uncertainty("build-large", 0.8, &decision).unwrap();
+        let item = candidate
+            .uncertainty("build-large", 0.8, &decision)
+            .unwrap();
         assert!(matches!(item.status, UncertaintyStatus::NeedsHuman { .. }));
-        assert!(item.critique.is_none(), "the model did not inspect a truncated candidate");
+        assert!(
+            item.critique.is_none(),
+            "the model did not inspect a truncated candidate"
+        );
         state.reviews.insert(candidate.id, decision);
         state.validate(false).unwrap();
     }
