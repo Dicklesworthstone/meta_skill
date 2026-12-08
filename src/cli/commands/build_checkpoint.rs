@@ -228,6 +228,26 @@ impl AutoBuildCheckpoint {
                 "checkpoint contains incompatible autonomous build options",
             ));
         }
+        if !self.options.source_paths.is_empty() {
+            let paths: std::collections::HashSet<_> = self
+                .options
+                .source_paths
+                .iter()
+                .map(String::as_str)
+                .collect();
+            if paths.iter().any(|path| path.trim().is_empty())
+                || self
+                    .candidates
+                    .iter()
+                    .any(|c| !paths.contains(c.matched.path.as_str()))
+                || !self.cm_queries_used.is_empty()
+                || self.topic_search_can_refill
+            {
+                return Err(invalid(
+                    "checkpoint contains inputs outside its selected CASS sources",
+                ));
+            }
+        }
         if self.options.sessions == 0
             || self.options.sessions.checked_mul(3).is_none()
             || !self.options.min_confidence.is_finite()
@@ -424,6 +444,7 @@ mod tests {
     fn extracted_snapshot() -> AutoBuildCheckpoint {
         let output = std::env::temp_dir().join("ms-checkpoint-options-test");
         let options = BuildArgs {
+            source_paths: Vec::new(),
             from_cass: Some("deploy: staging".into()),
             since: Some("2026-10-01".into()),
             bead_id: None,

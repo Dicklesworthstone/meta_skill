@@ -431,6 +431,13 @@ pub struct BuildArgs {
     #[arg(long)]
     pub from_cass: Option<String>,
 
+    /// Restrict automatic builds to these exact CASS catalog paths (repeatable).
+    /// --from-cass supplies the build topic; the source list replaces query discovery.
+    #[arg(long = "source", value_name = "CASS_PATH", requires_all = ["auto", "from_cass"],
+        conflicts_with_all = ["resolve_uncertainties", "redaction_report", "guided", "tui"])]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_paths: Vec<String>,
+
     /// Filter CASS sessions since a relative time or date (e.g., "7 days")
     #[arg(long)]
     pub since: Option<String>,
@@ -469,7 +476,7 @@ pub struct BuildArgs {
 
     /// Resume saved inputs/options; only duration and checkpoint interval may change
     #[arg(long, conflicts_with_all = [
-        "from_cass", "since", "bead_id", "close_bead_on_success", "name", "sessions",
+        "from_cass", "source_paths", "since", "bead_id", "close_bead_on_success", "name", "sessions",
         "with_cm", "min_session_quality", "redaction_report", "no_redact",
         "no_antipatterns", "no_injection_filter", "generalize", "llm_critique",
         "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
@@ -2635,6 +2642,14 @@ fn discover_auto_candidates(
     query: &str,
     limit: usize,
 ) -> Result<usize> {
+    if !saved.options.source_paths.is_empty() {
+        if !saved.candidates.is_empty() {
+            return Ok(0);
+        }
+        let matches = client.selected_source_matches(&saved.options.source_paths)?;
+        saved.topic_search_can_refill = false;
+        return append_auto_candidates(saved, matches, None);
+    }
     let incremental = query == "*";
     let marked_incremental = incremental
         && saved
@@ -2724,9 +2739,10 @@ fn run_auto_session_inner(
         .from_cass
         .as_deref()
         .expect("validated checkpoint query");
+    let incremental = query == "*" && args.source_paths.is_empty();
     if saved.source_marks.is_none()
         && (session.phase == BuildPhase::SearchSessions
-            || (session.phase == BuildPhase::QualityFilter && query == "*"))
+            || (session.phase == BuildPhase::QualityFilter && incremental))
     {
         freeze_auto_source_marks(ctx, saved)?;
         session.save_auto_checkpoint(&ctx.ms_root, saved)?;
@@ -2746,7 +2762,7 @@ fn run_auto_session_inner(
         if custom_dcg || gate.status().dcg_version.is_some() {
             client = client.with_safety(gate);
         }
-        if query == "*" {
+        if incremental {
             let cache =
                 crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
             client = client.with_fingerprint_cache(cache);
@@ -2774,7 +2790,7 @@ fn run_auto_session_inner(
             if session.is_timed_out() {
                 return output_auto_timeout(ctx, session, saved);
             }
-            if query == "*" {
+            if incremental {
                 // An exhausted incremental scan is a successful no-op. In particular,
                 // keep a previous published build intact instead of rebuilding its
                 // already consumed inputs or leaving an unusable failure checkpoint.
@@ -2944,7 +2960,7 @@ fn run_auto_session_inner(
                 }
             }
             if saved.sources.len() >= args.sessions
-                || (query != "*" && !saved.topic_search_can_refill)
+                || (!incremental && !saved.topic_search_can_refill)
             {
                 break;
             }
@@ -5345,6 +5361,7 @@ esac
     #[test]
     fn test_build_transformer_validates_generalize_method() {
         let mut args = BuildArgs {
+            source_paths: Vec::new(),
             from_cass: Some("error handling".to_string()),
             since: Some("7 days".to_string()),
             bead_id: None,

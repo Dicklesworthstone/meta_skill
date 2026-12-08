@@ -336,6 +336,58 @@ impl CassClient {
         if ids.is_empty() {
             return Ok(matches);
         }
+        self.visit_catalog(|hit| {
+            for key in [hit.session_id.as_str(), session_stem(&hit.path)] {
+                if ids.contains(key) {
+                    matches
+                        .entry(key.to_owned())
+                        .and_modify(|prior| {
+                            if matches!(prior, EvidencePath::Found(path) if *path != hit.path) {
+                                *prior = EvidencePath::Ambiguous;
+                            }
+                        })
+                        .or_insert_with(|| EvidencePath::Found(hit.path.clone()));
+                }
+            }
+        })?;
+        Ok(matches)
+    }
+
+    /// Retain every catalog identity for each requested path. An alias on a
+    /// later page may exclude an otherwise eligible source from positive mining.
+    pub(crate) fn selected_source_matches(&self, paths: &[String]) -> Result<Vec<SessionMatch>> {
+        let mut selected: HashMap<&str, Vec<SessionMatch>> = paths
+            .iter()
+            .map(|path| (path.as_str(), Vec::new()))
+            .collect();
+        let mut eligible = HashSet::new();
+        let mut aliases = HashSet::new();
+        self.visit_catalog(|mut hit| {
+            if let Some(rows) = selected.get_mut(hit.path.as_str()) {
+                if self.matches_filters(&hit) {
+                    eligible.insert(hit.path.clone());
+                }
+                if aliases.insert((hit.path.clone(), hit.session_id.clone())) {
+                    hit.snippet = None;
+                    rows.push(hit);
+                }
+            }
+        })?;
+        let mut matches = Vec::new();
+        for path in paths {
+            if !eligible.contains(path) {
+                return Err(MsError::ValidationFailed(format!(
+                    "CASS source {path:?} is absent from the catalog or outside the configured filters"
+                )));
+            }
+            if let Some(rows) = selected.remove(path.as_str()) {
+                matches.extend(rows);
+            }
+        }
+        Ok(matches)
+    }
+
+    fn visit_catalog(&self, mut visit: impl FnMut(SessionMatch)) -> Result<()> {
         let mut cursor = None::<String>;
         let mut seen_cursors = std::collections::HashSet::new();
         let mut hits_seen = 0usize;
@@ -346,23 +398,13 @@ impl CassClient {
             }
             let output = self.run_command(&args)?;
             let results: CassSearchResults = serde_json::from_slice(&output).map_err(|error| {
-                MsError::CassUnavailable(format!("Failed to resolve evidence source: {error}"))
+                MsError::CassUnavailable(format!("Failed to read CASS source catalog: {error}"))
             })?;
             let returned = results.hits.len();
             hits_seen = hits_seen.saturating_add(returned);
             for hit in results.hits.into_iter().map(normalize_match) {
                 self.check_deadline()?;
-                for key in [hit.session_id.as_str(), session_stem(&hit.path)] {
-                    if ids.contains(key) {
-                        matches.entry(key.to_owned())
-                            .and_modify(|prior| {
-                                if matches!(prior, EvidencePath::Found(path) if *path != hit.path) {
-                                    *prior = EvidencePath::Ambiguous;
-                                }
-                            })
-                            .or_insert_with(|| EvidencePath::Found(hit.path.clone()));
-                    }
-                }
+                visit(hit);
             }
             self.check_deadline()?;
             let has_cursor_metadata = results
@@ -377,7 +419,7 @@ impl CassClient {
                 Some(next) => {
                     if !seen_cursors.insert(next.clone()) {
                         return Err(MsError::CassUnavailable(
-                            "CASS evidence search returned a repeated pagination cursor".into(),
+                            "CASS catalog search returned a repeated pagination cursor".into(),
                         ));
                     }
                     cursor = Some(next);
@@ -388,13 +430,13 @@ impl CassClient {
                         || returned == 100) =>
                 {
                     return Err(MsError::CassUnavailable(
-                        "CASS evidence search was truncated without a next cursor".into(),
+                        "CASS catalog search was truncated without a next cursor".into(),
                     ));
                 }
                 None => break,
             }
         }
-        Ok(matches)
+        Ok(())
     }
 
     /// Expand an inclusive, zero-based normalized message range with context.
@@ -1686,6 +1728,41 @@ esac
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         CassClient::with_binary(script)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_sources_preserve_path_order_and_late_aliases() {
+        let dir = tempdir().unwrap();
+        let client = evidence_source_client(
+            dir.path(),
+            &serde_json::json!([
+                {"source_path": "/sessions/other.jsonl", "session_id": "marked-alias"},
+                {"source_path": "/sessions/target.jsonl", "snippet": "irrelevant text"},
+                {"source_path": "/sessions/unselected.jsonl"},
+                {"source_path": "/sessions/target.jsonl"}
+            ]),
+        );
+        let paths = [
+            "/sessions/target.jsonl",
+            "/sessions/other.jsonl",
+            "/sessions/target.jsonl",
+        ]
+        .map(str::to_owned);
+        let found = client.selected_source_matches(&paths).unwrap();
+        assert_eq!(
+            found
+                .iter()
+                .map(|m| m.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["target", "other", "marked-alias"]
+        );
+        assert!(found.iter().all(|m| m.snippet.is_none()));
+        assert!(
+            client
+                .selected_source_matches(&["/absent.jsonl".into()])
+                .is_err()
+        );
     }
 
     #[cfg(unix)]

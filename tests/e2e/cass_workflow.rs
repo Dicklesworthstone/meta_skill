@@ -342,17 +342,23 @@ exit 0
 #[cfg(unix)]
 #[test]
 fn test_incremental_build_refills_after_quality_and_mark_exclusions() -> Result<()> {
-    assert_build_refills("incremental_build_refill", "*")
+    assert_build_refills("incremental_build_refill", "*", false)
 }
 
 #[cfg(unix)]
 #[test]
 fn test_topic_build_refills_after_quality_and_mark_exclusions() -> Result<()> {
-    assert_build_refills("topic_build_refill", "project checks")
+    assert_build_refills("topic_build_refill", "project checks", false)
 }
 
 #[cfg(unix)]
-fn assert_build_refills(fixture_name: &str, query: &str) -> Result<()> {
+#[test]
+fn exact_build_uses_only_selected_paths_and_honors_later_alias_marks() -> Result<()> {
+    assert_build_refills("selected_build", "topic absent from transcript", true)
+}
+
+#[cfg(unix)]
+fn assert_build_refills(fixture_name: &str, query: &str, selected: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let mut fixture = E2EFixture::new(fixture_name);
@@ -384,7 +390,7 @@ case "$1" in
     case "$2" in '*'|'project checks') ;; *) echo '{"hits":[]}'; exit 0 ;; esac
     case " $* " in
       *' --cursor next-page '*)
-        echo '{"hits":[{"source_path":"/sessions/useful.jsonl"}],"_meta":{"next_cursor":null}}' ;;
+        echo '{"hits":[{"source_path":"/sessions/useful.jsonl"},{"source_path":"/sessions/excluded.jsonl","session_id":"late-alias"}],"_meta":{"next_cursor":null}}' ;;
       *)
         echo '{"hits":[{"source_path":"/sessions/low-one.jsonl"},{"source_path":"/sessions/low-two.jsonl"},{"source_path":"/sessions/excluded.jsonl"}],"_meta":{"next_cursor":"next-page"}}' ;;
     esac ;;
@@ -401,34 +407,46 @@ esac
     )?;
     fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
     let dcg = stand_in_dcg(&fixture)?;
-    let marked = fixture.run_ms(&["--robot", "mark", "excluded", "--anti-pattern"]);
+    let exclusion = if selected { "late-alias" } else { "excluded" };
+    let marked = fixture.run_ms(&["--robot", "mark", exclusion, "--anti-pattern"]);
     fixture.assert_success(&marked, "exclude the last source in the first batch");
     let marked = fixture.run_ms(&["--robot", "mark", "useful", "--exemplary"]);
     fixture.assert_success(&marked, "prioritize the useful later source");
     let built = fixture.root.join("refilled-skill");
+    let mut build_args = vec![
+        "--robot",
+        "build",
+        "--auto",
+        "--from-cass",
+        query,
+        "--sessions",
+        "1",
+        "--min-sessions",
+        "1",
+        "--min-patterns",
+        "1",
+        "--min-session-quality",
+        "0.9",
+        "--min-confidence",
+        "0.1",
+        "--no-antipatterns",
+        "--name",
+        "refilled-skill",
+        "--output",
+        built.to_str().unwrap(),
+    ];
+    if selected {
+        build_args.extend([
+            "--source",
+            "/sessions/excluded.jsonl",
+            "--source",
+            "/sessions/useful.jsonl",
+            "--source",
+            "/sessions/useful.jsonl",
+        ]);
+    }
     let output = fixture.run_ms_with_env(
-        &[
-            "--robot",
-            "build",
-            "--auto",
-            "--from-cass",
-            query,
-            "--sessions",
-            "1",
-            "--min-sessions",
-            "1",
-            "--min-patterns",
-            "1",
-            "--min-session-quality",
-            "0.9",
-            "--min-confidence",
-            "0.1",
-            "--no-antipatterns",
-            "--name",
-            "refilled-skill",
-            "--output",
-            built.to_str().unwrap(),
-        ],
+        &build_args,
         &[
             ("MS_CASS_PATH", cass.to_str().unwrap()),
             ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
@@ -442,7 +460,10 @@ esac
     assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
     let exported = fs::read_to_string(fixture.root.join("export.log"))?;
     for path in ["/sessions/low-one.jsonl", "/sessions/low-two.jsonl"] {
-        assert_eq!(exported.lines().filter(|line| *line == path).count(), 1);
+        assert_eq!(
+            exported.lines().filter(|line| *line == path).count(),
+            usize::from(!selected)
+        );
     }
     assert!(!exported.contains("/sessions/excluded.jsonl"));
     let fingerprints =
