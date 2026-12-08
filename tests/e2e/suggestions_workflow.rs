@@ -2186,3 +2186,91 @@ fn test_recommendation_history_and_tuning_do_not_leak_between_stores() -> Result
     assert_eq!(std::fs::read(&legacy_bandit_path)?, old_bandit);
     Ok(())
 }
+
+#[test]
+fn test_effectiveness_reports_receipts_legacy_loads_and_actual_ratings() -> Result<()> {
+    use ms::storage::Database;
+
+    let mut fixture = setup_suggest_fixture("feedback_effectiveness")?;
+    let skill = "rust-error-handling";
+    let empty = fixture.run_ms(&["--robot", "feedback", "effectiveness", skill]);
+    fixture.assert_success(&empty, "report without tracked uses");
+    let empty = empty.json();
+    assert!(empty["report"]["outcomes"]["success_rate"].is_null());
+    assert!(empty["report"]["outcomes"]["outcome_coverage"].is_null());
+    assert!(empty["report"]["feedback"]["average_rating"].is_null());
+
+    // Standalone outcome events and feedback for other skills must not inflate
+    // the tracked load count. Legacy loads need no receipt or project.
+    let orphan = fixture.run_ms(&["--robot", "outcome", skill, "--success"]);
+    fixture.assert_success(&orphan, "record an outcome without a tracked load");
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        db.record_skill_usage(skill, None, 1, None, None, None)?;
+        db.record_skill_usage("git-workflow", Some("other"), 2, None, None, None)?;
+        db.record_skill_feedback(skill, "negative", None, Some("missed a step"))?;
+        db.record_skill_feedback("git-workflow", "rating", Some(5), None)?;
+    }
+
+    let mut receipts = Vec::new();
+    for session in ["earlier", "later"] {
+        let load = fixture.run_ms(&["--robot", "load", skill, "--session", session]);
+        fixture.assert_success(&load, "load in a named session");
+        receipts.push(
+            load.json()["data"]["usage_id"]
+                .as_str()
+                .expect("load receipt")
+                .to_owned(),
+        );
+    }
+    let history = fixture.run_ms(&["--robot", "feedback", "effectiveness", skill]);
+    fixture.assert_success(&history, "select an earlier receipt from the report");
+    let history = history.json();
+    let uses = history["report"]["recent_uses"].as_array().unwrap();
+    assert_eq!(uses.len(), 3);
+    assert_eq!(uses[0]["usage_id"], receipts[1]);
+    assert_eq!(uses[0]["session_id"], "later");
+    assert_eq!(uses[1]["usage_id"], receipts[0]);
+    assert_eq!(uses[1]["session_id"], "earlier");
+    assert!(uses[2]["usage_id"].is_null());
+    assert!(uses[2]["session_id"].is_null());
+
+    let earlier = uses[1]["usage_id"].as_str().unwrap();
+    for (receipt, outcome) in [(earlier, "--success"), (receipts[1].as_str(), "--failure")] {
+        let settled = fixture.run_ms(&["--robot", "outcome", skill, "--usage", receipt, outcome]);
+        fixture.assert_success(&settled, "record an outcome against its exact receipt");
+    }
+    let positive = fixture.run_ms(&[
+        "--robot", "feedback", "add", skill, "--usage", earlier, "--positive", "--rating", "2",
+    ]);
+    fixture.assert_success(&positive, "positive feedback with a numeric rating");
+    let rating = fixture.run_ms(&[
+        "--robot", "feedback", "add", skill, "--usage", &receipts[1], "--rating", "4",
+    ]);
+    fixture.assert_success(&rating, "rating with no declared polarity");
+
+    let page = fixture.run_ms(&[
+        "--robot", "feedback", "effectiveness", skill, "--limit", "1", "--offset", "2",
+    ]);
+    fixture.assert_success(&page, "page through loads without changing totals");
+    let report = &page.json()["report"];
+    assert_eq!(report["outcomes"]["tracked_uses"], 3);
+    assert_eq!(report["outcomes"]["unknown"], 1);
+    assert_eq!(report["outcomes"]["successful"], 1);
+    assert_eq!(report["outcomes"]["failed"], 1);
+    assert_eq!(report["outcomes"]["success_rate"], 0.5);
+    assert!((report["outcomes"]["outcome_coverage"].as_f64().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+    assert_eq!(
+        report["feedback"],
+        serde_json::json!({"records": 3, "positive": 1, "negative": 1, "rated": 2, "average_rating": 3.0})
+    );
+    assert_eq!(report["projects"].as_array().unwrap().len(), 2);
+    assert!(report["projects"][0]["project_path"].is_null());
+    assert_eq!(report["projects"][0]["unknown"], 1);
+    assert_eq!(report["projects"][1]["successful"], 1);
+    assert_eq!(report["projects"][1]["failed"], 1);
+    assert_eq!(report["recent_uses"].as_array().unwrap().len(), 1);
+    assert_eq!(report["recent_uses"][0]["outcome"], "unknown");
+    assert_eq!(report["recent_uses"][0]["disclosure_level"], 1);
+    Ok(())
+}

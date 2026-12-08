@@ -1,5 +1,7 @@
 //! ms feedback - Record and inspect skill feedback.
 
+mod effectiveness;
+
 use clap::{Args, Subcommand};
 
 use crate::app::AppContext;
@@ -19,6 +21,8 @@ pub enum FeedbackCommand {
     Add(FeedbackAddArgs),
     /// List feedback records
     List(FeedbackListArgs),
+    /// Inspect tracked outcomes, project breakdowns, ratings, and recent usage receipts
+    Effectiveness(effectiveness::EffectivenessArgs),
 }
 
 #[derive(Args, Debug)]
@@ -70,6 +74,7 @@ pub fn run(ctx: &AppContext, args: &FeedbackArgs) -> Result<()> {
     match &args.command {
         FeedbackCommand::Add(add) => run_add(ctx, add),
         FeedbackCommand::List(list) => run_list(ctx, list),
+        FeedbackCommand::Effectiveness(report) => effectiveness::run(ctx, report),
     }
 }
 
