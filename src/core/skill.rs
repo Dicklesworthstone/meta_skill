@@ -889,64 +889,26 @@ impl SlicePredicate {
                 }
                 false
             }
-            PredicateType::RustEdition { op, edition } => {
-                let cargo_toml = working_dir.join("Cargo.toml");
-                let Ok(content) = std::fs::read_to_string(cargo_toml) else {
-                    return false;
-                };
-                let Ok(parsed) = content.parse::<toml::Value>() else {
-                    return false;
-                };
-                let found_edition = parsed
-                    .get("package")
-                    .and_then(|p| p.get("edition"))
-                    .and_then(|e| e.as_str())
-                    .or_else(|| {
-                        parsed
-                            .get("workspace")
-                            .and_then(|w| w.get("package"))
-                            .and_then(|p| p.get("edition"))
-                            .and_then(|e| e.as_str())
-                    });
-                found_edition.is_some_and(|actual| op.compare(actual, edition))
-            }
+            PredicateType::RustEdition { op, edition } => CargoPredicateContext::read(working_dir)
+                .and_then(|context| context.edition().map(str::to_string))
+                .is_some_and(|actual| {
+                    actual.parse::<u16>().is_ok()
+                        && edition.parse::<u16>().is_ok()
+                        && op.compare(&actual, edition)
+                }),
             PredicateType::PackageVersion {
                 package,
                 op,
                 version,
             } => {
-                // Check Cargo.toml dependencies first, then package.json
-                let cargo_toml = working_dir.join("Cargo.toml");
-                if let Ok(content) = std::fs::read_to_string(cargo_toml) {
-                    if let Ok(parsed) = content.parse::<toml::Value>() {
-                        for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                            if let Some(dep) = parsed.get(section).and_then(|d| d.get(package)) {
-                                let actual = dep
-                                    .as_str()
-                                    .or_else(|| dep.get("version").and_then(|v| v.as_str()));
-                                if let Some(actual) = actual {
-                                    return op.compare(actual, version);
-                                }
-                            }
-                        }
-                    }
+                // A manifest declares allowed versions, not an installed version.
+                // Include guidance only when every allowed version establishes it.
+                if let Some(satisfied) = CargoPredicateContext::read(working_dir)
+                    .and_then(|context| context.package_matches(package, *op, version))
+                {
+                    return satisfied;
                 }
-                let pkg_json = working_dir.join("package.json");
-                if let Ok(content) = std::fs::read_to_string(pkg_json) {
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
-                        for section in ["dependencies", "devDependencies", "peerDependencies"] {
-                            if let Some(actual) = parsed
-                                .get(section)
-                                .and_then(|d| d.get(package))
-                                .and_then(|v| v.as_str())
-                            {
-                                let clean = actual.trim_start_matches(['^', '~', '=', ' ']);
-                                return op.compare(clean, version);
-                            }
-                        }
-                    }
-                }
-                false
+                npm_package_matches(working_dir, package, *op, version).unwrap_or(false)
             }
             PredicateType::ToolVersion { tool, op, version } => {
                 let Some(bin_path) = resolve_tool(tool) else {
@@ -967,6 +929,487 @@ impl SlicePredicate {
             }
         }
     }
+}
+
+fn predicate_manifest(working_dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let directory = std::path::absolute(working_dir).ok()?;
+    for parent in directory.ancestors() {
+        let manifest = parent.join(name);
+        if manifest.try_exists().ok()? {
+            return Some(manifest);
+        }
+        if parent.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+struct CargoPredicateContext {
+    package: toml::Value,
+    workspace: Option<toml::Value>,
+}
+
+impl CargoPredicateContext {
+    fn read(working_dir: &std::path::Path) -> Option<Self> {
+        fn read_manifest(path: &std::path::Path) -> Option<toml::Value> {
+            toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+        }
+
+        let path = predicate_manifest(working_dir, "Cargo.toml")?;
+        let package = read_manifest(&path)?;
+        let directory = path.parent()?;
+        let workspace = if package.get("workspace").is_some() {
+            Some(package.clone())
+        } else if let Some(explicit) = package
+            .get("package")
+            .and_then(|value| value.get("workspace"))
+            .and_then(toml::Value::as_str)
+        {
+            read_manifest(&directory.join(explicit).join("Cargo.toml"))
+                .filter(|manifest| manifest.get("workspace").is_some())
+        } else {
+            let mut workspace = None;
+            for ancestor in directory.ancestors() {
+                if ancestor != directory {
+                    let candidate = ancestor.join("Cargo.toml");
+                    if candidate.exists() {
+                        // An invalid manifest is a boundary, not permission to
+                        // borrow values from a more distant workspace.
+                        let Some(manifest) = read_manifest(&candidate) else {
+                            break;
+                        };
+                        if manifest.get("workspace").is_some() {
+                            workspace = Some(manifest);
+                            break;
+                        }
+                    }
+                }
+                if ancestor.join(".git").exists() {
+                    break;
+                }
+            }
+            workspace
+        };
+        Some(Self { package, workspace })
+    }
+
+    fn edition(&self) -> Option<&str> {
+        // A virtual workspace has no single active package edition. Inheritance
+        // requires edition.workspace = true, even in a workspace root package.
+        let package = self.package.get("package")?;
+        match package.get("edition") {
+            Some(value) if value.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+                self.workspace
+                    .as_ref()?
+                    .get("workspace")?
+                    .get("package")?
+                    .get("edition")?
+                    .as_str()
+            }
+            Some(value) => value.as_str(),
+            None => Some("2015"),
+        }
+    }
+
+    fn inherited_dependency<'a>(
+        &'a self,
+        key: &str,
+        value: &'a toml::Value,
+    ) -> Option<&'a toml::Value> {
+        match value.get("workspace") {
+            Some(inherited) if inherited.as_bool() == Some(true) => {
+                // Cargo forbids overriding an inherited version or source.
+                if [
+                    "version", "package", "path", "git", "registry", "branch", "tag", "rev",
+                ]
+                .iter()
+                .any(|field| value.get(field).is_some())
+                {
+                    return None;
+                }
+                self.workspace
+                    .as_ref()?
+                    .get("workspace")?
+                    .get("dependencies")?
+                    .get(key)
+            }
+            Some(_) => None,
+            None => Some(value),
+        }
+    }
+
+    fn package_matches(&self, package: &str, op: VersionOp, version: &str) -> Option<bool> {
+        let mut found = false;
+        let mut unconditional = false;
+        let mut satisfied = true;
+        let targets = self
+            .package
+            .get("target")
+            .and_then(toml::Value::as_table)
+            .into_iter()
+            .flat_map(|targets| targets.values());
+        for (scope, manifest) in std::iter::once(&self.package).chain(targets).enumerate() {
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                let Some(dependencies) = manifest.get(section).and_then(toml::Value::as_table)
+                else {
+                    continue;
+                };
+                for (key, declaration) in dependencies {
+                    let resolved = self.inherited_dependency(key, declaration);
+                    let actual_name = resolved
+                        .and_then(|value| value.get("package"))
+                        .or_else(|| declaration.get("package"))
+                        .and_then(toml::Value::as_str);
+                    if key != package && actual_name != Some(package) {
+                        continue;
+                    }
+                    found = true;
+                    unconditional |= scope == 0;
+                    // Every declaration must establish the predicate, including
+                    // aliases and dev/build/target dependency versions.
+                    satisfied &= resolved
+                        .and_then(|value| {
+                            value
+                                .as_str()
+                                .or_else(|| value.get("version").and_then(toml::Value::as_str))
+                        })
+                        .is_some_and(|requirement| {
+                            dependency_range_matches(requirement, false, op, version)
+                        });
+                }
+            }
+        }
+        // Without a known compilation target, target-only declarations cannot
+        // establish availability. Target alternatives can still disprove a
+        // guarantee made by a general dependency.
+        found.then_some(unconditional && satisfied)
+    }
+}
+
+fn npm_package_matches(
+    working_dir: &std::path::Path,
+    package: &str,
+    op: VersionOp,
+    version: &str,
+) -> Option<bool> {
+    let path = predicate_manifest(working_dir, "package.json")?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let mut found = false;
+    let mut satisfied = true;
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ] {
+        if let Some(declaration) = manifest.get(section).and_then(|value| value.get(package)) {
+            found = true;
+            satisfied &= declaration.as_str().is_some_and(|requirement| {
+                dependency_range_matches(requirement, true, op, version)
+            });
+        }
+    }
+    found.then_some(satisfied)
+}
+
+/// Inclusive/exclusive bounds containing every version a requirement permits.
+/// Implication over this superset can omit uncertain guidance, never admit it.
+/// Semver itself verifies a witness, so an impossible declaration proves nothing.
+#[derive(Default)]
+struct DependencyVersionInterval {
+    lower: Option<(semver::Version, bool)>,
+    upper: Option<(semver::Version, bool)>,
+}
+
+impl DependencyVersionInterval {
+    fn constrain_lower(&mut self, version: semver::Version, inclusive: bool) {
+        if self.lower.as_ref().is_none_or(|(bound, includes)| {
+            version > *bound || (version == *bound && !inclusive && *includes)
+        }) {
+            self.lower = Some((version, inclusive));
+        }
+    }
+
+    fn constrain_upper(&mut self, version: semver::Version, inclusive: bool) {
+        if self.upper.as_ref().is_none_or(|(bound, includes)| {
+            version < *bound || (version == *bound && !inclusive && *includes)
+        }) {
+            self.upper = Some((version, inclusive));
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match (&self.lower, &self.upper) {
+            (Some((lower, lower_inclusive)), Some((upper, upper_inclusive))) => {
+                lower > upper || (lower == upper && !(*lower_inclusive && *upper_inclusive))
+            }
+            _ => false,
+        }
+    }
+
+    fn for_requirement(requirement: &semver::VersionReq) -> Option<Self> {
+        use semver::Op;
+
+        let mut interval = Self::default();
+        let prereleases = requirement
+            .comparators
+            .iter()
+            .any(|comparator| !comparator.pre.is_empty());
+        for comparator in &requirement.comparators {
+            let mut base = semver::Version::new(
+                comparator.major,
+                comparator.minor.unwrap_or(0),
+                comparator.patch.unwrap_or(0),
+            );
+            base.pre = comparator.pre.clone();
+            let next_major = || {
+                comparator
+                    .major
+                    .checked_add(1)
+                    .map(|major| semver::Version::new(major, 0, 0))
+            };
+            let next_minor = || {
+                comparator
+                    .minor?
+                    .checked_add(1)
+                    .map(|minor| semver::Version::new(comparator.major, minor, 0))
+            };
+            let next_prefix = || {
+                if comparator.minor.is_some() {
+                    next_minor()
+                } else {
+                    next_major()
+                }
+            };
+            match comparator.op {
+                Op::Exact | Op::Wildcard if comparator.patch.is_some() => {
+                    interval.constrain_lower(base.clone(), true);
+                    interval.constrain_upper(base, true);
+                }
+                Op::Exact | Op::Wildcard => {
+                    interval.constrain_lower(base, true);
+                    interval.constrain_upper(next_prefix()?, false);
+                }
+                Op::Greater if comparator.patch.is_none() => {
+                    let mut lower = next_prefix()?;
+                    if prereleases {
+                        lower.pre = semver::Prerelease::new("0").ok()?;
+                    }
+                    interval.constrain_lower(lower, true);
+                }
+                Op::Greater => interval.constrain_lower(base, false),
+                Op::GreaterEq => interval.constrain_lower(base, true),
+                Op::Less => interval.constrain_upper(base, false),
+                Op::LessEq if comparator.patch.is_none() => {
+                    interval.constrain_upper(next_prefix()?, false);
+                }
+                Op::LessEq => interval.constrain_upper(base, true),
+                Op::Tilde => {
+                    interval.constrain_lower(base, true);
+                    interval.constrain_upper(next_prefix()?, false);
+                }
+                Op::Caret => {
+                    // Partial caret comparators can admit a prerelease at
+                    // their numeric lower bound when another comparator opts in.
+                    if prereleases && comparator.patch.is_none() {
+                        base.pre = semver::Prerelease::new("0").ok()?;
+                    }
+                    interval.constrain_lower(base, true);
+                    let upper = if comparator.major > 0 || comparator.minor.is_none() {
+                        next_major()?
+                    } else if comparator.minor != Some(0) || comparator.patch.is_none() {
+                        next_minor()?
+                    } else {
+                        semver::Version::new(0, 0, comparator.patch?.checked_add(1)?)
+                    };
+                    interval.constrain_upper(upper, false);
+                }
+                _ => return None,
+            }
+        }
+        Some(interval)
+    }
+
+    fn has_witness(&self, requirement: &semver::VersionReq) -> bool {
+        let mut candidate = self.lower.as_ref().map_or_else(
+            || semver::Version::new(0, 0, 0),
+            |(version, _)| version.clone(),
+        );
+        if requirement.matches(&candidate) {
+            return true;
+        }
+        if !candidate.pre.is_empty() {
+            candidate.pre = semver::Prerelease::EMPTY;
+        } else if let Some(patch) = candidate.patch.checked_add(1) {
+            candidate.patch = patch;
+        }
+        if requirement.matches(&candidate) {
+            return true;
+        }
+        requirement.comparators.iter().any(|comparator| {
+            if comparator.pre.is_empty() {
+                return false;
+            }
+            let mut version = semver::Version::new(
+                comparator.major,
+                comparator.minor.unwrap_or(0),
+                comparator.patch.unwrap_or(0),
+            );
+            version.pre = comparator.pre.clone();
+            if requirement.matches(&version) {
+                return true;
+            }
+            // Appending .0 is the immediate successor within prereleases.
+            version.pre = match semver::Prerelease::new(&format!("{}.0", comparator.pre)) {
+                Ok(value) => value,
+                Err(_) => return false,
+            };
+            requirement.matches(&version)
+        })
+    }
+
+    fn implies(&self, op: VersionOp, expected: &semver::Version) -> bool {
+        let lower = |strict: bool| {
+            self.lower.as_ref().is_some_and(|(version, inclusive)| {
+                version > expected || (version == expected && (!strict || !inclusive))
+            })
+        };
+        let upper = |strict: bool| {
+            self.upper.as_ref().is_some_and(|(version, inclusive)| {
+                version < expected || (version == expected && (!strict || !inclusive))
+            })
+        };
+        match op {
+            VersionOp::Eq => lower(false) && upper(false),
+            VersionOp::Ne => lower(true) || upper(true),
+            VersionOp::Lt => upper(true),
+            VersionOp::Le => upper(false),
+            VersionOp::Gt => lower(true),
+            VersionOp::Ge => lower(false),
+        }
+    }
+}
+
+/// Convert npm whitespace conjunctions, ||, hyphen ranges and implicit exact or
+/// partial versions into Cargo-semver comparator sets. Dist-tags, URLs and other
+/// non-version sources remain unknown instead of yielding digit tuples.
+fn npm_version_requirements(input: &str) -> Option<Vec<semver::VersionReq>> {
+    let mut requirements = Vec::new();
+    for alternative in input.split("||") {
+        let tokens: Vec<_> = alternative.split_whitespace().collect();
+        if tokens.is_empty() {
+            return None;
+        }
+        if tokens.len() == 3 && tokens[1] == "-" {
+            let lower = semver::Comparator::parse(&format!(
+                ">={}",
+                tokens[0].strip_prefix('v').unwrap_or(tokens[0])
+            ))
+            .ok()?;
+            let upper = semver::Comparator::parse(&format!(
+                "<={}",
+                tokens[2].strip_prefix('v').unwrap_or(tokens[2])
+            ))
+            .ok()?;
+            requirements.push(semver::VersionReq {
+                comparators: vec![lower, upper],
+            });
+            continue;
+        }
+        let mut comparators = Vec::new();
+        let mut tokens = tokens.into_iter();
+        while let Some(token) = tokens.next() {
+            if matches!(token, "*" | "x" | "X") {
+                continue;
+            }
+            let (operator, value) = if matches!(token, "<" | "<=" | ">" | ">=" | "=" | "~" | "^") {
+                (token, tokens.next()?)
+            } else {
+                let boundary = token
+                    .find(|character: char| !matches!(character, '<' | '>' | '=' | '~' | '^'))
+                    .unwrap_or(token.len());
+                token.split_at(boundary)
+            };
+            let operator = if operator.is_empty() { "=" } else { operator };
+            let value = value.strip_prefix('v').unwrap_or(value);
+            if !value.starts_with(|character: char| character.is_ascii_digit()) {
+                return None;
+            }
+            let comparator = semver::Comparator::parse(&format!("{operator}{value}")).ok()?;
+            if comparator.op == semver::Op::Greater && comparator.patch.is_none() {
+                // npm expands >1 and >1.2 to the next stable major or minor.
+                let (major, minor) = match comparator.minor {
+                    Some(minor) => (comparator.major, minor.checked_add(1)?),
+                    None => (comparator.major.checked_add(1)?, 0),
+                };
+                comparators.push(semver::Comparator::parse(&format!(">={major}.{minor}.0")).ok()?);
+            }
+            if comparator.op == semver::Op::Caret && comparator.patch.is_none() {
+                // npm expands partial carets to a stable lower bound; Cargo
+                // can admit a prerelease here when another comparator opts in.
+                comparators.push(
+                    semver::Comparator::parse(&format!(
+                        ">={}.{}.0",
+                        comparator.major,
+                        comparator.minor.unwrap_or(0)
+                    ))
+                    .ok()?,
+                );
+            }
+            comparators.push(comparator);
+        }
+        requirements.push(semver::VersionReq { comparators });
+    }
+    Some(requirements)
+}
+
+fn dependency_range_matches(input: &str, npm: bool, op: VersionOp, expected: &str) -> bool {
+    let expected = expected.trim().strip_prefix('v').unwrap_or(expected.trim());
+    // A predicate boundary of 16 or 1.2 means 16.0.0 or 1.2.0, not another range.
+    if expected
+        .split(['-', '+'])
+        .next()
+        .is_some_and(|numeric| numeric.contains(['*', 'x', 'X']))
+    {
+        return false;
+    }
+    let Ok(boundary) = semver::Comparator::parse(&format!("={expected}")) else {
+        return false;
+    };
+    let mut expected = semver::Version::new(
+        boundary.major,
+        boundary.minor.unwrap_or(0),
+        boundary.patch.unwrap_or(0),
+    );
+    expected.pre = boundary.pre;
+    let requirements = if npm {
+        npm_version_requirements(input)
+    } else {
+        semver::VersionReq::parse(input)
+            .ok()
+            .map(|requirement| vec![requirement])
+    };
+    let Some(requirements) = requirements else {
+        return false;
+    };
+    let mut nonempty = false;
+    for requirement in requirements {
+        let Some(interval) = DependencyVersionInterval::for_requirement(&requirement) else {
+            return false;
+        };
+        if interval.is_empty() {
+            continue;
+        }
+        // An unproven alternative cannot be discarded from an OR: doing so
+        // could turn an uncertain range into a false positive.
+        if !interval.has_witness(&requirement) || !interval.implies(op, &expected) {
+            return false;
+        }
+        nonempty = true;
+    }
+    nonempty
 }
 
 /// Whether `name` is a plain program name. Skills arrive through imports, bundles and
@@ -1208,6 +1651,286 @@ pub struct BlockLens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_predicates_compare_allowed_ranges_not_version_digits() {
+        use VersionOp::{Eq, Ge, Gt, Le, Lt, Ne};
+
+        for (input, npm, op, boundary, expected) in [
+            ("<16.0.0", true, Ge, "16.0.0", false),
+            ("<16.0.0", true, Lt, "16.0.0", true),
+            ("<16.0.0", true, Ne, "16.0.0", true),
+            ("<=16", true, Le, "16.0.0", false),
+            ("<=16", true, Lt, "17", true),
+            (">16", true, Ge, "17", true),
+            (">16.0.0", true, Gt, "16", true),
+            (">=16 <17", true, Ge, "16", true),
+            (">=16 <17", true, Lt, "17", true),
+            (">=16 <17", true, Eq, "16", false),
+            (">=16 <17", true, Ne, "16", false),
+            ("^15 || ^16", true, Ge, "16", false),
+            ("^15 || ^16", true, Lt, "17", true),
+            ("^16 || ^17", true, Ge, "16", true),
+            ("16 - 17", true, Lt, "18", true),
+            ("16 - 17", true, Le, "17.0.0", false),
+            ("16.1.0 - 16.2.0", true, Le, "16.2.0", true),
+            ("16.2.x", true, Lt, "16.3", true),
+            ("16.2", true, Lt, "16.3", true),
+            ("16.2.0", true, Eq, "16.2.0", true),
+            ("=v16.2.0+build.7", true, Eq, "16.2.0", true),
+            ("^0.2.3", true, Lt, "0.3", true),
+            ("^0.0.3", true, Lt, "0.0.4", true),
+            ("~1.2", true, Lt, "1.3", true),
+            ("~1", true, Lt, "2", true),
+            ("1.2.3", false, Eq, "1.2.3", false),
+            ("1.2.3", false, Ge, "1.2.3", true),
+            ("1.2.3", false, Lt, "2", true),
+            ("=1.2.3", false, Eq, "1.2.3", true),
+            ("0.0", false, Lt, "0.1", true),
+            (">=1.2, <2", false, Ge, "1.2", true),
+            ("1.0.0-alpha", true, Ge, "1.0.0", false),
+            ("^1.0.0-alpha", true, Ge, "1.0.0", false),
+            ("^1.0.0-alpha", true, Ge, "1.0.0-alpha", true),
+            (">1.2, >=1.3.0-alpha", false, Ge, "1.3.0", false),
+            ("^1, >=1.0.0-alpha", false, Ge, "1.0.0", false),
+            ("^1, >=1.0.0", false, Ge, "1.0.0", true),
+            ("^1 >=1.0.0-alpha", true, Ge, "1.0.0", true),
+            ("^1 >=1.0.0-alpha <1.0.0", true, Lt, "1.0.0", false),
+            (">1.2 >=1.3.0-alpha", true, Ge, "1.3.0", true),
+            (">1.2 >=1.3.0-alpha <1.3.0", true, Lt, "1.3.0", false),
+            (">=2 <1 || 3.0.0", true, Eq, "3.0.0", true),
+            (">=2, <1", false, Ne, "1", false),
+            ("*", true, Ge, "16", false),
+            ("latest", true, Ne, "16", false),
+            ("next-16.0.0", true, Ge, "16", false),
+            ("file:../16.0.0", true, Ge, "16", false),
+            ("https://example.invalid/v16.0.0", true, Ne, "16", false),
+            ("^16 || invalid", true, Ge, "16", false),
+            ("> =16", true, Ge, "16", false),
+            ("16", true, Eq, "16.*", false),
+            ("", true, Ne, "16", false),
+        ] {
+            assert_eq!(
+                dependency_range_matches(input, npm, op, boundary),
+                expected,
+                "{input:?} (npm={npm}) {op:?} {boundary}"
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_cargo_predicates_have_no_semver_counterexamples() {
+        let requirements = [
+            "*",
+            "1",
+            "1.2",
+            "1.2.3",
+            "0",
+            "0.0",
+            "^0.0.3",
+            "~1.2",
+            "=1",
+            "=1.2",
+            "=1.2.3",
+            "1.*",
+            "1.2.*",
+            ">1",
+            ">1.2",
+            ">1.2.3",
+            ">=1",
+            ">=1.2",
+            "<=1",
+            "<=1.2",
+            "<2",
+            "<1.2.3",
+            ">=1, <2",
+            ">1.2, >=1.3.0-alpha",
+            "^1, >=1.0.0-alpha",
+            "~1.2, >=1.2.1-alpha",
+            "^1.2.3-alpha",
+            ">1.2.3-alpha, <1.2.3-beta",
+            "=1.2.3-alpha",
+        ];
+        let mut versions = Vec::new();
+        for major in 0..=3 {
+            for minor in 0..=3 {
+                for patch in 0..=4 {
+                    for pre in ["", "0", "alpha", "alpha.0", "beta", "rc.1"] {
+                        let mut version = semver::Version::new(major, minor, patch);
+                        version.pre = semver::Prerelease::new(pre).unwrap();
+                        versions.push(version);
+                    }
+                }
+            }
+        }
+        for input in requirements {
+            let requirement = semver::VersionReq::parse(input).unwrap();
+            let allowed: Vec<_> = versions
+                .iter()
+                .filter(|version| requirement.matches(version))
+                .collect();
+            for boundary in [
+                "0.0.3",
+                "1.0.0",
+                "1.2.0",
+                "1.2.3-alpha",
+                "1.2.3",
+                "1.3.0",
+                "2.0.0",
+            ] {
+                for op in [
+                    VersionOp::Eq,
+                    VersionOp::Ne,
+                    VersionOp::Lt,
+                    VersionOp::Le,
+                    VersionOp::Gt,
+                    VersionOp::Ge,
+                ] {
+                    if dependency_range_matches(input, false, op, boundary) {
+                        for version in &allowed {
+                            assert!(
+                                op.compare(&version.to_string(), boundary),
+                                "{input} admitted {op:?} {boundary}, but permits {version}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_predicates_resolve_explicit_workspace_inheritance_and_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let member = root.path().join("crates/member");
+        let source = member.join("src/nested");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[workspace]\nmembers = ['crates/*']\n[workspace.package]\nedition = '2024'\n\
+             [workspace.dependencies]\nserde = '1.0.200'\n\
+             json_alias = { package = 'serde_json', version = '1.0.140' }\n\
+             cc = '1.2'\nundeclared = '9'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = 'member'\nversion = '0.1.0'\nedition.workspace = true\n\
+             [dependencies]\nserde.workspace = true\n\
+             [dev-dependencies]\njson_alias.workspace = true\n\
+             [build-dependencies]\ncc.workspace = true\n",
+        )
+        .unwrap();
+        let evaluate =
+            |expression: &str| SlicePredicate::parse(expression).unwrap().evaluate(&source);
+        for expression in [
+            "rust:edition == 2024",
+            "package:serde >= 1.0.200",
+            "package:serde < 2",
+            "package:json_alias >= 1",
+            "package:serde_json < 2",
+            "package:cc >= 1.2",
+        ] {
+            assert!(evaluate(expression), "{expression}");
+        }
+        for expression in [
+            "package:undeclared >= 1",
+            "package:missing != 1",
+            "package:serde == 1.0.200",
+        ] {
+            assert!(!evaluate(expression), "{expression}");
+        }
+        // A workspace default is not inheritance. A dependency override uses
+        // the member's declaration and an omitted edition retains Cargo's default.
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = 'member'\nversion = '0.1.0'\n[dependencies]\nserde = '<1'\n",
+        )
+        .unwrap();
+        assert!(evaluate("rust:edition == 2015"));
+        assert!(!evaluate("rust:edition >= 2024"));
+        assert!(evaluate("package:serde < 1"));
+        assert!(!evaluate("package:serde >= 1"));
+        assert!(!evaluate("package:serde_json >= 1"));
+    }
+
+    #[test]
+    fn cargo_predicates_respect_workspace_and_manifest_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("shared");
+        let member = root.path().join("member");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = ['../member']\n[workspace.package]\nedition = '2024'\n\
+             [workspace.dependencies]\nserde = '1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = 'member'\nversion = '0.1.0'\nworkspace = '../shared'\n\
+             edition.workspace = true\n[dependencies]\nserde.workspace = true\n",
+        )
+        .unwrap();
+        let edition = SlicePredicate::parse("rust:edition >= 2024").unwrap();
+        let serde = SlicePredicate::parse("package:serde >= 1").unwrap();
+        assert!(edition.evaluate(&member));
+        assert!(serde.evaluate(&member));
+        assert!(
+            !edition.evaluate(&workspace),
+            "virtual roots have no single edition"
+        );
+        assert!(
+            !serde.evaluate(&workspace),
+            "workspace declarations are not dependencies"
+        );
+
+        std::fs::write(member.join("src/Cargo.toml"), "not a valid manifest =").unwrap();
+        assert!(!edition.evaluate(&member.join("src")));
+        assert!(!serde.evaluate(&member.join("src")));
+        // A nearer standalone workspace must not inherit from the outer one.
+        std::fs::write(
+            member.join("src/Cargo.toml"),
+            "[package]\nname = 'nested'\nversion = '0.1.0'\nedition.workspace = true\n\
+             [workspace]\n[dependencies]\nserde.workspace = true\n",
+        )
+        .unwrap();
+        assert!(!edition.evaluate(&member.join("src")));
+        assert!(!serde.evaluate(&member.join("src")));
+    }
+
+    #[test]
+    fn dependency_predicates_do_not_ignore_conflicting_or_unknown_sources() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname = 'conflicting'\nversion = '0.1.0'\n[dependencies]\n\
+             common = { package = 'shared', version = '2' }\n\
+             local = { path = '../local' }\n\
+             platform = '2'\n\
+             [dev-dependencies]\nold = { package = 'shared', version = '1' }\n\
+             [target.'cfg(windows)'.dependencies]\nplatform = '1'\nonly_windows = '3'\n",
+        )
+        .unwrap();
+        let evaluate = |expression: &str| {
+            SlicePredicate::parse(expression)
+                .unwrap()
+                .evaluate(root.path())
+        };
+        assert!(evaluate("package:common >= 2"));
+        assert!(!evaluate("package:shared >= 2"));
+        assert!(!evaluate("package:local != 1"));
+        assert!(!evaluate("package:platform >= 2"));
+        assert!(!evaluate("package:only_windows >= 3"));
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"dependencies":{"next":"<16"},"devDependencies":{"next":"^16"},"optionalDependencies":{"optional":"^2"}}"#,
+        ).unwrap();
+        assert!(!evaluate("package:next >= 16"));
+        assert!(!evaluate("package:next < 16"));
+        assert!(evaluate("package:optional >= 2"));
+    }
 
     #[test]
     fn test_plain_tool_names() {

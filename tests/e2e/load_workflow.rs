@@ -1886,6 +1886,85 @@ mod meta_source_resolution {
     }
 
     #[test]
+    fn test_dependency_ranges_gate_full_packed_and_meta_disclosure() -> Result<()> {
+        let mut fixture = E2EFixture::new("dependency_range_disclosure");
+        let output = fixture.init();
+        fixture.assert_success(&output, "init");
+        let spec = source_spec(
+            "versioned-source",
+            &[
+                ("always", "UNCONDITIONAL_VERSION_GUIDANCE"),
+                (
+                    "legacy",
+                    "::: if package:next < 16.0.0 :::\nLEGACY_VERSION_GUIDANCE\n::: endif :::",
+                ),
+                (
+                    "modern",
+                    "::: if package:next >= 16.0.0 :::\nMODERN_VERSION_GUIDANCE\n::: endif :::",
+                ),
+            ],
+        );
+        index_spec(&mut fixture, &spec)?;
+        write_meta(&fixture, vec![source_ref("versioned-source", &[], true)])?;
+
+        for (requirement, legacy, modern) in [
+            ("<16.0.0", true, false),
+            ("^16 || ^17", false, true),
+            ("^15 || ^16", false, false),
+            ("file:../next-16.0.0", false, false),
+        ] {
+            std::fs::write(
+                fixture.root.join("package.json"),
+                serde_json::to_string(&serde_json::json!({
+                    "dependencies": {"next": requirement}
+                }))?,
+            )?;
+            for args in [
+                vec![
+                    "--robot",
+                    "load",
+                    "versioned-source",
+                    "--full",
+                    "--no-track",
+                ],
+                vec![
+                    "--robot",
+                    "load",
+                    "versioned-source",
+                    "--pack",
+                    "2000",
+                    "--no-track",
+                ],
+                vec![
+                    "--robot",
+                    "load",
+                    "resolution-kit",
+                    "--pack",
+                    "2000",
+                    "--no-track",
+                ],
+            ] {
+                let output = fixture.run_ms(&args);
+                fixture.assert_success(&output, "disclose only guaranteed version guidance");
+                let result = output.json();
+                let content = result["data"]["content"].as_str().unwrap();
+                assert!(content.contains("UNCONDITIONAL_VERSION_GUIDANCE"));
+                assert_eq!(
+                    content.contains("LEGACY_VERSION_GUIDANCE"),
+                    legacy,
+                    "{requirement} with {args:?}: {content}"
+                );
+                assert_eq!(
+                    content.contains("MODERN_VERSION_GUIDANCE"),
+                    modern,
+                    "{requirement} with {args:?}: {content}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_meta_load_uses_inheritance_includes_overlays_and_source_predicates() -> Result<()> {
         let mut fixture = E2EFixture::new("meta_effective_source");
         let output = fixture.init();
