@@ -21,6 +21,7 @@ pub mod bandit;
 pub mod browse;
 pub mod build;
 pub mod bundle;
+pub mod calibrate;
 pub mod cm;
 pub mod compile;
 pub mod config;
@@ -106,6 +107,7 @@ pub fn run(ctx: &AppContext, command: &Commands) -> Result<()> {
         Commands::Feedback(args) => feedback::run(ctx, args),
         Commands::Hide(args) => hide::run(ctx, args),
         Commands::Outcome(args) => outcome::run(ctx, args),
+        Commands::Calibrate(args) => calibrate::run(ctx, args),
         Commands::Personalize(args) => personalize::run(ctx, args),
         Commands::Preferences(args) => preferences::run(ctx, args),
         Commands::Experiment(args) => experiment::run(ctx, args),

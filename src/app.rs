@@ -251,6 +251,7 @@ impl AppContext {
         let db_readonly_preferred = doctor
             || load_without_tracking
             || preview_suggestions
+            || matches!(&cli.command, crate::cli::Commands::Calibrate(args) if args.dry_run)
             || matches!(&cli.command, crate::cli::Commands::Migrate(args) if args.check)
             || matches!(&cli.command, crate::cli::Commands::Meta(args)
                 if matches!(&args.command, crate::cli::commands::meta::MetaCommand::Update(update) if update.dry_run))

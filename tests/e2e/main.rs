@@ -25,6 +25,7 @@ mod meta_skill_workflow;
 mod prune_workflow;
 mod requirements_workflow;
 mod rich_output_workflow;
+mod rule_learning;
 mod safety_workflow;
 mod search_workflow;
 mod security_workflow;

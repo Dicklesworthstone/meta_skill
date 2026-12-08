@@ -21,6 +21,7 @@ use crate::core::skill::{
 };
 use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
+use crate::suggestions::rules::{self, RuleExposure};
 
 use super::types::{
     MetaDisclosureLevel, MetaSkill, MetaSkillSliceRef, PinPolicy, PinStrategy, SliceCondition,
@@ -44,6 +45,8 @@ pub struct MetaSkillLoadResult {
     pub packed_content: String,
     /// Resolution and overlay diagnostics from the source skills.
     pub warnings: Vec<String>,
+    /// Exact delivered rule identities, scoped to each effective source skill.
+    pub rule_exposures: BTreeMap<String, Vec<RuleExposure>>,
 }
 
 /// A resolved slice from a meta-skill.
@@ -458,6 +461,26 @@ impl<'a> MetaSkillManager<'a> {
             }
         }
 
+        let source_ids: HashSet<_> = resolved_slices
+            .iter()
+            .map(|slice| slice.skill_id.clone())
+            .collect();
+        for source_id in source_ids {
+            let spec = parsed_skills_cache.get(&source_id).ok_or_else(|| {
+                MsError::ValidationFailed(format!("missing resolved source {source_id}"))
+            })?;
+            let weights = rules::calibrated_weights(&self.ctx.db, spec)?;
+            for slice in resolved_slices
+                .iter_mut()
+                .filter(|slice| slice.skill_id == source_id)
+            {
+                if let Some(weight) = weights.get(&slice.slice_id) {
+                    slice.packing.utility_score =
+                        (slice.packing.utility_score * weight).clamp(0.0, 1.0);
+                }
+            }
+        }
+
         // A prerequisite inherits the priority and required status of its
         // dependent, so it cannot be demoted by another, optional reference.
         resolved_slices.sort_by(|a, b| {
@@ -544,6 +567,28 @@ impl<'a> MetaSkillManager<'a> {
             )));
         }
 
+        let mut rule_ids: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for slice in &packed_slices {
+            if matches!(
+                slice.packing.slice_type,
+                SliceType::Rule | SliceType::Policy
+            ) {
+                rule_ids
+                    .entry(slice.skill_id.clone())
+                    .or_default()
+                    .push(slice.slice_id.clone());
+            }
+        }
+        let rule_exposures = rule_ids
+            .into_iter()
+            .map(|(skill_id, ids)| {
+                let spec = parsed_skills_cache.get(&skill_id).ok_or_else(|| {
+                    MsError::ValidationFailed(format!("missing disclosed source {skill_id}"))
+                })?;
+                Ok((skill_id, rules::capture_exposures(spec, &ids)?))
+            })
+            .collect::<Result<_>>()?;
+
         Ok(MetaSkillLoadResult {
             meta_skill_id: meta_skill.id.clone(),
             slices: packed_slices,
@@ -551,6 +596,7 @@ impl<'a> MetaSkillManager<'a> {
             skipped,
             packed_content,
             warnings,
+            rule_exposures,
         })
     }
 
@@ -1460,6 +1506,7 @@ impl<'a> MetaSkillManager<'a> {
                 &SkillAssets::default(),
                 &DisclosurePlan::Level(DisclosureLevel::Overview),
                 condition_ctx.working_dir,
+                None,
             )
             .map_err(|error| error.to_string())?;
             let summary = disclosed.body.unwrap_or_default();
@@ -3865,6 +3912,7 @@ mod tests {
             skipped: vec![],
             packed_content: "content".to_string(),
             warnings: vec![],
+            rule_exposures: BTreeMap::new(),
         };
         let debug = format!("{:?}", result);
         assert!(debug.contains("MetaSkillLoadResult"));

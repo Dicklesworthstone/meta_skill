@@ -639,6 +639,51 @@ receipts. In MCP, `load` and `suggest` accept `session_id`; `feedback` and
 {"skill_id":"rust-error-handling","success":true,"session_id":"agent-a","usage_id":"<UUID>"}
 ```
 
+#### Rule Outcomes and Calibration
+
+Loads also expose `rule_exposures`: the IDs and content fingerprints of complete
+rules actually delivered. A composed load groups these identities by source
+skill. Overview summaries, inactive conditions, and slices omitted by the budget
+do not establish exposure. Use a reported rule ID and its source usage receipt
+to record how that particular instruction worked:
+
+```bash
+ms --robot load rust-error-handling --full --session agent-a
+ms --robot outcome rust-error-handling --rule <RULE_ID> --success --usage <UUID>
+# For a separate tracked load where this rule was skipped:
+ms --robot outcome rust-error-handling --rule <RULE_ID> --failure --not-followed --usage <OTHER_UUID>
+ms --robot calibrate rust-error-handling --dry-run
+ms calibrate rust-error-handling
+```
+
+Each rule accepts one judgment per receipt. An identical retry is idempotent;
+a conflicting judgment is rejected. Use a new tracked load for a new trial.
+`--not-followed` records the task result without treating it as evidence about
+that rule's effectiveness. Whole-skill outcomes remain separate from these
+explicit observations. Older receipts without captured rule identities cannot
+be used for rule feedback.
+
+Calibration requires five followed-rule observations by default; override that
+threshold with `--min-observations`. For each current rule it reports successes,
+failures, not-followed counts, and the proposed strength. The estimate is
+`(successes + 1) / (followed observations + 2)`, which avoids absolute confidence
+from a small sample. Preview does not replace learned weights. Applying the
+report atomically stores weights used by token packing, while policy guards,
+prerequisites, and explicit packing contracts remain required. Curated meta-skill
+priorities remain authoritative; learned utility participates in constrained
+packing. Calibration changes learned preferences, leaving canonical guidance
+intact.
+
+Rule identity includes its content and applicability. Delayed feedback stays
+attached to the version that was actually loaded; revised rules do not inherit
+older strengths or evidence. Reports count excluded historical observations and
+identify removed stale calibrations. Repeating an unchanged calibration leaves
+its timestamps and weights unchanged.
+
+MCP exposes the same workflow through `outcome` with `rule_id`, `usage_id`, and
+optional `followed`, plus `calibrate` with `skill_id`, `min_observations`, and
+`dry_run`. Rule outcomes always require an explicit usage receipt.
+
 Quality scoring reads canonical indexed packages, including archive-only skills.
 Successful uses, failed uses, and explicit feedback affect the usage component;
 loads without an outcome remain unknown. `ms quality --update` stores the new

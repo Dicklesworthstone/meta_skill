@@ -2167,7 +2167,8 @@ mod tests {
         let selected = scoped_block(&spec, "rules-block-1").unwrap().clone();
         let mut plan = DisclosurePlan::Pack(TokenBudget::new(500));
         constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
-        let packed = disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).unwrap();
+        let packed =
+            disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path(), None).unwrap();
         let body = packed.body.unwrap();
         assert!(body.contains("TREATMENT_GUIDANCE"));
         assert!(body.contains("SHARED_PREREQUISITE"));
@@ -2178,7 +2179,7 @@ mod tests {
             budget.tokens = 1;
         }
         constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
-        assert!(disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path()).is_err());
+        assert!(disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path(), None).is_err());
         if let DisclosurePlan::Pack(budget) = &plan {
             let contract = budget.contract.as_ref().unwrap();
             assert_eq!(contract.description, "User contract");

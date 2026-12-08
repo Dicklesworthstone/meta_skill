@@ -1546,6 +1546,367 @@ fn test_mcp_receipts_isolate_sessions_and_target_delayed_feedback() -> Result<()
     Ok(())
 }
 
+mod rule_learning {
+    use super::*;
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+
+    const SKILL: &str = "rule-learning";
+    const RULE: &str = "validate-input";
+
+    fn fixture(scenario: &str) -> Result<E2EFixture> {
+        let mut fixture = E2EFixture::new(scenario);
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let mut spec = SkillSpec::new(SKILL, "Rule Learning");
+        spec.metadata.description = "Explicit guidance with independently observable rules".into();
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![
+                SkillBlock {
+                    id: RULE.into(),
+                    block_type: BlockType::Rule,
+                    content: "Validate the complete input before publishing any changes.".into(),
+                },
+                SkillBlock {
+                    id: "preserve-context".into(),
+                    block_type: BlockType::Rule,
+                    content: "Preserve the original context when reporting a result.".into(),
+                },
+                SkillBlock {
+                    id: "conditional-rule".into(),
+                    block_type: BlockType::Rule,
+                    content: "::: if file:mcp-rule-gate.flag :::\nCheck the gated workflow.\n::: endif :::".into(),
+                },
+            ],
+        });
+        fixture.create_skill(SKILL, &ms::core::spec_lens::compile_markdown(&spec))?;
+        std::fs::write(
+            fixture.skills_dirs["project"]
+                .join(SKILL)
+                .join("skill.spec.json"),
+            serde_json::to_vec_pretty(&spec)?,
+        )?;
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, "index canonical rules");
+        Ok(fixture)
+    }
+
+    fn payload(response: McpResponse) -> Value {
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        serde_json::from_str(response.tool_text().unwrap()).expect("tool JSON")
+    }
+
+    fn rule<'a>(report: &'a Value, id: &str) -> &'a Value {
+        report["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["rule_id"] == id)
+            .expect("rule calibration report")
+    }
+
+    #[test]
+    fn test_mcp_rule_outcomes_bind_exact_exposure_and_replay() -> Result<()> {
+        let fixture = fixture("mcp_rule_receipts")?;
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let first = payload(client.call_tool(
+            "load",
+            json!({"skill": SKILL, "level": "full", "session_id": "rule-a"}),
+        )?);
+        let later = payload(client.call_tool(
+            "load",
+            json!({"skill": SKILL, "level": "full", "session_id": "rule-b"}),
+        )?);
+        let minimal = payload(client.call_tool(
+            "load",
+            json!({"skill": SKILL, "level": "minimal", "session_id": "rule-a"}),
+        )?);
+        let preview = payload(client.call_tool(
+            "load",
+            json!({"skill": SKILL, "level": "full", "no_track": true}),
+        )?);
+        assert_eq!(minimal["rule_exposures"], json!([]));
+        assert_eq!(preview["usage_id"], Value::Null);
+        assert_eq!(preview["rule_exposures"], first["rule_exposures"]);
+        let exposures = first["rule_exposures"].as_array().unwrap();
+        assert_eq!(exposures.len(), 2);
+        let exposure = exposures
+            .iter()
+            .find(|item| item["rule_id"] == RULE)
+            .unwrap();
+        assert!(
+            exposure["content_hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("rule-v1:")
+        );
+        assert!(
+            exposures
+                .iter()
+                .all(|item| item["rule_id"] != "conditional-rule")
+        );
+
+        // Reporting an earlier receipt without a session still targets that
+        // disclosure, even after another agent and a summary-only load.
+        let report = json!({
+            "skill_id": SKILL, "rule_id": RULE, "success": true,
+            "usage_id": first["usage_id"]
+        });
+        let recorded = payload(client.call_tool("outcome", report.clone())?);
+        assert_eq!(recorded["usage_id"], first["usage_id"]);
+        assert_eq!(recorded["session_id"], "rule-a");
+        assert_eq!(recorded["content_hash"], exposure["content_hash"]);
+        assert_eq!(recorded["followed"], true);
+        assert_eq!(recorded["replayed"], false);
+        let mut explicit_retry = report.clone();
+        explicit_retry["followed"] = json!(true);
+        let retried = payload(client.call_tool("outcome", explicit_retry)?);
+        assert_eq!(retried["replayed"], true);
+        assert_eq!(retried["content_hash"], recorded["content_hash"]);
+        let skipped = payload(client.call_tool(
+            "outcome",
+            json!({
+                "skill_id": SKILL, "rule_id": RULE, "success": false,
+                "followed": false, "usage_id": later["usage_id"], "session_id": "rule-b"
+            }),
+        )?);
+        assert_eq!(skipped["followed"], false);
+
+        for invalid in [
+            json!({"skill_id": SKILL, "rule_id": RULE, "success": true, "session_id": "rule-a"}),
+            json!({"skill_id": SKILL, "success": true, "followed": false, "usage_id": first["usage_id"]}),
+            json!({"skill_id": SKILL, "success": true, "rule_id": null, "usage_id": first["usage_id"]}),
+            json!({"skill_id": SKILL, "rule_id": RULE, "success": true, "followed": null, "usage_id": first["usage_id"]}),
+            json!({"skill_id": SKILL, "rule_id": "conditional-rule", "success": true, "usage_id": first["usage_id"]}),
+            json!({"skill_id": SKILL, "rule_id": RULE, "success": true, "usage_id": first["usage_id"], "session_id": "rule-b"}),
+            json!({"skill_id": SKILL, "rule_id": RULE, "success": true, "usage_id": minimal["usage_id"]}),
+            json!({"skill_id": SKILL, "rule_id": RULE, "success": false, "usage_id": first["usage_id"]}),
+            json!({"skill_id": SKILL, "rule_id": RULE, "success": true, "followed": "true", "usage_id": first["usage_id"]}),
+        ] {
+            let rejected = client.call_tool("outcome", invalid)?;
+            assert!(rejected.tool_is_error(), "{}", rejected.raw);
+        }
+        client.kill();
+
+        let db = rusqlite::Connection::open_with_flags(
+            fixture.ms_root.join("ms.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open persisted rule observations");
+        let observations: i64 = db
+            .query_row("SELECT COUNT(*) FROM rule_outcomes", [], |row| row.get(0))
+            .expect("count independent observations");
+        let whole_skill_outcomes: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM skill_usage WHERE success_signal IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count whole-skill outcomes");
+        let receipts: i64 = db
+            .query_row("SELECT COUNT(*) FROM skill_usage_receipts", [], |row| {
+                row.get(0)
+            })
+            .expect("count tracked disclosures");
+        assert_eq!(
+            observations, 2,
+            "replay and rejected reports must not add evidence"
+        );
+        assert_eq!(
+            whole_skill_outcomes, 0,
+            "rule feedback must not infer skill-wide success"
+        );
+        assert_eq!(receipts, 3, "preview must not create a usable receipt");
+        Ok(())
+    }
+
+    #[test]
+    fn test_mcp_calibration_matches_cli_and_excludes_unfollowed_rules() -> Result<()> {
+        let mut fixture = fixture("mcp_rule_calibration")?;
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let tools = client.list_tools()?;
+        assert!(
+            tools.result().unwrap()["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "calibrate")
+        );
+        let mut exposure = Value::Null;
+        for (index, success) in [true, true, true, false, false].into_iter().enumerate() {
+            let loaded = payload(client.call_tool(
+                "load",
+                json!({
+                    "skill": SKILL, "level": "full", "session_id": "calibration-agent"
+                }),
+            )?);
+            exposure = loaded["rule_exposures"].clone();
+            payload(client.call_tool("outcome", json!({
+                "skill_id": SKILL, "rule_id": RULE, "usage_id": loaded["usage_id"], "success": success
+            }))?);
+            if index == 3 {
+                let insufficient =
+                    payload(client.call_tool("calibrate", json!({"skill_id": SKILL}))?);
+                assert_eq!(insufficient["min_observations"], 5);
+                assert_eq!(insufficient["applied"], false);
+                assert_eq!(rule(&insufficient, RULE)["observations"], 4);
+                assert_eq!(rule(&insufficient, RULE)["strength"], Value::Null);
+            }
+        }
+        let skipped = payload(client.call_tool(
+            "load",
+            json!({
+                "skill": SKILL, "level": "full", "session_id": "calibration-agent"
+            }),
+        )?);
+        payload(client.call_tool(
+            "outcome",
+            json!({
+                "skill_id": SKILL, "rule_id": RULE, "usage_id": skipped["usage_id"],
+                "success": false, "followed": false
+            }),
+        )?);
+        // Whole-skill success supplies no evidence for any unreported rule.
+        payload(client.call_tool(
+            "outcome",
+            json!({
+                "skill_id": SKILL, "usage_id": skipped["usage_id"], "success": true
+            }),
+        )?);
+
+        let proposed = payload(client.call_tool(
+            "calibrate",
+            json!({
+                "skill_id": SKILL, "dry_run": true
+            }),
+        )?);
+        assert_eq!(proposed["applied"], false);
+        assert_eq!(proposed["updated_rules"], json!([RULE]));
+        let observed = rule(&proposed, RULE);
+        assert_eq!(observed["successful"], 3);
+        assert_eq!(observed["failed"], 2);
+        assert_eq!(observed["not_followed"], 1);
+        assert_eq!(observed["observations"], 5);
+        assert_eq!(observed["previous_strength"], Value::Null);
+        assert!((observed["strength"].as_f64().unwrap() - 4.0 / 7.0).abs() < 1e-12);
+        assert_eq!(rule(&proposed, "preserve-context")["observations"], 0);
+        assert_eq!(rule(&proposed, "preserve-context")["strength"], Value::Null);
+
+        let native = fixture.run_ms(&["--robot", "calibrate", SKILL, "--dry-run"]);
+        fixture.assert_success(&native, "native calibration preview");
+        assert_eq!(
+            native.json()["calibration"],
+            proposed,
+            "CLI and MCP must share calibration semantics"
+        );
+        let applied = payload(client.call_tool("calibrate", json!({"skill_id": SKILL}))?);
+        assert_eq!(applied["dry_run"], false);
+        assert_eq!(applied["applied"], true);
+        assert_eq!(applied["updated_rules"], json!([RULE]));
+        let unchanged = payload(client.call_tool("calibrate", json!({"skill_id": SKILL}))?);
+        assert_eq!(unchanged["applied"], false);
+        assert_eq!(unchanged["updated_rules"], json!([]));
+        assert_eq!(
+            rule(&unchanged, RULE)["previous_strength"],
+            observed["strength"]
+        );
+        let after = payload(client.call_tool(
+            "load",
+            json!({
+                "skill": SKILL, "level": "full", "no_track": true
+            }),
+        )?);
+        assert_eq!(
+            after["rule_exposures"], exposure,
+            "learned weights must preserve rule identities"
+        );
+
+        for invalid in [
+            json!({"skill_id": SKILL, "min_observations": 0}),
+            json!({"skill_id": SKILL, "min_observations": -1}),
+            json!({"skill_id": SKILL, "min_observations": 1.5}),
+            json!({"skill_id": SKILL, "min_observations": "5"}),
+            json!({"skill_id": SKILL, "dry_run": "false"}),
+            json!({"skill_id": " "}),
+            json!({"dry_run": true}),
+            json!({"skill_id": SKILL, "unknown": true}),
+        ] {
+            let rejected = client.call_tool("calibrate", invalid)?;
+            assert!(rejected.tool_is_error(), "{}", rejected.raw);
+        }
+        client.kill();
+        Ok(())
+    }
+
+    #[test]
+    fn test_mcp_meta_load_exposes_rules_with_their_source_receipts() -> Result<()> {
+        let fixture = fixture("mcp_meta_rule_receipts")?;
+        let meta_dir = fixture.ms_root.join("meta-skills");
+        std::fs::create_dir_all(&meta_dir)?;
+        std::fs::write(
+            meta_dir.join("rule-kit.toml"),
+            r#"
+[meta_skill]
+id = "rule-kit"
+name = "Rule Kit"
+description = "Observable source rules"
+recommended_context_tokens = 2000
+
+[[slices]]
+skill_id = "rule-learning"
+level = "deep"
+required = true
+"#,
+        )?;
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let loaded = payload(client.call_tool(
+            "load",
+            json!({
+                "skill": "rule-kit", "session_id": "meta-rules"
+            }),
+        )?);
+        assert_eq!(loaded["type"], "meta_skill");
+        let receipts = loaded["usage_receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["skill_id"], SKILL);
+        let exposures = loaded["rule_exposures"][SKILL].as_array().unwrap();
+        assert_eq!(exposures.len(), 2);
+        let exposed = exposures
+            .iter()
+            .find(|item| item["rule_id"] == RULE)
+            .unwrap();
+        let recorded = payload(client.call_tool("outcome", json!({
+            "skill_id": SKILL, "rule_id": RULE, "usage_id": receipts[0]["usage_id"], "success": true
+        }))?);
+        assert_eq!(recorded["session_id"], "meta-rules");
+        assert_eq!(recorded["content_hash"], exposed["content_hash"]);
+        let preview = payload(client.call_tool(
+            "load",
+            json!({
+                "skill": "rule-kit", "no_track": true
+            }),
+        )?);
+        assert_eq!(preview["usage_receipts"], json!([]));
+        assert_eq!(preview["rule_exposures"], loaded["rule_exposures"]);
+        let report = payload(client.call_tool(
+            "calibrate",
+            json!({
+                "skill_id": SKILL, "min_observations": 1, "dry_run": true
+            }),
+        )?);
+        assert_eq!(report["applied"], false);
+        assert_eq!(rule(&report, RULE)["observations"], 1);
+        assert_eq!(rule(&report, RULE)["content_hash"], exposed["content_hash"]);
+        assert_eq!(rule(&report, "preserve-context")["observations"], 0);
+        client.kill();
+        Ok(())
+    }
+}
+
 fn setup_mcp_scoped_source_fixture(scenario: &str) -> Result<E2EFixture> {
     use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
 

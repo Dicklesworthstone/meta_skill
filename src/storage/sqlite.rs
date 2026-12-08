@@ -176,6 +176,9 @@ pub(crate) struct SkillLoadRecord {
     pub variant_id: Option<String>,
     pub context_json: Option<String>,
     pub signal_attribution_json: Option<String>,
+    /// Exact content identities delivered in this load; absent in old journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_exposures_json: Option<String>,
 }
 
 /// Exact usage row and immutable learning snapshots behind a public receipt.
@@ -194,6 +197,7 @@ pub(crate) struct SkillUsageReceipt {
     pub disclosure_level: i64,
     pub experiment_id: Option<String>,
     pub variant_id: Option<String>,
+    pub rule_exposures_json: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -526,7 +530,10 @@ impl Database {
     pub(crate) fn store_skill_load(&self, record: &SkillLoadRecord) -> Result<()> {
         self.with_transaction(|db| {
             if let Some(existing) = db.get_usage_receipt(&record.id)? {
-                if existing.skill_id != record.skill_id || existing.session_id != record.session_id {
+                if existing.skill_id != record.skill_id
+                    || existing.session_id != record.session_id
+                    || existing.rule_exposures_json != record.rule_exposures_json
+                {
                     return Err(MsError::ValidationFailed(
                         "usage receipt does not match the prepared load".to_string(),
                     ));
@@ -540,9 +547,9 @@ impl Database {
             )?;
             let usage_id = db.conn.last_insert_rowid()?;
             db.conn.execute_compat(
-                "INSERT INTO skill_usage_receipts (id, usage_id, skill_id, session_id, context_json, signal_attribution_json)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                params![record.id, usage_id, record.skill_id, record.session_id, record.context_json, record.signal_attribution_json],
+                "INSERT INTO skill_usage_receipts (id, usage_id, skill_id, session_id, context_json, signal_attribution_json, rule_exposures_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![record.id, usage_id, record.skill_id, record.session_id, record.context_json, record.signal_attribution_json, record.rule_exposures_json],
             )?;
             Ok(())
         })
@@ -552,7 +559,7 @@ impl Database {
         use fsqlite::compat::OptionalExtension;
         self.conn
             .query_row_map(
-                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id
+                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id, r.rule_exposures_json
                  FROM skill_usage_receipts r JOIN skill_usage u ON u.id = r.usage_id WHERE r.id = ?",
                 params![id],
                 Self::decode_usage_receipt,
@@ -570,7 +577,7 @@ impl Database {
         use fsqlite::compat::OptionalExtension;
         self.conn
             .query_row_map(
-                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id
+                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id, r.rule_exposures_json
                  FROM skill_usage_receipts r JOIN skill_usage u ON u.id = r.usage_id
                  WHERE r.skill_id = ? AND (r.session_id = ? OR (r.session_id IS NULL AND ? IS NULL))
                  ORDER BY u.used_at DESC, u.id DESC LIMIT 1",
@@ -596,6 +603,7 @@ impl Database {
             disclosure_level: row.get_typed(10)?,
             experiment_id: row.get_typed(11)?,
             variant_id: row.get_typed(12)?,
+            rule_exposures_json: row.get_typed(13)?,
         })
     }
 
@@ -704,10 +712,10 @@ impl Database {
                 "DELETE FROM skill_slices WHERE skill_id = ?",
                 "DELETE FROM skill_evidence WHERE skill_id = ?",
                 "DELETE FROM skill_rules WHERE skill_id = ?",
+                "DELETE FROM rule_outcomes WHERE skill_id = ?",
                 "DELETE FROM skill_usage_receipts WHERE skill_id = ?",
                 "DELETE FROM skill_usage WHERE skill_id = ?",
                 "DELETE FROM skill_usage_events WHERE skill_id = ?",
-                "DELETE FROM rule_outcomes WHERE skill_id = ?",
                 "DELETE FROM skill_dependencies WHERE skill_id = ? OR depends_on = ?",
                 "DELETE FROM skill_capabilities WHERE skill_id = ?",
                 "DELETE FROM skill_feedback WHERE skill_id = ?",
@@ -3596,9 +3604,13 @@ mod tests {
             variant_id: Some("variant-a".into()),
             context_json: Some("{\"captured\":true}".into()),
             signal_attribution_json: None,
+            rule_exposures_json: None,
         };
         db.store_skill_load(&record).unwrap();
         db.store_skill_load(&record).unwrap();
+        let mut changed_exposure = record.clone();
+        changed_exposure.rule_exposures_json = Some("[]".into());
+        assert!(db.store_skill_load(&changed_exposure).is_err());
         assert_eq!(db.count_skill_usage("observed").unwrap(), 2);
         assert!(db.latest_usage_receipt("observed", None).unwrap().is_none());
         assert!(

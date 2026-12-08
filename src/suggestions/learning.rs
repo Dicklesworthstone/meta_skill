@@ -36,6 +36,7 @@ pub(crate) struct LoadObservation<'a> {
     pub context: Option<FeedbackContext>,
     pub session_id: Option<&'a str>,
     pub learn_from_selection: bool,
+    pub rule_exposures: &'a [super::rules::RuleExposure],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -396,6 +397,7 @@ pub(crate) fn record_load(
     ctx: &AppContext,
     observation: LoadObservation<'_>,
 ) -> Result<UsageReceipt> {
+    super::rules::validate_exposures(observation.rule_exposures)?;
     let session_id = resolve_session_id(observation.session_id)?;
     let _guard = LearningGuard::acquire(ctx)?;
     let mut tracking = FeedbackCollector::load_for_session(&ctx.ms_root, session_id.as_deref())?;
@@ -449,6 +451,7 @@ pub(crate) fn record_load(
             .signal_attribution_for_skill(observation.skill_id)
             .map(serde_json::to_string)
             .transpose()?,
+        rule_exposures_json: Some(serde_json::to_string(observation.rule_exposures)?),
     };
     LearningUpdate {
         observation: Observation::Load(record),
@@ -571,7 +574,11 @@ pub(crate) fn record_outcome(
     })
 }
 
-fn resolve_skill_id(ctx: &AppContext, input: &str, usage_id: Option<&str>) -> Result<String> {
+pub(super) fn resolve_skill_id(
+    ctx: &AppContext,
+    input: &str,
+    usage_id: Option<&str>,
+) -> Result<String> {
     // A skill may have been retired after this exact load. Preserve historical
     // evidence when the supplied receipt proves ownership of the raw skill ID.
     if let Some(usage_id) = usage_id
@@ -715,6 +722,7 @@ mod tests {
                 context: Some(context),
                 session_id: Some(session),
                 learn_from_selection: false,
+                rule_exposures: &[],
             },
         )
         .unwrap()
@@ -1039,6 +1047,7 @@ mod tests {
                 context: None,
                 session_id: Some("agent-a"),
                 learn_from_selection: false,
+                rule_exposures: &[],
             },
         )
         .unwrap();
@@ -1089,6 +1098,11 @@ mod tests {
     fn interrupted_load_replays_one_usage_and_its_original_session() {
         let (_dir, ctx) = fixture();
         let id = uuid::Uuid::new_v4().to_string();
+        let captured_rules = serde_json::to_string(&vec![super::super::rules::RuleExposure {
+            rule_id: "observed-rule".into(),
+            content_hash: format!("rule-v1:{}", "a".repeat(64)),
+        }])
+        .unwrap();
         let mut tracking = FeedbackCollector::with_session_id("agent-a".into());
         tracking.on_skill_load_with_receipt("subject", None, &id);
         let record = SkillLoadRecord {
@@ -1102,6 +1116,7 @@ mod tests {
             variant_id: None,
             context_json: None,
             signal_attribution_json: None,
+            rule_exposures_json: Some(captured_rules.clone()),
         };
         let pending = LearningUpdate {
             observation: Observation::Load(record),
@@ -1122,6 +1137,14 @@ mod tests {
         drop(LearningGuard::acquire(&ctx).unwrap());
         assert_eq!(ctx.db.count_skill_usage("subject").unwrap(), 2);
         assert_ne!(b.usage_id, id);
+        assert_eq!(
+            ctx.db
+                .get_usage_receipt(&id)
+                .unwrap()
+                .unwrap()
+                .rule_exposures_json,
+            Some(captured_rules),
+        );
         assert!(
             FeedbackCollector::load_for_session(&ctx.ms_root, Some("agent-a"))
                 .unwrap()

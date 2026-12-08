@@ -1054,6 +1054,7 @@ fn auto_load_suggestions(
                     dependencies_loaded: dependency.dependencies_loaded,
                     usage_id: dependency.usage_id,
                     session_id: dependency.session_id,
+                    rule_exposures: dependency.rule_exposures,
                 });
             }
             loaded.push(LoadedSuggestionSkill {
@@ -1064,6 +1065,7 @@ fn auto_load_suggestions(
                 dependencies_loaded: result.dependencies_loaded,
                 usage_id: result.usage_id,
                 session_id: result.session_id,
+                rule_exposures: result.rule_exposures,
             });
         }
     }
@@ -1857,6 +1859,10 @@ mod tests {
             dependencies_loaded: Vec::new(),
             usage_id: Some("load-receipt".to_string()),
             session_id: Some("agent-a".to_string()),
+            rule_exposures: vec![crate::suggestions::rules::RuleExposure {
+                rule_id: "verify".into(),
+                content_hash: "rule-v1:example".into(),
+            }],
             skill_id: "loaded-1".to_string(),
             name: "Loaded One".to_string(),
             token_count: 42,
@@ -1870,6 +1876,10 @@ mod tests {
         assert_eq!(parsed["loaded_skills"][0]["token_count"], 42);
         assert_eq!(parsed["loaded_skills"][0]["usage_id"], "load-receipt");
         assert_eq!(parsed["loaded_skills"][0]["session_id"], "agent-a");
+        assert_eq!(
+            parsed["loaded_skills"][0]["rule_exposures"][0]["rule_id"],
+            "verify"
+        );
 
         let human_str = output.format(OutputFormat::Human);
         assert!(human_str.contains("Auto-loaded skills:"));

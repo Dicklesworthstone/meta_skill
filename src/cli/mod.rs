@@ -227,6 +227,9 @@ pub enum Commands {
     /// Record implicit success/failure outcomes
     Outcome(commands::outcome::OutcomeArgs),
 
+    /// Calibrate current rule strengths from explicit, receipt-bound outcomes
+    Calibrate(commands::calibrate::CalibrateArgs),
+
     /// Personalize skills to user coding style
     Personalize(commands::personalize::PersonalizeArgs),
 

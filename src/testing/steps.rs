@@ -1236,6 +1236,7 @@ mod tests {
             warnings: vec![],
             usage_id: None,
             session_id: None,
+            rule_exposures: Vec::new(),
         };
         let minimal = loaded_skill_info(&result).unwrap();
         assert!(minimal.sections.is_empty());

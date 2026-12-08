@@ -3,7 +3,7 @@
 //! Disclosure reveals skill content incrementally based on need, preventing
 //! context bloat while ensuring agents get the guidance they require.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use super::packing::{
 };
 use super::skill::{
     BlockType, CompanionFile, ReferenceFile, ScriptFile, SkillAssets, SkillMetadata, SkillSection,
-    SkillSpec,
+    SkillSpec, SliceType,
 };
 use super::slicing::SkillSlicer;
 
@@ -212,6 +212,10 @@ pub struct DisclosedContent {
     /// Number of slices included (only for Pack mode)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slices_included: Option<usize>,
+    /// Complete rules actually delivered, after predicates and budget selection.
+    /// Summaries are not evidence that an agent received the underlying rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exposed_rule_ids: Vec<String>,
 }
 
 /// Minimal frontmatter for disclosure
@@ -303,7 +307,7 @@ pub fn disclose(
     plan: &DisclosurePlan,
 ) -> Result<DisclosedContent, PackError> {
     let working_dir = std::env::current_dir().unwrap_or_else(|_| ".".into());
-    disclose_in_dir(spec, assets, plan, &working_dir)
+    disclose_in_dir(spec, assets, plan, &working_dir, None)
 }
 
 /// Disclose content against the caller's working directory without changing
@@ -313,12 +317,15 @@ pub(crate) fn disclose_in_dir(
     assets: &SkillAssets,
     plan: &DisclosurePlan,
     working_dir: &Path,
+    rule_weights: Option<&HashMap<String, f32>>,
 ) -> Result<DisclosedContent, PackError> {
     match plan {
         DisclosurePlan::Level(level) => {
             Ok(disclose_level_in_dir(spec, assets, *level, working_dir))
         }
-        DisclosurePlan::Pack(budget) => disclose_packed(spec, assets, budget, working_dir),
+        DisclosurePlan::Pack(budget) => {
+            disclose_packed(spec, assets, budget, working_dir, rule_weights)
+        }
     }
 }
 
@@ -351,6 +358,7 @@ fn disclose_level_in_dir(
                 token_estimate: estimate_tokens_frontmatter(&spec.metadata, true),
                 level,
                 slices_included: None,
+                exposed_rule_ids: Vec::new(),
             }
         }
         DisclosureLevel::Overview => {
@@ -367,11 +375,14 @@ fn disclose_level_in_dir(
                 token_estimate,
                 level,
                 slices_included: None,
+                exposed_rule_ids: Vec::new(),
             }
         }
         DisclosureLevel::Standard => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_standard_sections(&spec.sections, working_dir, 1500));
+            let (rendered, exposed_rule_ids) =
+                render_standard_sections(&spec.sections, working_dir, 1500);
+            let body = Some(rendered);
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -383,11 +394,13 @@ fn disclose_level_in_dir(
                 token_estimate,
                 level,
                 slices_included: None,
+                exposed_rule_ids,
             }
         }
         DisclosureLevel::Full => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_sections(&spec.sections, working_dir));
+            let (rendered, exposed_rule_ids) = render_sections(&spec.sections, working_dir);
+            let body = Some(rendered);
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -399,11 +412,13 @@ fn disclose_level_in_dir(
                 token_estimate,
                 level,
                 slices_included: None,
+                exposed_rule_ids,
             }
         }
         DisclosureLevel::Complete => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(render_sections(&spec.sections, working_dir));
+            let (rendered, exposed_rule_ids) = render_sections(&spec.sections, working_dir);
+            let body = Some(rendered);
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref())
                 + estimate_tokens_assets(assets);
@@ -416,6 +431,7 @@ fn disclose_level_in_dir(
                 token_estimate,
                 level,
                 slices_included: None,
+                exposed_rule_ids,
             }
         }
         DisclosureLevel::Auto => {
@@ -431,6 +447,7 @@ fn disclose_packed(
     _assets: &SkillAssets,
     budget: &TokenBudget,
     working_dir: &Path,
+    rule_weights: Option<&HashMap<String, f32>>,
 ) -> Result<DisclosedContent, PackError> {
     // Start with frontmatter (always included)
     let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
@@ -454,6 +471,15 @@ fn disclose_packed(
                 .is_none_or(|pred| pred.evaluate(working_dir))
         })
         .map(|mut slice| {
+            // Learned utility only changes preference among optional content.
+            // Policies, prerequisites, and explicit contracts remain hard constraints.
+            if matches!(slice.slice_type, SliceType::Rule | SliceType::Policy)
+                && let Some(weight) = rule_weights.and_then(|weights| weights.get(&slice.id))
+                && weight.is_finite()
+                && *weight >= 0.0
+            {
+                slice.utility_score = (slice.utility_score * weight).clamp(0.0, 1.0);
+            }
             // Reserve each slice's heading and separator independently. This
             // upper bound also holds when the packer changes selection order.
             let overhead = slice
@@ -494,6 +520,12 @@ fn disclose_packed(
     };
 
     let slice_count = packed.slices.len();
+    let exposed_rule_ids = packed
+        .slices
+        .iter()
+        .filter(|slice| matches!(slice.slice_type, SliceType::Rule | SliceType::Policy))
+        .map(|slice| slice.id.clone())
+        .collect();
     Ok(DisclosedContent {
         frontmatter,
         body,
@@ -503,6 +535,7 @@ fn disclose_packed(
         token_estimate: frontmatter_tokens + body_tokens,
         level,
         slices_included: Some(slice_count),
+        exposed_rule_ids,
     })
 }
 
@@ -626,10 +659,21 @@ fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
 }
 
 /// Render the sections that can be disclosed in this working directory.
-fn render_sections(sections: &[SkillSection], working_dir: &Path) -> String {
-    render_projected_sections(&super::slicing::project_sections(sections, |pred| {
-        pred.evaluate(working_dir)
-    }))
+fn render_sections(sections: &[SkillSection], working_dir: &Path) -> (String, Vec<String>) {
+    let projected = super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir));
+    (
+        render_projected_sections(&projected),
+        projected_rule_ids(&projected),
+    )
+}
+
+fn projected_rule_ids(sections: &[SkillSection]) -> Vec<String> {
+    sections
+        .iter()
+        .flat_map(|section| &section.blocks)
+        .filter(|block| block.block_type == BlockType::Rule && !block.content.trim().is_empty())
+        .map(|block| block.id.clone())
+        .collect()
 }
 
 fn render_projected_sections(sections: &[SkillSection]) -> String {
@@ -655,15 +699,16 @@ fn render_standard_sections(
     sections: &[SkillSection],
     working_dir: &Path,
     target_tokens: usize,
-) -> String {
+) -> (String, Vec<String>) {
     const OMITTED_EXAMPLE: &str = "[... example omitted; use --level full ...]";
 
     let mut projected =
         super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir));
+    let exposed_rule_ids = projected_rule_ids(&projected);
     let full_body = render_projected_sections(&projected);
     let target_bytes = target_tokens.saturating_mul(4);
     if full_body.len() <= target_bytes {
-        return full_body;
+        return (full_body, exposed_rule_ids);
     }
 
     // Projection strips directives after checking their dependency closure.
@@ -706,7 +751,7 @@ fn render_standard_sections(
         }
     }
 
-    render_projected_sections(&projected)
+    (render_projected_sections(&projected), exposed_rule_ids)
 }
 
 /// Estimate tokens for frontmatter
@@ -787,6 +832,173 @@ mod tests {
     }
 
     #[test]
+    fn rule_exposure_matches_complete_projected_content_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spec = policy_spec();
+        spec.sections[0].blocks.extend([
+            SkillBlock {
+                id: "rule-scoped".into(),
+                block_type: BlockType::Rule,
+                content: "::: if file:enabled.flag :::\nSCOPED_RULE\n::: endif :::".into(),
+            },
+            SkillBlock {
+                id: "rule-dependent".into(),
+                block_type: BlockType::Rule,
+                content: "::: requires rule-scoped :::\nDEPENDENT_RULE".into(),
+            },
+            SkillBlock {
+                id: "rule-unavailable".into(),
+                block_type: BlockType::Rule,
+                content: "::: requires absent-rule :::\nUNAVAILABLE_RULE".into(),
+            },
+        ]);
+        let assets = SkillAssets::default();
+        for enabled in [false, true] {
+            if enabled {
+                std::fs::write(directory.path().join("enabled.flag"), "").unwrap();
+            }
+            for level in [DisclosureLevel::Minimal, DisclosureLevel::Overview] {
+                let summary = disclose_level_in_dir(&spec, &assets, level, directory.path());
+                assert!(summary.exposed_rule_ids.is_empty(), "{level:?}");
+            }
+            for plan in [
+                DisclosurePlan::Level(DisclosureLevel::Standard),
+                DisclosurePlan::Level(DisclosureLevel::Full),
+                DisclosurePlan::Level(DisclosureLevel::Complete),
+                DisclosurePlan::Pack(TokenBudget {
+                    max_per_group: usize::MAX,
+                    ..TokenBudget::new(2000)
+                }),
+            ] {
+                let disclosed =
+                    disclose_in_dir(&spec, &assets, &plan, directory.path(), None).unwrap();
+                let body = disclosed.body.as_deref().unwrap();
+                let ids: HashSet<_> = disclosed
+                    .exposed_rule_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                assert!(ids.contains("policy-secrets"), "{plan:?}");
+                assert_eq!(ids.contains("rule-scoped"), enabled, "{plan:?}");
+                assert_eq!(ids.contains("rule-dependent"), enabled, "{plan:?}");
+                assert!(!ids.contains("rule-unavailable"), "{plan:?}");
+                assert_eq!(body.contains("SCOPED_RULE"), enabled);
+                assert_eq!(body.contains("DEPENDENT_RULE"), enabled);
+                assert!(!body.contains("UNAVAILABLE_RULE"));
+            }
+        }
+    }
+
+    #[test]
+    fn learned_rule_preferences_change_selection_without_dropping_required_content() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut spec = policy_spec();
+        spec.sections[0].blocks[0].content =
+            "::: requires safety-setup :::\nNever leak secrets.".into();
+        spec.sections[0].blocks.extend([
+            SkillBlock {
+                id: "safety-setup".into(),
+                block_type: BlockType::Code,
+                content: "```text\nProtect credentials.\n```".into(),
+            },
+            SkillBlock {
+                id: "rule-alpha".into(),
+                block_type: BlockType::Rule,
+                content: "Choose the alpha workflow. ".repeat(8),
+            },
+            SkillBlock {
+                id: "rule-omega".into(),
+                block_type: BlockType::Rule,
+                content: "Choose the omega workflow. ".repeat(8),
+            },
+        ]);
+        // The two alternatives have equal cost; the budget admits exactly one
+        // in addition to the policy and its prerequisite example.
+        let costs: HashMap<_, _> = SkillSlicer::slice(&spec)
+            .slices
+            .into_iter()
+            .map(|slice| {
+                let overhead = slice
+                    .section_title
+                    .as_ref()
+                    .map_or(2, |title| title.len() + 7);
+                (
+                    slice.id,
+                    (slice.content.trim_end().len() + overhead).div_ceil(4),
+                )
+            })
+            .collect();
+        let mut budget = TokenBudget::new(
+            estimate_tokens_frontmatter(&spec.metadata, false)
+                + costs["policy-secrets"]
+                + costs["safety-setup"]
+                + costs["rule-alpha"],
+        );
+        budget.mode = PackMode::UtilityFirst;
+        let weights = HashMap::from([
+            ("policy-secrets".into(), 0.0),
+            ("rule-alpha".into(), 0.5),
+            ("rule-omega".into(), 1.5),
+        ]);
+        let assets = SkillAssets::default();
+        let disclosed = disclose_in_dir(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(budget.clone()),
+            directory.path(),
+            Some(&weights),
+        )
+        .unwrap();
+        let body = disclosed.body.as_deref().unwrap();
+        assert!(body.contains("Never leak secrets.") && body.contains("Protect credentials."));
+        assert!(body.contains("omega workflow") && !body.contains("alpha workflow"));
+        assert_eq!(disclosed.exposed_rule_ids.len(), 2);
+        assert!(
+            disclosed
+                .exposed_rule_ids
+                .iter()
+                .any(|id| id == "rule-omega")
+        );
+        assert!(
+            !disclosed
+                .exposed_rule_ids
+                .iter()
+                .any(|id| id == "safety-setup")
+        );
+        assert!(disclosed.token_estimate <= budget.tokens);
+
+        budget.contract = Some(PackContract {
+            id: "required-alpha".into(),
+            description: "Explicitly require the lower-ranked rule".into(),
+            required_groups: vec![],
+            mandatory_slices: vec!["rule-alpha".into()],
+            max_per_group: None,
+            group_weights: None,
+            tag_weights: None,
+        });
+        let required = disclose_in_dir(
+            &spec,
+            &assets,
+            &DisclosurePlan::Pack(budget),
+            directory.path(),
+            Some(&weights),
+        )
+        .unwrap();
+        assert!(
+            required
+                .exposed_rule_ids
+                .iter()
+                .any(|id| id == "rule-alpha")
+        );
+        assert!(
+            !required
+                .exposed_rule_ids
+                .iter()
+                .any(|id| id == "rule-omega")
+        );
+    }
+
+    #[test]
     fn complete_disclosure_carries_payloads_and_counts_encoded_contents() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("SKILL.md"), "# Package\n").unwrap();
@@ -859,8 +1071,8 @@ mod tests {
             DisclosurePlan::Level(DisclosureLevel::Auto),
             DisclosurePlan::Pack(TokenBudget::new(2000)),
         ] {
-            let visible = disclose_in_dir(&spec, &assets, &plan, enabled.path()).unwrap();
-            let hidden = disclose_in_dir(&spec, &assets, &plan, disabled.path()).unwrap();
+            let visible = disclose_in_dir(&spec, &assets, &plan, enabled.path(), None).unwrap();
+            let hidden = disclose_in_dir(&spec, &assets, &plan, disabled.path(), None).unwrap();
             assert!(
                 visible
                     .body
@@ -1256,6 +1468,7 @@ mod tests {
             &SkillAssets::default(),
             &DisclosurePlan::Level(DisclosureLevel::Standard),
             dir.path(),
+            None,
         )
         .unwrap();
         let body = disclosed.body.unwrap();
@@ -1380,6 +1593,7 @@ mod tests {
                 &SkillAssets::default(),
                 &DisclosurePlan::Level(DisclosureLevel::Standard),
                 working_dir,
+                None,
             )
             .unwrap();
             let body = disclosed.body.unwrap();

@@ -154,6 +154,8 @@ pub struct LoadedSuggestionSkill {
     /// Named agent session, when supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Complete rule identities delivered with this load receipt.
+    pub rule_exposures: Vec<crate::suggestions::rules::RuleExposure>,
     /// Disclosed skill content
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,

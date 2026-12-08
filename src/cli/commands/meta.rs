@@ -553,7 +553,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let (usage_receipts, tracking_warnings) = if !args.no_track {
         super::load::record_meta_usage_in_session(
             ctx,
-            &source_skill_ids,
+            &result,
             &working_dir,
             true,
             session_id.as_deref(),
@@ -572,6 +572,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             "slices_skipped": result.skipped.len(),
             "source_skill_ids": source_skill_ids,
             "usage_receipts": usage_receipts,
+            "rule_exposures": result.rule_exposures,
             "content": result.packed_content,
             "warnings": result.warnings,
         });

@@ -453,7 +453,7 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "load".to_string(),
-            description: "Load a skill by ID with progressive disclosure and token packing"
+            description: "Load a skill by ID with progressive disclosure and token packing; rule_exposures identifies complete rules that can receive outcomes using this load's usage receipt"
                 .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
@@ -984,7 +984,7 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "outcome".to_string(),
-            description: "Record whether a loaded skill succeeded. A usage_id selects the exact disclosure across delayed or concurrent agent work; identical retries are idempotent.".to_string(),
+            description: "Record whether a loaded skill or a completely disclosed rule succeeded. Rule outcomes require the exact usage_id returned by load and provide separate evidence for rule calibration; identical retries are idempotent.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -998,9 +998,41 @@ fn define_tools() -> Vec<Tool> {
                     "usage_id": {
                         "type": "string", "minLength": 1,
                         "description": "Exact receipt returned by load or suggest; otherwise use this session's latest tracked load"
+                    },
+                    "rule_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "Rule ID from load's rule_exposures; requires an explicit usage_id"
+                    },
+                    "followed": {
+                        "type": "boolean", "default": true,
+                        "description": "Whether the rule was followed; requires rule_id. False records an observation excluded from strength calibration"
                     }
                 },
-                "required": ["skill_id", "success"]
+                "required": ["skill_id", "success"],
+                "dependentRequired": {"rule_id": ["usage_id"], "followed": ["rule_id"]}
+            }),
+        },
+        Tool {
+            name: "calibrate".to_string(),
+            description: "Calibrate a skill's current rule strengths from explicit receipt-bound rule outcomes. Only followed outcomes for the exact current content count; dry_run previews the shared CLI calculation without changing packing weights.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill_id": {
+                        "type": "string", "minLength": 1,
+                        "description": "Skill ID or alias whose current rules should be calibrated"
+                    },
+                    "min_observations": {
+                        "type": "integer", "minimum": 1, "default": 5,
+                        "description": "Minimum followed outcomes for each rule's exact current content"
+                    },
+                    "dry_run": {
+                        "type": "boolean", "default": false,
+                        "description": "Preview strengths without changing learned packing weights"
+                    }
+                },
+                "required": ["skill_id"]
             }),
         },
         Tool {
@@ -1871,6 +1903,7 @@ fn handle_tools_call(
         "suggest" => handle_tool_suggest(ctx, &arguments),
         "feedback" => handle_tool_feedback(ctx, &arguments),
         "outcome" => handle_tool_outcome(ctx, &arguments),
+        "calibrate" => handle_tool_calibrate(ctx, &arguments),
         "index" => handle_tool_index(ctx, &arguments),
         "validate" => handle_tool_validate(ctx, &arguments),
         "config" => handle_tool_config(ctx, &arguments),
@@ -2174,6 +2207,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
             "slices_skipped": meta.slices_skipped,
             "source_skill_ids": meta.source_skill_ids,
             "usage_receipts": meta.usage_receipts,
+            "rule_exposures": meta.rule_exposures,
             "warnings": meta.warnings,
         });
         return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
@@ -2191,6 +2225,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         "skill_id": loaded.skill_id,
         "usage_id": loaded.usage_id,
         "session_id": loaded.session_id,
+        "rule_exposures": loaded.rule_exposures,
         "name": loaded.name,
         "description": skill.description,
         "content": loaded.disclosed.body.unwrap_or_default(),
@@ -2816,11 +2851,52 @@ struct OutcomeToolArgs {
     success: bool,
     session_id: Option<String>,
     usage_id: Option<String>,
+    rule_id: Option<String>,
+    followed: Option<bool>,
 }
 
 fn handle_tool_outcome(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    // Explicit nulls must not silently turn a malformed rule report into a
+    // whole-skill outcome or an observation that claims the rule was followed.
+    if args.get("rule_id").is_some_and(Value::is_null)
+        || args.get("followed").is_some_and(Value::is_null)
+    {
+        return Err(MsError::ValidationFailed(
+            "rule_id and followed must not be null when supplied".to_string(),
+        ));
+    }
     let args: OutcomeToolArgs = serde_json::from_value(args.clone())
         .map_err(|err| MsError::ValidationFailed(format!("Invalid outcome parameters: {err}")))?;
+    if let Some(rule_id) = &args.rule_id {
+        let result = crate::suggestions::rules::record_rule_outcome(
+            ctx,
+            &args.skill_id,
+            rule_id,
+            args.success,
+            args.followed.unwrap_or(true),
+            crate::suggestions::learning::FeedbackTarget {
+                session_id: args.session_id.as_deref(),
+                usage_id: args.usage_id.as_deref(),
+            },
+        )?;
+        let output = serde_json::json!({
+            "recorded": true,
+            "skill_id": result.skill_id,
+            "rule_id": result.rule_id,
+            "content_hash": result.content_hash,
+            "success": result.success,
+            "followed": result.followed,
+            "usage_id": result.usage_id,
+            "session_id": result.session_id,
+            "replayed": result.replayed,
+        });
+        return Ok(ToolResult::text(serde_json::to_string_pretty(&output)?));
+    }
+    if args.followed.is_some() {
+        return Err(MsError::ValidationFailed(
+            "followed requires rule_id".to_string(),
+        ));
+    }
     let result = crate::suggestions::learning::record_outcome(
         ctx,
         &args.skill_id,
@@ -2839,6 +2915,39 @@ fn handle_tool_outcome(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         "replayed": result.replayed,
     });
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CalibrateToolArgs {
+    skill_id: String,
+    #[serde(default = "default_calibration_min_observations")]
+    min_observations: u64,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+fn default_calibration_min_observations() -> u64 {
+    5
+}
+
+fn handle_tool_calibrate(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: CalibrateToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid calibrate parameters: {err}")))?;
+    if args.skill_id.trim().is_empty() {
+        return Err(MsError::ValidationFailed(
+            "skill_id must not be empty".to_string(),
+        ));
+    }
+    let report = super::calibrate::evaluate(
+        ctx,
+        &super::calibrate::CalibrateArgs {
+            skill: args.skill_id,
+            min_observations: args.min_observations,
+            dry_run: args.dry_run,
+        },
+    )?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
 #[derive(Deserialize)]

@@ -1,6 +1,6 @@
 //! ms load - Load a skill with progressive disclosure
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +39,7 @@ use crate::suggestions::bandit::{
     ContextualBandit, DefaultFeatureExtractor, FeatureExtractor, UserHistory,
 };
 use crate::suggestions::learning::{LoadObservation, UsageReceipt};
+use crate::suggestions::rules::{self, RuleExposure};
 
 /// Dependency loading strategy
 #[derive(Debug, Clone, Copy, Default, ValueEnum)]
@@ -216,6 +217,8 @@ pub struct LoadResult {
     /// Durable receipt identifying this exact tracked load, if recording succeeded.
     pub usage_id: Option<String>,
     pub session_id: Option<String>,
+    /// Immutable identities of complete rules emitted by this load.
+    pub rule_exposures: Vec<RuleExposure>,
 }
 
 impl LoadResult {
@@ -260,6 +263,7 @@ impl LoadResult {
                     "warnings": dependency.warnings,
                     "usage_id": dependency.usage_id,
                     "session_id": dependency.session_id,
+                    "rule_exposures": dependency.rule_exposures,
                 })
             })
             .collect()
@@ -1123,6 +1127,7 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult) -> Result<()> {
                     "warnings": l.warnings,
                     "usage_id": l.usage_id,
                     "session_id": l.session_id,
+                    "rule_exposures": l.rule_exposures,
                 })
             }).collect::<Vec<_>>(),
             "skipped": result.skipped,
@@ -1507,10 +1512,18 @@ fn load_skill_with_batch(
         None
     };
 
-    let disclosed =
-        disclose_in_dir(&spec, &assets, &disclosure_plan, working_dir).map_err(|err| {
-            MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
-        })?;
+    let rule_weights = rules::calibrated_weights(&ctx.db, &spec)?;
+    let disclosed = disclose_in_dir(
+        &spec,
+        &assets,
+        &disclosure_plan,
+        working_dir,
+        Some(&rule_weights),
+    )
+    .map_err(|err| {
+        MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
+    })?;
+    let rule_exposures = rules::capture_exposures(&spec, &disclosed.exposed_rule_ids)?;
     let slices_included = disclosed.slices_included;
     let mut warnings = reference.warnings;
     warnings.extend(
@@ -1565,6 +1578,7 @@ fn load_skill_with_batch(
         warnings,
         usage_id: None,
         session_id: None,
+        rule_exposures,
     };
 
     if let Some(budget) = total_budget {
@@ -1582,6 +1596,7 @@ fn load_skill_with_batch(
             let receipt = record_usage(
                 ctx,
                 &dependency.skill_id,
+                &dependency.rule_exposures,
                 &DisclosurePlan::Level(dependency.disclosed.level),
                 working_dir,
                 session_id.as_deref(),
@@ -1593,6 +1608,7 @@ fn load_skill_with_batch(
         let receipt = record_usage(
             ctx,
             &skill.id,
+            &result.rule_exposures,
             &disclosure_plan,
             working_dir,
             session_id.as_deref(),
@@ -1624,6 +1640,7 @@ pub struct MetaSkillLoadResultWrapper {
     pub packed_content: String,
     pub warnings: Vec<String>,
     pub usage_receipts: Vec<MetaSourceUsageReceipt>,
+    pub rule_exposures: BTreeMap<String, Vec<RuleExposure>>,
 }
 
 /// A meta-skill attributes its disclosed content to each canonical source.
@@ -1690,13 +1707,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
         manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = meta_source_skill_ids(&result);
     let (usage_receipts, tracking_warnings) = if !args.no_track && !args.dry_run {
-        record_meta_usage_in_session(
-            ctx,
-            &source_skill_ids,
-            working_dir,
-            !args.auto,
-            session_id.as_deref(),
-        )
+        record_meta_usage_in_session(ctx, &result, working_dir, !args.auto, session_id.as_deref())
     } else {
         (Vec::new(), Vec::new())
     };
@@ -1713,6 +1724,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
         packed_content: result.packed_content,
         warnings,
         usage_receipts,
+        rule_exposures: result.rule_exposures,
     }))
 }
 
@@ -1733,17 +1745,22 @@ pub(super) fn meta_source_skill_ids(result: &MetaSkillLoadResult) -> Vec<String>
 /// entering this helper: acquiring the learning guard can replay pending writes.
 pub(super) fn record_meta_usage_in_session(
     ctx: &AppContext,
-    source_skill_ids: &[String],
+    result: &MetaSkillLoadResult,
     working_dir: &Path,
     learn_from_selection: bool,
     session_id: Option<&str>,
 ) -> (Vec<MetaSourceUsageReceipt>, Vec<String>) {
     let mut receipts = Vec::new();
     let mut warnings = Vec::new();
-    for skill_id in source_skill_ids {
+    for skill_id in meta_source_skill_ids(result) {
+        let exposures = result
+            .rule_exposures
+            .get(&skill_id)
+            .map_or(&[][..], Vec::as_slice);
         match record_usage(
             ctx,
-            skill_id,
+            &skill_id,
+            exposures,
             &DisclosurePlan::Level(DisclosureLevel::Standard),
             working_dir,
             session_id,
@@ -1873,6 +1890,7 @@ fn output_robot_meta(
             "slices_skipped": result.slices_skipped,
             "source_skill_ids": result.source_skill_ids,
             "usage_receipts": result.usage_receipts,
+            "rule_exposures": result.rule_exposures,
             "content": result.packed_content,
         },
         "warnings": result.warnings
@@ -2057,6 +2075,7 @@ fn validate_experiment_usage(
 fn record_usage(
     ctx: &AppContext,
     skill_id: &str,
+    rule_exposures: &[RuleExposure],
     plan: &DisclosurePlan,
     working_dir: &Path,
     session_id: Option<&str>,
@@ -2096,6 +2115,7 @@ fn record_usage(
             context: load_context,
             session_id,
             learn_from_selection,
+            rule_exposures,
         },
     )
 }
@@ -2822,6 +2842,7 @@ pub(crate) fn build_robot_payload(result: &LoadResult, args: &LoadArgs) -> serde
             "skill_id": result.skill_id,
             "usage_id": result.usage_id,
             "session_id": result.session_id,
+            "rule_exposures": result.rule_exposures,
             "name": result.name,
             "disclosure_level": disclosed.level.name(),
             "token_count": result.total_token_count(),
@@ -3080,6 +3101,7 @@ mod tests {
                 assets: vec![],
                 token_estimate: 100,
                 slices_included: None,
+                exposed_rule_ids: Vec::new(),
             },
             dependencies_loaded: vec!["dep1".to_string()],
             dependencies: vec![],
@@ -3089,6 +3111,7 @@ mod tests {
             warnings: vec![],
             usage_id: None,
             session_id: None,
+            rule_exposures: Vec::new(),
         };
 
         assert_eq!(result.skill_id, "test-skill");
@@ -3138,6 +3161,7 @@ mod tests {
                 assets: vec![],
                 token_estimate: tokens,
                 slices_included: None,
+                exposed_rule_ids: Vec::new(),
             },
             dependencies_loaded: vec![],
             dependencies: vec![],
@@ -3147,6 +3171,7 @@ mod tests {
             warnings: vec![],
             usage_id: None,
             session_id: None,
+            rule_exposures: Vec::new(),
         }
     }
 
