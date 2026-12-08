@@ -22,7 +22,9 @@ use crate::error::{MsError, Result};
 use crate::storage::{GitArchive, GlobalLock, TxManager};
 
 mod bump;
+mod check;
 pub use bump::VersionBumpArgs;
+pub use check::VersionCheckArgs;
 
 const ARTIFACTS: [&str; 3] = ["skill.spec.json", "evidence.json", "assets.json"];
 
@@ -36,6 +38,8 @@ pub struct VersionArgs {
 pub enum VersionCommand {
     /// Publish a new semantic version with release notes
     Bump(VersionBumpArgs),
+    /// Check for a local archived upgrade and show the intervening releases
+    Check(VersionCheckArgs),
     /// List package changes along the archive's first-parent history
     History(VersionHistoryArgs),
     /// Compare canonical content, provenance, and companions at two revisions
@@ -166,6 +170,7 @@ struct RestorePackage {
 pub fn run(ctx: &AppContext, args: &VersionArgs) -> Result<()> {
     match &args.command {
         VersionCommand::Bump(args) => bump::run(ctx, args),
+        VersionCommand::Check(args) => check::run(ctx, args),
         VersionCommand::History(args) => {
             let report = history(&ctx.git, &args.skill, args.limit)?;
             if !matches!(ctx.output_format, OutputFormat::Human | OutputFormat::Plain) {
@@ -690,6 +695,22 @@ fn changed_artifacts(
     Ok(changed_artifacts)
 }
 
+fn release_notes(commit: &Commit<'_>) -> (String, Vec<String>) {
+    let message = commit
+        .summary()
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_string();
+    let breaking = String::from_utf8_lossy(commit.message_bytes())
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.strip_prefix("Breaking change: "))
+        .map(str::to_owned)
+        .collect();
+    (message, breaking)
+}
+
 pub(super) fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Result<HistoryReport> {
     let path = package_path(archive, skill_id)?;
     if !(1..=1000).contains(&limit) {
@@ -716,22 +737,13 @@ pub(super) fn history(archive: &GitArchive, skill_id: &str, limit: u32) -> Resul
                 chrono::DateTime::<chrono::Utc>::from_timestamp(commit.time().seconds(), 0)
                     .ok_or_else(|| MsError::ValidationFailed("invalid archive commit time".into()))?
                     .to_rfc3339();
+            let (message, breaking_changes) = release_notes(&commit);
             entries.push(HistoryEntry {
                 revision: commit.id().to_string(),
                 version: version(spec.as_ref()),
                 timestamp,
-                message: commit
-                    .summary()
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default()
-                    .to_string(),
-                breaking_changes: String::from_utf8_lossy(commit.message_bytes())
-                    .lines()
-                    .skip(1)
-                    .filter_map(|line| line.strip_prefix("Breaking change: "))
-                    .map(str::to_owned)
-                    .collect(),
+                message,
+                breaking_changes,
                 present: spec.is_some(),
                 current: entries.is_empty(),
                 changed_artifacts,

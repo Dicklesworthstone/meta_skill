@@ -890,3 +890,100 @@ fn interrupted_release_source_recovers_before_indexing_and_live_watch_polls() ->
     assert_eq!(archive_head(&fixture)?, released);
     Ok(())
 }
+
+#[test]
+fn version_check_plans_intermediate_releases_without_changing_the_selected_package() -> Result<()> {
+    let mut fixture = E2EFixture::new("version_check");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    let id = "release-check";
+    let path = write_source(
+        &fixture,
+        &source(id, "1.0.0", "Use the primary rule."),
+        "local",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index initial release");
+    let minor = fixture.run_ms(&[
+        "--robot",
+        "version",
+        "bump",
+        id,
+        "--minor",
+        "--message",
+        "Add a fallback rule",
+        "--breaking",
+        "Rename the fallback option",
+    ]);
+    fixture.assert_success(&minor, "publish minor release with explicit breaking notes");
+    let major = fixture.run_ms(&[
+        "--robot",
+        "version",
+        "bump",
+        id,
+        "--major",
+        "--message",
+        "Reorganize sections",
+    ]);
+    fixture.assert_success(&major, "publish major release");
+    let head = archive_head(&fixture)?;
+    let db = fs::read(fixture.ms_root.join("ms.db"))?;
+    let sidecar = fs::read(path.join("skill.spec.json"))?;
+    let plan = fixture.run_ms(&["--robot", "version", "check", id, "--from", "v1.0.0"]);
+    fixture.assert_success(&plan, "plan cross-release upgrade");
+    let plan = plan.json();
+    assert_eq!(plan["scope"], "local_archive");
+    assert_eq!(plan["outcome"], "upgrade_available");
+    assert_eq!(plan["current_version"], "2.0.0");
+    assert_eq!(plan["from_version"], "1.0.0");
+    assert_eq!(plan["to_version"], "2.0.0");
+    assert_eq!(plan["review_steps"], 2);
+    assert_eq!(plan["steps"].as_array().unwrap().len(), 2);
+    let first = &plan["steps"][0];
+    assert_eq!(first["revision"], minor.json()["revision"]);
+    assert_eq!(
+        first["message"],
+        "Release release-check 1.1.0: Add a fallback rule"
+    );
+    assert_eq!(
+        first["breaking_changes"],
+        json!(["Rename the fallback option"])
+    );
+    assert_eq!(first["major_change"], false);
+    assert_eq!(first["requires_review"], true);
+    let second = &plan["steps"][1];
+    assert_eq!(second["revision"], major.json()["revision"]);
+    assert_eq!(second["from_version"], "1.1.0");
+    assert_eq!(second["major_change"], true);
+    assert_eq!(second["requires_review"], true);
+    let current = fixture.run_ms(&["--robot", "version", "check", id]);
+    fixture.assert_success(&current, "check current release");
+    assert_eq!(current.json()["outcome"], "at_target");
+    assert_eq!(current.json()["steps"], json!([]));
+    assert_eq!(archive_head(&fixture)?, head);
+    assert_eq!(fs::read(fixture.ms_root.join("ms.db"))?, db);
+    assert_eq!(fs::read(path.join("skill.spec.json"))?, sidecar);
+
+    let restored = fixture.run_ms(&["--robot", "version", "restore", id, "1.0.0", "--approve"]);
+    fixture.assert_success(&restored, "restore the original package");
+    let from_head = fixture.run_ms(&["--robot", "version", "check", id]);
+    fixture.assert_success(
+        &from_head,
+        "discover a newer archived release after restore",
+    );
+    let from_head = from_head.json();
+    assert_eq!(from_head["current_version"], "1.0.0");
+    assert_eq!(from_head["target_revision"], head);
+    assert_eq!(from_head["steps"], plan["steps"]);
+
+    let limited = fixture.run_ms(&["--robot", "version", "check", id, "--to", "1.1.0"]);
+    fixture.assert_success(&limited, "plan to a selected release");
+    assert_eq!(limited.json()["steps"], json!([first]));
+    let missing = fixture.run_ms(&["--robot", "version", "check", id, "--to", "9.0.0"]);
+    assert!(!missing.success);
+    let reverse = fixture.run_ms(&[
+        "--robot", "version", "check", id, "--from", "2.0.0", "--to", "1.1.0",
+    ]);
+    assert!(!reverse.success);
+    Ok(())
+}
