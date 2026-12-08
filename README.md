@@ -260,7 +260,7 @@ Reports exclude cached source text and generated publication payloads. They
 describe saved state; process activity is not tracked, and completed builds
 normally remove their checkpoint. Resume revalidates publication conditions.
 
-#### Model review of generalizations
+#### Model review of generated guidance
 
 `--generalize llm` and `--llm-critique` use an explicitly configured model to review the proposed guidance and its observations. Configure a Chat Completions endpoint that supports JSON-object responses in your user configuration, or in a file selected with `--config`:
 
@@ -280,7 +280,11 @@ ms --config ./ms-user.toml build --auto --from-cass "error handling" --generaliz
 ms --config ./ms-user.toml build --guided --from-cass "authentication" --llm-critique
 ```
 
-Project configuration cannot choose the model endpoint or credential variable. HTTPS is required except for loopback HTTP providers; omit `api_key_env` for a local provider that needs no credential. The client bounds and redacts the observations before sending them, validates the returned critique, and retains model advice separately from CASS evidence. A failed request leaves the build resumable. Guided builds checkpoint each completed review so unchanged rules do not need another request after resume; editing a rule requires a new review. Guidance flagged for overgeneralization is deferred for review. The default `heuristic` mode requires no model provider.
+Project configuration cannot choose the model endpoint or credential variable. HTTPS is required except for loopback HTTP providers; omit `api_key_env` for a local provider that needs no credential. The client bounds and redacts the observations before sending them, validates the returned critique, and retains model advice separately from CASS evidence. The default `heuristic` mode requires no model provider.
+
+Automatic model builds freeze the complete proposed skill before review, including CM rules and pitfalls, then record a decision for every guidance block. Only accepted blocks can enter the published package; model suggestions never silently rewrite the reviewed content. Guidance flagged for overgeneralization, missing reviewable evidence, or exceeding the complete-rule input limit remains in the uncertainty queue. External CM provenance stays separate from observed CASS evidence, and the build's quality gates apply to the accepted patterns.
+
+Every completed automatic or guided review is checkpointed before the next request. A failed provider request leaves the build resumable without repeating completed judgments; automatic review resumes from its frozen CASS and CM inputs. `build status` includes automatic review totals and accepted/deferred counts. Changed guidance or evidence cannot reuse an old verdict. Older automatic model checkpoints that recorded only one review remain inspectable with a diagnostic, but require a new build for complete review coverage.
 
 #### Review and publish deferred candidates
 

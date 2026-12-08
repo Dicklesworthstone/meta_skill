@@ -77,6 +77,237 @@ fn test_build_inspection_discovers_guided_sessions_without_opening_stores() -> R
 #[cfg(unix)]
 const SESSION_PATH: &str = "/sessions/one.jsonl";
 
+/// Exercise the real HTTP boundary while allowing one deterministic interrupted
+/// candidate. Recorded inputs contain no HTTP headers or provider credentials.
+#[cfg(unix)]
+struct AutoReviewServer {
+    endpoint: String,
+    inputs: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl AutoReviewServer {
+    fn start() -> std::io::Result<Self> {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let endpoint = format!("http://{}/v1/chat/completions", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let inputs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let recorded = inputs.clone();
+        let stop = stopping.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("model fixture listener: {error}"),
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let request = {
+                    let mut reader = std::io::BufReader::new(&mut stream);
+                    let mut length = None;
+                    loop {
+                        let mut line = String::new();
+                        assert!(reader.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.eq_ignore_ascii_case("content-length") {
+                                length = Some(value.trim().parse::<usize>().unwrap());
+                            }
+                        }
+                    }
+                    let mut body = vec![0; length.expect("model request content length")];
+                    reader.read_exact(&mut body).unwrap();
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+                };
+                let candidate: serde_json::Value =
+                    serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+                let sequence = {
+                    let mut inputs = recorded.lock().unwrap();
+                    inputs.push(candidate.clone());
+                    inputs.len()
+                };
+                let (status, body) = if sequence == 2 {
+                    ("503 Service Unavailable", "{}".to_string())
+                } else {
+                    let rejected = candidate["description"].as_str().unwrap()
+                        .contains("candidate_reject_marker");
+                    let critique = serde_json::json!({
+                        "summary": if rejected {
+                            "The proposed rule exceeds the observed case."
+                        } else {
+                            "The proposed guidance retains its observed scope."
+                        },
+                        "flags_overgeneralization":rejected,
+                        "suggested_refinements":[],
+                        "critique_confidence":0.9
+                    });
+                    ("200 OK", serde_json::json!({
+                        "choices":[{
+                            "finish_reason":"stop",
+                            "message":{"content":critique.to_string()}
+                        }]
+                    }).to_string())
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        Ok(Self { endpoint, inputs, stopping, thread: Some(thread) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AutoReviewServer {
+    fn drop(&mut self) {
+        self.stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("model fixture completed");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_auto_model_review_covers_all_guidance_and_resumes_after_provider_failure() -> Result<()> {
+    let mut fixture = E2EFixture::new("auto_model_review_resume");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let provider = AutoReviewServer::start()?;
+    let session = serde_json::json!([
+        {"role":"user","content":"Validate the workspace and document its deployment procedure."},
+        {"role":"assistant","content":"Run workspace checks before proceeding.","tool_calls":[
+            {"id":"workspace","name":"Bash","arguments":{"command":"cargo test --workspace"}}
+        ]},
+        {"role":"tool","content":"All workspace tests passed."},
+        {"role":"assistant","content":"One proposed implementation:\n\u{0060}\u{0060}\u{0060}rust\nfn candidate_reject_marker() -> bool { true }\n\u{0060}\u{0060}\u{0060}"},
+        {"role":"user","content":"No, that approach is wrong. Check the actual result before continuing."},
+        {"role":"assistant","content":"The scoped correction:\n\u{0060}\u{0060}\u{0060}rust\nfn checked_status(value: Result<(), String>) -> bool { value.is_ok() }\n\u{0060}\u{0060}\u{0060}"}
+    ]);
+    let cass = stand_in_cass(&fixture, &session)?;
+    let cm = stand_in_cm(&fixture)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let mut config = ms::config::Config::default();
+    config.cass.cass_path = Some(cass.to_string_lossy().into_owned());
+    config.cm.cm_path = Some(cm.to_string_lossy().into_owned());
+    config.safety.dcg_bin = dcg;
+    config.cass.refinement.endpoint = Some(provider.endpoint.clone());
+    config.cass.refinement.model = Some("fixture-reviewer".into());
+    config.cass.refinement.timeout_secs = 3;
+    let user_config = fixture.root.join("model-user-config.toml");
+    fs::write(&user_config, toml::to_string(&config).unwrap())?;
+    let environment = [("MS_CONFIG", user_config.to_str().unwrap())];
+    let destination = fixture.root.join("reviewed-auto-skill");
+    let interrupted = fixture.run_ms_with_env(&[
+        "--robot", "build", "--auto", "--from-cass", "workspace review",
+        "--sessions", "1", "--min-sessions", "1", "--min-patterns", "1",
+        "--min-session-quality", "0", "--min-confidence", "0",
+        "--with-cm", "--generalize", "llm", "--name", "reviewed-auto-skill",
+        "--output", destination.to_str().unwrap(),
+    ], &environment);
+    assert!(!interrupted.success, "a provider failure must leave the review unfinished");
+    assert!(interrupted.stderr.contains("503"), "{}", interrupted.stderr);
+    assert!(!destination.join("SKILL.md").exists());
+    let checkpoints = fs::read_dir(fixture.ms_root.join("checkpoints"))?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(checkpoints.len(), 1);
+    let checkpoint_path = checkpoints[0].path();
+    let envelope: serde_json::Value = serde_json::from_slice(&fs::read(&checkpoint_path)?)?;
+    let saved: serde_json::Value =
+        serde_json::from_str(envelope["state"]["auto_build_snapshot"].as_str().unwrap())?;
+    let id = saved["session_id"].as_str().unwrap();
+    assert_eq!(saved["phase"], "ExtractPatterns");
+    assert_eq!(saved["refinement_done"], false);
+    assert_eq!(saved["model_review"]["reviews"].as_object().unwrap().len(), 1);
+    assert!(saved["prepared"].is_null());
+    let first_verdict = saved["model_review"]["reviews"].clone();
+
+    let checkpoint_before_inspection = fs::read(&checkpoint_path)?;
+    let inspected = fixture.run_ms_with_env(
+        &["--robot", "build", "status", id],
+        &environment,
+    );
+    fixture.assert_success(&inspected, "inspect interrupted per-rule review");
+    let status = inspected.json();
+    let counts = &status["builds"][0]["counts"];
+    assert_eq!(counts["model_decisions"], 1);
+    let first_accepted = first_verdict.as_object().unwrap().values().filter(|verdict| {
+        verdict["review"]["critique"]["flags_overgeneralization"] == false
+    }).count();
+    assert_eq!(counts["model_accepted"], serde_json::json!(first_accepted));
+    assert_eq!(counts["model_deferred"], serde_json::json!(1 - first_accepted));
+    assert!(counts["model_guidance_total"].as_u64().unwrap() > 1);
+    assert_eq!(fs::read(&checkpoint_path)?, checkpoint_before_inspection);
+    assert_eq!(provider.inputs.lock().unwrap().len(), 2, "inspection must not repeat model requests");
+
+    // Only the unfinished provider request may run again. Frozen source
+    // observations and CM provenance do not depend on external tools on resume.
+    let unexpected = fixture.root.join("unexpected-source-refresh");
+    let unavailable = format!("#!/bin/sh\nprintf 'called\\n' >> '{}'\nexit 99\n", unexpected.display());
+    fs::write(&cass, &unavailable)?;
+    fs::write(&cm, &unavailable)?;
+    let resumed = fixture.run_ms_with_env(
+        &["--robot", "build", "--resume", id],
+        &environment,
+    );
+    fixture.assert_success(&resumed, "resume remaining model reviews and publish accepted guidance");
+    assert_eq!(resumed.json()["status"], "complete");
+    assert!(!unexpected.exists(), "resume must not call CASS or CM again");
+    assert!(!checkpoint_path.exists(), "successful publication retires its checkpoint");
+
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination.join("build-manifest.json"))?)?;
+    assert_eq!(manifest["model_refinement"]["coverage"], "complete");
+    let reviews = manifest["model_refinement"]["reviews"].as_object().unwrap();
+    for (rule, verdict) in first_verdict.as_object().unwrap() {
+        assert_eq!(&reviews[rule], verdict, "completed verdicts must survive provider recovery unchanged");
+    }
+    let spec: ms::core::SkillSpec =
+        serde_json::from_slice(&fs::read(destination.join("skill.spec.json"))?)?;
+    for block in spec.sections.iter().flat_map(|section| &section.blocks) {
+        assert_eq!(reviews[&block.id]["status"], "reviewed");
+        assert_eq!(reviews[&block.id]["review"]["critique"]["flags_overgeneralization"], false);
+        assert!(!block.content.contains("candidate_reject_marker"));
+    }
+    for section_id in ["cm-rules", "cm-pitfalls"] {
+        assert!(spec.sections.iter().any(|section| section.id == section_id), "{section_id} must pass through review too");
+    }
+    let evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_slice(&fs::read(destination.join("evidence.json"))?)?;
+    for block in spec.sections.iter().filter(|section| section.id == "cm-rules")
+        .flat_map(|section| &section.blocks)
+    {
+        assert!(evidence.rules[&block.id].is_empty(), "external validation is not CASS evidence");
+        assert_eq!(reviews[&block.id]["review"]["source_instances"], 0);
+    }
+    let deferred: Vec<ms::cass::UncertaintyItem> =
+        serde_json::from_slice(&fs::read(fixture.ms_root.join(".ms").join("uncertainties.json"))?)?;
+    assert!(deferred.iter().any(|item| {
+        item.critique.as_ref().is_some_and(|critique| critique.flags_overgeneralization)
+            && ms::cass::Pattern::from_extracted(&item.pattern_candidate).content.contains("candidate_reject_marker")
+    }), "the rejected rule must remain available for evidence gathering and human review");
+    let inputs = provider.inputs.lock().unwrap();
+    let reviewed_count = reviews.values().filter(|review| review["status"] == "reviewed").count();
+    assert_eq!(inputs.len(), reviewed_count + 1, "only the interrupted request is retried");
+    assert_eq!(inputs[1], inputs[2], "resume must retry the exact unfinished rule");
+    assert_eq!(inputs.iter().filter(|input| *input == &inputs[0]).count(), 1, "the first completed review must not repeat");
+    drop(inputs);
+    let _ = assert_registered_build(&mut fixture, &destination, "workspace")?;
+    Ok(())
+}
+
 /// A stand-in cass that serves one exported session.
 #[cfg(unix)]
 fn stand_in_cass(fixture: &E2EFixture, session: &serde_json::Value) -> Result<PathBuf> {

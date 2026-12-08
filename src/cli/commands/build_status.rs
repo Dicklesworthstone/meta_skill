@@ -213,6 +213,15 @@ fn summarize(root: &Path, id: &str) -> Result<BuildSummary> {
                 ("patterns_extracted", saved.patterns.len()),
                 ("patterns_accepted", saved.filtered_patterns.len()),
             ]);
+            if let Some(review) = &saved.model_review {
+                let (total, decisions, accepted, deferred) = review.counts()?;
+                summary.counts.extend([
+                    ("model_guidance_total", total),
+                    ("model_decisions", decisions),
+                    ("model_accepted", accepted),
+                    ("model_deferred", deferred),
+                ]);
+            }
             if saved.phase == BuildPhase::Failed {
                 summary.state = "failed";
                 summary.resume_supported = false;
