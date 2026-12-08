@@ -1731,25 +1731,7 @@ pub(super) fn meta_source_skill_ids(result: &MetaSkillLoadResult) -> Vec<String>
 
 /// Record only a completed load. Callers must honor no-track and dry-run before
 /// entering this helper: acquiring the learning guard can replay pending writes.
-pub(super) fn record_meta_usage(
-    ctx: &AppContext,
-    source_skill_ids: &[String],
-    working_dir: &Path,
-    learn_from_selection: bool,
-) {
-    let (_, warnings) = record_meta_usage_in_session(
-        ctx,
-        source_skill_ids,
-        working_dir,
-        learn_from_selection,
-        None,
-    );
-    for warning in warnings {
-        tracing::warn!(%warning, "meta-skill usage attribution could not be published");
-    }
-}
-
-fn record_meta_usage_in_session(
+pub(super) fn record_meta_usage_in_session(
     ctx: &AppContext,
     source_skill_ids: &[String],
     working_dir: &Path,

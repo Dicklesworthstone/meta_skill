@@ -574,6 +574,18 @@ ms --robot outcome rust-error-handling --success --session agent-a --usage <UUID
 ms --robot feedback add rust-error-handling --positive --session agent-a --usage <UUID>
 ```
 
+Composed loads expose `usage_receipts`, one per canonical source actually included
+in the output, including loaded prerequisites. Both load commands accept the
+session selector:
+
+```bash
+ms --robot load frontend-polish --session agent-a
+ms --robot meta load frontend-polish --session agent-a
+```
+
+Use a receipt's `skill_id` and `usage_id` when reporting its result. Omitted
+sources and the kit definition itself do not count as loads.
+
 `--session` overrides `MS_SESSION_ID`; `suggest --session` uses the same scope.
 A receipt preserves the context and signal attribution from that exact load,
 so a later load or another agent cannot claim its result. Without `--usage`,

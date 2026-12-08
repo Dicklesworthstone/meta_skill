@@ -163,6 +163,10 @@ pub struct LoadArgs {
     #[arg(long)]
     pub no_track: bool,
 
+    /// Session receiving the composed skill (defaults to MS_SESSION_ID)
+    #[arg(long)]
+    pub session: Option<String>,
+
     /// Load source prerequisites at overview (auto), full, or not at all (off)
     #[arg(long, value_enum, default_value = "auto")]
     pub deps: super::load::DepsMode,
@@ -510,6 +514,7 @@ fn run_show(ctx: &AppContext, args: &ShowArgs) -> Result<()> {
 }
 
 fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
+    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     let mut registry = MetaSkillRegistry::new();
     let meta_skill_paths = get_meta_skill_paths(ctx);
     registry.load_from_paths(&meta_skill_paths)?;
@@ -542,12 +547,21 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         max_per_group: usize::MAX,
         contract: None,
     };
-    let result =
+    let mut result =
         manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = super::load::meta_source_skill_ids(&result);
-    if !args.no_track {
-        super::load::record_meta_usage(ctx, &source_skill_ids, &working_dir, true);
-    }
+    let (usage_receipts, tracking_warnings) = if !args.no_track {
+        super::load::record_meta_usage_in_session(
+            ctx,
+            &source_skill_ids,
+            &working_dir,
+            true,
+            session_id.as_deref(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    result.warnings.extend(tracking_warnings);
 
     if args.json || ctx.output_format != OutputFormat::Human {
         let json_output = serde_json::json!({
@@ -557,6 +571,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             "slices_loaded": result.slices.len(),
             "slices_skipped": result.skipped.len(),
             "source_skill_ids": source_skill_ids,
+            "usage_receipts": usage_receipts,
             "content": result.packed_content,
             "warnings": result.warnings,
         });
@@ -597,6 +612,15 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     println!("\n{}", "---".dimmed());
     println!("{}", result.packed_content);
+    for receipt in &usage_receipts {
+        println!(
+            "Usage receipt: {} (skill: {})",
+            receipt.usage_id, receipt.skill_id
+        );
+        if let Some(session_id) = &receipt.session_id {
+            println!("Session: {session_id}");
+        }
+    }
 
     Ok(())
 }

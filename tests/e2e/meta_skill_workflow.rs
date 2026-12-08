@@ -536,6 +536,38 @@ fn usage_counts(fixture: &E2EFixture) -> BTreeMap<String, u64> {
         .unwrap()
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct StoredUsageReceipt {
+    skill_id: String,
+    session_id: Option<String>,
+    success: Option<i64>,
+}
+
+fn stored_usage_receipts(fixture: &E2EFixture) -> BTreeMap<String, StoredUsageReceipt> {
+    let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+    let mut statement = connection
+        .prepare(
+            "SELECT r.id, r.skill_id, r.session_id, u.success_signal \
+             FROM skill_usage_receipts r JOIN skill_usage u ON u.id = r.usage_id \
+             ORDER BY r.id",
+        )
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                StoredUsageReceipt {
+                    skill_id: row.get(1)?,
+                    session_id: row.get(2)?,
+                    success: row.get(3)?,
+                },
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 fn assert_disclosed_sources(entry: LoadEntry, output: &CommandOutput) {
     let json = output.json();
     let data = entry.data(&json);
@@ -613,6 +645,151 @@ fn meta_load_records_each_emitted_source_once_in_both_commands() -> Result<()> {
 }
 
 #[test]
+fn meta_source_receipts_keep_delayed_outcomes_in_their_original_sessions() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("meta_session_receipts")?;
+    seed_learning(&fixture)?;
+    let unnamed_path = FeedbackCollector::default_path(&fixture.ms_root);
+    let unnamed_before = fs::read(&unnamed_path)?;
+    let entries = [
+        (LoadEntry::Load, "load-agent"),
+        (LoadEntry::MetaLoad, "meta-agent"),
+    ];
+    let mut expected = BTreeMap::new();
+
+    for (entry, session) in entries {
+        let output = entry.run_with_options(&mut fixture, "200", false, &["--session", session]);
+        fixture.assert_success(&output, "load selected sources into an explicit session");
+        assert_disclosed_sources(entry, &output);
+        let json = output.json();
+        let receipts = entry.data(&json)["usage_receipts"].as_array().unwrap();
+        assert_eq!(
+            receipts.len(),
+            2,
+            "{entry:?}: one receipt per emitted source"
+        );
+        for receipt in receipts {
+            let skill_id = receipt["skill_id"].as_str().unwrap();
+            assert!(["tracked-alpha", "tracked-beta"].contains(&skill_id));
+            assert_eq!(receipt["session_id"], session);
+            let usage_id = receipt["usage_id"].as_str().unwrap();
+            assert!(!usage_id.is_empty());
+            assert!(
+                expected
+                    .insert(
+                        usage_id.to_owned(),
+                        StoredUsageReceipt {
+                            skill_id: skill_id.to_owned(),
+                            session_id: Some(session.to_owned()),
+                            success: None,
+                        },
+                    )
+                    .is_none(),
+                "each source load must return a distinct immutable receipt"
+            );
+        }
+        let tracking = FeedbackCollector::load_for_session(&fixture.ms_root, Some(session))?;
+        for skill in ["tracked-alpha", "tracked-beta"] {
+            assert!(tracking.session.is_skill_loaded(skill));
+        }
+        for omitted in [KIT, "inactive-source", "oversized-source"] {
+            assert!(!tracking.session.is_skill_loaded(omitted));
+        }
+    }
+    assert_eq!(stored_usage_receipts(&fixture), expected);
+    let counts = BTreeMap::from([("tracked-alpha".into(), 2), ("tracked-beta".into(), 2)]);
+    assert_eq!(usage_counts(&fixture), counts);
+    assert_eq!(fs::read(&unnamed_path)?, unnamed_before);
+
+    // Both sessions have loaded the same source before either outcome arrives.
+    // The first receipt must still target its original row, not the latest load.
+    for (_, session) in entries {
+        let usage_id = expected
+            .iter()
+            .find(|(_, receipt)| {
+                receipt.skill_id == "tracked-alpha"
+                    && receipt.session_id.as_deref() == Some(session)
+            })
+            .unwrap()
+            .0
+            .clone();
+        let rejected = fixture.run_ms(&[
+            "--robot",
+            "outcome",
+            "tracked-alpha",
+            "--success",
+            "--usage",
+            &usage_id,
+            "--session",
+            "wrong-agent",
+        ]);
+        assert!(!rejected.success, "cross-session receipt use was accepted");
+        fixture.assert_output_contains(&rejected, "requested session");
+        assert_eq!(stored_usage_receipts(&fixture), expected);
+
+        let outcome = fixture.run_ms(&[
+            "--robot",
+            "outcome",
+            "tracked-alpha",
+            "--success",
+            "--usage",
+            &usage_id,
+            "--session",
+            session,
+        ]);
+        fixture.assert_success(&outcome, "apply delayed outcome to exact source receipt");
+        assert_eq!(outcome.json()["usage_id"], usage_id);
+        assert_eq!(outcome.json()["session_id"], session);
+        expected.get_mut(&usage_id).unwrap().success = Some(1);
+        assert_eq!(stored_usage_receipts(&fixture), expected);
+        assert_eq!(usage_counts(&fixture), counts);
+    }
+
+    let models_before = learning_snapshot(&fixture)?;
+    for (entry, session) in entries {
+        let path = FeedbackCollector::path_for_session(&fixture.ms_root, Some(session));
+        let tracking_before = fs::read(&path)?;
+        let output = entry.run_with_options(&mut fixture, "200", true, &["--session", session]);
+        fixture.assert_success(&output, "preview a kit in an existing tracked session");
+        assert_eq!(
+            entry.data(&output.json())["usage_receipts"],
+            serde_json::json!([])
+        );
+        assert_eq!(usage_counts(&fixture), counts);
+        assert_eq!(stored_usage_receipts(&fixture), expected);
+        assert_eq!(learning_snapshot(&fixture)?, models_before);
+        assert_eq!(fs::read(path)?, tracking_before);
+    }
+    Ok(())
+}
+
+#[test]
+fn meta_load_surfaces_receipt_publication_failures_without_claiming_attribution() -> Result<()> {
+    let mut fixture = setup_tracking_fixture("meta_receipt_warnings")?;
+    seed_learning(&fixture)?;
+    fs::write(fixture.ms_root.join("pending-feedback.json"), b"{broken")?;
+    let before = learning_snapshot(&fixture)?;
+    for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
+        let output = entry.run_with_options(&mut fixture, "200", false, &["--session", "agent"]);
+        fixture.assert_success(&output, "deliver guidance with explicit tracking warnings");
+        assert_disclosed_sources(entry, &output);
+        let json = output.json();
+        assert_eq!(entry.data(&json)["usage_receipts"], serde_json::json!([]));
+        let warnings = json["warnings"].as_array().unwrap();
+        for skill in ["tracked-alpha", "tracked-beta"] {
+            assert!(warnings.iter().any(|warning| {
+                warning.as_str().unwrap().contains(&format!(
+                    "Usage attribution for '{skill}' could not be published"
+                ))
+            }));
+        }
+        assert!(usage_counts(&fixture).is_empty());
+        assert!(stored_usage_receipts(&fixture).is_empty());
+        assert_eq!(learning_snapshot(&fixture)?, before);
+    }
+    Ok(())
+}
+
+#[test]
 fn meta_no_track_preserves_usage_models_and_pending_recovery() -> Result<()> {
     let mut fixture = setup_tracking_fixture("meta_no_track")?;
     seed_learning(&fixture)?;
@@ -620,10 +797,19 @@ fn meta_no_track_preserves_usage_models_and_pending_recovery() -> Result<()> {
     let before = learning_snapshot(&fixture)?;
 
     for entry in [LoadEntry::Load, LoadEntry::MetaLoad] {
-        let output = entry.run(&mut fixture, "200", true);
+        let output =
+            entry.run_with_options(&mut fixture, "200", true, &["--session", "preview-agent"]);
         fixture.assert_success(&output, "load meta-skill without tracking");
         assert_disclosed_sources(entry, &output);
+        assert_eq!(
+            entry.data(&output.json())["usage_receipts"],
+            serde_json::json!([])
+        );
         assert!(usage_counts(&fixture).is_empty());
+        assert!(stored_usage_receipts(&fixture).is_empty());
+        assert!(
+            !FeedbackCollector::path_for_session(&fixture.ms_root, Some("preview-agent")).exists()
+        );
         assert_eq!(learning_snapshot(&fixture)?, before, "{entry:?}");
     }
     let output = fixture.run_ms(&["--robot", "load", KIT, "--pack", "200", "--dry-run"]);

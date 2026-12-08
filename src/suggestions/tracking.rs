@@ -40,7 +40,7 @@ fn session_directory(ms_root: &std::path::Path, session_id: Option<&str>) -> std
         |session| {
             ms_root
                 .join("learning_sessions")
-                .join(format!("{:x}", Sha256::digest(session.as_bytes())))
+                .join(hex::encode(Sha256::digest(session.as_bytes())))
         },
     )
 }
