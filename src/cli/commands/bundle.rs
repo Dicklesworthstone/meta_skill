@@ -302,7 +302,8 @@ fn run_create(ctx: &AppContext, args: &BundleCreateArgs) -> Result<()> {
 
     if skills.is_empty() {
         return Err(MsError::ValidationFailed(
-            "bundle create requires --skills, --from-dir, --all, --tags or --min-quality".to_string(),
+            "bundle create requires --skills, --from-dir, --all, --tags or --min-quality"
+                .to_string(),
         ));
     }
 
@@ -899,12 +900,42 @@ fn install_new_bundle(
             package.manifest.bundle.id
         );
     }
+    let prepared = prepare_new_bundle(ctx, candidate, only)?;
+    let installed = prepared.updated_ids;
+    let skipped = package
+        .manifest
+        .skills
+        .iter()
+        .filter(|skill| !installed.contains(&skill.name))
+        .map(|skill| skill.name.clone())
+        .collect();
+    let blobs_written = publish_bundle_directories(
+        ctx,
+        package,
+        prepared.bundle,
+        &installed,
+        Some(target_layer),
+        prepared.directories,
+    )?;
+    Ok(InstallReport {
+        bundle_id: package.manifest.bundle.id.clone(),
+        installed,
+        skipped,
+        blobs_written,
+        signature_verified: !no_verify && !package.manifest.signatures.is_empty(),
+    })
+}
+
+fn prepare_new_bundle(
+    ctx: &AppContext,
+    candidate: &UpdateCandidate,
+    only: &[String],
+) -> Result<PreparedBundleUpdate> {
+    let package = &candidate.package;
     let mut installed = Vec::new();
-    let mut skipped = Vec::new();
     let mut directories = Vec::new();
     for skill in &package.manifest.skills {
         if !only.is_empty() && !only.contains(&skill.name) {
-            skipped.push(skill.name.clone());
             continue;
         }
         let (entries, _) = bundle_skill_entries(package, skill)?;
@@ -918,7 +949,7 @@ fn install_new_bundle(
         installed.push(skill.name.clone());
         directories.push((target, entries));
     }
-    let registry_entry = InstalledBundle {
+    let bundle = InstalledBundle {
         id: package.manifest.bundle.id.clone(),
         version: package.manifest.bundle.version.clone(),
         source: candidate.source.clone(),
@@ -931,20 +962,11 @@ fn install_new_bundle(
         dependencies: package.manifest.dependencies.clone(),
         dependency_base: Some(candidate.dependency_base.clone()),
     };
-    let blobs_written = publish_bundle_directories(
-        ctx,
-        package,
-        registry_entry,
-        &installed,
-        Some(target_layer),
+    Ok(PreparedBundleUpdate {
+        bundle,
+        updated_ids: installed,
         directories,
-    )?;
-    Ok(InstallReport {
-        bundle_id: package.manifest.bundle.id.clone(),
-        installed,
-        skipped,
-        blobs_written,
-        signature_verified: !no_verify && !package.manifest.signatures.is_empty(),
+        conflicts: Vec::new(),
     })
 }
 
@@ -963,7 +985,7 @@ fn emit_install_result(
     Ok(())
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct DependencyReport {
     bundle_id: String,
     version: Option<String>,
@@ -992,6 +1014,8 @@ struct DependencyPlanner<'a> {
     no_verify: bool,
     versions: HashMap<String, Version>,
     visiting: Vec<String>,
+    candidates: BTreeMap<String, UpdateCandidate>,
+    selected_versions: HashMap<String, Version>,
     plan: DependencyPlan,
 }
 
@@ -1084,6 +1108,17 @@ impl DependencyPlanner<'_> {
             return Ok(());
         }
 
+        // Explicit roots follow their own configured source. A dependent's
+        // locator must not silently override a pinned or unchanged release.
+        if let Some(version) = self.selected_versions.get(&dependency.id) {
+            if !requirement.matches(version) {
+                return Err(MsError::ValidationFailed(format!(
+                    "dependency {} selects {version} from its configured source, but {required_by} requires {}",
+                    dependency.id, dependency.version
+                )));
+            }
+        }
+
         if let Some(start) = self.visiting.iter().position(|id| id == &dependency.id) {
             let mut cycle = self.visiting[start..].to_vec();
             cycle.push(dependency.id.clone());
@@ -1107,9 +1142,16 @@ impl DependencyPlanner<'_> {
             ));
         }
 
+        if let Some(candidate) = self.candidates.remove(&dependency.id) {
+            return self.visit_candidate(dependency, required_by, candidate, installed, false);
+        }
+
         if let Some(installed) = &installed {
             let version = bundle_version(&installed.id, &installed.version)?;
-            if requirement.matches(&version) && installed_bundle_complete(self.ctx, installed)? {
+            if requirement.matches(&version)
+                && (self.selected_versions.contains_key(&installed.id)
+                    || installed_bundle_complete(self.ctx, installed)?)
+            {
                 self.versions.insert(installed.id.clone(), version);
                 self.visiting.push(installed.id.clone());
                 let base = installed
@@ -1148,6 +1190,18 @@ impl DependencyPlanner<'_> {
             )));
         };
         let candidate = fetch_bundle_candidate(dependency_source, self.token.clone())?;
+        self.visit_candidate(dependency, required_by, candidate, installed, true)
+    }
+
+    fn visit_candidate(
+        &mut self,
+        dependency: &crate::bundler::BundleDependency,
+        required_by: &str,
+        candidate: UpdateCandidate,
+        installed: Option<InstalledBundle>,
+        validate_all_skills: bool,
+    ) -> Result<()> {
+        let requirement = dependency_requirement(dependency)?;
         verify_candidate(self.ctx, self.no_verify, &candidate.package)?;
         let info = &candidate.package.manifest.bundle;
         if info.id != dependency.id {
@@ -1163,7 +1217,11 @@ impl DependencyPlanner<'_> {
                 dependency.id, dependency.version
             )));
         }
-        validate_candidate_skills(&candidate.package, &[])?;
+        // Explicit selective roots validate the joint selected closure after
+        // every release is known. New prerequisite bundles install all members.
+        if validate_all_skills {
+            validate_candidate_skills(&candidate.package, &[])?;
+        }
         self.versions.insert(info.id.clone(), version);
         self.visiting.push(info.id.clone());
         self.visit_dependencies(
@@ -1207,6 +1265,8 @@ fn plan_bundle_dependencies(
         no_verify,
         versions: HashMap::from([(info.id.clone(), bundle_version(&info.id, &info.version)?)]),
         visiting: vec![info.id.clone()],
+        candidates: BTreeMap::new(),
+        selected_versions: HashMap::new(),
         plan: DependencyPlan::default(),
     };
     planner.visit_dependencies(
@@ -1222,6 +1282,14 @@ fn plan_bundle_dependencies(
         let info = &pending.candidate.package.manifest.bundle;
         changed.insert(info.id.clone(), bundle_version(&info.id, &info.version)?);
     }
+    validate_installed_dependents(registry, &changed)?;
+    Ok(planner.plan)
+}
+
+fn validate_installed_dependents(
+    registry: &BundleRegistry,
+    changed: &HashMap<String, Version>,
+) -> Result<()> {
     for installed in registry.list() {
         if changed.contains_key(&installed.id) {
             continue;
@@ -1240,7 +1308,7 @@ fn plan_bundle_dependencies(
             }
         }
     }
-    Ok(planner.plan)
+    Ok(())
 }
 
 fn validate_candidate_skills(package: &BundlePackage, selected: &[String]) -> Result<()> {
@@ -1592,48 +1660,79 @@ fn expand_bundle_skill_selection(
     dependencies: &DependencyPlan,
     selected: &[String],
 ) -> Result<Vec<String>> {
+    let mut packages = vec![&root.package];
+    packages.extend(
+        dependencies
+            .pending
+            .iter()
+            .map(|entry| &entry.candidate.package),
+    );
+    let initial = if selected.is_empty() {
+        root.package
+            .manifest
+            .skills
+            .iter()
+            .map(|skill| skill.name.clone())
+            .collect()
+    } else {
+        selected.to_vec()
+    };
+    let closure = expand_bundle_package_selection(ctx, &packages, &initial)?;
+    if selected.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Ok(closure
+            .into_iter()
+            .filter(|id| {
+                selected.contains(id)
+                    || root
+                        .package
+                        .manifest
+                        .skills
+                        .iter()
+                        .any(|skill| skill.name == *id)
+            })
+            .collect())
+    }
+}
+
+fn expand_bundle_package_selection(
+    ctx: &AppContext,
+    packages: &[&BundlePackage],
+    selected: &[String],
+) -> Result<BTreeSet<String>> {
     use crate::core::dependencies::{
         DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel,
     };
     use crate::core::requirements::is_environment_requirement;
     use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 
-    let all_selected = selected.is_empty();
     let mut repository = BundleSkillOverlay {
         incoming: HashMap::new(),
         invalid: HashMap::new(),
         committed: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
     };
     let mut package_ids = BTreeSet::new();
-    for skill in &root.package.manifest.skills {
-        package_ids.insert(skill.name.clone());
-        match bundle_skill_spec(&root.package, skill) {
-            Ok(spec) => {
-                repository.incoming.insert(skill.name.clone(), spec);
-            }
-            Err(error) => {
-                // Preserve selective installs of an otherwise valid archive.
-                // Referencing this member still returns its original error.
-                repository
-                    .invalid
-                    .insert(skill.name.clone(), error.to_string());
-            }
-        }
-    }
-    for dependency in &dependencies.pending {
-        for skill in &dependency.candidate.package.manifest.skills {
-            if repository.incoming.contains_key(&skill.name)
-                || repository.invalid.contains_key(&skill.name)
-            {
+    for package in packages {
+        for skill in &package.manifest.skills {
+            if !package_ids.insert(skill.name.clone()) {
                 return Err(MsError::ValidationFailed(format!(
                     "multiple candidate bundles provide skill {}",
                     skill.name
                 )));
             }
-            repository.incoming.insert(
-                skill.name.clone(),
-                bundle_skill_spec(&dependency.candidate.package, skill)?,
-            );
+            match bundle_skill_spec(package, skill) {
+                Ok(spec) => {
+                    repository.incoming.insert(skill.name.clone(), spec);
+                }
+                Err(error) => {
+                    // Unselected members need not be usable. Selecting or
+                    // referencing this member still returns its original error.
+                    repository
+                        .invalid
+                        .insert(skill.name.clone(), error.to_string());
+                }
+            }
         }
     }
 
@@ -1670,11 +1769,7 @@ fn expand_bundle_skill_selection(
         }
     }
 
-    let mut result: BTreeSet<_> = if all_selected {
-        package_ids.clone()
-    } else {
-        selected.iter().cloned().collect()
-    };
+    let mut result: BTreeSet<_> = selected.iter().cloned().collect();
     let mut pending: BTreeSet<_> = result
         .iter()
         .filter(|id| package_ids.contains(*id))
@@ -1733,11 +1828,7 @@ fn expand_bundle_skill_selection(
             )));
         }
     }
-    if all_selected {
-        Ok(Vec::new())
-    } else {
-        Ok(result.into_iter().collect())
-    }
+    Ok(result)
 }
 
 /// Resolve the prospective graph, including existing dependents, before sealing
@@ -1862,7 +1953,24 @@ fn publish_bundle_directories(
     directories: Vec<BundleDirectoryFiles>,
 ) -> Result<usize> {
     ctx.require_writable_search()?;
-    preflight_bundle_resolution(ctx, &[(package, skill_ids)])?;
+    if !skill_ids.is_empty() {
+        preflight_bundle_resolution(ctx, &[(package, skill_ids)])?;
+    }
+    let (publication, blobs_written) =
+        stage_bundle_publication(ctx, package, bundle, skill_ids, target_layer, directories)?;
+    publication.seal()?;
+    resume_publication(ctx, publication)?;
+    Ok(blobs_written)
+}
+
+fn stage_bundle_publication(
+    ctx: &AppContext,
+    package: &BundlePackage,
+    bundle: InstalledBundle,
+    skill_ids: &[String],
+    target_layer: Option<crate::core::SkillLayer>,
+    directories: Vec<BundleDirectoryFiles>,
+) -> Result<(BundlePublication, usize)> {
     let mut default_layer = target_layer.unwrap_or(crate::core::SkillLayer::Project);
     if target_layer.is_none() {
         for id in skill_ids {
@@ -1900,9 +2008,7 @@ fn publish_bundle_directories(
             prepare_bundle_directory(&target, stage, &entries)
         })?;
     }
-    publication.seal()?;
-    resume_publication(ctx, publication)?;
-    Ok(blobs_written)
+    Ok((publication, blobs_written))
 }
 
 /// All callers hold the global writer lock. Recovery uses the sealed payload,
@@ -2021,41 +2127,78 @@ fn resume_publication(ctx: &AppContext, mut publication: BundlePublication) -> R
         .join(hash_bytes(id.as_bytes()).replace(':', "-"))
         .join(recovery_directory.file_name().unwrap_or_default());
     let result = (|| {
-        let package = publication.package()?;
-        validate_selected_skills(&package, &publication.skill_ids)?;
-        validate_candidate_skills(&package, &publication.skill_ids)?;
-        if publication
-            .skill_ids
-            .iter()
-            .any(|id| !publication.layers.contains_key(id))
-        {
-            return Err(MsError::ValidationFailed(
-                "pending bundle has incomplete layer assignments".into(),
-            ));
-        }
+        let packages = publication
+            .members()
+            .map(BundlePublication::package)
+            .collect::<Result<Vec<_>>>()?;
         crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?
             .recover()?;
-        publication.validate_registry(ctx.git.root())?;
-        preflight_bundle_resolution(ctx, &[(&package, &publication.skill_ids)])?;
-        let clean_canonical = validate_canonical_publication(ctx, &publication, &package)?;
+        let candidates = publication
+            .members()
+            .zip(&packages)
+            .filter(|(member, _)| !member.skill_ids.is_empty())
+            .map(|(member, package)| (package, member.skill_ids.as_slice()))
+            .collect::<Vec<_>>();
+        preflight_bundle_resolution(ctx, &candidates)?;
+        // Validate every saved member before moving the first directory. A
+        // changed worktree or corrupted payload cannot half-apply the group.
+        for (member, package) in publication.members().zip(&packages) {
+            validate_selected_skills(package, &member.skill_ids)?;
+            if !member.skill_ids.is_empty() {
+                validate_candidate_skills(package, &member.skill_ids)?;
+            }
+            if member
+                .skill_ids
+                .iter()
+                .any(|id| !member.layers.contains_key(id))
+            {
+                return Err(MsError::ValidationFailed(
+                    "pending bundle has incomplete layer assignments".into(),
+                ));
+            }
+            member.validate_registry(ctx.git.root())?;
+            let clean = validate_canonical_publication(ctx, member, package)?;
+            if member.phase == PublicationPhase::Prepared {
+                member.validate_prepared(ctx.git.root())?;
+            } else {
+                member.validate_deployed(ctx.git.root(), |path| Ok(clean.contains(path)))?;
+            }
+        }
         if publication.phase == PublicationPhase::Prepared {
             publication.deploy(ctx.git.root())?;
-        } else {
-            publication
-                .validate_deployed(ctx.git.root(), |path| Ok(clean_canonical.contains(path)))?;
         }
-        if publication.phase == PublicationPhase::Deployed {
-            persist_bundle_skills(
-                ctx,
-                &package,
-                &publication.skill_ids,
-                &publication.layers,
-                &publication.bundle,
-            )?;
+        for index in 0..publication.companions.len() {
+            if publication.companions[index].phase == PublicationPhase::Prepared {
+                publication.companions[index].deploy(ctx.git.root())?;
+                publication.seal()?;
+            }
+        }
+        if publication
+            .members()
+            .any(|member| member.phase != PublicationPhase::Indexed)
+        {
+            let inputs = publication
+                .members()
+                .zip(&packages)
+                .map(|(member, package)| BundleSkillPublication {
+                    package,
+                    skill_ids: &member.skill_ids,
+                    layers: &member.layers,
+                    installed: &member.bundle,
+                })
+                .collect::<Vec<_>>();
+            persist_bundle_skill_set(ctx, &inputs)?;
+            for member in &mut publication.companions {
+                member.phase = PublicationPhase::Indexed;
+            }
             publication.set_phase(PublicationPhase::Indexed)?;
         }
-        // Reopen so completing one dependency cannot erase another one's entry.
-        BundleRegistry::open(ctx.git.root())?.register(publication.bundle.clone())?;
+        // A crash between registry entries keeps the group journal pending;
+        // reopening completes the exact recorded set before serving readers.
+        let mut registry = BundleRegistry::open(ctx.git.root())?;
+        for member in publication.members() {
+            registry.register(member.bundle.clone())?;
+        }
         publication.finish(ctx.git.root())
     })();
     result.map_err(|error| MsError::TransactionFailed(format!(
@@ -2177,6 +2320,7 @@ fn copy_bundle_symlink(source: &Path, destination: &Path) -> Result<()> {
 
 /// Import the validated incoming bytes, preserving canonical block IDs, evidence,
 /// companion bytes, and existing layer assignments across bundle updates.
+#[cfg(test)]
 fn persist_bundle_skills(
     ctx: &AppContext,
     package: &BundlePackage,
@@ -2184,7 +2328,26 @@ fn persist_bundle_skills(
     layers: &HashMap<String, crate::core::SkillLayer>,
     installed: &InstalledBundle,
 ) -> Result<()> {
-    if skill_ids.is_empty() {
+    persist_bundle_skill_set(
+        ctx,
+        &[BundleSkillPublication {
+            package,
+            skill_ids,
+            layers,
+            installed,
+        }],
+    )
+}
+
+struct BundleSkillPublication<'a> {
+    package: &'a BundlePackage,
+    skill_ids: &'a [String],
+    layers: &'a HashMap<String, crate::core::SkillLayer>,
+    installed: &'a InstalledBundle,
+}
+
+fn persist_bundle_skill_set(ctx: &AppContext, inputs: &[BundleSkillPublication<'_>]) -> Result<()> {
+    if inputs.iter().all(|input| input.skill_ids.is_empty()) {
         return Ok(());
     }
     let tx_mgr =
@@ -2192,44 +2355,52 @@ fn persist_bundle_skills(
     tx_mgr.recover()?;
     let mut packages = Vec::new();
     let mut baselines = Vec::new();
-    for skill_id in skill_ids {
-        let bundled = package
-            .manifest
-            .skills
-            .iter()
-            .find(|skill| skill.name == *skill_id)
-            .ok_or_else(|| {
-                MsError::ValidationFailed(format!(
-                    "installed skill {skill_id} is absent from bundle manifest"
-                ))
+    let mut published_ids = Vec::new();
+    for input in inputs {
+        let BundleSkillPublication {
+            package,
+            skill_ids,
+            layers,
+            installed,
+        } = input;
+        published_ids.extend(skill_ids.iter().cloned());
+        for skill_id in *skill_ids {
+            let bundled = package
+                .manifest
+                .skills
+                .iter()
+                .find(|skill| skill.name == *skill_id)
+                .ok_or_else(|| {
+                    MsError::ValidationFailed(format!(
+                        "installed skill {skill_id} is absent from bundle manifest"
+                    ))
+                })?;
+            let (incoming, hashes) = bundle_skill_entries(package, bundled)?;
+            let target = deployment_target(ctx.git.root(), Some(installed), bundled)?;
+            let markdown = bundle_entry_text(&incoming, "SKILL.md")?.ok_or_else(|| {
+                MsError::ValidationFailed(format!("bundle skill {skill_id} has no SKILL.md"))
             })?;
-        let (incoming, hashes) = bundle_skill_entries(package, bundled)?;
-        let target = deployment_target(ctx.git.root(), Some(installed), bundled)?;
-        let markdown = bundle_entry_text(&incoming, "SKILL.md")?.ok_or_else(|| {
-            MsError::ValidationFailed(format!("bundle skill {skill_id} has no SKILL.md"))
-        })?;
-        // An omitted sidecar in a replacement must not inherit a stale file
-        // from a previous install, nor observe an unrelated recovered write.
-        let (spec, evidence) = crate::core::validation::parse_skill_package(
-            &bundled.path.join("SKILL.md"),
-            markdown,
-            bundle_entry_text(&incoming, "skill.spec.json")?,
-            bundle_entry_text(&incoming, "evidence.json")?,
-        )?;
-        if spec.metadata.id != *skill_id {
-            return Err(MsError::ValidationFailed(format!(
-                "bundle entry {skill_id} declares a different canonical id: {}",
-                spec.metadata.id
-            )));
+            // An omitted sidecar in a replacement must not inherit a stale file
+            // from a previous install, nor observe an unrelated recovered write.
+            let (spec, evidence) = crate::core::validation::parse_skill_package(
+                &bundled.path.join("SKILL.md"),
+                markdown,
+                bundle_entry_text(&incoming, "skill.spec.json")?,
+                bundle_entry_text(&incoming, "evidence.json")?,
+            )?;
+            if spec.metadata.id != *skill_id {
+                return Err(MsError::ValidationFailed(format!(
+                    "bundle entry {skill_id} declares a different canonical id: {}",
+                    spec.metadata.id
+                )));
+            }
+            let assets = crate::core::assets::snapshot_packaged_entries(&incoming)?;
+            let layer = *layers.get(skill_id).ok_or_else(|| {
+                MsError::ValidationFailed(format!("pending bundle has no layer for {skill_id}"))
+            })?;
+            baselines.push((target, hashes));
+            packages.push((spec, layer, evidence.unwrap_or_default(), assets));
         }
-        let assets = crate::core::assets::snapshot_packaged_entries(&incoming)?;
-        let layer = *layers.get(skill_id).ok_or_else(|| {
-            MsError::ValidationFailed(format!("pending bundle has no layer for {skill_id}"))
-        })?;
-        // A replacement without provenance explicitly clears the old bundle's
-        // evidence, instead of attaching it to unrelated new instructions.
-        baselines.push((target, hashes));
-        packages.push((spec, layer, evidence.unwrap_or_default(), assets));
     }
     let entries: Vec<_> = packages
         .iter()
@@ -2237,8 +2408,6 @@ fn persist_bundle_skills(
         .collect();
     tx_mgr.write_skill_packages(&entries)?;
     for ((target, mut hashes), (spec, _, _, _)) in baselines.into_iter().zip(&packages) {
-        // Publishing regenerates the canonical Markdown and JSON sidecars. Use
-        // those installed bytes as the baseline for archive-layout packages.
         if ctx.git.skill_path(&spec.metadata.id).as_ref() == Some(&target) {
             for sidecar in [
                 "metadata.yaml",
@@ -2257,7 +2426,7 @@ fn persist_bundle_skills(
         }
         write_bundle_meta(&target, &hashes)?;
     }
-    super::index::refresh_published_skill(ctx, skill_ids)
+    super::index::refresh_published_skill(ctx, &published_ids)
 }
 
 /// Older directory bundles recorded only IDs. Recover their conventional
@@ -2525,7 +2694,7 @@ struct BundleUpdateSummary {
     updates: Vec<BundleUpdateItem>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct BundleConflictSummary {
     skill_id: String,
     modified: usize,
@@ -2581,35 +2750,31 @@ fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
 
     targets.sort_by(|a, b| a.id.cmp(&b.id));
 
-    let mut updates = Vec::new();
-    let default_check = !args.check && !args.dry_run && !args.all && args.bundle_id.is_none();
-
-    for previous in targets {
-        // A preceding update may already have upgraded this bundle as a dependency.
-        let current_registry = BundleRegistry::open(ctx.git.root())?;
-        let installed = current_registry
-            .get(&previous.id)
-            .cloned()
-            .unwrap_or(previous);
-        let item = match fetch_update_candidate(ctx, args, &installed) {
-            Ok(candidate) => build_update_item(ctx, args, &installed, candidate, default_check)?,
-            Err(err) => BundleUpdateItem {
-                bundle_id: installed.id.clone(),
-                current_version: installed.version.clone(),
-                available_version: None,
-                retained_skills: installed.retained_skills.clone(),
-                update_available: false,
-                applied: false,
-                source: installed.source.to_string(),
-                dependencies: Vec::new(),
-                conflicts: Vec::new(),
-                skipped_reason: None,
-                error: Some(err.to_string()),
-            },
-        };
-
-        updates.push(item);
-    }
+    let updates = if args.bundle_id.is_none() {
+        coordinated_updates(ctx, args, &registry, &targets)?
+    } else {
+        let mut updates = Vec::new();
+        for installed in targets {
+            let item = match fetch_update_candidate(ctx, args, &installed) {
+                Ok(candidate) => build_update_item(ctx, args, &installed, candidate, false)?,
+                Err(err) => BundleUpdateItem {
+                    bundle_id: installed.id.clone(),
+                    current_version: installed.version.clone(),
+                    available_version: None,
+                    retained_skills: installed.retained_skills.clone(),
+                    update_available: false,
+                    applied: false,
+                    source: installed.source.to_string(),
+                    dependencies: Vec::new(),
+                    conflicts: Vec::new(),
+                    skipped_reason: None,
+                    error: Some(err.to_string()),
+                },
+            };
+            updates.push(item);
+        }
+        updates
+    };
 
     if ctx.output_format != OutputFormat::Human {
         return emit_json(&BundleUpdateSummary {
@@ -2620,6 +2785,302 @@ fn run_update(ctx: &AppContext, args: &BundleUpdateArgs) -> Result<()> {
 
     print_update_summary(&updates);
     Ok(())
+}
+
+/// Build and validate the final graph before staging any release. In particular,
+/// an old dependent cannot veto a prerequisite when both have compatible updates.
+fn coordinated_updates(
+    ctx: &AppContext,
+    args: &BundleUpdateArgs,
+    registry: &BundleRegistry,
+    targets: &[InstalledBundle],
+) -> Result<Vec<BundleUpdateItem>> {
+    let mut updates = Vec::new();
+    let mut candidates = BTreeMap::new();
+    let mut selected_versions = HashMap::new();
+    for installed in targets {
+        // Discovery is complete before the first write. Never partially apply
+        // --all because a later source is unavailable or fails verification.
+        let candidate = fetch_update_candidate(ctx, args, installed).map_err(|error| {
+            MsError::ValidationFailed(format!(
+                "cannot plan update for {}: {error}; no bundles were changed",
+                installed.id
+            ))
+        })?;
+        let version = &candidate.package.manifest.bundle.version;
+        let newer = is_newer_version(&installed.version, version)?;
+        selected_versions.insert(
+            installed.id.clone(),
+            bundle_version(
+                &installed.id,
+                if newer { version } else { &installed.version },
+            )?,
+        );
+        updates.push(BundleUpdateItem {
+            bundle_id: installed.id.clone(),
+            current_version: installed.version.clone(),
+            available_version: newer.then(|| version.clone()),
+            update_available: newer,
+            applied: false,
+            source: installed.source.to_string(),
+            dependencies: Vec::new(),
+            conflicts: Vec::new(),
+            retained_skills: installed.retained_skills.clone(),
+            skipped_reason: None,
+            error: None,
+        });
+        if newer {
+            candidates.insert(installed.id.clone(), candidate);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(updates);
+    }
+    let roots: Vec<_> = candidates
+        .iter()
+        .map(|(id, candidate)| crate::bundler::BundleDependency {
+            id: id.clone(),
+            version: format!("={}", candidate.package.manifest.bundle.version),
+            optional: false,
+            source: None,
+        })
+        .collect();
+    let mut planner = DependencyPlanner {
+        ctx,
+        registry,
+        token: args.token.clone(),
+        no_verify: args.no_verify,
+        versions: HashMap::new(),
+        visiting: Vec::new(),
+        candidates,
+        selected_versions,
+        plan: DependencyPlan::default(),
+    };
+    for root in roots {
+        planner.visit_dependency(&root, &registry.get(&root.id).unwrap().source, "update_all")?;
+    }
+    let plan = planner.plan;
+    let changed = plan
+        .pending
+        .iter()
+        .map(|entry| {
+            let info = &entry.candidate.package.manifest.bundle;
+            Ok((info.id.clone(), bundle_version(&info.id, &info.version)?))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+    validate_installed_dependents(registry, &changed)?;
+
+    let selected_roots: HashSet<_> = targets
+        .iter()
+        .map(|installed| installed.id.as_str())
+        .collect();
+    let mut initial = Vec::new();
+    let mut selective = Vec::new();
+    for entry in &plan.pending {
+        let preserve_selection = entry.installed.as_ref().is_some_and(|installed| {
+            installed.selected_skills_only && selected_roots.contains(installed.id.as_str())
+        });
+        selective.push(preserve_selection);
+        if preserve_selection {
+            initial.extend(entry.installed.as_ref().unwrap().skills.iter().cloned());
+        } else {
+            initial.extend(
+                entry
+                    .candidate
+                    .package
+                    .manifest
+                    .skills
+                    .iter()
+                    .map(|skill| skill.name.clone()),
+            );
+        }
+    }
+    let packages = plan
+        .pending
+        .iter()
+        .map(|entry| &entry.candidate.package)
+        .collect::<Vec<_>>();
+    let closure = expand_bundle_package_selection(ctx, &packages, &initial)?;
+    let selections = plan
+        .pending
+        .iter()
+        .zip(&selective)
+        .map(|(entry, selective)| {
+            if !selective {
+                return Vec::new();
+            }
+            let mut selected = entry.installed.as_ref().unwrap().skills.clone();
+            selected.extend(
+                entry
+                    .candidate
+                    .package
+                    .manifest
+                    .skills
+                    .iter()
+                    .filter(|skill| closure.contains(&skill.name))
+                    .map(|skill| skill.name.clone()),
+            );
+            selected.sort();
+            selected.dedup();
+            selected
+        })
+        .collect::<Vec<_>>();
+
+    let mut owners = HashMap::new();
+    let mut destinations = installed_bundle_destinations(ctx, registry)?;
+    let mut prepared = Vec::new();
+    let mut blocked = false;
+    for (entry, selection) in plan.pending.iter().zip(&selections) {
+        validate_bundle_destinations(
+            ctx,
+            registry,
+            &entry.candidate,
+            entry.installed.as_ref(),
+            selection,
+            &mut owners,
+            &mut destinations,
+        )?;
+        let update = match &entry.installed {
+            Some(installed) => prepare_bundle_update(ctx, installed, &entry.candidate, selection)?,
+            None => prepare_new_bundle(ctx, &entry.candidate, selection)?,
+        };
+        let explicitly_selected = selected_roots.contains(update.bundle.id.as_str());
+        blocked |= !update.conflicts.is_empty() && !(args.force && explicitly_selected);
+        if let Some(item) = updates
+            .iter_mut()
+            .find(|item| item.bundle_id == update.bundle.id)
+        {
+            item.conflicts = update.conflicts.clone();
+            item.retained_skills = update.bundle.retained_skills.clone();
+        }
+        prepared.push(update);
+    }
+    let resolution = plan
+        .pending
+        .iter()
+        .zip(&selections)
+        .map(|(entry, selected)| (&entry.candidate.package, selected.as_slice()))
+        .collect::<Vec<_>>();
+    preflight_bundle_resolution(ctx, &resolution)?;
+    for item in &mut updates {
+        item.dependencies = coordinated_dependency_reports(&plan, registry, &item.bundle_id);
+    }
+    if blocked || args.check || args.dry_run || !args.all {
+        for item in &mut updates {
+            if item.update_available {
+                item.skipped_reason = Some(
+                    if blocked {
+                        if item.conflicts.is_empty() {
+                            "coordinated_conflicts"
+                        } else {
+                            "conflicts_detected"
+                        }
+                    } else {
+                        "check_only"
+                    }
+                    .into(),
+                );
+            }
+        }
+        return Ok(updates);
+    }
+
+    ctx.require_writable_search()?;
+    let mut publications = Vec::new();
+    for (entry, update) in plan.pending.iter().zip(prepared) {
+        let layer = if entry.installed.is_none() {
+            Some(coordinated_dependency_layer(
+                ctx,
+                &plan,
+                registry,
+                &update.bundle.id,
+            )?)
+        } else {
+            None
+        };
+        let (publication, _) = stage_bundle_publication(
+            ctx,
+            &entry.candidate.package,
+            update.bundle,
+            &update.updated_ids,
+            layer,
+            update.directories,
+        )?;
+        publications.push(publication);
+    }
+    let publication = BundlePublication::coordinate(ctx.git.root(), publications)?;
+    publication.seal()?;
+    resume_publication(ctx, publication)?;
+    for item in &mut updates {
+        item.applied = item.update_available;
+        for dependency in &mut item.dependencies {
+            dependency.applied = changed.contains_key(&dependency.bundle_id);
+        }
+    }
+    Ok(updates)
+}
+
+fn coordinated_dependency_reports(
+    plan: &DependencyPlan,
+    registry: &BundleRegistry,
+    root: &str,
+) -> Vec<DependencyReport> {
+    let mut pending = vec![root.to_string()];
+    let mut reachable = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !reachable.insert(id.clone()) {
+            continue;
+        }
+        let dependencies = plan
+            .pending
+            .iter()
+            .find(|entry| entry.candidate.package.manifest.bundle.id == id)
+            .map(|entry| entry.candidate.package.manifest.dependencies.as_slice())
+            .or_else(|| {
+                registry
+                    .get(&id)
+                    .map(|installed| installed.dependencies.as_slice())
+            })
+            .unwrap_or_default();
+        pending.extend(dependencies.iter().map(|dependency| dependency.id.clone()));
+    }
+    reachable.remove(root);
+    let mut reported = HashSet::new();
+    plan.reports
+        .iter()
+        .filter(|report| {
+            reachable.contains(&report.bundle_id) && reported.insert(report.bundle_id.clone())
+        })
+        .cloned()
+        .collect()
+}
+
+fn coordinated_dependency_layer(
+    ctx: &AppContext,
+    plan: &DependencyPlan,
+    registry: &BundleRegistry,
+    id: &str,
+) -> Result<crate::core::SkillLayer> {
+    let mut current = id;
+    let mut seen = HashSet::new();
+    while seen.insert(current) {
+        if let Some(installed) = registry.get(current) {
+            for skill in &installed.skills {
+                if let Some(record) = ctx.db.get_skill(skill)? {
+                    return parse_install_layer(&record.source_layer);
+                }
+            }
+        }
+        let Some(parent) = plan
+            .reports
+            .iter()
+            .find(|report| report.bundle_id == current)
+        else {
+            break;
+        };
+        current = &parent.required_by;
+    }
+    Ok(crate::core::SkillLayer::Project)
 }
 
 struct UpdateCandidate {
@@ -2864,6 +3325,49 @@ fn apply_bundle_update(
     target_layer: Option<crate::core::SkillLayer>,
     only_skills: &[String],
 ) -> Result<ApplyResult> {
+    let prepared = prepare_bundle_update(ctx, installed, candidate, only_skills)?;
+    if !prepared.conflicts.is_empty() && !args.force {
+        return Ok(ApplyResult {
+            applied: false,
+            conflicts: prepared.conflicts,
+            skipped_reason: Some("conflicts_detected".into()),
+        });
+    }
+    if args.dry_run {
+        return Ok(ApplyResult {
+            applied: false,
+            conflicts: prepared.conflicts,
+            skipped_reason: Some("check_only".into()),
+        });
+    }
+    publish_bundle_directories(
+        ctx,
+        &candidate.package,
+        prepared.bundle,
+        &prepared.updated_ids,
+        target_layer,
+        prepared.directories,
+    )?;
+    Ok(ApplyResult {
+        applied: true,
+        conflicts: prepared.conflicts,
+        skipped_reason: None,
+    })
+}
+
+struct PreparedBundleUpdate {
+    bundle: InstalledBundle,
+    updated_ids: Vec<String>,
+    directories: Vec<BundleDirectoryFiles>,
+    conflicts: Vec<BundleConflictSummary>,
+}
+
+fn prepare_bundle_update(
+    ctx: &AppContext,
+    installed: &InstalledBundle,
+    candidate: &UpdateCandidate,
+    only_skills: &[String],
+) -> Result<PreparedBundleUpdate> {
     let mut conflicts = Vec::new();
     let mut pending = Vec::new();
 
@@ -2906,22 +3410,6 @@ fn apply_bundle_update(
         }
 
         pending.push((skill.name.clone(), target, entries));
-    }
-
-    if !conflicts.is_empty() && !args.force {
-        return Ok(ApplyResult {
-            applied: false,
-            conflicts,
-            skipped_reason: Some("conflicts_detected".to_string()),
-        });
-    }
-
-    if args.dry_run {
-        return Ok(ApplyResult {
-            applied: false,
-            conflicts,
-            skipped_reason: Some("check_only".to_string()),
-        });
     }
 
     let updated_ids: Vec<_> = candidate
@@ -2967,19 +3455,11 @@ fn apply_bundle_update(
         .into_iter()
         .map(|(_, target, entries)| (target, entries))
         .collect();
-    publish_bundle_directories(
-        ctx,
-        &candidate.package,
-        installed,
-        &updated_ids,
-        target_layer,
+    Ok(PreparedBundleUpdate {
+        bundle: installed,
+        updated_ids,
         directories,
-    )?;
-
-    Ok(ApplyResult {
-        applied: true,
         conflicts,
-        skipped_reason: None,
     })
 }
 
@@ -4037,9 +4517,17 @@ mod tests {
     }
 
     fn publication_package(specs: &[crate::core::SkillSpec], canonical: bool) -> BundlePackage {
+        publication_package_named(specs, canonical, "test-release")
+    }
+
+    fn publication_package_named(
+        specs: &[crate::core::SkillSpec],
+        canonical: bool,
+        id: &str,
+    ) -> BundlePackage {
         let manifest = BundleManifest {
             bundle: BundleInfo {
-                id: "test-release".into(),
+                id: id.into(),
                 name: "Test release".into(),
                 version: "2.0.0".into(),
                 description: None,
@@ -4113,6 +4601,12 @@ mod tests {
     }
 
     fn stage_publication(ctx: &AppContext, package: &BundlePackage) -> BundlePublication {
+        let publication = stage_unsealed_publication(ctx, package);
+        publication.seal().unwrap();
+        publication
+    }
+
+    fn stage_unsealed_publication(ctx: &AppContext, package: &BundlePackage) -> BundlePublication {
         let bundle = publication_record(package);
         let ids = bundle.skills.clone();
         let layers = ids
@@ -4135,7 +4629,6 @@ mod tests {
                 })
                 .unwrap();
         }
-        publication.seal().unwrap();
         publication
     }
 
@@ -4594,6 +5087,200 @@ mod tests {
             crate::bundler::publication::pending(ctx.git.root())
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn coordinated_bundle_recovery_resumes_the_exact_group_at_every_boundary() {
+        for canonical in [false, true] {
+            for checkpoint in 0..=5 {
+                let temp = TempDir::new().unwrap();
+                let ctx = publication_context(temp.path());
+                let _lock = GlobalLock::acquire(&ctx.ms_root).unwrap();
+                let base = crate::core::SkillSpec::new("group-base", "Group base");
+                let mut derived = crate::core::SkillSpec::new("group-derived", "Group derived");
+                derived.extends = Some(base.metadata.id.clone());
+                // The first member cannot resolve without the later member.
+                // Recovery must validate the whole overlay before publication.
+                let packages = [
+                    publication_package_named(&[derived], canonical, "a-derived"),
+                    publication_package_named(&[base], canonical, "z-base"),
+                ];
+                let members = packages
+                    .iter()
+                    .map(|package| stage_unsealed_publication(&ctx, package))
+                    .collect();
+                let mut group = BundlePublication::coordinate(ctx.git.root(), members).unwrap();
+                group.seal().unwrap();
+                assert_eq!(
+                    crate::bundler::publication::pending(ctx.git.root())
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                if checkpoint >= 1 {
+                    group.deploy(ctx.git.root()).unwrap();
+                }
+                if checkpoint >= 2 {
+                    group.companions[0].deploy(ctx.git.root()).unwrap();
+                }
+                if checkpoint >= 3 {
+                    group.seal().unwrap();
+                }
+                if checkpoint >= 4 {
+                    let inputs = group
+                        .members()
+                        .zip(&packages)
+                        .map(|(member, package)| BundleSkillPublication {
+                            package,
+                            skill_ids: &member.skill_ids,
+                            layers: &member.layers,
+                            installed: &member.bundle,
+                        })
+                        .collect::<Vec<_>>();
+                    persist_bundle_skill_set(&ctx, &inputs).unwrap();
+                }
+                if checkpoint >= 5 {
+                    group.companions[0].phase = PublicationPhase::Indexed;
+                    group.set_phase(PublicationPhase::Indexed).unwrap();
+                    BundleRegistry::open(ctx.git.root())
+                        .unwrap()
+                        .register(group.bundle.clone())
+                        .unwrap();
+                }
+                drop(group);
+                // Source paths do not exist: replay must use sealed packages.
+                recover_publications(&ctx).unwrap();
+                assert!(
+                    crate::bundler::publication::pending(ctx.git.root())
+                        .unwrap()
+                        .is_empty()
+                );
+                let registry = BundleRegistry::open(ctx.git.root()).unwrap();
+                for (id, skill) in [("a-derived", "group-derived"), ("z-base", "group-base")] {
+                    assert_eq!(registry.get(id).unwrap().version, "2.0.0");
+                    assert!(ctx.db.get_skill(skill).unwrap().is_some());
+                    assert!(ctx.git.read_committed_skill(skill).unwrap().is_some());
+                }
+                let spec = ctx
+                    .git
+                    .read_committed_skill("group-derived")
+                    .unwrap()
+                    .unwrap();
+                let repository =
+                    crate::core::resolution::DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+                crate::core::resolution::resolve_full(&spec, &repository).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_recovery_does_not_select_unrelated_members_when_only_retained_skills_remain() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let _lock = GlobalLock::acquire(&ctx.ms_root).unwrap();
+        let retained = crate::core::SkillSpec::new("retained-member", "Retained member");
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skills_batch(&[retained.clone()])
+            .unwrap();
+        let original = publication_package(&[retained.clone()], true);
+        let mut previous = publication_record(&original);
+        previous.version = "1.0.0".into();
+        previous.selected_skills_only = true;
+        BundleRegistry::open(ctx.git.root())
+            .unwrap()
+            .register(previous.clone())
+            .unwrap();
+        let mut unrelated = crate::core::SkillSpec::new("unrelated-member", "Unselected member");
+        unrelated.extends = Some("unavailable-unselected-parent".into());
+        let package = publication_package(&[unrelated], true);
+        let mut desired = previous;
+        desired.version = "2.0.0".into();
+        desired.checksum = package.manifest.checksum.clone();
+        desired.retained_skills = desired.skills.clone();
+        let member = BundlePublication::create(
+            ctx.git.root(),
+            &package,
+            desired,
+            Vec::new(),
+            HashMap::new(),
+            HashMap::new(),
+        )
+        .unwrap();
+        let group = BundlePublication::coordinate(ctx.git.root(), vec![member]).unwrap();
+        group.seal().unwrap();
+        drop(group);
+        recover_publications(&ctx).unwrap();
+        let registry = BundleRegistry::open(ctx.git.root()).unwrap();
+        let installed = registry.get("test-release").unwrap();
+        assert_eq!(installed.version, "2.0.0");
+        assert_eq!(installed.skills, ["retained-member"]);
+        assert_eq!(installed.retained_skills, ["retained-member"]);
+        assert!(installed.selected_skills_only);
+        assert!(ctx.db.get_skill("unrelated-member").unwrap().is_none());
+        assert_eq!(
+            serde_json::to_value(
+                ctx.git
+                    .read_committed_skill("retained-member")
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            serde_json::to_value(retained).unwrap()
+        );
+        assert!(
+            crate::bundler::publication::pending(ctx.git.root())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn coordinated_bundle_recovery_preserves_a_later_member_edit() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let _lock = GlobalLock::acquire(&ctx.ms_root).unwrap();
+        let packages = [
+            publication_package_named(
+                &[crate::core::SkillSpec::new("first-member", "First")],
+                true,
+                "first-bundle",
+            ),
+            publication_package_named(
+                &[crate::core::SkillSpec::new("last-member", "Last")],
+                true,
+                "last-bundle",
+            ),
+        ];
+        let members = packages
+            .iter()
+            .map(|package| stage_unsealed_publication(&ctx, package))
+            .collect();
+        let mut group = BundlePublication::coordinate(ctx.git.root(), members).unwrap();
+        group.seal().unwrap();
+        group.deploy(ctx.git.root()).unwrap();
+        group.companions[0].deploy(ctx.git.root()).unwrap();
+        group.seal().unwrap();
+        let source = ctx.git.skill_path("last-member").unwrap().join("SKILL.md");
+        fs::write(&source, "local edit after coordinated deployment").unwrap();
+        drop(group);
+        let error = recover_publications(&ctx).unwrap_err();
+        assert!(error.to_string().contains("changed"));
+        assert_eq!(
+            fs::read_to_string(source).unwrap(),
+            "local edit after coordinated deployment"
+        );
+        assert!(ctx.db.get_skill("first-member").unwrap().is_none());
+        assert_eq!(
+            BundleRegistry::open(ctx.git.root()).unwrap().list().count(),
+            0
+        );
+        assert_eq!(
+            crate::bundler::publication::pending(ctx.git.root())
+                .unwrap()
+                .len(),
+            1
         );
     }
 

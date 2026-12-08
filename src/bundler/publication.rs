@@ -1,6 +1,6 @@
 //! Durable publication of bundle deployments, canonical skills and registry state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,8 @@ pub(crate) struct BundlePublication {
     pub phase: PublicationPhase,
     package_hash: String,
     deployments: Vec<Deployment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<Self>,
     #[serde(skip)]
     directory: PathBuf,
 }
@@ -96,8 +98,84 @@ impl BundlePublication {
             phase: PublicationPhase::Prepared,
             package_hash: hash_bytes(&bytes),
             deployments: Vec::new(),
+            companions: Vec::new(),
             directory,
         })
+    }
+
+    /// Nest every unsealed stage under one durable journal before deployment.
+    /// An interruption while assembling the group leaves only unsealed stages.
+    pub fn coordinate(root: &Path, publications: Vec<Self>) -> Result<Self> {
+        if publications.is_empty() || publications.len() > 256 {
+            return Err(MsError::ValidationFailed(
+                "a coordinated publication must contain between 1 and 256 bundles".into(),
+            ));
+        }
+        for publication in &publications {
+            check_path(root, &publication.directory)?;
+            if publication.phase != PublicationPhase::Prepared
+                || !publication.companions.is_empty()
+                || publication.directory.join(JOURNAL).try_exists()?
+            {
+                return Err(MsError::ValidationFailed(
+                    "only unsealed prepared bundles can be coordinated".into(),
+                ));
+            }
+        }
+        let mut publications = publications.into_iter();
+        let mut primary = publications.next().ok_or_else(|| {
+            MsError::ValidationFailed("coordinated publication has no bundles".into())
+        })?;
+        primary.format_version = 2;
+        primary.companions = publications.collect();
+        primary.validate_members()?;
+        for (index, companion) in primary.companions.iter_mut().enumerate() {
+            let destination = primary.directory.join("members").join(index.to_string());
+            check_path(root, &destination)?;
+            rename_synced(root, &companion.directory, &destination)?;
+            companion.directory = destination;
+        }
+        Ok(primary)
+    }
+
+    pub fn members(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.companions.iter())
+    }
+
+    fn validate_members(&self) -> Result<()> {
+        if !matches!(self.format_version, 1 | 2)
+            || (self.format_version == 1 && !self.companions.is_empty())
+            || self.companions.len() >= 256
+        {
+            return Err(MsError::ValidationFailed(
+                "unsupported bundle publication journal version or group size".into(),
+            ));
+        }
+        let mut bundles = HashSet::new();
+        let mut skills = HashSet::new();
+        let mut targets: Vec<&Path> = Vec::new();
+        for (index, member) in self.members().enumerate() {
+            if (index != 0 && (member.format_version != 1 || !member.companions.is_empty()))
+                || !bundles.insert(&member.bundle.id)
+                || member.skill_ids.iter().any(|id| !skills.insert(id))
+            {
+                return Err(MsError::ValidationFailed(
+                    "pending bundle group has nested or duplicate members".into(),
+                ));
+            }
+            for deployment in &member.deployments {
+                validate_target(&deployment.target)?;
+                if targets.iter().any(|other| {
+                    other.starts_with(&deployment.target) || deployment.target.starts_with(other)
+                }) {
+                    return Err(MsError::ValidationFailed(
+                        "overlapping pending bundle directories".into(),
+                    ));
+                }
+                targets.push(&deployment.target);
+            }
+        }
+        Ok(())
     }
 
     /// Capture the old tree before copying it, and reject local changes made
@@ -151,7 +229,10 @@ impl BundlePublication {
 
     /// The journal becomes visible only after every replacement is durable.
     pub fn seal(&self) -> Result<()> {
-        sync_directory(&self.directory.join("next"))?;
+        self.validate_members()?;
+        for member in self.members() {
+            sync_directory(&member.directory.join("next"))?;
+        }
         self.save()
     }
 
@@ -206,6 +287,22 @@ impl BundlePublication {
     /// directory and installing its replacement. Check all trees before moving
     /// any of them, so a later conflict cannot partially deploy another skill.
     pub fn deploy(&mut self, root: &Path) -> Result<()> {
+        self.validate_prepared(root)?;
+        for (index, deployment) in self.deployments.iter().enumerate() {
+            let target = root.join(&deployment.target);
+            let stage = self.directory.join("next").join(index.to_string());
+            let previous = self.directory.join("previous").join(index.to_string());
+            if stage.try_exists()? {
+                if target.try_exists()? {
+                    rename_synced(root, &target, &previous)?;
+                }
+                rename_synced(root, &stage, &target)?;
+            }
+        }
+        self.set_phase(PublicationPhase::Deployed)
+    }
+
+    pub fn validate_prepared(&self, root: &Path) -> Result<()> {
         for (index, deployment) in self.deployments.iter().enumerate() {
             let target = root.join(&deployment.target);
             let stage = self.directory.join("next").join(index.to_string());
@@ -236,18 +333,7 @@ impl BundlePublication {
                 )));
             }
         }
-        for (index, deployment) in self.deployments.iter().enumerate() {
-            let target = root.join(&deployment.target);
-            let stage = self.directory.join("next").join(index.to_string());
-            let previous = self.directory.join("previous").join(index.to_string());
-            if stage.try_exists()? {
-                if target.try_exists()? {
-                    rename_synced(root, &target, &previous)?;
-                }
-                rename_synced(root, &stage, &target)?;
-            }
-        }
-        self.set_phase(PublicationPhase::Deployed)
+        Ok(())
     }
 
     /// Canonical publication regenerates its sidecars. Admit that normalization
@@ -321,21 +407,10 @@ pub(crate) fn pending(root: &Path) -> Result<Vec<BundlePublication>> {
             continue;
         }
         let mut journal: BundlePublication = serde_json::from_slice(&std::fs::read(&path)?)?;
-        if journal.format_version != 1 {
-            return Err(MsError::ValidationFailed(
-                "unsupported bundle publication journal version".into(),
-            ));
-        }
-        for (index, deployment) in journal.deployments.iter().enumerate() {
-            validate_target(&deployment.target)?;
-            if journal.deployments[..index].iter().any(|other| {
-                other.target.starts_with(&deployment.target)
-                    || deployment.target.starts_with(&other.target)
-            }) {
-                return Err(MsError::ValidationFailed(
-                    "overlapping pending bundle directories".into(),
-                ));
-            }
+        journal.validate_members()?;
+        for (index, companion) in journal.companions.iter_mut().enumerate() {
+            companion.directory = directory.join("members").join(index.to_string());
+            check_path(root, &companion.directory)?;
         }
         journal.directory = directory;
         journals.push(journal);

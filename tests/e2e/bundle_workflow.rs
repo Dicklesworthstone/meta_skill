@@ -473,12 +473,12 @@ fn selective_bundle_updates_add_new_required_members_without_installing_unrelate
     ]);
     producer.assert_success(&exported, "export updated root with a new prerequisite");
     std::fs::copy(replacement, &source)?;
-    let preview = consumer.run_ms(&["--robot", "bundle", "update", "selection-kit", "--dry-run"]);
+    let preview = consumer.run_ms(&["--robot", "bundle", "update", "--all", "--dry-run"]);
     consumer.assert_success(&preview, "preview expanded selective update");
     assert_eq!(preview.json()["updates"][0]["applied"], false);
     let archive = consumer.ms_root.join("archive/skills/by-id");
     assert!(!archive.join("new-prerequisite").exists());
-    let updated = consumer.run_ms(&["--robot", "bundle", "update", "selection-kit"]);
+    let updated = consumer.run_ms(&["--robot", "bundle", "update", "--all"]);
     consumer.assert_success(&updated, "apply expanded selective update");
     assert_eq!(updated.json()["updates"][0]["applied"], true);
     let loaded = consumer.run_ms(&["--robot", "load", "root", "--full", "--no-track"]);
@@ -1571,6 +1571,299 @@ fn bundle_update_plans_dependencies_without_writing_and_then_installs_them() -> 
         loaded
             .stdout
             .contains("durable instructions from foundation-rules")
+    );
+    Ok(())
+}
+
+#[test]
+fn coordinated_bundle_updates_publish_a_compatible_final_graph_in_one_commit() -> Result<()> {
+    for (base_id, consumer_id) in [("a-base", "z-consumer"), ("z-base", "a-consumer")] {
+        let mut fixture = E2EFixture::new(&format!("coordinated_{base_id}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize coordinated update");
+        let directory = fixture.root.join("packages");
+        let base_source = format!("{base_id}.msb");
+        write_dependency_bundle(&directory, base_id, "1.0.0", "base-rules", None, vec![])?;
+        let consumer = write_dependency_bundle(
+            &directory,
+            consumer_id,
+            "1.0.0",
+            "consumer-rules",
+            Some("base-rules"),
+            vec![bundle_dependency(base_id, "^1", Some(&base_source), false)],
+        )?;
+        let installed = fixture.run_ms(&["--robot", "install", consumer.to_str().unwrap()]);
+        fixture.assert_success(&installed, "install compatible first generation");
+        let archive = fixture.ms_root.join("archive");
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        let registry_before = std::fs::read(&registry_path)?;
+        let base_path = archive.join("skills/by-id/base-rules/SKILL.md");
+        let consumer_path = archive.join("skills/by-id/consumer-rules/SKILL.md");
+        let base_before = std::fs::read(&base_path)?;
+        let consumer_before = std::fs::read(&consumer_path)?;
+        let repository = git2::Repository::open(&archive)?;
+        let head_before = repository.head()?.peel_to_commit()?.id();
+
+        write_dependency_bundle(&directory, base_id, "2.0.0", "base-rules", None, vec![])?;
+        write_dependency_bundle(&directory, "extra", "1.0.0", "extra-rules", None, vec![])?;
+        write_dependency_bundle(
+            &directory,
+            consumer_id,
+            "2.0.0",
+            "consumer-rules",
+            Some("base-rules"),
+            vec![
+                bundle_dependency(base_id, "^2", Some(&base_source), false),
+                bundle_dependency("extra", "^1", Some("extra.msb"), false),
+            ],
+        )?;
+
+        // Every preview mode plans the same final graph without publishing it.
+        for options in [vec![], vec!["--all", "--check"], vec!["--all", "--dry-run"]] {
+            let mut command = vec!["--robot", "bundle", "update"];
+            command.extend(options);
+            let preview = fixture.run_ms(&command);
+            fixture.assert_success(&preview, "preview coordinated final graph");
+            let report = preview.json();
+            let updates = report["updates"].as_array().unwrap();
+            assert_eq!(updates.len(), 2);
+            assert!(updates.iter().all(|item| item["applied"] == false));
+            assert!(updates.iter().all(|item| item["update_available"] == true));
+            let consumer_report = updates
+                .iter()
+                .find(|item| item["bundle_id"] == consumer_id)
+                .unwrap();
+            assert!(
+                consumer_report["dependencies"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|dependency| dependency["bundle_id"] == "extra"
+                        && dependency["applied"] == false)
+            );
+            assert_eq!(std::fs::read(&registry_path)?, registry_before);
+            assert_eq!(std::fs::read(&base_path)?, base_before);
+            assert_eq!(std::fs::read(&consumer_path)?, consumer_before);
+            assert!(!archive.join("skills/by-id/extra-rules").exists());
+            assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+        }
+
+        let updated = fixture.run_ms(&["--robot", "bundle", "update", "--all"]);
+        fixture.assert_success(&updated, "publish compatible coordinated release");
+        assert!(
+            updated.json()["updates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["applied"] == true)
+        );
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        assert_eq!(registry.get(base_id).unwrap().version, "2.0.0");
+        assert_eq!(registry.get(consumer_id).unwrap().version, "2.0.0");
+        assert_eq!(registry.get("extra").unwrap().version, "1.0.0");
+        assert!(
+            archive
+                .join("skills/by-id/extra-rules/skill.spec.json")
+                .is_file()
+        );
+        let head_after = repository.head()?.peel_to_commit()?;
+        assert_ne!(head_after.id(), head_before);
+        assert_eq!(head_after.parent_count(), 1);
+        assert_eq!(head_after.parent_id(0)?, head_before);
+        let loaded = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "consumer-rules",
+            "--complete",
+            "--no-track",
+        ]);
+        fixture.assert_success(&loaded, "resolve dependent after coordinated update");
+        assert!(
+            loaded
+                .stdout
+                .contains("durable instructions from base-rules")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn coordinated_updates_reject_incompatible_versions_and_preserve_source_pins() -> Result<()> {
+    for pinned in [false, true] {
+        let mut fixture = E2EFixture::new(&format!("coordinated_incompatible_{pinned}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize incompatible final graph");
+        let directory = fixture.root.join("packages");
+        let independent = write_dependency_bundle(
+            &directory,
+            "00-independent",
+            "1.0.0",
+            "independent-rules",
+            None,
+            vec![],
+        )?;
+        write_dependency_bundle(&directory, "base", "1.0.0", "base-rules", None, vec![])?;
+        let consumer = write_dependency_bundle(
+            &directory,
+            "consumer",
+            "1.0.0",
+            "consumer-rules",
+            Some("base-rules"),
+            vec![bundle_dependency("base", "^1", Some("base.msb"), false)],
+        )?;
+        for source in [&independent, &consumer] {
+            let installed = fixture.run_ms(&["--robot", "install", source.to_str().unwrap()]);
+            fixture.assert_success(&installed, "install initial coordinated members");
+        }
+        let archive = fixture.ms_root.join("archive");
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        let registry_before = std::fs::read(&registry_path)?;
+        let source_before = ms::bundler::BundleRegistry::open(&archive)?
+            .get("base")
+            .unwrap()
+            .source
+            .to_string();
+        let repository = git2::Repository::open(&archive)?;
+        let head_before = repository.head()?.peel_to_commit()?.id();
+        let paths = ["independent-rules", "base-rules", "consumer-rules"]
+            .map(|id| archive.join("skills/by-id").join(id).join("SKILL.md"));
+        let bytes_before = paths
+            .iter()
+            .map(std::fs::read)
+            .collect::<std::io::Result<Vec<_>>>()?;
+
+        // This update sorts first, but must not publish before later errors.
+        write_dependency_bundle(
+            &directory,
+            "00-independent",
+            "2.0.0",
+            "independent-rules",
+            None,
+            vec![],
+        )?;
+        let (requirement, source) = if pinned {
+            // An incoming dependent cannot override the base's configured source.
+            write_dependency_bundle(
+                &directory.join("alternate"),
+                "base",
+                "2.0.0",
+                "base-rules",
+                None,
+                vec![],
+            )?;
+            ("^2", "alternate/base.msb")
+        } else {
+            write_dependency_bundle(&directory, "base", "2.0.0", "base-rules", None, vec![])?;
+            ("^1", "base.msb")
+        };
+        write_dependency_bundle(
+            &directory,
+            "consumer",
+            "2.0.0",
+            "consumer-rules",
+            Some("base-rules"),
+            vec![bundle_dependency("base", requirement, Some(source), false)],
+        )?;
+        let rejected = fixture.run_ms(&["--robot", "bundle", "update", "--all", "--force"]);
+        assert!(
+            !rejected.success,
+            "incompatible final graph must fail even with --force"
+        );
+        let error = format!("{}{}", rejected.stdout, rejected.stderr);
+        assert!(error.contains("configured source") && error.contains(requirement));
+        assert_eq!(std::fs::read(&registry_path)?, registry_before);
+        assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+        for (path, before) in paths.iter().zip(&bytes_before) {
+            assert_eq!(&std::fs::read(path)?, before);
+        }
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        for id in ["00-independent", "base", "consumer"] {
+            assert_eq!(registry.get(id).unwrap().version, "1.0.0");
+        }
+        assert_eq!(
+            registry.get("base").unwrap().source.to_string(),
+            source_before
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn coordinated_updates_stop_the_entire_set_on_local_conflicts() -> Result<()> {
+    let mut fixture = E2EFixture::new("coordinated_local_conflicts");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "initialize coordinated conflict");
+    let directory = fixture.root.join("packages");
+    write_dependency_bundle(&directory, "base", "1.0.0", "base-rules", None, vec![])?;
+    let consumer = write_dependency_bundle(
+        &directory,
+        "consumer",
+        "1.0.0",
+        "consumer-rules",
+        Some("base-rules"),
+        vec![bundle_dependency("base", "^1", Some("base.msb"), false)],
+    )?;
+    let installed = fixture.run_ms(&["--robot", "install", consumer.to_str().unwrap()]);
+    fixture.assert_success(&installed, "install first generation");
+    let archive = fixture.ms_root.join("archive");
+    let registry_path = archive.join("bundles/installed_bundles.json");
+    let registry_before = std::fs::read(&registry_path)?;
+    let base_path = archive.join("skills/by-id/base-rules/SKILL.md");
+    let base_before = std::fs::read(&base_path)?;
+    let consumer_path = archive.join("skills/by-id/consumer-rules/SKILL.md");
+    let mut edited = std::fs::read(&consumer_path)?;
+    edited.extend_from_slice(b"\nPreserve these local consumer instructions.\n");
+    std::fs::write(&consumer_path, &edited)?;
+    let repository = git2::Repository::open(&archive)?;
+    let head_before = repository.head()?.peel_to_commit()?.id();
+    write_dependency_bundle(&directory, "base", "2.0.0", "base-rules", None, vec![])?;
+    write_dependency_bundle(
+        &directory,
+        "consumer",
+        "2.0.0",
+        "consumer-rules",
+        Some("base-rules"),
+        vec![bundle_dependency("base", "^2", Some("base.msb"), false)],
+    )?;
+
+    let held = fixture.run_ms(&["--robot", "bundle", "update", "--all"]);
+    fixture.assert_success(&held, "report coordinated local conflict");
+    let report = held.json();
+    let updates = report["updates"].as_array().unwrap();
+    assert!(updates.iter().all(|item| item["applied"] == false));
+    let conflict = updates
+        .iter()
+        .find(|item| item["bundle_id"] == "consumer")
+        .unwrap();
+    assert!(!conflict["conflicts"].as_array().unwrap().is_empty());
+    assert_eq!(std::fs::read(&registry_path)?, registry_before);
+    assert_eq!(std::fs::read(&base_path)?, base_before);
+    assert_eq!(std::fs::read(&consumer_path)?, edited);
+    assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+
+    let applied = fixture.run_ms(&["--robot", "bundle", "update", "--all", "--force"]);
+    fixture.assert_success(&applied, "explicitly replace the whole selected set");
+    assert!(
+        applied.json()["updates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["applied"] == true)
+    );
+    let registry = ms::bundler::BundleRegistry::open(&archive)?;
+    assert_eq!(registry.get("base").unwrap().version, "2.0.0");
+    assert_eq!(registry.get("consumer").unwrap().version, "2.0.0");
+    assert_ne!(std::fs::read(&consumer_path)?, edited);
+    let mut retained_local_edit = false;
+    for entry in walkdir::WalkDir::new(archive.join("bundles/backups")) {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() && std::fs::read(entry.path())? == edited {
+            retained_local_edit = true;
+        }
+    }
+    assert!(
+        retained_local_edit,
+        "group backup must preserve the exact local edit"
     );
     Ok(())
 }
