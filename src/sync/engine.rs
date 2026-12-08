@@ -22,7 +22,8 @@ use super::config::{
 };
 use super::jfp::{
     JfpChangeType, JfpCloudClient, JfpCloudState, JfpDeviceInfo, JfpPendingChange, JfpPushItem,
-    JfpPushStatus, JfpRemoteIdentity, JfpSkillPayload, create_push_item, payload_to_skill_spec,
+    JfpPushStatus, JfpRemoteIdentity, JfpSkillPayload, JfpSkillTombstone, create_push_item,
+    payload_to_skill_spec,
 };
 
 /// Type alias for the tuple used in push operations.
@@ -658,9 +659,25 @@ impl SyncEngine {
             )?;
         }
 
+        let resurrections = self.resolve_jfp_tombstones(
+            remote,
+            &mut cloud_state,
+            options,
+            report,
+            allow_pull,
+            allow_push,
+        )?;
+
         // Push changes if allowed
         if allow_push && !options.pull_only {
-            self.jfp_push_changes(&mut client, remote, &mut cloud_state, options, report)?;
+            self.jfp_push_changes(
+                &mut client,
+                remote,
+                &mut cloud_state,
+                options,
+                report,
+                &resurrections,
+            )?;
         }
 
         // Save cloud state
@@ -700,6 +717,9 @@ impl SyncEngine {
                     report.skipped.push(skill_id.clone());
                     continue;
                 }
+                // A later live payload supersedes a previously held deletion.
+                // Delay processing tombstones until every page has been read.
+                cloud_state.pending_tombstones.remove(skill_id);
                 let local_exists = self.git.skill_exists(skill_id);
 
                 let base_hash = self
@@ -834,23 +854,18 @@ impl SyncEngine {
                 total_pulled += 1;
             }
 
-            // Process tombstones (deletions)
+            // Retain the deletion itself before advancing the cursor. Applying
+            // it after all pages also allows a newer live payload to supersede
+            // an older pending deletion.
             for tombstone in &pull_response.tombstones {
                 let skill_id = &tombstone.ms_skill_id;
                 if !filter.matches(skill_id) {
                     report.skipped.push(skill_id.clone());
                     continue;
                 }
-                if self.git.skill_exists(skill_id) {
-                    if !options.dry_run {
-                        self.queue_search_refresh([skill_id.clone()])?;
-                        tx_mgr.delete_skill_locked(skill_id)?;
-                        report.changed_skill_ids.push(skill_id.clone());
-                    }
-                    report.pulled.push(format!("{} (deleted)", skill_id));
-                    self.state.skill_states.remove(skill_id);
-                    cloud_state.skill_revisions.remove(skill_id);
-                }
+                cloud_state
+                    .pending_tombstones
+                    .insert(skill_id.clone(), tombstone.clone());
             }
 
             // Update cursor
@@ -876,6 +891,211 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Resolve remote deletions against the last common cloud version. A held
+    /// tombstone also blocks ordinary uploads, including queued offline edits:
+    /// otherwise the push phase could silently undo the conflict decision.
+    fn resolve_jfp_tombstones(
+        &mut self,
+        remote: &RemoteConfig,
+        cloud_state: &mut JfpCloudState,
+        options: &SyncOptions,
+        report: &mut SyncReport,
+        allow_pull: bool,
+        allow_push: bool,
+    ) -> Result<HashMap<String, i64>> {
+        let filter = remote.skill_filter()?;
+        let mut pending: Vec<_> = cloud_state.pending_tombstones.values().cloned().collect();
+        pending.sort_by(|left, right| left.ms_skill_id.cmp(&right.ms_skill_id));
+        let mut resurrections = HashMap::new();
+        if pending.is_empty() {
+            return Ok(resurrections);
+        }
+
+        // The comparison and deletion share the writer lock. A concurrent local
+        // edit must not land after the comparison and then be deleted by it.
+        let _lock = if options.dry_run {
+            None
+        } else {
+            Some(
+                GlobalLock::acquire_timeout(&self.ms_root, Duration::from_secs(30))?
+                    .ok_or_else(|| {
+                        MsError::TransactionFailed("timeout waiting for global lock".to_string())
+                    })?,
+            )
+        };
+        let tx_mgr = TxManager::new(self.db.clone(), self.git.clone(), self.ms_root.clone())?;
+        if !options.dry_run {
+            tx_mgr.recover()?;
+        }
+
+        for tombstone in pending {
+            let id = &tombstone.ms_skill_id;
+            if !filter.matches(id) {
+                report.skipped.push(id.clone());
+                continue;
+            }
+
+            let local = (|| -> Result<Option<(String, Option<DateTime<Utc>>)>> {
+                self.git.require_clean_skill_package(id)?;
+                if !self.git.skill_exists(id) {
+                    if self.db.get_skill(id)?.is_some() {
+                        return Err(MsError::ValidationFailed(format!(
+                            "skill {id} is indexed but its archived specification is missing"
+                        )));
+                    }
+                    return Ok(None);
+                }
+                let package = SkillPackage::read(&self.git, id)?;
+                Ok(Some((
+                    hash_skill_spec(&package.spec)?,
+                    self.local_skill_modified_at(id),
+                )))
+            })();
+            let local = match local {
+                Ok(local) => local,
+                Err(error) => {
+                    self.record_jfp_delete_conflict(remote, &tombstone, None);
+                    report.conflicts.push(id.clone());
+                    report.held_deletions.push(format!("{id} (local copy)"));
+                    report.errors.push(format!(
+                        "cloud deletion of {id} is held because its local package cannot be read safely: {error}"
+                    ));
+                    continue;
+                }
+            };
+            let Some((local_hash, local_modified)) = local else {
+                self.accept_jfp_deletion(remote, cloud_state, id);
+                report.skipped.push(id.clone());
+                continue;
+            };
+
+            let base_hash = self
+                .state
+                .skill_states
+                .get(id)
+                .and_then(|state| state.remote_hashes.get(&remote.name));
+            // Without a common base, a same-ID local skill is not evidence that
+            // this machine accepted the remote version being deleted.
+            let conflict = base_hash != Some(&local_hash);
+            let mut take_remote = !conflict && allow_pull;
+            if conflict {
+                self.record_jfp_delete_conflict(remote, &tombstone, Some(local_hash));
+                if options.force {
+                    let strategy = self
+                        .config
+                        .conflict_strategies
+                        .get(id)
+                        .copied()
+                        .unwrap_or(self.config.sync.default_conflict_strategy);
+                    let prefer_remote = match strategy {
+                        ConflictStrategy::PreferRemote => Some(true),
+                        ConflictStrategy::PreferLocal | ConflictStrategy::KeepBoth => Some(false),
+                        ConflictStrategy::PreferNewest => {
+                            let deleted_at = DateTime::parse_from_rfc3339(&tombstone.deleted_at)
+                                .ok()
+                                .map(|time| time.with_timezone(&Utc));
+                            match (local_modified, deleted_at) {
+                                (Some(local), Some(remote)) => Some(remote > local),
+                                _ => {
+                                    report.errors.push(format!(
+                                        "cannot choose the newest version of {id}: local modification or cloud deletion time is unavailable"
+                                    ));
+                                    None
+                                }
+                            }
+                        }
+                    };
+                    if prefer_remote == Some(true) {
+                        take_remote = allow_pull;
+                    } else if prefer_remote == Some(false)
+                        && allow_push
+                        && (strategy != ConflictStrategy::KeepBoth || allow_pull)
+                    {
+                        if let Some(revision) = tombstone.revision_id {
+                            // Keep the tombstone until the server acknowledges
+                            // a compare-and-swap against this deletion revision.
+                            resurrections.insert(id.clone(), revision);
+                        } else {
+                            report.errors.push(format!(
+                                "cannot restore {id} to cloud: its deletion has no revision ID for a safe conditional push"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if take_remote {
+                if !options.dry_run {
+                    self.queue_search_refresh([id.clone()])?;
+                    tx_mgr.delete_skill_unlocked(id)?;
+                    report.changed_skill_ids.push(id.clone());
+                }
+                self.accept_jfp_deletion(remote, cloud_state, id);
+                report.pulled.push(format!("{id} (deleted)"));
+                if conflict {
+                    report.resolved.push(id.clone());
+                }
+            } else if conflict && !resurrections.contains_key(id) {
+                report.conflicts.push(id.clone());
+            } else if !conflict {
+                report.skipped.push(id.clone());
+            }
+        }
+        Ok(resurrections)
+    }
+
+    fn record_jfp_delete_conflict(
+        &mut self,
+        remote: &RemoteConfig,
+        tombstone: &JfpSkillTombstone,
+        local_hash: Option<String>,
+    ) {
+        let entry = self
+            .state
+            .skill_states
+            .entry(tombstone.ms_skill_id.clone())
+            .or_insert_with(|| SkillSyncState {
+                skill_id: tombstone.ms_skill_id.clone(),
+                local_hash: None,
+                remote_hashes: HashMap::new(),
+                local_modified: None,
+                remote_modified: HashMap::new(),
+                status: SkillSyncStatus::Conflict,
+                last_modified_by: None,
+            });
+        if let Some(hash) = local_hash {
+            entry.local_hash = Some(hash);
+        }
+        if let Ok(deleted_at) = DateTime::parse_from_rfc3339(&tombstone.deleted_at) {
+            entry
+                .remote_modified
+                .insert(remote.name.clone(), deleted_at.with_timezone(&Utc));
+        }
+        entry.status = SkillSyncStatus::Conflict;
+    }
+
+    fn accept_jfp_deletion(
+        &mut self,
+        remote: &RemoteConfig,
+        cloud_state: &mut JfpCloudState,
+        id: &str,
+    ) {
+        cloud_state.pending_tombstones.remove(id);
+        cloud_state.skill_revisions.remove(id);
+        cloud_state.pending_queue.retain(|change| change.skill_id != id);
+        if let Some(mut entry) = self.state.skill_states.remove(id) {
+            entry.remote_hashes.remove(&remote.name);
+            entry.remote_modified.remove(&remote.name);
+            entry.local_hash = None;
+            entry.local_modified = None;
+            // Other remotes still need to observe this local deletion.
+            if !entry.remote_hashes.is_empty() {
+                entry.status = SkillSyncStatus::LocalAhead;
+                self.state.skill_states.insert(id.to_string(), entry);
+            }
+        }
+    }
+
     fn jfp_push_changes(
         &mut self,
         client: &mut JfpCloudClient,
@@ -883,6 +1103,7 @@ impl SyncEngine {
         cloud_state: &mut JfpCloudState,
         options: &SyncOptions,
         report: &mut SyncReport,
+        resurrections: &HashMap<String, i64>,
     ) -> Result<()> {
         let filter = remote.skill_filter()?;
         // Collect skills that need pushing (including queued offline changes)
@@ -899,7 +1120,7 @@ impl SyncEngine {
         };
         let mut queued_ids = HashSet::new();
 
-        for pending in queued {
+        for mut pending in queued {
             queued_ids.insert(pending.skill_id.clone());
             if !filter.matches(&pending.skill_id) {
                 // Excluding a skill pauses its queued work; it does not discard
@@ -907,6 +1128,16 @@ impl SyncEngine {
                 report.skipped.push(pending.skill_id.clone());
                 next_pending.push(pending);
                 continue;
+            }
+            if cloud_state.pending_tombstones.contains_key(&pending.skill_id) {
+                if let Some(revision) = resurrections.get(&pending.skill_id) {
+                    pending.change_type = JfpChangeType::Update;
+                    pending.base_revision_id = Some(*revision);
+                } else {
+                    report.skipped.push(pending.skill_id.clone());
+                    next_pending.push(pending);
+                    continue;
+                }
             }
 
             let item = match pending.change_type {
@@ -974,10 +1205,19 @@ impl SyncEngine {
             if queued_ids.contains(skill_id) {
                 continue;
             }
+            if cloud_state.pending_tombstones.contains_key(skill_id)
+                && !resurrections.contains_key(skill_id)
+            {
+                report.skipped.push(skill_id.clone());
+                continue;
+            }
 
             // Check if skill has changed since last sync
             let local_state = self.state.skill_states.get(skill_id);
-            let base_revision = cloud_state.skill_revisions.get(skill_id).copied();
+            let base_revision = resurrections
+                .get(skill_id)
+                .or_else(|| cloud_state.skill_revisions.get(skill_id))
+                .copied();
 
             // Read current skill
             let spec = match self.git.read_skill(skill_id) {
@@ -1007,7 +1247,7 @@ impl SyncEngine {
                 .and_then(|s| s.remote_hashes.get(&remote.name))
                 .map(|h| h.as_str());
 
-            if remote_hash == Some(&current_hash) {
+            if remote_hash == Some(&current_hash) && !resurrections.contains_key(skill_id) {
                 // Already synced
                 continue;
             }
@@ -1176,6 +1416,14 @@ impl SyncEngine {
                         } else {
                             report.pushed.push(skill_id.clone());
 
+                            if resurrections.contains_key(skill_id) {
+                                cloud_state.pending_tombstones.remove(skill_id);
+                                // The prior revision names the deleted content,
+                                // not the just-accepted resurrection.
+                                cloud_state.skill_revisions.remove(skill_id);
+                                report.resolved.push(skill_id.clone());
+                            }
+
                             // Update revision tracking
                             if let Some(rev) = result.revision_id {
                                 cloud_state.skill_revisions.insert(skill_id.clone(), rev);
@@ -1208,6 +1456,11 @@ impl SyncEngine {
                     }
                     JfpPushStatus::Skipped => {
                         report.skipped.push(skill_id.clone());
+                        if resurrections.contains_key(skill_id) {
+                            // A skipped upload is not an acknowledgement that
+                            // this deletion was replaced by our local version.
+                            report.conflicts.push(skill_id.clone());
+                        }
                     }
                     JfpPushStatus::Conflict => {
                         report.conflicts.push(skill_id.clone());

@@ -1464,6 +1464,8 @@ fn test_sync_keeps_a_skill_it_cannot_tombstone() -> Result<()> {
 struct JfpService {
     port: u16,
     pushed: Arc<Mutex<Vec<Value>>>,
+    changes: Arc<Mutex<Value>>,
+    push_result: Arc<Mutex<(&'static str, Option<i64>)>>,
 }
 
 impl JfpService {
@@ -1480,12 +1482,29 @@ impl JfpService {
         let port = listener.local_addr().expect("service address").port();
         let pushed = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&pushed);
+        let changes = Arc::new(Mutex::new(changes));
+        let responses = Arc::clone(&changes);
+        let push_result = Arc::new(Mutex::new(("applied", None)));
+        let result = Arc::clone(&push_result);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                answer_jfp_request(stream, &log, &changes);
+                answer_jfp_request(stream, &log, &responses, &result);
             }
         });
-        Self { port, pushed }
+        Self {
+            port,
+            pushed,
+            changes,
+            push_result,
+        }
+    }
+
+    fn set_changes(&self, changes: Value) {
+        *self.changes.lock().expect("cloud changes") = changes;
+    }
+
+    fn set_push_result(&self, status: &'static str, revision: Option<i64>) {
+        *self.push_result.lock().expect("cloud push result") = (status, revision);
     }
 
     fn deleted(&self) -> Vec<String> {
@@ -1502,7 +1521,12 @@ impl JfpService {
     }
 }
 
-fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>, changes: &Value) {
+fn answer_jfp_request(
+    mut stream: TcpStream,
+    log: &Mutex<Vec<Value>>,
+    changes: &Mutex<Value>,
+    push_result: &Mutex<(&str, Option<i64>)>,
+) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone service stream"));
     let mut request_line = String::new();
     reader.read_line(&mut request_line).expect("request line");
@@ -1537,13 +1561,20 @@ fn answer_jfp_request(mut stream: TcpStream, log: &Mutex<Vec<Value>>, changes: &
             "capabilities": {},
             "device": request["device"],
         }),
-        "/changes" => changes.clone(),
+        "/changes" => changes.lock().expect("cloud changes").clone(),
         "/push" => {
             let items = request["items"].as_array().expect("push items");
             log.lock().expect("push log").extend(items.iter().cloned());
+            let (status, revision) = *push_result.lock().expect("cloud push result");
             let results: Vec<Value> = items
                 .iter()
-                .map(|item| json!({ "msSkillId": item["msSkillId"], "status": "applied" }))
+                .map(|item| {
+                    json!({
+                        "msSkillId": item["msSkillId"],
+                        "status": status,
+                        "revisionId": revision,
+                    })
+                })
                 .collect();
             json!({ "serverTime": now, "results": results })
         }
@@ -1625,6 +1656,195 @@ fn set_cloud_selection(fixture: &E2EFixture, include: &[&str], exclude: &[&str])
         .map(|pattern| (*pattern).to_string())
         .collect();
     config.save_to(&path)
+}
+
+fn synced_cloud_fixture(scenario: &str) -> Result<(E2EFixture, JfpService)> {
+    let (mut fixture, service) = jfp_fixture(scenario)?;
+    fixture.create_skill("alpha-notes", SKILL_ALPHA)?;
+    fixture.create_skill("beta-notes", SKILL_BETA)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index cloud fixture");
+    let synced = sync_cloud(&mut fixture, &["--push-only"]);
+    fixture.assert_success(&synced, "establish common cloud versions");
+    service.pushed.lock().unwrap().clear();
+    Ok((fixture, service))
+}
+
+fn cloud_deletion_page(fixture: &E2EFixture) -> Result<Value> {
+    let state = ms::sync::SyncState::load(&fixture.ms_root)?;
+    Ok(json!({
+        "serverTime": "2026-10-31T00:00:00Z",
+        "nextCursor": { "value": "after-alpha-deletion" },
+        "etag": "after-alpha-deletion",
+        "hasMore": false,
+        "skills": [],
+        "tombstones": [{
+            "msSkillId": "alpha-notes",
+            "deletedAt": "2026-10-31T00:00:00Z",
+            "contentHash": state.skill_states["alpha-notes"].remote_hashes["cloud"],
+            "revisionId": 31,
+        }],
+    }))
+}
+
+fn cloud_after_deletion() -> Value {
+    json!({
+        "serverTime": "2026-10-31T00:00:01Z",
+        "nextCursor": { "value": "after-alpha-deletion" },
+        "etag": "after-alpha-deletion",
+        "hasMore": false,
+        "skills": [],
+        "tombstones": [],
+    })
+}
+
+fn configure_cloud_resolution(fixture: &mut E2EFixture, strategy: &str) {
+    let output = run_in_home(
+        fixture,
+        &[
+            "--robot", "conflicts", "resolve", "alpha-notes", "--strategy", strategy,
+        ],
+        &[],
+    );
+    fixture.assert_success(&output, "configure cloud conflict strategy");
+}
+
+#[test]
+fn test_cloud_delete_modify_conflict_survives_cursor_and_queued_upload() -> Result<()> {
+    let (mut fixture, service) = synced_cloud_fixture("sync_cloud_delete_modify_retry")?;
+    service.set_changes(cloud_deletion_page(&fixture)?);
+    fixture.create_skill("alpha-notes", &SKILL_ALPHA.replace("Alpha content", "localnebula content"))?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "publish local edit after cloud sync");
+    let spec_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
+    let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+    let mut cloud: ms::sync::jfp::JfpCloudState =
+        serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    cloud.pending_queue.push(ms::sync::jfp::JfpPendingChange {
+        skill_id: "alpha-notes".into(),
+        change_type: ms::sync::jfp::JfpChangeType::Update,
+        content_hash: "queued-offline-edit".into(),
+        queued_at: "2026-10-31T00:00:00Z".into(),
+        base_revision_id: Some(3),
+    });
+    fs::write(&cloud_path, serde_json::to_vec_pretty(&cloud)?)?;
+
+    let output = sync_cloud(&mut fixture, &[]);
+    fixture.assert_success(&output, "retain cloud delete/modify conflict");
+    assert_eq!(output.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
+    assert!(service.pushed.lock().unwrap().is_empty(), "a queued edit must not silently undo the remote deletion");
+    assert_search_ids(&mut fixture, "localnebula", &["alpha-notes"]);
+    let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    assert_eq!(cloud["lastCursor"], "after-alpha-deletion");
+    assert_eq!(cloud["pendingTombstones"]["alpha-notes"]["revisionId"], 31);
+    assert_eq!(cloud["pendingQueue"].as_array().unwrap().len(), 1);
+    let listed = run_in_home(&mut fixture, &["--robot", "conflicts", "list"], &[]);
+    fixture.assert_success(&listed, "list persisted deletion conflict");
+    assert_eq!(listed.json()["conflicts"], json!(["alpha-notes"]));
+
+    // The server has advanced and no longer sends the deletion. A new process
+    // must still find it, and a dry run must not acknowledge or publish it.
+    service.set_changes(cloud_after_deletion());
+    let retry = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(&retry, "replay held deletion without a new remote event");
+    assert_eq!(retry.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    configure_cloud_resolution(&mut fixture, "prefer-remote");
+    let cloud_before = fs::read(&cloud_path)?;
+    let state_before = fs::read(fixture.ms_root.join("sync/state.json"))?;
+    let preview = sync_cloud(&mut fixture, &["--force", "--pull-only", "--dry-run"]);
+    fixture.assert_success(&preview, "preview accepting cloud deletion");
+    assert_eq!(fs::read(&cloud_path)?, cloud_before);
+    assert_eq!(fs::read(fixture.ms_root.join("sync/state.json"))?, state_before);
+    assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
+
+    let resolved = sync_cloud(&mut fixture, &["--force", "--pull-only"]);
+    fixture.assert_success(&resolved, "accept previously held cloud deletion");
+    assert_eq!(resolved.json()["reports"][0]["resolved"], json!(["alpha-notes"]));
+    assert!(!local_spec(&fixture, "alpha-notes").exists());
+    assert!(local_spec(&fixture, "beta-notes").exists());
+    assert_search_ids(&mut fixture, "localnebula", &[]);
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("alpha-notes")?.is_none());
+    let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    assert!(cloud["pendingTombstones"].as_object().unwrap().is_empty());
+    assert_eq!(cloud["pendingQueue"], json!([]));
+    assert!(service.pushed.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn test_cloud_deleted_skill_requires_allowed_and_acknowledged_resurrection() -> Result<()> {
+    let (mut fixture, service) = synced_cloud_fixture("sync_cloud_delete_modify_keep_local")?;
+    service.set_changes(cloud_deletion_page(&fixture)?);
+    fixture.create_skill("alpha-notes", &SKILL_ALPHA.replace("Alpha content", "localcomet content"))?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "publish local edit");
+    let spec_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
+    let output = sync_cloud(&mut fixture, &[]);
+    fixture.assert_success(&output, "hold deletion and unqueued upload");
+    assert_eq!(output.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert!(service.pushed.lock().unwrap().is_empty());
+
+    service.set_changes(cloud_after_deletion());
+    configure_cloud_resolution(&mut fixture, "prefer-local");
+    let blocked = sync_cloud(&mut fixture, &["--force", "--pull-only"]);
+    fixture.assert_success(&blocked, "keep-local respects pull-only direction");
+    assert_eq!(blocked.json()["reports"][0]["resolved"], json!([]));
+    assert_eq!(blocked.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    assert!(service.pushed.lock().unwrap().is_empty());
+    let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+
+    service.set_push_result("conflict", None);
+    let rejected = sync_cloud(&mut fixture, &["--force"]);
+    fixture.assert_success(&rejected, "preserve deletion when conditional resurrection conflicts");
+    assert_eq!(rejected.json()["reports"][0]["resolved"], json!([]));
+    assert_eq!(rejected.json()["reports"][0]["conflicts"], json!(["alpha-notes"]));
+    let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    assert_eq!(cloud["pendingTombstones"]["alpha-notes"]["revisionId"], 31);
+    {
+        let pushed = service.pushed.lock().unwrap();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0]["msSkillId"], "alpha-notes");
+        assert_eq!(pushed[0]["baseRevisionId"], 31);
+        assert_ne!(pushed[0]["deleted"], true);
+    }
+
+    service.set_push_result("applied", Some(32));
+    let applied = sync_cloud(&mut fixture, &["--force"]);
+    fixture.assert_success(&applied, "conditionally restore local version to cloud");
+    assert_eq!(applied.json()["reports"][0]["resolved"], json!(["alpha-notes"]));
+    assert_eq!(applied.json()["reports"][0]["conflicts"], json!([]));
+    assert_eq!(fs::read(local_spec(&fixture, "alpha-notes"))?, spec_before);
+    let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    assert!(cloud["pendingTombstones"].as_object().unwrap().is_empty());
+    assert_eq!(cloud["skillRevisions"]["alpha-notes"], 32);
+    Ok(())
+}
+
+#[test]
+fn test_cloud_deletion_cannot_overwrite_unreadable_local_package_even_when_forced() -> Result<()> {
+    let (mut fixture, service) = synced_cloud_fixture("sync_cloud_delete_unreadable")?;
+    service.set_changes(cloud_deletion_page(&fixture)?);
+    configure_cloud_resolution(&mut fixture, "prefer-remote");
+    let path = local_spec(&fixture, "alpha-notes");
+    let committed = fs::read(&path)?;
+    fs::write(&path, "{ unreadable local edit")?;
+    let output = sync_cloud(&mut fixture, &["--force", "--pull-only"]);
+    assert!(!output.success, "an unreadable local package must hold the deletion");
+    assert_eq!(fs::read_to_string(&path)?, "{ unreadable local edit");
+    assert!(ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?.get_skill("alpha-notes")?.is_some());
+    let cloud_path = fixture.ms_root.join("sync/jfp-cloud/cloud.json");
+    let cloud: Value = serde_json::from_str(&fs::read_to_string(&cloud_path)?)?;
+    assert_eq!(cloud["pendingTombstones"]["alpha-notes"]["revisionId"], 31);
+
+    fs::write(&path, committed)?;
+    service.set_changes(cloud_after_deletion());
+    let retry = sync_cloud(&mut fixture, &["--pull-only"]);
+    fixture.assert_success(&retry, "propagate unchanged deletion after local repair");
+    assert!(!path.exists());
+    assert!(local_spec(&fixture, "beta-notes").exists());
+    Ok(())
 }
 
 #[test]
@@ -1773,6 +1993,9 @@ fn test_cloud_selection_filters_incoming_content_and_tombstones() -> Result<()> 
     fixture.create_skill("beta-notes", SKILL_BETA)?;
     let indexed = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&indexed, "index");
+    let synced = sync_cloud(&mut fixture, &["--push-only"]);
+    fixture.assert_success(&synced, "establish base before receiving remote deletion");
+    service.pushed.lock().unwrap().clear();
     let alpha_before = fs::read(local_spec(&fixture, "alpha-notes"))?;
     set_cloud_selection(&fixture, &["*-notes"], &["alpha-*"])?;
     let output = sync_cloud(&mut fixture, &["--pull-only"]);

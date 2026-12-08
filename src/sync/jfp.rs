@@ -292,6 +292,11 @@ pub struct JfpCloudState {
     pub skill_revisions: HashMap<String, i64>,
     #[serde(default)]
     pub pending_queue: Vec<JfpPendingChange>,
+    /// Remote deletions that have not yet been accepted locally. These travel
+    /// with the pull cursor so a delete/modify conflict survives incremental
+    /// responses that no longer contain the original tombstone.
+    #[serde(default)]
+    pub pending_tombstones: HashMap<String, JfpSkillTombstone>,
 }
 
 /// Revision IDs and pending edits belong to one configured cloud destination.

@@ -1403,7 +1403,7 @@ fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
         rollback_moves(&mut staged.moves).map_err(|rollback| {
             MsError::TransactionFailed(format!(
                 "restore failed ({error}); rollback needs recovery ({rollback}); see {}",
-                journal.display()
+                ms_root.join("restore.pending.json").display()
             ))
         })?;
         sync_restore_parents(&staged.moves)?;
