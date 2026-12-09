@@ -1394,6 +1394,104 @@ required = true
 }
 
 #[test]
+fn test_mcp_outcomes_close_experiment_trials_without_duplicate_evidence() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_experiment_trial_outcomes")?;
+    let created = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "create",
+        "rust-error-handling",
+        "--variant",
+        "control",
+        "--variant",
+        "treatment",
+        "--strategy",
+        "bandit",
+    ]);
+    fixture.assert_success(&created, "create experiment");
+    let experiment = created.json()["experiment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut receipts = Vec::new();
+    for variant in ["control", "treatment"] {
+        let loaded = fixture.run_ms(&[
+            "--robot",
+            "experiment",
+            "load",
+            &experiment,
+            "--variant",
+            variant,
+            "--session",
+            "experiment-agent",
+            "--full",
+        ]);
+        fixture.assert_success(&loaded, "disclose trial through CLI");
+        receipts.push(
+            loaded.json()["data"]["usage_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let explicit = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &receipts[0],
+        "--session",
+        "experiment-agent",
+        "--metric",
+        "task_success=true",
+    ]);
+    fixture.assert_success(&explicit, "record compatible explicit metric");
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let conflict = client.call_tool(
+        "outcome",
+        json!({
+            "skill_id": "rust-error-handling", "success": false,
+            "usage_id": receipts[0], "session_id": "experiment-agent",
+        }),
+    )?;
+    assert!(conflict.tool_is_error(), "{}", conflict.raw);
+    for (receipt, success) in [(&receipts[0], true), (&receipts[1], false)] {
+        for replayed in [false, true] {
+            let response = client.call_tool(
+                "outcome",
+                json!({
+                    "skill_id": "rust-error-handling", "success": success,
+                    "usage_id": receipt, "session_id": "experiment-agent",
+                }),
+            )?;
+            assert!(!response.tool_is_error(), "{}", response.raw);
+            let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+            assert_eq!(payload["replayed"], replayed);
+        }
+    }
+    client.kill();
+    for (command, field) in [("status", "variants"), ("assign", "allocation_stats")] {
+        let output = fixture.run_ms(&["--robot", "experiment", command, &experiment]);
+        fixture.assert_success(&output, "observe outcomes reported through MCP");
+        let payload = output.json();
+        for (id, successes) in [("control", 1), ("treatment", 0)] {
+            let stat = payload[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|stat| stat["id"] == id)
+                .unwrap();
+            assert_eq!(stat["outcomes"], 1, "one observation per actual trial");
+            assert_eq!(stat["successes"], successes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn test_mcp_receipts_isolate_sessions_and_target_delayed_feedback() -> Result<()> {
     fn payload(response: McpResponse) -> Value {
         assert!(!response.tool_is_error(), "{}", response.raw);

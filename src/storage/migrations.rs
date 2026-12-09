@@ -4,7 +4,7 @@ use crate::storage::conn::Connection;
 
 use crate::error::{MsError, Result};
 
-const MIGRATIONS: [&str; 16] = [
+const MIGRATIONS: [&str; 17] = [
     include_str!("../../migrations/001_initial_schema.sql"),
     include_str!("../../migrations/002_add_fts.sql"),
     include_str!("../../migrations/003_add_vectors.sql"),
@@ -21,6 +21,7 @@ const MIGRATIONS: [&str; 16] = [
     include_str!("../../migrations/014_add_skill_origins.sql"),
     include_str!("../../migrations/015_add_usage_receipts.sql"),
     include_str!("../../migrations/016_add_rule_observations.sql"),
+    include_str!("../../migrations/017_add_experiment_trial_receipts.sql"),
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -117,8 +118,63 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_16() {
-        assert_eq!(SCHEMA_VERSION, 16);
+    fn schema_version_is_17() {
+        assert_eq!(SCHEMA_VERSION, 17);
+    }
+
+    #[test]
+    fn experiment_trial_migration_preserves_unknown_reports_and_enforces_one_report_per_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = version_fifteen_database(&dir.path().join("experiment-migration.db"));
+        apply_migration(&conn, 16, MIGRATIONS[15]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO skill_experiments
+             (id, skill_id, variants_json, allocation_json, status, started_at)
+             VALUES ('experiment', 'survivor', '[]', '{}', 'running', '2026-01-02');
+             INSERT INTO skill_experiment_events
+             (id, experiment_id, variant_id, event_type, metrics_json, created_at)
+             VALUES ('legacy-a', 'experiment', 'control', 'outcome', '{\"task_success\":true}', '2026-01-03');
+             INSERT INTO skill_experiment_events
+             (id, experiment_id, variant_id, event_type, metrics_json, created_at)
+             VALUES ('legacy-b', 'experiment', 'control', 'outcome', '{\"task_success\":false}', '2026-01-04');",
+        ).unwrap();
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            count_via_query(
+                &conn,
+                "SELECT count(*) FROM skill_experiment_events WHERE usage_receipt_id IS NULL"
+            ),
+            2
+        );
+        conn.execute_batch(
+            "INSERT INTO skill_experiment_events
+             (id, experiment_id, variant_id, event_type, created_at, usage_receipt_id)
+             VALUES ('bound', 'experiment', 'control', 'outcome', '2026-01-05', 'retained-receipt');",
+        ).unwrap();
+        assert!(conn.execute_batch(
+            "INSERT INTO skill_experiment_events
+             (id, experiment_id, variant_id, event_type, created_at, usage_receipt_id)
+             VALUES ('duplicate', 'experiment', 'control', 'outcome', '2026-01-06', 'retained-receipt');",
+        ).is_err(), "one receipt cannot acquire a second metric report");
+        assert!(conn.execute_batch(
+            "INSERT INTO skill_experiment_events
+             (id, experiment_id, variant_id, event_type, created_at, usage_receipt_id)
+             VALUES ('missing', 'experiment', 'control', 'outcome', '2026-01-06', 'missing-receipt');",
+        ).is_err(), "a bound report must reference an actual receipt");
+        conn.execute_batch(
+            "INSERT INTO skill_experiment_events
+             (id, experiment_id, variant_id, event_type, created_at)
+             VALUES ('assignment', 'experiment', 'control', 'assign', '2026-01-06');",
+        )
+        .unwrap();
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            count_via_query(
+                &conn,
+                "SELECT count(*) FROM skill_experiment_events WHERE usage_receipt_id IS NULL"
+            ),
+            3
+        );
     }
 
     #[test]
@@ -137,7 +193,7 @@ mod tests {
              PRAGMA user_version = 14;",
         ).unwrap();
 
-        assert_eq!(run_migrations(&conn).unwrap(), 16);
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(
             count_via_query(
                 &conn,
@@ -149,7 +205,7 @@ mod tests {
             count_via_query(&conn, "SELECT count(*) FROM skill_usage_receipts"),
             0
         );
-        assert_eq!(run_migrations(&conn).unwrap(), 16);
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(
             count_via_query(&conn, "SELECT count(*) FROM skill_usage_receipts"),
             0
@@ -178,7 +234,7 @@ mod tests {
              PRAGMA user_version = 15;",
         ).unwrap();
 
-        assert_eq!(run_migrations(&conn).unwrap(), 16);
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(
             count_via_query(
                 &conn,
@@ -200,7 +256,7 @@ mod tests {
             ),
             1,
         );
-        assert_eq!(run_migrations(&conn).unwrap(), 16);
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
     }
 
     fn version_fifteen_database(path: &std::path::Path) -> Connection {
@@ -272,8 +328,8 @@ mod tests {
 
         let reopened = Connection::open(path.to_string_lossy().into_owned()).unwrap();
         assert_rule_migration_rolled_back(&reopened);
-        assert_eq!(run_migrations(&reopened).unwrap(), 16);
-        assert_eq!(get_user_version(&reopened), 16);
+        assert_eq!(run_migrations(&reopened).unwrap(), SCHEMA_VERSION);
+        assert_eq!(get_user_version(&reopened), SCHEMA_VERSION);
         assert_eq!(
             count_via_query(
                 &reopened,
@@ -306,8 +362,8 @@ mod tests {
 
         let reopened = Connection::open(path.to_string_lossy().into_owned()).unwrap();
         assert_rule_migration_rolled_back(&reopened);
-        assert_eq!(run_migrations(&reopened).unwrap(), 16);
-        assert_eq!(get_user_version(&reopened), 16);
+        assert_eq!(run_migrations(&reopened).unwrap(), SCHEMA_VERSION);
+        assert_eq!(get_user_version(&reopened), SCHEMA_VERSION);
     }
 
     #[test]

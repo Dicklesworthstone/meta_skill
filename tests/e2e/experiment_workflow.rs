@@ -3,7 +3,7 @@
 //! Covers experiment creation, variant definition, traffic allocation,
 //! metrics collection, result analysis, and experiment conclusion.
 
-use super::fixture::E2EFixture;
+use super::fixture::{CommandOutput, E2EFixture};
 use ms::error::Result;
 
 // =============================================================================
@@ -97,6 +97,484 @@ fn create_experiment(fixture: &mut E2EFixture) -> Result<String> {
         .to_string();
     println!("[VERIFY] Created experiment: {}", experiment_id);
     Ok(experiment_id)
+}
+
+fn load_trial(fixture: &mut E2EFixture, experiment: &str, variant: &str) -> String {
+    let output = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "load",
+        experiment,
+        "--variant",
+        variant,
+        "--session",
+        "trial-agent",
+        "--full",
+    ]);
+    fixture.assert_success(&output, "load experiment trial");
+    output.json()["data"]["usage_id"]
+        .as_str()
+        .expect("tracked trial receipt")
+        .to_owned()
+}
+
+fn record_trial(
+    fixture: &mut E2EFixture,
+    experiment: &str,
+    variant: &str,
+    metric: &str,
+) -> CommandOutput {
+    let usage = load_trial(fixture, experiment, variant);
+    fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        experiment,
+        variant,
+        "--usage",
+        &usage,
+        "--session",
+        "trial-agent",
+        "--metric",
+        metric,
+    ])
+}
+
+fn assert_trial_counts(stats: &serde_json::Value, variant: &str, outcomes: u64, successes: u64) {
+    let actual = stats
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stat| stat["id"] == variant)
+        .expect("variant statistics");
+    assert_eq!(actual["outcomes"], outcomes, "{variant} outcomes");
+    assert_eq!(actual["successes"], successes, "{variant} successes");
+}
+
+#[test]
+fn test_ordinary_outcomes_feed_experiment_status_and_allocation_once() -> Result<()> {
+    let mut fixture = setup_experiment_fixture("experiment_ordinary_outcomes")?;
+    let created = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "create",
+        "rust-error-handling",
+        "--variant",
+        "control",
+        "--variant",
+        "concise",
+        "--strategy",
+        "bandit",
+    ]);
+    fixture.assert_success(&created, "create bandit experiment");
+    let experiment = created.json()["experiment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let control = load_trial(&mut fixture, &experiment, "control");
+    let direct = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--experiment-id",
+        &experiment,
+        "--variant-id",
+        "concise",
+        "--session",
+        "trial-agent",
+        "--full",
+    ]);
+    fixture.assert_success(&direct, "direct attributed skill load");
+    let concise = direct.json()["data"]["usage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _pending = load_trial(&mut fixture, &experiment, "control");
+    for (usage, flag) in [(&control, "--success"), (&concise, "--failure")] {
+        for replayed in [false, true] {
+            let output = fixture.run_ms(&[
+                "--robot",
+                "outcome",
+                "rust-error-handling",
+                flag,
+                "--usage",
+                usage,
+                "--session",
+                "trial-agent",
+            ]);
+            fixture.assert_success(&output, "ordinary receipt outcome");
+            assert_eq!(output.json()["replayed"], replayed);
+        }
+    }
+    let status = fixture.run_ms(&["--robot", "experiment", "status", &experiment]);
+    fixture.assert_success(&status, "receipt-backed experiment status");
+    let status = status.json();
+    assert_eq!(status["metric"], "task_success");
+    assert_eq!(status["unattributed_outcomes"], 0);
+    assert_trial_counts(&status["variants"], "control", 1, 1);
+    assert_trial_counts(&status["variants"], "concise", 1, 0);
+
+    // Inspect the exact evidence supplied to Thompson sampling, independent
+    // of the random draw. An unobserved load and retries contribute nothing.
+    let selected = fixture.run_ms(&["--robot", "experiment", "assign", &experiment]);
+    fixture.assert_success(&selected, "allocate from actual outcomes");
+    let selected = selected.json();
+    assert_trial_counts(&selected["allocation_stats"], "control", 1, 1);
+    assert_trial_counts(&selected["allocation_stats"], "concise", 1, 0);
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "load",
+        &experiment,
+        "--session",
+        "trial-agent",
+        "--full",
+    ]);
+    fixture.assert_success(&loaded, "load allocated variant");
+    assert_trial_counts(
+        &loaded.json()["experiment"]["allocation_stats"],
+        "control",
+        1,
+        1,
+    );
+    assert_trial_counts(
+        &loaded.json()["experiment"]["allocation_stats"],
+        "concise",
+        1,
+        0,
+    );
+
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(
+        db.list_skill_experiment_events(&experiment)?
+            .iter()
+            .all(|event| event.event_type != "outcome"),
+        "ordinary outcomes require no duplicate event write"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_experiment_metrics_require_owned_receipts_and_converge_with_outcomes() -> Result<()> {
+    let mut fixture = setup_experiment_fixture("experiment_owned_metrics")?;
+    let experiment = create_experiment(&mut fixture)?;
+    let other = create_experiment(&mut fixture)?;
+    let usage = load_trial(&mut fixture, &experiment, "control");
+    for (owner, variant, receipt, session) in [
+        (other.as_str(), "control", usage.as_str(), "trial-agent"),
+        (
+            experiment.as_str(),
+            "concise",
+            usage.as_str(),
+            "trial-agent",
+        ),
+        (
+            experiment.as_str(),
+            "control",
+            usage.as_str(),
+            "another-agent",
+        ),
+        (
+            experiment.as_str(),
+            "control",
+            "missing-receipt",
+            "trial-agent",
+        ),
+    ] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "experiment",
+            "record",
+            owner,
+            variant,
+            "--usage",
+            receipt,
+            "--session",
+            session,
+            "--metric",
+            "task_success=true",
+        ]);
+        assert!(!output.success, "wrong trial ownership must be rejected");
+    }
+    let missing = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--metric",
+        "task_success=true",
+    ]);
+    assert!(!missing.success, "a label alone is not trial evidence");
+
+    let ordinary_load = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "rust-error-handling",
+        "--session",
+        "trial-agent",
+        "--full",
+    ]);
+    fixture.assert_success(&ordinary_load, "load without experiment attribution");
+    let ordinary_usage = ordinary_load.json()["data"]["usage_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let not_a_trial = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &ordinary_usage,
+        "--session",
+        "trial-agent",
+        "--metric",
+        "task_success=true",
+    ]);
+    assert!(
+        !not_a_trial.success,
+        "an unrelated load cannot be relabeled as a trial"
+    );
+
+    let recorded = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &usage,
+        "--session",
+        "trial-agent",
+        "--metric",
+        "task_success=true",
+        "--metric",
+        "reviewed=true",
+    ]);
+    fixture.assert_success(&recorded, "record exact trial metrics");
+    let recorded = recorded.json();
+    assert_eq!(recorded["event"]["usage_receipt_id"], usage);
+    assert_eq!(recorded["event"]["session_id"], "trial-agent");
+    assert_eq!(recorded["replayed"], false);
+    let retried = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &usage,
+        "--session",
+        "trial-agent",
+        "--metric",
+        "reviewed=true",
+        "--metric",
+        "task_success=true",
+    ]);
+    fixture.assert_success(&retried, "retry with reordered metrics");
+    assert_eq!(retried.json()["event"]["id"], recorded["event"]["id"]);
+    assert_eq!(retried.json()["replayed"], true);
+    let changed = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &usage,
+        "--session",
+        "trial-agent",
+        "--metric",
+        "reviewed=false",
+        "--metric",
+        "task_success=true",
+    ]);
+    assert!(
+        !changed.success,
+        "a retry cannot replace previously recorded metrics"
+    );
+
+    let journal = fixture.ms_root.join("pending-feedback.json");
+    let before = std::fs::read(&journal)?;
+    let conflicting = fixture.run_ms(&[
+        "--robot",
+        "outcome",
+        "rust-error-handling",
+        "--failure",
+        "--usage",
+        &usage,
+        "--session",
+        "trial-agent",
+    ]);
+    assert!(
+        !conflicting.success,
+        "ordinary outcomes must agree with task_success"
+    );
+    assert_eq!(
+        std::fs::read(&journal)?,
+        before,
+        "reject before preparing a learning journal"
+    );
+    let matching = fixture.run_ms(&[
+        "--robot",
+        "outcome",
+        "rust-error-handling",
+        "--success",
+        "--usage",
+        &usage,
+        "--session",
+        "trial-agent",
+    ]);
+    fixture.assert_success(&matching, "matching observation still learns normally");
+    let second = load_trial(&mut fixture, &experiment, "control");
+    let outcome = fixture.run_ms(&[
+        "--robot",
+        "outcome",
+        "rust-error-handling",
+        "--failure",
+        "--usage",
+        &second,
+        "--session",
+        "trial-agent",
+    ]);
+    fixture.assert_success(&outcome, "record ordinary outcome first");
+    let conflicting = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &second,
+        "--session",
+        "trial-agent",
+        "--metric",
+        "task_success=true",
+    ]);
+    assert!(
+        !conflicting.success,
+        "metrics must agree with an existing ordinary outcome"
+    );
+    let matching = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "record",
+        &experiment,
+        "control",
+        "--usage",
+        &second,
+        "--session",
+        "trial-agent",
+        "--metric",
+        "task_success=false",
+    ]);
+    fixture.assert_success(&matching, "attach matching trial metrics");
+    let status = fixture.run_ms(&["--robot", "experiment", "status", &experiment]);
+    fixture.assert_success(
+        &status,
+        "one observation per receipt across reporting paths",
+    );
+    assert_trial_counts(&status.json()["variants"], "control", 2, 1);
+    Ok(())
+}
+
+#[test]
+fn test_experiment_unknown_and_unbound_reports_provide_no_trial_evidence() -> Result<()> {
+    let mut fixture = setup_experiment_fixture("experiment_unknown_outcomes")?;
+    let experiment = create_experiment(&mut fixture)?;
+    let unknown = record_trial(&mut fixture, &experiment, "control", "task_success=unknown");
+    fixture.assert_success(&unknown, "retain unknown metric without inventing failure");
+    {
+        let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        for variant in ["control", "concise"] {
+            db.record_skill_experiment_event(
+                &experiment,
+                variant,
+                "outcome",
+                Some("{\"task_success\":true}"),
+                None,
+                None,
+            )?;
+        }
+    }
+    let status = fixture.run_ms(&["--robot", "experiment", "status", &experiment]);
+    fixture.assert_success(&status, "exclude unknown and unbound reports");
+    let status = status.json();
+    assert_eq!(status["unattributed_outcomes"], 2);
+    assert_trial_counts(&status["variants"], "control", 0, 0);
+    assert_trial_counts(&status["variants"], "concise", 0, 0);
+    Ok(())
+}
+
+#[test]
+fn test_delayed_experiment_receipts_survive_source_changes_and_conclusion() -> Result<()> {
+    let mut fixture = setup_experiment_fixture("experiment_delayed_trials")?;
+    let experiment = create_experiment(&mut fixture)?;
+    let control = load_trial(&mut fixture, &experiment, "control");
+    let concise = load_trial(&mut fixture, &experiment, "concise");
+    let concluded = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "conclude",
+        &experiment,
+        "--winner",
+        "control",
+    ]);
+    fixture.assert_success(&concluded, "conclude before delayed observations arrive");
+    fixture.create_skill(
+        "rust-error-handling",
+        &SKILL_FOR_EXPERIMENT.replace(
+            "Prefer `Result` over panicking",
+            "Use a revised error handling policy",
+        ),
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index edited trial source");
+    let outcome = fixture.run_ms(&[
+        "--robot",
+        "outcome",
+        "rust-error-handling",
+        "--success",
+        "--usage",
+        &control,
+        "--session",
+        "trial-agent",
+    ]);
+    fixture.assert_success(&outcome, "accept historically owned ordinary outcome");
+    for replayed in [false, true] {
+        let metrics = fixture.run_ms(&[
+            "--robot",
+            "experiment",
+            "record",
+            &experiment,
+            "concise",
+            "--usage",
+            &concise,
+            "--session",
+            "trial-agent",
+            "--metric",
+            "task_success=false",
+        ]);
+        fixture.assert_success(&metrics, "accept historically owned explicit metrics");
+        assert_eq!(metrics.json()["replayed"], replayed);
+    }
+    let status = fixture.run_ms(&["--robot", "experiment", "status", &experiment]);
+    fixture.assert_success(&status, "review final experiment evidence");
+    let status = status.json();
+    assert_eq!(status["experiment"]["status"], "concluded");
+    assert_eq!(status["winner"], "control");
+    assert_trial_counts(&status["variants"], "control", 1, 1);
+    assert_trial_counts(&status["variants"], "concise", 1, 0);
+    for command in ["assign", "load"] {
+        let output = fixture.run_ms(&["--robot", "experiment", command, &experiment]);
+        assert!(
+            !output.success,
+            "concluded experiments cannot issue new trials"
+        );
+    }
+    Ok(())
 }
 
 // =============================================================================
@@ -344,15 +822,7 @@ fn test_experiment_metrics() -> Result<()> {
 
     // Record metrics for control variant
     fixture.log_step("Record success metric for control");
-    let output = fixture.run_ms(&[
-        "--robot",
-        "experiment",
-        "record",
-        &experiment_id,
-        "control",
-        "--metric",
-        "task_success=true",
-    ]);
+    let output = record_trial(&mut fixture, &experiment_id, "control", "task_success=true");
     fixture.assert_success(&output, "record control success");
 
     fixture.log_step("checkpoint:experiment:collect");
@@ -366,42 +836,23 @@ fn test_experiment_metrics() -> Result<()> {
 
     // Record metrics for concise variant
     fixture.log_step("Record failure metric for concise");
-    let output = fixture.run_ms(&[
-        "--robot",
-        "experiment",
-        "record",
+    let output = record_trial(
+        &mut fixture,
         &experiment_id,
         "concise",
-        "--metric",
         "task_success=false",
-    ]);
+    );
     fixture.assert_success(&output, "record concise failure");
 
     // Record more metrics for statistical significance
     fixture.log_step("Record additional metrics");
     for _ in 0..3 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
-            &experiment_id,
-            "control",
-            "--metric",
-            "task_success=true",
-        ]);
+        let output = record_trial(&mut fixture, &experiment_id, "control", "task_success=true");
         fixture.assert_success(&output, "record control additional");
     }
 
     for _ in 0..2 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
-            &experiment_id,
-            "concise",
-            "--metric",
-            "task_success=true",
-        ]);
+        let output = record_trial(&mut fixture, &experiment_id, "concise", "task_success=true");
         fixture.assert_success(&output, "record concise additional");
     }
 
@@ -426,40 +877,21 @@ fn test_experiment_analyze() -> Result<()> {
     // Record enough data for analysis
     fixture.log_step("Record data for analysis");
     for _ in 0..5 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
-            &experiment_id,
-            "control",
-            "--metric",
-            "task_success=true",
-        ]);
+        let output = record_trial(&mut fixture, &experiment_id, "control", "task_success=true");
         fixture.assert_success(&output, "record control success");
     }
 
     for _ in 0..3 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
-            &experiment_id,
-            "concise",
-            "--metric",
-            "task_success=true",
-        ]);
+        let output = record_trial(&mut fixture, &experiment_id, "concise", "task_success=true");
         fixture.assert_success(&output, "record concise success");
     }
     for _ in 0..2 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
+        let output = record_trial(
+            &mut fixture,
             &experiment_id,
             "concise",
-            "--metric",
             "task_success=false",
-        ]);
+        );
         fixture.assert_success(&output, "record concise failure");
     }
 
@@ -524,15 +956,7 @@ fn test_experiment_conclude() -> Result<()> {
 
     // Record some data
     fixture.log_step("Record data before concluding");
-    let output = fixture.run_ms(&[
-        "--robot",
-        "experiment",
-        "record",
-        &experiment_id,
-        "control",
-        "--metric",
-        "task_success=true",
-    ]);
+    let output = record_trial(&mut fixture, &experiment_id, "control", "task_success=true");
     fixture.assert_success(&output, "record data");
 
     // Conclude the experiment
@@ -711,51 +1135,29 @@ fn test_experiment_full_lifecycle() -> Result<()> {
     fixture.log_step("checkpoint:experiment:collect");
     // Control: 4 success, 1 failure
     for _ in 0..4 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
-            &experiment_id,
-            "control",
-            "--metric",
-            "task_success=true",
-        ]);
+        let output = record_trial(&mut fixture, &experiment_id, "control", "task_success=true");
         fixture.assert_success(&output, "record control success");
     }
-    let output = fixture.run_ms(&[
-        "--robot",
-        "experiment",
-        "record",
+    let output = record_trial(
+        &mut fixture,
         &experiment_id,
         "control",
-        "--metric",
         "task_success=false",
-    ]);
+    );
     fixture.assert_success(&output, "record control failure");
 
     // Concise: 2 success, 3 failure
     for _ in 0..2 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
-            &experiment_id,
-            "concise",
-            "--metric",
-            "task_success=true",
-        ]);
+        let output = record_trial(&mut fixture, &experiment_id, "concise", "task_success=true");
         fixture.assert_success(&output, "record concise success");
     }
     for _ in 0..3 {
-        let output = fixture.run_ms(&[
-            "--robot",
-            "experiment",
-            "record",
+        let output = record_trial(
+            &mut fixture,
             &experiment_id,
             "concise",
-            "--metric",
             "task_success=false",
-        ]);
+        );
         fixture.assert_success(&output, "record concise failure");
     }
 

@@ -195,7 +195,11 @@ pub struct ExperimentRecordArgs {
     /// Variant ID
     pub variant_id: String,
 
-    /// Metrics to record (key=value). Repeatable.
+    /// Usage receipt from the actual experiment load
+    #[arg(long)]
+    pub usage: String,
+
+    /// Complete metrics for this trial (key=value). Repeatable; retries must match.
     #[arg(long, required = true)]
     pub metric: Vec<String>,
 
@@ -371,7 +375,8 @@ fn run_list(ctx: &AppContext, args: &ExperimentListArgs) -> Result<()> {
 fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
     let record = get_experiment(ctx, &args.experiment_id)?;
     let variants = variants_for_experiment(&record)?;
-    let events = ctx.db.list_skill_experiment_events(&record.id)?;
+    let observations = ctx.db.skill_experiment_observations(&record.id)?;
+    let events = observations.events;
     let metric = resolve_metric_key(args.metric.as_deref(), &events)
         .unwrap_or_else(|| "task_success".to_string());
     let stats = compute_variant_stats(&variants, &events, &metric);
@@ -391,6 +396,7 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
             "analysis": analysis,
             "winner": winner,
             "promotions": promotions,
+            "unattributed_outcomes": observations.unattributed_outcomes,
         });
         return emit_json(&payload);
     }
@@ -406,6 +412,10 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
         .kv("Metric", &metric)
         .kv("Winner", winner.as_deref().unwrap_or("-"))
         .kv("Promoted skills", &promotions.len().to_string())
+        .kv(
+            "Unattributed reports (excluded)",
+            &observations.unattributed_outcomes.to_string(),
+        )
         .kv("Started", &record.started_at)
         .blank();
 
@@ -461,7 +471,7 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
         Some(path) => Some(read_json_file(path)?),
         None => None,
     };
-    let events = ctx.db.list_skill_experiment_events(&record.id)?;
+    let events = ctx.db.skill_experiment_observations(&record.id)?.events;
     let selection = select_variant_for_experiment(&record, args.metric.as_deref(), &events, None)?;
     validate_selected_variant(ctx, &record, &selection.variant, None)?;
     let event = record_assignment_event(
@@ -480,6 +490,7 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
             "scope": record.scope,
             "scope_id": record.scope_id,
             "metric": selection.metric,
+            "allocation_stats": selection.stats,
             "variant": selection.variant,
             "event": event,
         });
@@ -507,7 +518,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
         Some(path) => Some(read_json_file(path)?),
         None => None,
     };
-    let events = ctx.db.list_skill_experiment_events(&record.id)?;
+    let events = ctx.db.skill_experiment_observations(&record.id)?.events;
     let selection = select_variant_for_experiment(
         &record,
         args.metric.as_deref(),
@@ -558,6 +569,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
                     "scope": record.scope,
                     "scope_id": record.scope_id,
                     "metric": selection.metric,
+                    "allocation_stats": selection.stats,
                     "variant": selection.variant,
                     "event": event,
                 }),
@@ -582,29 +594,42 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
 }
 
 fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
+    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
     let record = get_experiment(ctx, &args.experiment_id)?;
-    let variants = parse_variants_json(&record.variants_json)?;
-    if !variants.iter().any(|v| v.id == args.variant_id) {
-        return Err(MsError::ValidationFailed(format!(
-            "unknown variant id: {}",
-            args.variant_id
-        )));
+    let variants = variants_for_experiment(&record)?;
+    let variant = variants
+        .iter()
+        .find(|variant| variant.id == args.variant_id)
+        .ok_or_else(|| {
+            MsError::ValidationFailed(format!("unknown variant id: {}", args.variant_id))
+        })?;
+    let receipt = ctx.db.get_usage_receipt(&args.usage)?.ok_or_else(|| {
+        MsError::ValidationFailed(format!("usage receipt not found: {}", args.usage))
+    })?;
+    // The receipt proves historical disclosure. Rechecking today's source
+    // pins or running state would reject legitimate delayed observations.
+    if receipt.skill_id != loaded_variant_skill(&record, variant) {
+        return Err(MsError::ValidationFailed(
+            "usage receipt does not belong to this variant's loaded skill".into(),
+        ));
     }
 
     let metrics_json = parse_metric_pairs(&args.metric)?;
-    let event = ctx.db.record_skill_experiment_event(
+    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
+    let (event, replayed) = ctx.db.record_experiment_trial_metrics(
         &record.id,
         &args.variant_id,
-        "outcome",
-        Some(&metrics_json),
-        None,
-        args.session.as_deref(),
+        &args.usage,
+        &metrics_json,
+        session_id.as_deref(),
     )?;
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
             "status": "ok",
             "event": event,
+            "usage_id": args.usage,
+            "replayed": replayed,
         });
         return emit_json(&payload);
     }
@@ -614,6 +639,8 @@ fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
         .title("Outcome Recorded")
         .kv("Experiment", &record.id)
         .kv("Variant", &args.variant_id)
+        .kv("Usage receipt", &args.usage)
+        .kv("Replayed", &replayed.to_string())
         .kv("Metrics", &metrics_json);
     crate::cli::output::emit_human(layout);
     Ok(())
@@ -826,6 +853,7 @@ struct AssignmentSelection {
     metric: String,
     variant: ExperimentVariant,
     allocation: AllocationConfig,
+    stats: Vec<VariantStats>,
 }
 
 fn variants_for_experiment(record: &ExperimentRecord) -> Result<Vec<ExperimentVariant>> {
@@ -1199,6 +1227,7 @@ fn select_variant_for_experiment(
     let variants = variants_for_experiment(record)?;
     let allocation = parse_allocation_json(&record.allocation_json)?;
     let metric = resolve_metric_key(metric, events).unwrap_or_else(|| "task_success".to_string());
+    let stats = compute_variant_stats(&variants, events, &metric);
     let selected = if let Some(id) = requested_variant {
         variants
             .iter()
@@ -1211,13 +1240,14 @@ fn select_variant_for_experiment(
                 ))
             })?
     } else {
-        select_variant(&variants, &allocation, events, &metric)?
+        select_variant(&variants, &allocation, &stats)?
     };
 
     Ok(AssignmentSelection {
         metric,
         variant: selected,
         allocation,
+        stats,
     })
 }
 
@@ -1342,7 +1372,11 @@ fn parse_metric_pairs(pairs: &[String]) -> Result<String> {
             ));
         }
         let value = parse_metric_value(raw.trim());
-        map.insert(key.to_string(), value);
+        if map.insert(key.to_string(), value).is_some() {
+            return Err(MsError::ValidationFailed(format!(
+                "duplicate metric key: {key}"
+            )));
+        }
     }
     Ok(serde_json::Value::Object(map).to_string())
 }
@@ -1453,17 +1487,9 @@ fn compute_variant_stats(
 }
 
 fn metric_success(metrics: &serde_json::Value, key: &str) -> Option<bool> {
-    let value = metrics.get(key)?;
-    match value {
-        serde_json::Value::Bool(value) => Some(*value),
-        serde_json::Value::Number(num) => num.as_f64().map(|v| v > 0.5),
-        serde_json::Value::String(value) => match value.to_lowercase().as_str() {
-            "true" | "yes" | "success" => Some(true),
-            "false" | "no" | "failure" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
+    metrics
+        .get(key)
+        .and_then(crate::storage::sqlite::experiment_metric_success)
 }
 
 fn compute_experiment_analysis(stats: &[VariantStats]) -> Option<ExperimentAnalysis> {
@@ -1600,8 +1626,7 @@ fn normal_cdf(z: f64) -> f64 {
 fn select_variant(
     variants: &[ExperimentVariant],
     allocation: &AllocationConfig,
-    events: &[ExperimentEventRecord],
-    metric: &str,
+    stats: &[VariantStats],
 ) -> Result<ExperimentVariant> {
     if variants.is_empty() {
         return Err(MsError::ValidationFailed(
@@ -1612,7 +1637,7 @@ fn select_variant(
     match allocation.strategy.as_str() {
         "uniform" => select_uniform(variants),
         "weighted" => select_weighted(variants, &allocation.weights),
-        "bandit" => select_bandit(variants, events, metric),
+        "bandit" => select_bandit(variants, stats),
         other => Err(MsError::ValidationFailed(format!(
             "unknown allocation strategy: {other}"
         ))),
@@ -1660,10 +1685,8 @@ fn select_weighted(
 
 fn select_bandit(
     variants: &[ExperimentVariant],
-    events: &[ExperimentEventRecord],
-    metric: &str,
+    stats: &[VariantStats],
 ) -> Result<ExperimentVariant> {
-    let stats = compute_variant_stats(variants, events, metric);
     let mut rng = rand::rng();
     let mut best: Option<(f64, &ExperimentVariant)> = None;
     for variant in variants {
@@ -1890,6 +1913,8 @@ mod tests {
             "record",
             "exp-1",
             "variant-a",
+            "--usage",
+            "trial-1",
             "--metric",
             "task_success=true",
         ]);
@@ -1898,6 +1923,7 @@ mod tests {
             ExperimentCommand::Record(record) => {
                 assert_eq!(record.experiment_id, "exp-1");
                 assert_eq!(record.variant_id, "variant-a");
+                assert_eq!(record.usage, "trial-1");
                 assert_eq!(record.metric, vec!["task_success=true".to_string()]);
             }
             _ => panic!("expected record"),

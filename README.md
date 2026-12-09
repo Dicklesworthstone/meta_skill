@@ -593,8 +593,8 @@ ms experiment list
 ms experiment status <experiment-id> --metric task_success
 ms experiment assign <experiment-id> --context ./context.json
 ms experiment load <experiment-id> --context ./context.json --pack 800 --contract debug
-ms experiment load <experiment-id> --variant concise --complete
-ms experiment record <experiment-id> control --metric task_success=true
+ms experiment load <experiment-id> --variant control --complete
+ms experiment record <experiment-id> control --usage <usage-id> --metric task_success=true
 ms load rust-error-handling --experiment-id <experiment-id> --variant-id control
 ms experiment conclude <experiment-id> --winner control
 ```
@@ -728,19 +728,42 @@ an overlay that changes the tested block fails before recording usage or an
 assignment. Other overlays and dependency loading retain normal behavior.
 
 Metrics and outcomes:
-- Use `--metric key=value` pairs on `ms experiment record`. Values can be booleans, numbers, or strings.
+
+- Ordinary `ms outcome <loaded-skill> --usage <usage-id> --success` or `--failure`
+  reports feed experiment status and adaptive allocation automatically. MCP
+  `outcome` uses the same receipts. Loads without an observed outcome remain unknown.
+- Use `ms experiment record <experiment-id> <variant> --usage <usage-id>` with
+  `--metric key=value` pairs for explicit trial metrics. The receipt must come from
+  an actual load of that experiment and variant, and any supplied session must match.
+  Values can be booleans, numbers, or strings.
+- Each receipt contributes at most one observation for a metric. Identical retries
+  return the original report; changing an already recorded metric set is rejected.
+  Include the complete metric set in the first report. Ordinary outcomes and
+  explicit `task_success` metrics for the same receipt are merged, and contradictory
+  values are rejected before recording learning feedback.
 - Success is inferred from the metric key you select (default: `task_success`), where:
   - `true` / `success` / numeric > 0.5 => success
   - `false` / `failure` / numeric <= 0.5 => failure
-- `ms experiment status` aggregates assignment and outcome counts per variant and reports a simple two-proportion z-test p-value.
+- `ms experiment status` aggregates assignment and receipt-backed outcome counts
+  per variant and reports a simple two-proportion z-test p-value. Historical reports
+  without a trial receipt remain stored but are excluded from evidence; status
+  reports their count as `unattributed_outcomes`.
+
+Valid receipts still accept delayed observations after the source changes or the
+experiment concludes. A concluded experiment's recorded winner stays fixed, and
+it cannot issue new assignments or loads.
 
 Robot payloads:
+
 - `ms experiment load --robot` returns the usual `ms load` JSON plus an `experiment` block:
   - `experiment.id`, `experiment.scope`, `experiment.scope_id`, `experiment.metric`,
-    `experiment.variant`, and the assignment `event`.
+    `experiment.variant`, the assignment `event`, and `experiment.allocation_stats`.
   - Variants include `skill_id` and `content_hash`; usage records attribute the
     actual loaded skill to the selected experiment and variant. For slice trials,
     the loaded skill is the base and the variant's `skill_id` identifies the donor.
+- `ms experiment assign --robot` includes `allocation_stats`, the exact observed
+  counts used for allocation. Explicit metric reports include `usage_id` and
+  `replayed` so callers can distinguish a new report from an idempotent retry.
 
 # Bandit state
 ```bash

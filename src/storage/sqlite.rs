@@ -230,6 +230,29 @@ pub struct ExperimentEventRecord {
     pub context_json: Option<String>,
     pub session_id: Option<String>,
     pub created_at: String,
+    /// Exact trial receipt; absent for assignments and historical unbound reports.
+    pub usage_receipt_id: Option<String>,
+}
+
+/// Analysis uses one observation per disclosed trial, not one per report.
+pub(crate) struct ExperimentObservations {
+    pub events: Vec<ExperimentEventRecord>,
+    pub unattributed_outcomes: usize,
+}
+
+/// Keep binary metric interpretation identical for analysis and conflict checks.
+/// Unrecognized values remain unknown; continuous metrics are not modeled here.
+pub(crate) fn experiment_metric_success(value: &serde_json::Value) -> Option<bool> {
+    match value {
+        serde_json::Value::Bool(value) => Some(*value),
+        serde_json::Value::Number(number) => number.as_f64().map(|value| value > 0.5),
+        serde_json::Value::String(value) => match value.to_lowercase().as_str() {
+            "true" | "yes" | "success" => Some(true),
+            "false" | "no" | "failure" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 impl Database {
@@ -568,6 +591,18 @@ impl Database {
             .map_err(Into::into)
     }
 
+    fn experiment_usage_receipts(&self, experiment_id: &str) -> Result<Vec<SkillUsageReceipt>> {
+        self.conn
+            .query_map_collect(
+                "SELECT r.id, r.usage_id, r.skill_id, r.session_id, r.context_json, r.signal_attribution_json, r.outcome_id, r.feedback_id, u.success_signal, u.used_at, u.disclosure_level, u.experiment_id, u.variant_id, r.rule_exposures_json
+                 FROM skill_usage_receipts r JOIN skill_usage u ON u.id = r.usage_id
+                 WHERE u.experiment_id = ? ORDER BY u.used_at ASC, u.id ASC",
+                params![experiment_id],
+                Self::decode_usage_receipt,
+            )
+            .map_err(Into::into)
+    }
+
     /// A missing session is a real unnamed scope, never a wildcard.
     pub(crate) fn latest_usage_receipt(
         &self,
@@ -704,6 +739,14 @@ impl Database {
             db.conn.execute_compat(
                 "DELETE FROM skill_experiment_events WHERE experiment_id IN \
                  (SELECT id FROM skill_experiments WHERE skill_id = ?)",
+                params![id],
+            )?;
+            // A variant can belong to an experiment rooted in another skill.
+            // Keep its historical report, but remove the soon-to-be-deleted
+            // receipt binding so it no longer supplies attributable evidence.
+            db.conn.execute_compat(
+                "UPDATE skill_experiment_events SET usage_receipt_id = NULL
+                 WHERE usage_receipt_id IN (SELECT id FROM skill_usage_receipts WHERE skill_id = ?)",
                 params![id],
             )?;
             for sql in [
@@ -1994,6 +2037,7 @@ impl Database {
                         "outcome does not match its usage receipt".to_string(),
                     ));
                 }
+                db.validate_experiment_trial_outcome(&receipt.id, success)?;
             }
             let session_id = receipt.as_ref().and_then(|receipt| receipt.session_id.as_deref());
             let loaded_at = receipt.as_ref().map_or(created_at, |receipt| receipt.used_at.as_str());
@@ -2324,6 +2368,212 @@ impl Database {
             context_json: context_json.map(std::string::ToString::to_string),
             session_id: session_id.map(std::string::ToString::to_string),
             created_at,
+            usage_receipt_id: None,
+        })
+    }
+
+    fn experiment_trial_report(&self, receipt_id: &str) -> Result<Option<ExperimentEventRecord>> {
+        use fsqlite::compat::OptionalExtension;
+        self.conn
+            .query_row_map(
+                "SELECT id, experiment_id, variant_id, event_type, metrics_json, context_json, session_id, created_at, usage_receipt_id
+                 FROM skill_experiment_events WHERE usage_receipt_id = ?",
+                params![receipt_id],
+                Self::decode_experiment_event,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Called before preparing a learning journal, and again during its database
+    /// publication. Both writers hold LearningGuard, so a rejected observation
+    /// cannot leave an unrecoverable pending reward behind.
+    pub(crate) fn validate_experiment_trial_outcome(
+        &self,
+        receipt_id: &str,
+        success: bool,
+    ) -> Result<()> {
+        if let Some(report) = self.experiment_trial_report(receipt_id)? {
+            let metrics: serde_json::Value =
+                serde_json::from_str(report.metrics_json.as_deref().unwrap_or("{}"))?;
+            if metrics
+                .get("task_success")
+                .and_then(experiment_metric_success)
+                .is_some_and(|reported| reported != success)
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "outcome conflicts with experiment task_success for usage receipt '{receipt_id}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// One immutable explicit metric report per actual trial. A retry returns
+    /// the original event; ordinary task outcomes are joined at read time.
+    pub(crate) fn record_experiment_trial_metrics(
+        &self,
+        experiment_id: &str,
+        variant_id: &str,
+        receipt_id: &str,
+        metrics_json: &str,
+        session_id: Option<&str>,
+    ) -> Result<(ExperimentEventRecord, bool)> {
+        self.with_transaction(|db| {
+            let receipt = db.get_usage_receipt(receipt_id)?.ok_or_else(|| {
+                MsError::ValidationFailed(format!("usage receipt not found: {receipt_id}"))
+            })?;
+            if receipt.experiment_id.as_deref() != Some(experiment_id)
+                || receipt.variant_id.as_deref() != Some(variant_id)
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "usage receipt '{receipt_id}' does not belong to experiment '{experiment_id}' variant '{variant_id}'"
+                )));
+            }
+            if session_id.is_some() && receipt.session_id.as_deref() != session_id {
+                return Err(MsError::ValidationFailed(format!(
+                    "usage receipt '{receipt_id}' does not belong to the requested session"
+                )));
+            }
+            let metrics: serde_json::Value = serde_json::from_str(metrics_json)?;
+            if metrics.as_object().is_none_or(serde_json::Map::is_empty) {
+                return Err(MsError::ValidationFailed(
+                    "trial metrics must be a nonempty JSON object".into(),
+                ));
+            }
+            if let Some(success) = receipt.success
+                && metrics
+                    .get("task_success")
+                    .and_then(experiment_metric_success)
+                    .is_some_and(|reported| reported != success)
+            {
+                return Err(MsError::ValidationFailed(format!(
+                    "experiment task_success conflicts with the recorded outcome for usage receipt '{receipt_id}'"
+                )));
+            }
+            if let Some(existing) = db.experiment_trial_report(receipt_id)? {
+                let previous: serde_json::Value = serde_json::from_str(
+                    existing.metrics_json.as_deref().unwrap_or("{}"),
+                )?;
+                if existing.experiment_id != experiment_id
+                    || existing.variant_id != variant_id
+                    || existing.session_id != receipt.session_id
+                    || existing.event_type != "outcome"
+                    || previous != metrics
+                {
+                    return Err(MsError::ValidationFailed(format!(
+                        "usage receipt '{receipt_id}' already has different experiment metrics; load a new trial to record another observation"
+                    )));
+                }
+                return Ok((existing, true));
+            }
+            let id = Uuid::new_v4().to_string();
+            let created_at = chrono::Utc::now().to_rfc3339();
+            let metrics_json = metrics.to_string();
+            db.conn.execute_compat(
+                "INSERT INTO skill_experiment_events
+                 (id, experiment_id, variant_id, event_type, metrics_json, session_id, created_at, usage_receipt_id)
+                 VALUES (?, ?, ?, 'outcome', ?, ?, ?, ?)",
+                params![id, experiment_id, variant_id, metrics_json, receipt.session_id, created_at, receipt_id],
+            )?;
+            Ok((ExperimentEventRecord {
+                id,
+                experiment_id: experiment_id.to_string(),
+                variant_id: variant_id.to_string(),
+                event_type: "outcome".to_string(),
+                metrics_json: Some(metrics_json),
+                context_json: None,
+                session_id: receipt.session_id,
+                created_at,
+                usage_receipt_id: Some(receipt_id.to_string()),
+            }, false))
+        })
+    }
+
+    /// Build evidence from immutable trial identities. A normal CLI/MCP outcome
+    /// is already stored on its usage row, so it needs no second event write.
+    /// Explicit metrics and normal task_success merge into the same trial.
+    pub(crate) fn skill_experiment_observations(
+        &self,
+        experiment_id: &str,
+    ) -> Result<ExperimentObservations> {
+        let mut events = Vec::new();
+        let mut reports = std::collections::HashMap::new();
+        let mut unattributed_outcomes = 0;
+        for event in self.list_skill_experiment_events(experiment_id)? {
+            if event.event_type != "outcome" {
+                events.push(event);
+            } else if let Some(receipt_id) = &event.usage_receipt_id {
+                reports.insert(receipt_id.clone(), event);
+            } else {
+                unattributed_outcomes += 1;
+            }
+        }
+        for receipt in self.experiment_usage_receipts(experiment_id)? {
+            let Some(variant_id) = receipt.variant_id.as_deref() else {
+                continue;
+            };
+            let report = reports.remove(&receipt.id);
+            let mut metrics = if let Some(report) = &report {
+                if report.variant_id != variant_id || report.session_id != receipt.session_id {
+                    return Err(MsError::ValidationFailed(format!(
+                        "experiment report does not match usage receipt '{}'",
+                        receipt.id
+                    )));
+                }
+                serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                    report.metrics_json.as_deref().unwrap_or("{}"),
+                )?
+            } else {
+                serde_json::Map::new()
+            };
+            if let Some(success) = receipt.success {
+                if metrics
+                    .get("task_success")
+                    .and_then(experiment_metric_success)
+                    .is_some_and(|reported| reported != success)
+                {
+                    return Err(MsError::ValidationFailed(format!(
+                        "conflicting task_success observations for usage receipt '{}'",
+                        receipt.id
+                    )));
+                }
+                metrics.insert("task_success".to_string(), serde_json::Value::Bool(success));
+            }
+            if metrics.is_empty() {
+                continue;
+            }
+            events.push(ExperimentEventRecord {
+                id: format!("trial:{}", receipt.id),
+                experiment_id: experiment_id.to_string(),
+                variant_id: variant_id.to_string(),
+                event_type: "outcome".to_string(),
+                metrics_json: Some(serde_json::Value::Object(metrics).to_string()),
+                context_json: None,
+                session_id: receipt.session_id,
+                created_at: report.map_or(receipt.used_at, |report| report.created_at),
+                usage_receipt_id: Some(receipt.id),
+            });
+        }
+        // Orphaned/mismatched historical reports provide no trial evidence.
+        unattributed_outcomes += reports.len();
+        Ok(ExperimentObservations {
+            events,
+            unattributed_outcomes,
+        })
+    }
+
+    fn decode_experiment_event(row: &Row) -> RowResult<ExperimentEventRecord> {
+        Ok(ExperimentEventRecord {
+            id: row.get_typed(0)?,
+            experiment_id: row.get_typed(1)?,
+            variant_id: row.get_typed(2)?,
+            event_type: row.get_typed(3)?,
+            metrics_json: row.get_typed(4)?,
+            context_json: row.get_typed(5)?,
+            session_id: row.get_typed(6)?,
+            created_at: row.get_typed(7)?,
+            usage_receipt_id: row.get_typed(8)?,
         })
     }
 
@@ -2332,23 +2582,12 @@ impl Database {
         experiment_id: &str,
     ) -> Result<Vec<ExperimentEventRecord>> {
         let records = self.conn.query_map_collect(
-            "SELECT id, experiment_id, variant_id, event_type, metrics_json, context_json, session_id, created_at
+            "SELECT id, experiment_id, variant_id, event_type, metrics_json, context_json, session_id, created_at, usage_receipt_id
              FROM skill_experiment_events
              WHERE experiment_id = ?
              ORDER BY created_at ASC",
             params![experiment_id],
-            |row| {
-                Ok(ExperimentEventRecord {
-                    id: row.get_typed(0)?,
-                    experiment_id: row.get_typed(1)?,
-                    variant_id: row.get_typed(2)?,
-                    event_type: row.get_typed(3)?,
-                    metrics_json: row.get_typed(4)?,
-                    context_json: row.get_typed(5)?,
-                    session_id: row.get_typed(6)?,
-                    created_at: row.get_typed(7)?,
-                })
-            },
+            Self::decode_experiment_event,
         )?;
         Ok(records)
     }
@@ -3580,6 +3819,60 @@ mod tests {
         assert!(db.get_skill("origin-used").unwrap().is_none());
         assert_eq!(db.count_skill_usage("origin-used").unwrap(), 0);
         assert_eq!(db.count_skill_feedback("origin-used").unwrap(), 0);
+    }
+
+    #[test]
+    fn deleting_variant_skill_preserves_other_experiment_as_unattributed_history() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("base")).unwrap();
+        db.upsert_skill(&origin_test_skill("variant")).unwrap();
+        let experiment = db
+            .create_skill_experiment("base", "skill", None, "[]", "{}", "running")
+            .unwrap();
+        db.store_skill_load(&SkillLoadRecord {
+            id: "variant-trial".into(),
+            skill_id: "variant".into(),
+            session_id: Some("trial-agent".into()),
+            project_path: None,
+            used_at: "2026-03-01T12:00:00Z".into(),
+            disclosure_level: 3,
+            experiment_id: Some(experiment.id.clone()),
+            variant_id: Some("treatment".into()),
+            context_json: None,
+            signal_attribution_json: None,
+            rule_exposures_json: None,
+        })
+        .unwrap();
+        let (report, _) = db
+            .record_experiment_trial_metrics(
+                &experiment.id,
+                "treatment",
+                "variant-trial",
+                "{\"task_success\":true}",
+                Some("trial-agent"),
+            )
+            .unwrap();
+        assert_eq!(
+            db.skill_experiment_observations(&experiment.id)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        db.delete_skill("variant").unwrap();
+        assert!(db.get_skill("variant").unwrap().is_none());
+        assert!(db.get_usage_receipt("variant-trial").unwrap().is_none());
+        assert!(db.get_skill_experiment(&experiment.id).unwrap().is_some());
+        let history = db.list_skill_experiment_events(&experiment.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, report.id);
+        assert!(history[0].usage_receipt_id.is_none());
+        let observations = db.skill_experiment_observations(&experiment.id).unwrap();
+        assert!(observations.events.is_empty());
+        assert_eq!(observations.unattributed_outcomes, 1);
+        db.delete_skill("base").unwrap();
     }
 
     #[test]

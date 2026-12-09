@@ -549,6 +549,10 @@ pub(crate) fn record_outcome(
             replayed: true,
         });
     }
+    if let Some(receipt) = &target.receipt {
+        ctx.db
+            .validate_experiment_trial_outcome(&receipt.id, success)?;
+    }
     let usage_id = if let Some(receipt) = &target.receipt {
         Some(receipt.usage_id)
     } else if let Some(session) = &target.session_id {
