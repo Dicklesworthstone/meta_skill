@@ -829,6 +829,7 @@ ms bundle conflicts                  # Check for local modifications
 ms bundle update --check             # Preview updates
 ms bundle update --all --dry-run      # Preview the coordinated upgrade
 ms bundle update --all               # Apply compatible releases together
+ms bundle update my-bundle --dry-run # Preview one bundle and its prerequisites
 ms bundle update my-bundle --force   # Apply with backup
 ```
 
@@ -863,11 +864,12 @@ prerequisites while leaving unrelated members uninstalled. Newly introduced
 prerequisites are included on update. All-skills installs and updates also
 validate every member's prerequisites before publication. Existing signature
 checks, ownership checks, local-change conflicts, and dry-run behavior still apply.
-When an updated dependent needs another member of an unchanged selective
-prerequisite bundle, coordinated updates add the required members while preserving
+When a dependent needs another member of an unchanged selective prerequisite
+bundle, installs, reinstalls, and updates add the required members while preserving
 that bundle's installed files, including local edits. This expansion uses the
 configured source and checks its saved package checksum to reject changed content
-under the installed version.
+under the installed version. Newly added members inherit the prerequisite bundle's
+existing layer; unrelated members stay uninstalled.
 
 An unnamed update preview and `update --all` resolve the final dependency graph
 using each installed bundle's configured source. A prerequisite and its dependent
@@ -877,10 +879,16 @@ local conflicts block every selected update unless explicitly overridden with
 `--force`. Forced replacements retain the original directories in backup and
 still enforce version compatibility and ownership.
 
-Coordinated updates publish all selected canonical skill packages in one
-transaction. A durable group journal records the exact packages and deployment
-state so interrupted directory and registry updates can finish on recovery without
-downloading a different release. Recovery preserves files edited after the
+Every install, forced reinstall, named update, and `update --all` publishes the
+root bundles and their changing prerequisites in one transaction. All sources,
+selections, composition references, and local conflicts are checked against the
+complete proposed graph before publication. `--force` applies only to explicitly
+targeted bundles; a dependent cannot overwrite an implicit prerequisite's local
+edits or replace its configured source.
+
+A durable group journal records the exact packages and deployment state so
+interrupted directory and registry updates can finish on recovery even when the
+original sources are unavailable. Recovery preserves files edited after the
 interruption and reports the conflict instead of overwriting them.
 
 ### Multi-Machine Sync

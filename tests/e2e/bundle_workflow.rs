@@ -1788,67 +1788,67 @@ fn coordinated_updates_reject_incompatible_versions_and_preserve_source_pins() -
     Ok(())
 }
 
+fn write_selective_dependency_bundle(
+    directory: &std::path::Path,
+    specs: &[ms::core::SkillSpec],
+    dependencies: Vec<ms::bundler::BundleDependency>,
+) -> Result<std::path::PathBuf> {
+    use ms::bundler::{BundleInfo, BundleManifest, BundlePackage, BundledSkill};
+
+    std::fs::create_dir_all(directory)?;
+    let manifest = BundleManifest {
+        bundle: BundleInfo {
+            id: "pinned-base".into(),
+            name: "Pinned base".into(),
+            version: "1.0.0".into(),
+            description: None,
+            authors: Vec::new(),
+            license: None,
+            repository: None,
+            keywords: Vec::new(),
+            ms_version: None,
+        },
+        skills: specs
+            .iter()
+            .map(|spec| BundledSkill {
+                name: spec.metadata.id.clone(),
+                path: std::path::Path::new("skills/by-id").join(&spec.metadata.id),
+                version: Some(spec.metadata.version.clone()),
+                hash: None,
+                optional: false,
+            })
+            .collect(),
+        dependencies,
+        checksum: None,
+        signatures: Vec::new(),
+    };
+    let files = specs
+        .iter()
+        .map(|spec| {
+            Ok((
+                spec.metadata.id.clone(),
+                vec![
+                    (
+                        std::path::PathBuf::from("SKILL.md"),
+                        ms::core::spec_lens::compile_markdown(spec).into_bytes(),
+                    ),
+                    (
+                        std::path::PathBuf::from("skill.spec.json"),
+                        serde_json::to_vec_pretty(spec)?,
+                    ),
+                ],
+            ))
+        })
+        .collect::<Result<std::collections::HashMap<_, _>>>()?;
+    let package = BundlePackage::build_from_files(manifest, &files)?;
+    let path = directory.join("pinned-base.msb");
+    std::fs::write(&path, package.to_bytes()?)?;
+    Ok(path)
+}
+
 #[test]
 fn coordinated_updates_expand_unchanged_selective_prerequisites_without_reinstalling_them()
 -> Result<()> {
-    use ms::bundler::{BundleInfo, BundleManifest, BundlePackage, BundledSkill};
-
-    fn write_base(
-        directory: &std::path::Path,
-        specs: &[ms::core::SkillSpec],
-        dependencies: Vec<ms::bundler::BundleDependency>,
-    ) -> Result<std::path::PathBuf> {
-        std::fs::create_dir_all(directory)?;
-        let manifest = BundleManifest {
-            bundle: BundleInfo {
-                id: "pinned-base".into(),
-                name: "Pinned base".into(),
-                version: "1.0.0".into(),
-                description: None,
-                authors: Vec::new(),
-                license: None,
-                repository: None,
-                keywords: Vec::new(),
-                ms_version: None,
-            },
-            skills: specs
-                .iter()
-                .map(|spec| BundledSkill {
-                    name: spec.metadata.id.clone(),
-                    path: std::path::Path::new("skills/by-id").join(&spec.metadata.id),
-                    version: Some(spec.metadata.version.clone()),
-                    hash: None,
-                    optional: false,
-                })
-                .collect(),
-            dependencies,
-            checksum: None,
-            signatures: Vec::new(),
-        };
-        let files = specs
-            .iter()
-            .map(|spec| {
-                Ok((
-                    spec.metadata.id.clone(),
-                    vec![
-                        (
-                            std::path::PathBuf::from("SKILL.md"),
-                            ms::core::spec_lens::compile_markdown(spec).into_bytes(),
-                        ),
-                        (
-                            std::path::PathBuf::from("skill.spec.json"),
-                            serde_json::to_vec_pretty(spec)?,
-                        ),
-                    ],
-                ))
-            })
-            .collect::<Result<std::collections::HashMap<_, _>>>()?;
-        let package = BundlePackage::build_from_files(manifest, &files)?;
-        let path = directory.join("pinned-base.msb");
-        std::fs::write(&path, package.to_bytes()?)?;
-        Ok(path)
-    }
-
     let mut fixture = E2EFixture::new("coordinated_unchanged_selection");
     let initialized = fixture.init();
     fixture.assert_success(&initialized, "initialize unchanged prerequisite expansion");
@@ -1858,7 +1858,7 @@ fn coordinated_updates_expand_unchanged_selective_prerequisites_without_reinstal
         portable_bundle_spec("needed"),
         portable_bundle_spec("unrelated"),
     ];
-    let base_source = write_base(&directory, &specs, vec![])?;
+    let base_source = write_selective_dependency_bundle(&directory, &specs, vec![])?;
     let original_package = std::fs::read(&base_source)?;
     let installed = fixture.run_ms(&[
         "--robot",
@@ -1920,7 +1920,7 @@ fn coordinated_updates_expand_unchanged_selective_prerequisites_without_reinstal
     // when a configured file source has been repacked without a new version.
     let mut repacked = specs.clone();
     repacked[1].sections[0].blocks[0].content = "Unexpected repacked instructions".into();
-    write_base(&directory, &repacked, vec![])?;
+    write_selective_dependency_bundle(&directory, &repacked, vec![])?;
     let rejected = fixture.run_ms(&["--robot", "bundle", "update", "--all", "--force"]);
     assert!(!rejected.success);
     assert!(
@@ -2047,7 +2047,7 @@ fn coordinated_updates_expand_unchanged_selective_prerequisites_without_reinstal
     // installed dependency graph. Repacked unused input must not cause a
     // reinstall, change registry metadata, or introduce new dependencies.
     repacked[1].extends = Some("unavailable-repacked-parent".into());
-    write_base(
+    write_selective_dependency_bundle(
         &directory,
         &repacked,
         vec![bundle_dependency(
@@ -2089,6 +2089,282 @@ fn coordinated_updates_expand_unchanged_selective_prerequisites_without_reinstal
     assert_eq!(std::fs::read(&needed_path)?, needed_before);
     assert!(!archive.join("skills/by-id/unrelated").exists());
     assert!(registry.get("unwanted").is_none());
+    Ok(())
+}
+
+#[test]
+fn explicit_bundle_commands_expand_only_missing_members_from_the_pinned_release() -> Result<()> {
+    for operation in ["install", "reinstall", "update"] {
+        let mut fixture = E2EFixture::new(&format!("explicit_selection_{operation}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize explicit dependency selection");
+        let directory = fixture.root.join("packages");
+        let specs = [
+            portable_bundle_spec("chosen"),
+            portable_bundle_spec("needed"),
+            portable_bundle_spec("unrelated"),
+        ];
+        let base = write_selective_dependency_bundle(&directory, &specs, vec![])?;
+        let original_package = std::fs::read(&base)?;
+        let installed = fixture.run_ms(&[
+            "--robot",
+            "bundle",
+            "install",
+            base.to_str().unwrap(),
+            "--skills",
+            "chosen",
+            "--layer",
+            "global",
+        ]);
+        fixture.assert_success(&installed, "install the selected prerequisite member");
+        if operation != "install" {
+            let consumer = write_dependency_bundle(
+                &directory,
+                "consumer",
+                "1.0.0",
+                "consumer-rules",
+                None,
+                vec![],
+            )?;
+            let installed = fixture.run_ms(&["--robot", "install", consumer.to_str().unwrap()]);
+            fixture.assert_success(&installed, "install original consumer");
+        }
+        let archive = fixture.ms_root.join("archive");
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        let registry_before = std::fs::read(&registry_path)?;
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        let base_before = registry.get("pinned-base").unwrap().clone();
+        let chosen = archive.join("skills/by-id/chosen/SKILL.md");
+        let mut local_edit = std::fs::read(&chosen)?;
+        local_edit.extend_from_slice(b"\nPreserve this selected member's local instructions.\n");
+        std::fs::write(&chosen, &local_edit)?;
+        let repository = git2::Repository::open(&archive)?;
+        let head_before = repository.head()?.peel_to_commit()?.id();
+        let chosen_tree = repository
+            .find_commit(head_before)?
+            .tree()?
+            .get_path(std::path::Path::new("skills/by-id/chosen"))?
+            .id();
+        let consumer = write_dependency_bundle(
+            &directory,
+            "consumer",
+            if operation == "reinstall" {
+                "1.0.0"
+            } else {
+                "2.0.0"
+            },
+            "consumer-rules",
+            Some("needed"),
+            vec![bundle_dependency(
+                "pinned-base",
+                "^1",
+                Some("unavailable-alternate-source.msb"),
+                false,
+            )],
+        )?;
+        let mut command = if operation == "update" {
+            vec!["--robot", "bundle", "update", "consumer"]
+        } else {
+            vec!["--robot", "bundle", "install", consumer.to_str().unwrap()]
+        };
+        if operation == "reinstall" {
+            command.push("--force");
+        }
+
+        // A dependent's locator and --force must never bypass the original
+        // package identity when adding a missing same-version member.
+        let mut repacked = specs.clone();
+        repacked[1].sections[0].blocks[0].content = "Repacked prerequisite instructions".into();
+        write_selective_dependency_bundle(&directory, &repacked, vec![])?;
+        let rejected = fixture.run_ms(&command);
+        assert!(!rejected.success);
+        assert!(
+            format!("{}{}", rejected.stdout, rejected.stderr)
+                .contains("changed without a version change")
+        );
+        assert_eq!(std::fs::read(&registry_path)?, registry_before);
+        assert_eq!(std::fs::read(&chosen)?, local_edit);
+        assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+        assert!(!archive.join("skills/by-id/needed").exists());
+        std::fs::write(&base, original_package)?;
+
+        if operation == "update" {
+            for flag in ["--check", "--dry-run"] {
+                let mut preview_command = command.clone();
+                preview_command.push(flag);
+                let preview = fixture.run_ms(&preview_command);
+                fixture.assert_success(&preview, "preview the named update's entire graph");
+                let report = preview.json();
+                assert_eq!(report["updates"][0]["applied"], false);
+                assert_eq!(
+                    report["updates"][0]["dependencies"][0]["action"],
+                    "expand_selection"
+                );
+                assert_eq!(std::fs::read(&registry_path)?, registry_before);
+                assert_eq!(std::fs::read(&chosen)?, local_edit);
+                assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+                assert!(!archive.join("skills/by-id/needed").exists());
+            }
+        }
+        let applied = fixture.run_ms(&command);
+        fixture.assert_success(
+            &applied,
+            "publish the root and missing prerequisite together",
+        );
+        let report = applied.json();
+        let dependencies = if operation == "update" {
+            assert_eq!(report["updates"][0]["applied"], true);
+            &report["updates"][0]["dependencies"]
+        } else {
+            &report["dependencies"]
+        };
+        assert_eq!(dependencies[0]["action"], "expand_selection");
+        assert_eq!(dependencies[0]["applied"], true);
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        let expanded = registry.get("pinned-base").unwrap();
+        assert_eq!(expanded.skills, ["chosen", "needed"]);
+        assert!(expanded.selected_skills_only);
+        assert_eq!(expanded.source.to_string(), base_before.source.to_string());
+        assert_eq!(expanded.checksum, base_before.checksum);
+        assert_eq!(expanded.dependencies, base_before.dependencies);
+        assert_eq!(std::fs::read(&chosen)?, local_edit);
+        assert!(!archive.join("skills/by-id/unrelated").exists());
+        let database = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+        assert_eq!(
+            database.get_skill("chosen")?.unwrap().source_layer,
+            ms::core::SkillLayer::Org.as_str()
+        );
+        assert_eq!(
+            database.get_skill("needed")?.unwrap().source_layer,
+            ms::core::SkillLayer::Org.as_str()
+        );
+        let head_after = repository.head()?.peel_to_commit()?;
+        assert_eq!(head_after.parent_count(), 1);
+        assert_eq!(head_after.parent_id(0)?, head_before);
+        assert_eq!(
+            head_after
+                .tree()?
+                .get_path(std::path::Path::new("skills/by-id/chosen"))?
+                .id(),
+            chosen_tree
+        );
+        let loaded = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "consumer-rules",
+            "--complete",
+            "--no-track",
+        ]);
+        fixture.assert_success(&loaded, "load the newly resolved consumer");
+        assert!(
+            loaded
+                .stdout
+                .contains("Follow the portable needed procedure.")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_bundle_commands_recover_the_complete_graph_without_the_sources() -> Result<()> {
+    for operation in ["install", "reinstall", "update"] {
+        let mut fixture = E2EFixture::new(&format!("explicit_graph_recovery_{operation}"));
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "initialize graph recovery");
+        let directory = fixture.root.join("packages");
+        let initial_id = if operation == "install" {
+            "unrelated"
+        } else {
+            "consumer"
+        };
+        let initial_skill = if operation == "install" {
+            "unrelated-rules"
+        } else {
+            "consumer-rules"
+        };
+        let initial =
+            write_dependency_bundle(&directory, initial_id, "1.0.0", initial_skill, None, vec![])?;
+        let installed = fixture.run_ms(&["--robot", "install", initial.to_str().unwrap()]);
+        fixture.assert_success(&installed, "publish the initial archive generation");
+        let base =
+            write_dependency_bundle(&directory, "base", "2.0.0", "base-rules", None, vec![])?;
+        let consumer = write_dependency_bundle(
+            &directory,
+            "consumer",
+            "2.0.0",
+            "consumer-rules",
+            Some("base-rules"),
+            vec![bundle_dependency("base", "^2", Some("base.msb"), false)],
+        )?;
+        let archive = fixture.ms_root.join("archive");
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        let registry_before = std::fs::read(&registry_path)?;
+        let repository = git2::Repository::open(&archive)?;
+        let head_before = repository.head()?.peel_to_commit()?.id();
+        // Force a real Git publication failure after the group is sealed. The
+        // old sequential path leaves only the prerequisite in its journal.
+        let index_lock = repository.path().join("index.lock");
+        std::fs::write(&index_lock, b"hold canonical publication for recovery test")?;
+        let mut command = if operation == "update" {
+            vec!["--robot", "bundle", "update", "consumer"]
+        } else {
+            vec!["--robot", "bundle", "install", consumer.to_str().unwrap()]
+        };
+        if operation == "reinstall" {
+            command.push("--force");
+        }
+        let interrupted = fixture.run_ms(&command);
+        assert!(!interrupted.success);
+        assert!(format!("{}{}", interrupted.stdout, interrupted.stderr).contains("recovery state"));
+        assert_eq!(std::fs::read(&registry_path)?, registry_before);
+        assert_eq!(repository.head()?.peel_to_commit()?.id(), head_before);
+        let journals = walkdir::WalkDir::new(archive.join("bundles/transactions"))
+            .into_iter()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() == "publication.json")
+            .map(|entry| entry.into_path())
+            .collect::<Vec<_>>();
+        assert_eq!(journals.len(), 1);
+        let journal: serde_json::Value = serde_json::from_slice(&std::fs::read(&journals[0])?)?;
+        let mut members = vec![journal["bundle"]["id"].as_str().unwrap()];
+        members.extend(
+            journal["companions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|member| member["bundle"]["id"].as_str().unwrap()),
+        );
+        members.sort_unstable();
+        assert_eq!(members, ["base", "consumer"]);
+        std::fs::rename(&index_lock, fixture.root.join("held-index-lock"))?;
+        std::fs::rename(&base, base.with_extension("offline"))?;
+        std::fs::rename(&consumer, consumer.with_extension("offline"))?;
+
+        let recovered = fixture.run_ms(&[
+            "--robot",
+            "load",
+            "consumer-rules",
+            "--complete",
+            "--no-track",
+        ]);
+        fixture.assert_success(&recovered, "recover the sealed group without downloading");
+        assert!(
+            recovered
+                .stdout
+                .contains("durable instructions from base-rules")
+        );
+        let registry = ms::bundler::BundleRegistry::open(&archive)?;
+        assert_eq!(registry.get("base").unwrap().version, "2.0.0");
+        assert_eq!(registry.get("consumer").unwrap().version, "2.0.0");
+        assert_eq!(registry.get("consumer").unwrap().dependencies[0].id, "base");
+        let head_after = repository.head()?.peel_to_commit()?;
+        assert_eq!(head_after.parent_count(), 1);
+        assert_eq!(head_after.parent_id(0)?, head_before);
+        assert!(!journals[0].exists());
+        let repeated = fixture.run_ms(&["--robot", "load", "consumer-rules", "--no-track"]);
+        fixture.assert_success(&repeated, "reopen the recovered generation");
+        assert_eq!(repository.head()?.peel_to_commit()?.id(), head_after.id());
+    }
     Ok(())
 }
 
