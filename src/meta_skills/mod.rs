@@ -3,6 +3,7 @@
 pub mod manager;
 pub mod parser;
 pub mod registry;
+pub mod swarm;
 pub mod types;
 
 pub use manager::{

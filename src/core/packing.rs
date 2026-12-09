@@ -800,7 +800,7 @@ fn rank_by_density<'a>(
     scored.into_iter().map(|(_, slice)| slice).collect()
 }
 
-fn score_slice(slice: &SkillSlice, mode: PackMode) -> f32 {
+pub(crate) fn score_slice(slice: &SkillSlice, mode: PackMode) -> f32 {
     match mode {
         // Balanced: uniform small boosts to encourage even type distribution
         PackMode::Balanced => match slice.slice_type {

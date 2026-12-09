@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::cli::output::{Formattable, OutputFormat};
 use crate::core::requirements::SkillRequirementReport;
+use crate::meta_skills::swarm::SwarmPlan;
 
 /// Percentage breakdown of signal contributions to a suggestion score
 #[derive(Debug, Clone, Default, Serialize)]
@@ -172,6 +173,8 @@ pub struct SuggestionOutput {
     pub context: SuggestionContext,
     /// Skills auto-loaded via `--load`
     pub loaded_skills: Vec<LoadedSuggestionSkill>,
+    /// Read-only complementary content assignments for an agent team.
+    pub swarm_plan: Option<SwarmPlan>,
 }
 
 /// Serializable suggestion for JSON output
@@ -202,6 +205,8 @@ struct SuggestionResponseJson {
     discovery_suggestions: Vec<SuggestionJson>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     loaded_skills: Vec<LoadedSuggestionSkill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    swarm_plan: Option<SwarmPlan>,
 }
 
 impl SuggestionOutput {
@@ -212,6 +217,7 @@ impl SuggestionOutput {
             discovery_suggestions: Vec::new(),
             context: SuggestionContext::default(),
             loaded_skills: Vec::new(),
+            swarm_plan: None,
         }
     }
 
@@ -275,13 +281,17 @@ impl SuggestionOutput {
                 .map(Self::to_suggestion_json)
                 .collect(),
             loaded_skills: self.loaded_skills.clone(),
+            swarm_plan: self.swarm_plan.clone(),
         }
     }
 
     fn format_human(&self) -> String {
         let mut out = String::new();
 
-        if self.suggestions.is_empty() && self.discovery_suggestions.is_empty() {
+        if self.suggestions.is_empty()
+            && self.discovery_suggestions.is_empty()
+            && self.swarm_plan.is_none()
+        {
             out.push_str(&format!(
                 "{} No suggestions available for current context.\n\n",
                 style("!").yellow()
@@ -429,6 +439,39 @@ impl SuggestionOutput {
             }
         }
 
+        if let Some(plan) = &self.swarm_plan {
+            out.push_str(&format!(
+                "Swarm plan: {} agents, {} tokens per agent, {}\n{} total tokens; {} unique slices; {} repeated slices\n\n",
+                plan.agent_count, plan.budget_per_agent, plan.objective.name(),
+                plan.total_tokens, plan.unique_slice_count, plan.duplicated_slice_count,
+            ));
+            for agent in &plan.agents {
+                out.push_str(&format!(
+                    "Agent {} — {} ({} tokens)\n{}\n\n",
+                    agent.agent_id,
+                    agent.role.name(),
+                    agent.token_estimate,
+                    agent.rationale,
+                ));
+                out.push_str(&agent.content);
+                out.push('\n');
+            }
+            for omission in &plan.uncovered {
+                out.push_str(&format!(
+                    "Uncovered {}{}: {}\n",
+                    omission.skill_id,
+                    omission
+                        .slice_id
+                        .as_ref()
+                        .map_or_else(String::new, |id| format!(":{id}")),
+                    omission.reason,
+                ));
+            }
+            for warning in &plan.warnings {
+                out.push_str(&format!("Warning: {warning}\n"));
+            }
+        }
+
         out
     }
 
@@ -436,6 +479,22 @@ impl SuggestionOutput {
     ///
     /// No headers, just data rows for easy parsing.
     fn format_plain(&self) -> String {
+        if let Some(plan) = &self.swarm_plan {
+            return plan
+                .agents
+                .iter()
+                .map(|agent| {
+                    format!(
+                        "# Agent {} ({}, {} tokens)\n\n{}",
+                        agent.agent_id,
+                        agent.role.name(),
+                        agent.token_estimate,
+                        agent.content
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+        }
         let mut lines = Vec::new();
 
         for s in &self.suggestions {
@@ -449,6 +508,20 @@ impl SuggestionOutput {
     }
 
     fn format_tsv(&self) -> String {
+        if let Some(plan) = &self.swarm_plan {
+            let mut output = String::from("agent_id\trole\ttoken_estimate\tslice_ids\tcontent\n");
+            for agent in &plan.agents {
+                output.push_str(&format!(
+                    "{}\t{}\t{}\t{}\t{}\n",
+                    agent.agent_id,
+                    agent.role.name(),
+                    agent.token_estimate,
+                    serde_json::to_string(&agent.slice_ids).unwrap_or_default(),
+                    serde_json::to_string(&agent.content).unwrap_or_default(),
+                ));
+            }
+            return output;
+        }
         let mut out = String::from("skill_id\tname\tconfidence\tis_discovery\treason\n");
 
         for s in &self.suggestions {
@@ -470,12 +543,16 @@ impl SuggestionOutput {
     }
 
     fn format_jsonl(&self) -> String {
-        let all: Vec<_> = self
+        let mut all: Vec<_> = self
             .suggestions
             .iter()
             .chain(self.discovery_suggestions.iter())
             .filter_map(|s| serde_json::to_string(&Self::to_suggestion_json(s)).ok())
             .collect();
+
+        if let Some(plan) = &self.swarm_plan {
+            all.push(serde_json::json!({"type": "swarm_plan", "swarm_plan": plan}).to_string());
+        }
 
         all.join("\n")
     }

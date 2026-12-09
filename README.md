@@ -423,6 +423,50 @@ dependencies and Rust editions, including renamed and development/build
 dependencies. These checks describe manifest constraints rather than a version
 selected from a lockfile.
 
+### NTM Team Planning
+
+Build complementary content packs for a team from the normal context-aware
+suggestions:
+
+```bash
+ms suggest --for-ntm --query "review the database migration" \
+  --agents 3 --budget 1200 --objective coverage-first
+ms --robot suggest --for-ntm --domain rust --agents 4 --budget 1200 \
+  --objective safety-first
+```
+
+`--for-ntm` defaults to three agents: a leader, worker, and reviewer. Larger teams
+add workers. `--budget` is the estimated token allowance **per agent**, including
+rendered headings and separators; it defaults to the configured disclosure budget.
+`--pack` can also supply this allowance, but conflicting `--budget` and `--pack`
+values are rejected. `--mode` and `--max-per-group` control slice scoring and each
+pack's group limits.
+
+| Objective | Allocation behavior |
+|-----------|---------------------|
+| `coverage-first` | Gives roles complementary assignments and favors new guidance and coverage groups. |
+| `redundancy-min` | Penalizes repeated prerequisite content and allows work to consolidate on fewer agents. |
+| `safety-first` | Requires the selected sources' policies, critical rules, and active pitfalls in every agent's pack before allocating other guidance. |
+
+`--replicate-pitfalls` requires active pitfalls in every pack with either other
+objective. Required safety guidance that cannot fit produces an actionable budget
+or group-limit error. A pack always includes its own source policies and transitive
+prerequisites; another agent's context cannot satisfy them. Canonical composition,
+aliases, overlays, conditions, and learned rule utilities use the same resolver as
+normal skill loading.
+
+The JSON `swarm_plan` includes each agent's role, assigned skill and slice IDs,
+actual packed `content`, `token_estimate`, and rationale. Plan totals distinguish
+unique slices from repeated copies, and `uncovered` and `warnings` explain omitted
+guidance or empty packs. The MCP `suggest` tool accepts the same options using
+`for_ntm`, `agents`, `objective`, and `replicate_pitfalls`.
+
+Planning is a deterministic preview for the same sources and context. It creates
+no usage receipts, suggestion exposure rounds, cooldown updates, or learning
+rewards. `--load`, state-reset flags, and exploration overrides are incompatible
+with this mode. Plans support up to 32 agents, 64 source skills, and 256 candidate
+slices; narrow `--query`, `--domain`, or `--limit` for larger libraries.
+
 ### Composing Skills
 
 Save a selection of indexed slices as one skill that can be loaded by name.

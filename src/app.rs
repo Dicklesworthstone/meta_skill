@@ -247,7 +247,7 @@ impl AppContext {
             ),
             _ => false,
         };
-        let preview_suggestions = matches!(&cli.command, crate::cli::Commands::Suggest(args) if args.pack.is_some() && !args.load);
+        let preview_suggestions = matches!(&cli.command, crate::cli::Commands::Suggest(args) if args.for_ntm || (args.pack.is_some() && !args.load));
         let db_readonly_preferred = doctor
             || load_without_tracking
             || preview_suggestions

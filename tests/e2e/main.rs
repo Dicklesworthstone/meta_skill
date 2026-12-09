@@ -34,6 +34,7 @@ mod skill_creation;
 mod skill_discovery;
 mod skill_test_workflow;
 mod suggestions_workflow;
+mod swarm_workflow;
 mod sync_workflow;
 mod template_workflow;
 mod uncertainty_workflow;

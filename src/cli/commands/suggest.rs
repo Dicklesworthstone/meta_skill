@@ -19,6 +19,7 @@ use crate::context::{
 use crate::core::SkillMetadata;
 use crate::core::requirements::SkillRequirementReport;
 use crate::error::{MsError, Result};
+use crate::meta_skills::swarm::{PackObjective, SwarmContext, plan_swarm_packs};
 use crate::search::hybrid::weight_task_matches;
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
@@ -78,7 +79,7 @@ pub struct SuggestArgs {
     #[arg(long)]
     pub file: Option<PathBuf>,
 
-    /// Budget for packed output
+    /// Shared token budget, or tokens per agent with --for-ntm
     #[arg(long)]
     pub budget: Option<usize>,
 
@@ -114,9 +115,21 @@ pub struct SuggestArgs {
     #[arg(long)]
     pub reset_bandit: bool,
 
-    /// Optimize and diversify suggestions for NTM multi-agent swarm planning
+    /// Preview complementary, prerequisite-safe content packs for an NTM team
     #[arg(long)]
     pub for_ntm: bool,
+
+    /// Number of agents in the swarm plan (default: 3)
+    #[arg(long, requires = "for_ntm")]
+    pub agents: Option<usize>,
+
+    /// Collective allocation objective (default: coverage-first)
+    #[arg(long, value_enum, requires = "for_ntm")]
+    pub objective: Option<PackObjective>,
+
+    /// Require every active pitfall in every agent's pack
+    #[arg(long, requires = "for_ntm")]
+    pub replicate_pitfalls: bool,
 }
 
 /// A suggestion with score and metadata.
@@ -173,6 +186,7 @@ pub(crate) fn recommend(
     args: &SuggestArgs,
     min_score: Option<f32>,
 ) -> Result<RecommendationResult> {
+    let swarm = swarm_context(ctx, args)?;
     if min_score.is_some_and(|score| !score.is_finite() || !(0.0..=1.0).contains(&score)) {
         return Err(MsError::ValidationFailed(
             "suggestion threshold must be a finite number between 0 and 1".to_string(),
@@ -245,7 +259,7 @@ pub(crate) fn recommend(
         .transpose()?;
     // A planning preview must not settle a pending recommendation round or
     // record shown IDs, cooldowns, or usage. An explicit load still does both.
-    let preview_only = args.pack.is_some() && !args.load;
+    let preview_only = swarm.is_some() || (args.pack.is_some() && !args.load);
     let learning_guard = if preview_only {
         None
     } else {
@@ -369,15 +383,12 @@ pub(crate) fn recommend(
     };
 
     if all_skills.is_empty() {
-        return Ok(build_recommendation(
-            ctx,
-            args,
-            fingerprint,
-            &[],
-            &[],
-            &[],
-            &collected_context,
-        ));
+        let mut result =
+            build_recommendation(ctx, args, fingerprint, &[], &[], &[], &collected_context);
+        if let Some(swarm) = &swarm {
+            attach_swarm_plan(ctx, &mut result, swarm, &collected_context, &[])?;
+        }
+        return Ok(result);
     }
     let favorites = preference_ids(ctx, "favorite")?;
     let hidden = preference_ids(ctx, "hidden")?;
@@ -405,7 +416,11 @@ pub(crate) fn recommend(
             RelevanceScorer::default(),
         )
     } else {
-        let weights = signal_bandit.select_weights(&feedback_context.signals);
+        let weights = if swarm.is_some() {
+            signal_bandit.estimated_weights(&feedback_context.signals)
+        } else {
+            signal_bandit.select_weights(&feedback_context.signals)
+        };
         if let Some(matches) = &mut task_matches {
             weight_task_matches(
                 matches,
@@ -413,7 +428,11 @@ pub(crate) fn recommend(
                 weights.get(SignalType::Embedding) as f32,
             );
         }
-        let recs = contextual_bandit.recommend(&context_features, fetch_limit);
+        let recs = if swarm.is_some() {
+            contextual_bandit.recommend_deterministic(&context_features, fetch_limit)
+        } else {
+            contextual_bandit.recommend(&context_features, fetch_limit)
+        };
         (recs, suggestion_scorer(&weights))
     };
     let bandit_blend = ctx.config.auto_load.bandit_blend.clamp(0.0, 1.0);
@@ -536,7 +555,7 @@ pub(crate) fn recommend(
 
     // 13. Apply budget before truncation so a later affordable skill can fill
     // the result. Main and discovery suggestions share the same allowance.
-    let indexes = if args.pack.is_some() || args.load {
+    let indexes = if (args.pack.is_some() && swarm.is_none()) || args.load {
         Some(super::load::DependencyIndexes::new(
             catalog.eligible_metadata(),
             catalog.known,
@@ -545,7 +564,7 @@ pub(crate) fn recommend(
     } else {
         None
     };
-    let mut remaining_budget = args.budget.filter(|_| !args.load);
+    let mut remaining_budget = args.budget.filter(|_| !args.load && swarm.is_none());
     let mut select = |candidates: &mut Vec<Suggestion>, limit: usize| -> Result<()> {
         if let (Some(cap), Some(indexes)) = (args.pack, indexes.as_ref()) {
             select_packed_suggestions(
@@ -610,6 +629,26 @@ pub(crate) fn recommend(
 
         select(&mut discovery_candidates, 3)?;
         discovery_suggestions = discovery_candidates;
+    }
+
+    if let Some(swarm) = &swarm {
+        let mut result = build_recommendation(
+            ctx,
+            args,
+            fingerprint,
+            &suggestions,
+            &discovery_suggestions,
+            &[],
+            &collected_context,
+        );
+        let sources: Vec<_> = suggestions
+            .iter()
+            .chain(&discovery_suggestions)
+            .filter(|suggestion| suggestion.requirements.satisfied)
+            .map(|suggestion| (suggestion.skill_id.clone(), suggestion.score))
+            .collect();
+        attach_swarm_plan(ctx, &mut result, swarm, &collected_context, &sources)?;
+        return Ok(result);
     }
 
     let Some(learning_guard) = learning_guard else {
@@ -753,6 +792,64 @@ pub(crate) fn recommend(
         &loaded_skills,
         &collected_context,
     ))
+}
+
+fn swarm_context(ctx: &AppContext, args: &SuggestArgs) -> Result<Option<SwarmContext>> {
+    if !args.for_ntm {
+        if args.agents.is_some() || args.objective.is_some() || args.replicate_pitfalls {
+            return Err(MsError::ValidationFailed(
+                "agents, objective and replicate_pitfalls require --for-ntm".into(),
+            ));
+        }
+        return Ok(None);
+    }
+    if args.load || args.reset_cooldowns || args.reset_bandit || args.bandit_exploration.is_some() {
+        return Err(MsError::ValidationFailed(
+            "swarm planning is a deterministic preview; --load, --reset-cooldowns, --reset-bandit and --bandit-exploration cannot be combined with --for-ntm".into(),
+        ));
+    }
+    if let (Some(budget), Some(pack)) = (args.budget, args.pack)
+        && budget != pack
+    {
+        return Err(MsError::ValidationFailed(
+            "--for-ntm uses a per-agent budget; pass --budget or --pack, or give them the same value".into(),
+        ));
+    }
+    let context = SwarmContext {
+        agent_count: args.agents.unwrap_or(3),
+        budget_per_agent: args
+            .budget
+            .or(args.pack)
+            .unwrap_or(ctx.config.disclosure.token_budget as usize),
+        objective: args.objective.unwrap_or_default(),
+        replicate_pitfalls: args.replicate_pitfalls,
+        mode: args.mode.into(),
+        max_per_group: args.max_per_group,
+    };
+    context.validate()?;
+    Ok(Some(context))
+}
+
+fn attach_swarm_plan(
+    ctx: &AppContext,
+    result: &mut RecommendationResult,
+    swarm: &SwarmContext,
+    context: &CollectedContext,
+    sources: &[(String, f32)],
+) -> Result<()> {
+    let stacks: Vec<_> = context
+        .detected_projects
+        .iter()
+        .map(|project| project.project_type.name().to_string())
+        .collect();
+    result.output.swarm_plan = Some(plan_swarm_packs(
+        ctx,
+        sources,
+        swarm,
+        &context.cwd,
+        &stacks,
+    )?);
+    Ok(())
 }
 
 fn task_fingerprint(context: u64, query: Option<&str>) -> u64 {

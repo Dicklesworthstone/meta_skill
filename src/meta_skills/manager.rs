@@ -61,6 +61,46 @@ pub struct ResolvedSlice {
     packing: SlicePackingMetadata,
 }
 
+impl ResolvedSlice {
+    pub(crate) const fn slice_type(&self) -> SliceType {
+        self.packing.slice_type
+    }
+
+    pub(crate) fn coverage_group(&self) -> Option<&str> {
+        self.packing.coverage_group.as_deref()
+    }
+
+    pub(crate) fn planning_score(&self, mode: crate::core::disclosure::PackMode) -> f32 {
+        crate::core::packing::score_slice(
+            &SkillSlice {
+                id: self.slice_id.clone(),
+                slice_type: self.packing.slice_type,
+                token_estimate: self.token_estimate,
+                utility_score: self.packing.utility_score,
+                coverage_group: self.packing.coverage_group.clone(),
+                tags: self.packing.tags.clone(),
+                requires: Vec::new(),
+                condition: None,
+                section_title: None,
+                content: String::new(),
+            },
+            mode,
+        )
+    }
+
+    pub(crate) fn is_critical(&self) -> bool {
+        self.packing.slice_type == SliceType::Policy
+            || (self.packing.slice_type == SliceType::Rule
+                && (self.slice_id.to_ascii_lowercase().starts_with("critical")
+                    || self
+                        .packing
+                        .tags
+                        .iter()
+                        .any(|tag| tag.eq_ignore_ascii_case("critical"))
+                    || self.content.contains("CRITICAL RULE")))
+    }
+}
+
 /// Canonical scoring metadata retained when a source becomes part of a task kit.
 /// The rendered content remains in `ResolvedSlice`, without a second copy here.
 #[derive(Debug, Clone)]
@@ -2352,6 +2392,24 @@ impl<'a> MetaSkillManager<'a> {
 
     fn source_heading(skill_id: &str) -> String {
         format!("## From: {skill_id}\n\n")
+    }
+
+    /// The same rendered accounting used by task kits, without allocating a
+    /// copy of every candidate pack during collective planning.
+    pub(crate) fn rendered_token_count<'s>(
+        slices: impl IntoIterator<Item = &'s ResolvedSlice>,
+        meta_skill: &MetaSkill,
+    ) -> usize {
+        let mut bytes = Self::render_header(meta_skill).len();
+        let mut source = None;
+        for slice in slices {
+            if source != Some(slice.skill_id.as_str()) {
+                bytes = bytes.saturating_add(Self::source_heading(&slice.skill_id).len());
+                source = Some(slice.skill_id.as_str());
+            }
+            bytes = bytes.saturating_add(slice.content.len()).saturating_add(2);
+        }
+        bytes.div_ceil(4)
     }
 
     fn render_packed_content(slices: &[ResolvedSlice], meta_skill: &MetaSkill) -> String {

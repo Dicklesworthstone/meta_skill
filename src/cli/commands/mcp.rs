@@ -909,7 +909,7 @@ fn define_tools() -> Vec<Tool> {
                     "budget": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Shared token budget for suggestions, or loaded content when load is true"
+                        "description": "Shared suggestion/load budget, or tokens per agent when for_ntm is true"
                     },
                     "load": {
                         "type": "boolean",
@@ -939,8 +939,22 @@ fn define_tools() -> Vec<Tool> {
                     },
                     "for_ntm": {
                         "type": "boolean",
-                        "description": "Diversify suggestions for NTM multi-agent planning",
+                        "description": "Return deterministic, read-only complementary content packs in swarm_plan; incompatible with load",
                         "default": false
+                    },
+                    "agents": {
+                        "type": "integer", "minimum": 1, "maximum": 32, "default": 3,
+                        "description": "Number of agents; requires for_ntm"
+                    },
+                    "objective": {
+                        "type": "string",
+                        "enum": ["coverage_first", "redundancy_min", "safety_first", "coverage-first", "redundancy-min", "safety-first"],
+                        "default": "coverage_first",
+                        "description": "Collective allocation objective; requires for_ntm"
+                    },
+                    "replicate_pitfalls": {
+                        "type": "boolean", "default": false,
+                        "description": "Require active pitfalls and their local prerequisites in every agent pack; requires for_ntm"
                     }
                 }
             }),
@@ -2681,6 +2695,10 @@ struct SuggestToolArgs {
     no_bandit: bool,
     #[serde(default)]
     for_ntm: bool,
+    agents: Option<usize>,
+    objective: Option<crate::meta_skills::swarm::PackObjective>,
+    #[serde(default)]
+    replicate_pitfalls: bool,
 }
 
 fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
@@ -2727,6 +2745,9 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         bandit_exploration: None,
         reset_bandit: false,
         for_ntm: args.for_ntm,
+        agents: args.agents,
+        objective: args.objective,
+        replicate_pitfalls: args.replicate_pitfalls,
     };
 
     // Selection, budgets, cooldowns, and feedback share the CLI pipeline.
@@ -2750,7 +2771,7 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         })
         .collect();
 
-    let output = serde_json::json!({
+    let mut output = serde_json::json!({
         "status": "ok",
         "cwd": suggestions.context.cwd,
         "threshold": threshold,
@@ -2765,6 +2786,9 @@ fn handle_tool_suggest(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         }).collect::<Vec<_>>(),
         "loaded_skills": suggestions.loaded_skills,
     });
+    if let Some(plan) = &suggestions.swarm_plan {
+        output["swarm_plan"] = serde_json::to_value(plan)?;
+    }
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
