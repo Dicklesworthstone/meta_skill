@@ -516,6 +516,9 @@ pub(crate) fn recommend(
 
     // 11. Apply NTM swarm role diversification if --for-ntm is enabled.
     if args.for_ntm {
+        // An unavailable skill cannot supply content to an agent. Do not
+        // let it claim a role, a source slot or a discovery slot.
+        suggestions.retain(|suggestion| suggestion.requirements.satisfied);
         let mut seen_primary_tags = std::collections::HashSet::new();
         for suggestion in &mut suggestions {
             if let Some(primary) = suggestion.tags.first() {
@@ -563,32 +566,65 @@ pub(crate) fn recommend(
     } else {
         None
     };
+    // A display limit must not strand a loadable root behind an incompatible
+    // favorite or an expensive prerequisite chain. Reserve the roots that fit
+    // the same shared budget and prerequisite batch as the eventual load.
+    // Without a pack preview or display truncation, load the list directly.
+    let mut reserved = Vec::new();
+    if args.load
+        && args.top > 0
+        && args.limit > 0
+        && (suggestions.len() > args.limit || args.pack.is_some())
+        && let Some(indexes) = &indexes
+    {
+        let mut batch = super::load::AutoLoadBatch::default();
+        let total = args
+            .budget
+            .unwrap_or(ctx.config.disclosure.token_budget as usize);
+        reserved = take_packed_suggestions(
+            &mut suggestions,
+            args.limit.min(args.top),
+            args.pack.unwrap_or(total),
+            &mut Some(total),
+            |id, budget| {
+                preview_suggestion_pack(
+                    ctx,
+                    args,
+                    &collected_context.cwd,
+                    indexes,
+                    &mut batch,
+                    id,
+                    budget,
+                )
+            },
+        )?;
+        if args.pack.is_none() {
+            for root in &mut reserved {
+                root.pack = None;
+            }
+        }
+    }
+
     let mut remaining_budget = args.budget.filter(|_| !args.load && swarm.is_none());
     let mut select = |candidates: &mut Vec<Suggestion>, limit: usize| -> Result<()> {
         if let (Some(cap), Some(indexes)) = (args.pack, indexes.as_ref()) {
-            select_packed_suggestions(
+            *candidates = take_packed_suggestions(
                 candidates,
                 limit,
                 cap,
                 &mut remaining_budget,
                 |id, budget| {
-                    let load = suggestion_load_args(args, id, budget, true);
-                    match super::load::load_skill_with_indexes(
+                    // Independent previews cannot reuse prerequisites from
+                    // another suggestion that the user might never load.
+                    preview_suggestion_pack(
                         ctx,
-                        &load,
-                        id,
+                        args,
                         &collected_context.cwd,
-                        Some(indexes),
-                    ) {
-                        Ok(result) => Ok(Some(SuggestionPack {
-                            pack_budget: budget,
-                            packed_token_estimate: result.total_token_count(),
-                            slice_count: result.slices_included.unwrap_or(0),
-                            dependencies: result.dependencies_loaded,
-                        })),
-                        Err(MsError::ValidationFailed(_) | MsError::SkillNotFound(_)) => Ok(None),
-                        Err(error) => Err(error),
-                    }
+                        indexes,
+                        &mut super::load::AutoLoadBatch::default(),
+                        id,
+                        budget,
+                    )
                 },
             )?;
         } else if let Some(budget) = remaining_budget.as_mut() {
@@ -598,7 +634,12 @@ pub(crate) fn recommend(
         }
         Ok(())
     };
-    select(&mut suggestions, args.limit)?;
+    select(&mut suggestions, args.limit - reserved.len())?;
+    if !reserved.is_empty() {
+        // Keep diagnostics visible in any spare slots, in normal ranking order.
+        suggestions.append(&mut reserved);
+        sort_suggestions(&mut suggestions);
+    }
 
     // 14. Build discovery suggestions if requested.
     let mut discovery_suggestions: Vec<Suggestion> = Vec::new();
@@ -643,7 +684,6 @@ pub(crate) fn recommend(
         let sources: Vec<_> = suggestions
             .iter()
             .chain(&discovery_suggestions)
-            .filter(|suggestion| suggestion.requirements.satisfied)
             .map(|suggestion| (suggestion.skill_id.clone(), suggestion.score))
             .collect();
         attach_swarm_plan(ctx, &mut result, swarm, &collected_context, &sources)?;
@@ -1040,19 +1080,41 @@ fn apply_suggestion_budget(
     budget - remaining
 }
 
-/// Evaluate alternatives in ranking order, stopping as soon as the requested
-/// number fits. Discovery spends the remainder of the same optional allowance.
-fn select_packed_suggestions(
+fn preview_suggestion_pack(
+    ctx: &AppContext,
+    args: &SuggestArgs,
+    working_dir: &Path,
+    indexes: &super::load::DependencyIndexes,
+    batch: &mut super::load::AutoLoadBatch,
+    id: &str,
+    budget: usize,
+) -> Result<Option<SuggestionPack>> {
+    let load = suggestion_load_args(args, id, budget, true);
+    match batch.load(ctx, &load, id, working_dir, indexes) {
+        Ok(result) => Ok(Some(SuggestionPack {
+            pack_budget: budget,
+            packed_token_estimate: result.total_token_count(),
+            slice_count: result.slices_included.unwrap_or(0),
+            dependencies: result.dependencies_loaded,
+        })),
+        Err(MsError::ValidationFailed(_) | MsError::SkillNotFound(_)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Take the first roots that fit, leaving unselected alternatives in rank order.
+/// Stop rendering as soon as the requested number or budget is exhausted.
+fn take_packed_suggestions(
     candidates: &mut Vec<Suggestion>,
     limit: usize,
     cap: usize,
     remaining: &mut Option<usize>,
     mut preview: impl FnMut(&str, usize) -> Result<Option<SuggestionPack>>,
-) -> Result<()> {
-    let mut kept = Vec::with_capacity(candidates.len().min(limit));
-    for mut candidate in candidates.drain(..) {
+) -> Result<Vec<Suggestion>> {
+    let mut selected = 0;
+    for candidate in candidates.iter_mut() {
         let budget = remaining.unwrap_or(cap).min(cap);
-        if kept.len() == limit || budget == 0 {
+        if selected == limit || budget == 0 {
             break;
         }
         if !candidate.requirements.satisfied {
@@ -1065,10 +1127,11 @@ fn select_packed_suggestions(
             *balance = balance.saturating_sub(pack.packed_token_estimate);
         }
         candidate.pack = Some(pack);
-        kept.push(candidate);
+        selected += 1;
     }
-    *candidates = kept;
-    Ok(())
+    Ok(candidates
+        .extract_if(.., |candidate| candidate.pack.is_some())
+        .collect())
 }
 
 fn suggestion_load_args(
@@ -1594,9 +1657,16 @@ mod tests {
             candidate("main", true),
             candidate("not-needed", true),
         ];
-        select_packed_suggestions(&mut main, 1, 8, &mut balance, &mut preview).unwrap();
+        let kept = take_packed_suggestions(&mut main, 1, 8, &mut balance, &mut preview).unwrap();
+        assert_eq!(
+            main.iter()
+                .map(|item| item.skill_id.as_str())
+                .collect::<Vec<_>>(),
+            ["unavailable", "too-large", "not-needed"]
+        );
         let mut discovery = vec![candidate("discovery", true), candidate("over-budget", true)];
-        select_packed_suggestions(&mut discovery, 3, 8, &mut balance, preview).unwrap();
+        let discovery =
+            take_packed_suggestions(&mut discovery, 3, 8, &mut balance, preview).unwrap();
         assert_eq!(
             calls,
             [
@@ -1606,10 +1676,52 @@ mod tests {
             ]
         );
         assert_eq!(balance, Some(0));
-        assert_eq!(main.len(), 1);
-        assert_eq!(main[0].skill_id, "main");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].skill_id, "main");
         assert_eq!(discovery.len(), 1);
         assert_eq!(discovery[0].pack.as_ref().unwrap().packed_token_estimate, 4);
+    }
+
+    #[test]
+    fn load_selection_spends_only_on_accepted_roots_and_keeps_diagnostics() {
+        let mut candidates = Vec::new();
+        for id in ["missing", "first", "expensive", "shared", "extra"] {
+            let mut item = make_test_suggestion(false, 0.5, 0);
+            item.skill_id = id.into();
+            item.requirements.satisfied = id != "missing";
+            candidates.push(item);
+        }
+        let mut balance = Some(12);
+        let mut calls = Vec::new();
+        let reserved = take_packed_suggestions(&mut candidates, 2, 20, &mut balance, |id, cap| {
+            calls.push((id.to_owned(), cap));
+            let cost = if id == "shared" { 3 } else { 9 };
+            Ok((cost <= cap).then_some(SuggestionPack {
+                pack_budget: cap,
+                packed_token_estimate: cost,
+                slice_count: 1,
+                dependencies: vec!["provider".to_string()],
+            }))
+        })
+        .unwrap();
+        assert_eq!(
+            calls,
+            [
+                ("first".into(), 12),
+                ("expensive".into(), 3),
+                ("shared".into(), 3)
+            ]
+        );
+        assert_eq!(balance, Some(0));
+        assert_eq!(reserved[0].skill_id, "first");
+        assert_eq!(reserved[1].skill_id, "shared");
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|item| item.skill_id.as_str())
+                .collect::<Vec<_>>(),
+            ["missing", "expensive", "extra"]
+        );
     }
 
     #[test]

@@ -1154,6 +1154,73 @@ fn packed_suggestions_match_disclosure_without_consuming_the_recommendation_roun
 }
 
 #[test]
+fn suggestion_load_reserves_a_slot_for_a_root_that_fits_with_its_dependencies() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("suggest_feasible_limit");
+    let output = fixture.init();
+    fixture.assert_success(&output, "initialize");
+    // The prerequisite's overview alone exceeds the entire load allowance.
+    let mut provider = String::from(
+        "---\nid: large-provider\nname: Large Provider\ndescription: Extensive documentation\n---\n\n# Provider\n",
+    );
+    for index in 0..80 {
+        provider.push_str(&format!(
+            "\n## Procedure number {index}\n\nCheck procedure {index}.\n"
+        ));
+    }
+    fixture.create_skill("large-provider", &provider)?;
+    for (id, requires) in [("expensive", "large-provider"), ("affordable", "")] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {id}\ndescription: Test procedure\ntags: [load-choice]\nrequires: [{requires}]\n---\n\n# {id}\n\n## Rules\n\nVerify the result.\n"
+            ),
+        )?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index root choices");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("expensive", "favorite")?;
+    drop(db);
+    let mut args = vec![
+        "--robot",
+        "suggest",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--domain",
+        "load-choice",
+        "--limit",
+        "1",
+    ];
+    let ordinary = fixture.run_ms(&args);
+    fixture.assert_success(&ordinary, "show the highest-ranked favorite");
+    assert_eq!(ordinary.json()["suggestions"][0]["skill_id"], "expensive");
+
+    args.extend(["--load", "--top", "1", "--budget", "180"]);
+    for expected_count in 1..=2 {
+        if expected_count == 2 {
+            // The explicit pack cap is larger than the shared allowance.
+            args.extend(["--pack", "5000"]);
+        }
+        let output = fixture.run_ms(&args);
+        fixture.assert_success(&output, "backfill from below the display limit");
+        let json = output.json();
+        assert_eq!(json["suggestions"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["suggestions"][0]["skill_id"], "affordable", "{json}");
+        let loaded = json["loaded_skills"].as_array().unwrap();
+        assert_eq!(loaded.len(), 1, "{json}");
+        assert_eq!(loaded[0]["skill_id"], "affordable", "{json}");
+        assert!(loaded[0]["usage_id"].is_string(), "{json}");
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        assert_eq!(db.count_skill_usage("affordable")?, expected_count);
+        assert_eq!(db.count_skill_usage("expensive")?, 0);
+        assert_eq!(db.count_skill_usage("large-provider")?, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_suggest_auto_load_includes_prerequisites_in_shared_budget() -> Result<()> {
     use ms::storage::sqlite::Database;
 

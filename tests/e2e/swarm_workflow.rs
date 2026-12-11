@@ -274,6 +274,26 @@ fn swarm_packs_are_complementary_closed_and_deterministic_previews() -> Result<(
 }
 
 #[test]
+fn unavailable_favorite_cannot_take_the_only_swarm_source_slot() -> Result<()> {
+    let mut fixture = fixture("swarm_eligible_source")?;
+    fixture.create_skill(
+        "blocked",
+        "---\nid: blocked\nname: Blocked\ndescription: Unavailable source\ntags: [swarm]\nrequires: [bin:ms-unavailable-swarm-tool-a1bf3]\n---\n\n# Blocked\n\n## Rules\n\nUNAVAILABLE_SOURCE\n",
+    )?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index unavailable source");
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("blocked", "favorite")?;
+    drop(db);
+    let before = learning_state(&fixture);
+    let plan = cli_plan(&mut fixture, &["--limit", "1"]);
+    assert!(plan["unique_slice_count"].as_u64().unwrap() > 0, "{plan}");
+    assert!(!plan.to_string().contains("UNAVAILABLE_SOURCE"));
+    assert_eq!(before, learning_state(&fixture));
+    Ok(())
+}
+
+#[test]
 fn swarm_objectives_and_replication_change_real_assignments() -> Result<()> {
     let mut fixture = fixture("swarm_objectives")?;
     let coverage = cli_plan(&mut fixture, &[]);
