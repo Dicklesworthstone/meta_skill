@@ -157,7 +157,12 @@ impl SignalWeights {
     }
 
     pub fn normalize(&mut self) {
-        let sum: f64 = self.weights.values().sum();
+        // A hash map's iteration order changes across model reloads. Accumulate
+        // in a fixed order so deterministic requests get identical scores.
+        let sum: f64 = SignalType::all()
+            .iter()
+            .map(|signal| self.get(*signal))
+            .sum();
         if sum <= 0.0 {
             let uniform = 1.0 / (SignalType::all().len() as f64);
             for signal in SignalType::all() {
