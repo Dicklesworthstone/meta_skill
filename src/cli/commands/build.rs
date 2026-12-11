@@ -2808,6 +2808,7 @@ fn run_auto_session_inner(
         session.phase,
         BuildPhase::SearchSessions | BuildPhase::QualityFilter
     ) || (session.phase == BuildPhase::ExtractPatterns
+        && args.source_paths.is_empty()
         && !model_refinement_requested(&args));
     let mut cass_client = if needs_cass {
         let mut client = saved.cass_client()?;
@@ -3113,13 +3114,8 @@ fn run_auto_session_inner(
             run_auto_model_review(ctx, session, saved)?;
         } else {
             // Heuristic generalization remains an optional source-backed note.
-            // A retry rebuilds from immutable observations before consulting CASS.
-            run_auto_heuristic_refinement(
-                ctx,
-                session,
-                saved,
-                cass_client.take().expect("heuristic extraction client"),
-            )?;
+            // Exact selections use only qualified, checkpointed transcripts.
+            run_auto_heuristic_refinement(ctx, session, saved, cass_client.take())?;
         }
         saved.refinement_done = true;
         session.advance_phase();
@@ -3324,7 +3320,7 @@ fn run_auto_heuristic_refinement(
     ctx: &AppContext,
     session: &BuildSession,
     saved: &mut AutoBuildCheckpoint,
-    cass_client: CassClient,
+    cass_client: Option<CassClient>,
 ) -> Result<()> {
     saved.refinement_done = false;
     saved.refinement_note = None;
@@ -3349,9 +3345,23 @@ fn run_auto_heuristic_refinement(
         .collect();
     let draft = crate::cass::synthesis::synthesize_skill(&simple)?;
     let uncertainties = crate::cass::UncertaintyQueue::with_defaults();
-    let transformer = build_transformer(cass_client, &saved.options, &saved.cass_config)?
-        .with_excluded_sessions(saved.excluded_positive_sources.iter().cloned())
-        .with_uncertainty_queue(Box::new(uncertainties.clone()));
+    let selected: std::collections::HashSet<_> = saved
+        .options
+        .source_paths
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let transformer = if selected.is_empty() {
+        build_transformer(
+            cass_client.ok_or_else(|| MsError::CassUnavailable("Missing CASS client".into()))?,
+            &saved.options,
+            &saved.cass_config,
+        )?
+    } else {
+        crate::cass::SpecificToGeneralTransformer::for_cached_sessions()
+    }
+    .with_excluded_sessions(saved.excluded_positive_sources.iter().cloned())
+    .with_uncertainty_queue(Box::new(uncertainties.clone()));
     let instance = crate::cass::SpecificInstance {
         id: pattern.id.clone(),
         content: crate::cass::Pattern::from_extracted(pattern).content,
@@ -3374,7 +3384,21 @@ fn run_auto_heuristic_refinement(
         }
         _ => None,
     };
-    let outcome = transformer.transform_with_evidence(&instance, commands);
+    let outcome = if selected.is_empty() {
+        transformer.transform_with_evidence(&instance, commands)
+    } else {
+        let qualified = saved
+            .sources
+            .iter()
+            .filter(|source| selected.contains(source.session.path.as_str()))
+            .map(|source| (&source.session, source.patterns.as_slice()));
+        transformer.transform_cached_with_evidence(
+            &instance,
+            commands,
+            qualified,
+            session.deadline()?,
+        )
+    };
     let mut deferred = uncertainties.list(None);
     for item in &mut deferred {
         use sha2::{Digest, Sha256};
