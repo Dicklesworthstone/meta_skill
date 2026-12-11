@@ -112,7 +112,7 @@ fn database(fixture: &E2EFixture) -> Connection {
     Connection::open(fixture.ms_root.join("ms.db")).unwrap()
 }
 
-fn stored_weight(fixture: &E2EFixture) -> Option<(String, f64, u64)> {
+fn stored_weight(fixture: &E2EFixture) -> Option<(String, f64, i64)> {
     use rusqlite::OptionalExtension;
 
     database(fixture)
@@ -373,7 +373,7 @@ fn native_load_receipts_capture_only_complete_disclosed_rules() -> Result<()> {
             .contains("CONDITIONAL_GUIDANCE")
     );
     assert!(exposure_hash(&enabled, "conditional-rule").starts_with("rule-v1:"));
-    let receipt_count: u64 = database(&fixture)
+    let receipt_count: i64 = database(&fixture)
         .query_row("SELECT COUNT(*) FROM skill_usage_receipts", [], |row| {
             row.get(0)
         })
@@ -381,7 +381,7 @@ fn native_load_receipts_capture_only_complete_disclosed_rules() -> Result<()> {
     let untracked = load(&mut fixture, &["--full", "--no-track"]);
     assert!(untracked["usage_id"].is_null());
     assert_eq!(untracked["rule_exposures"], enabled["rule_exposures"]);
-    let after: u64 = database(&fixture)
+    let after: i64 = database(&fixture)
         .query_row("SELECT COUNT(*) FROM skill_usage_receipts", [], |row| {
             row.get(0)
         })
@@ -534,7 +534,7 @@ fn native_rule_outcomes_are_exact_replayable_and_separate_from_skill_success() -
     fixture.assert_output_contains(&no_receipt, "--usage");
 
     let connection = database(&fixture);
-    let observations: u64 = connection
+    let observations: i64 = connection
         .query_row("SELECT COUNT(*) FROM rule_outcomes", [], |row| row.get(0))
         .unwrap();
     assert_eq!(observations, 1);
@@ -565,7 +565,7 @@ fn native_rule_outcomes_are_exact_replayable_and_separate_from_skill_success() -
         ],
     );
     assert_eq!(skill_outcome["replayed"], false);
-    let observations: u64 = database(&fixture)
+    let observations: i64 = database(&fixture)
         .query_row("SELECT COUNT(*) FROM rule_outcomes", [], |row| row.get(0))
         .unwrap();
     assert_eq!(

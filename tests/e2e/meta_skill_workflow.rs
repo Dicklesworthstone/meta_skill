@@ -530,7 +530,10 @@ fn usage_counts(fixture: &E2EFixture) -> BTreeMap<String, u64> {
         .prepare("SELECT skill_id, COUNT(*) FROM skill_usage GROUP BY skill_id ORDER BY skill_id")
         .unwrap();
     statement
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| {
+            let count = u64::try_from(row.get::<_, i64>(1)?).expect("nonnegative usage count");
+            Ok((row.get(0)?, count))
+        })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()

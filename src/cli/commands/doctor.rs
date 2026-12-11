@@ -1890,7 +1890,7 @@ mod tests {
             search: Arc::new(crate::search::SearchIndex::open(root.join("index")).unwrap()),
             cache: Arc::new(crate::search::CacheLayer::new()),
             robot_mode: false,
-            output_format: crate::output::OutputFormat::Human,
+            output_format: crate::cli::OutputFormat::Human,
             verbosity: 0,
             search_readonly_preferred: false,
         }

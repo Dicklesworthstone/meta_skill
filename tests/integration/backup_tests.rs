@@ -1,14 +1,13 @@
 use crate::fixture::TestFixture;
 use fsqlite::compat::RowExt;
-use ms::storage::Database;
+use ms::storage::{ConnectionExt, Database};
 
 fn probe_values(db: &Database) -> String {
     db.conn()
-        .query("SELECT value FROM backup_probe ORDER BY id")
+        .query_map_collect("SELECT value FROM backup_probe ORDER BY id", &[], |row| {
+            row.get_typed::<String>(0)
+        })
         .unwrap()
-        .iter()
-        .map(|row| row.get_typed::<String>(0).unwrap())
-        .collect::<Vec<_>>()
         .join(",")
 }
 

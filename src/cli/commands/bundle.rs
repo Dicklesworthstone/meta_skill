@@ -6084,10 +6084,20 @@ mod tests {
             output: "/path/to/output.msb".to_string(),
             manifest_path: Some("/path/to/manifest.toml".to_string()),
             checksum: Some("sha256:abc123".to_string()),
+            skills: vec!["deploy".into(), "preflight".into()],
+            included_dependencies: vec!["preflight".into()],
+            warnings: vec!["Optional dependency unavailable".into()],
         };
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("\"id\":\"test-bundle\""));
         assert!(json.contains("\"checksum\":\"sha256:abc123\""));
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(report["skills"], serde_json::json!(["deploy", "preflight"]));
+        assert_eq!(
+            report["included_dependencies"],
+            serde_json::json!(["preflight"])
+        );
+        assert_eq!(report["warnings"][0], "Optional dependency unavailable");
     }
 
     #[test]

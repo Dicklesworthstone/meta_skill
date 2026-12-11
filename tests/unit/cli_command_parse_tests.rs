@@ -47,7 +47,7 @@ fn parse_diff_flags() {
     ]) {
         Commands::Diff(args) => {
             assert_eq!(args.skill_a, "skill-a");
-            assert_eq!(args.skill_b, "skill-b");
+            assert_eq!(args.skill_b.as_deref(), Some("skill-b"));
             assert!(args.structure_only);
             assert_eq!(args.format, "json");
         }

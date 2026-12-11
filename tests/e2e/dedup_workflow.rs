@@ -349,7 +349,7 @@ fn merged_skill_references_load_the_replacement_and_attribute_its_usage() -> Res
     let mut statement = connection
         .prepare("SELECT skill_id, COUNT(*) FROM skill_usage GROUP BY skill_id")
         .unwrap();
-    let usage: Vec<(String, u64)> = statement
+    let usage: Vec<(String, i64)> = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
@@ -445,7 +445,7 @@ fn alias_commands_resolve_targets_and_reject_direct_id_collisions() -> Result<()
     fixture.assert_success(&output, "the direct skill ID remains authoritative");
     assert_eq!(output.json()["data"]["skill_id"], "rust-error-handling");
     let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
-    let aliases: u64 = connection
+    let aliases: i64 = connection
         .query_row("SELECT COUNT(*) FROM skill_aliases", [], |row| row.get(0))
         .unwrap();
     assert_eq!(
@@ -705,7 +705,7 @@ fn merged_sources_remain_canonical_through_inheritance_includes_and_prerequisite
     let mut statement = connection
         .prepare("SELECT skill_id, COUNT(*) FROM skill_usage GROUP BY skill_id ORDER BY skill_id")
         .unwrap();
-    let usage: BTreeMap<String, u64> = statement
+    let usage: BTreeMap<String, i64> = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()

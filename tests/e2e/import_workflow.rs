@@ -176,11 +176,12 @@ fn test_indexed_import_preflight_preserves_output_and_batch_directory() -> Resul
     assert!(!output.success, "indexed import needs the search writer");
     assert_eq!(std::fs::read_to_string(&destination)?, "previous output");
 
-    let batch_destination = fixture.root.join("unwritten-batch");
+    let batch_source = fixture.root.clone();
+    let batch_destination = batch_source.join("unwritten-batch");
     let output = fixture.run_ms(&[
         "--robot",
         "import",
-        fixture.root.to_str().unwrap(),
+        batch_source.to_str().unwrap(),
         "--non-interactive",
         "--batch",
         "--index",
@@ -197,7 +198,7 @@ fn test_indexed_import_preflight_preserves_output_and_batch_directory() -> Resul
     let output = fixture.run_ms(&[
         "--robot",
         "import",
-        fixture.root.to_str().unwrap(),
+        batch_source.to_str().unwrap(),
         "--non-interactive",
         "--batch",
         "--index",
