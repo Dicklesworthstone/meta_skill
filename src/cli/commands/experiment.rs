@@ -25,6 +25,7 @@ use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::storage::sqlite::{ExperimentEventRecord, ExperimentRecord};
+use crate::suggestions::learning::LearningGuard;
 
 #[derive(Args, Debug)]
 pub struct ExperimentArgs {
@@ -154,7 +155,7 @@ pub struct ExperimentLoadArgs {
     #[arg(long)]
     pub session: Option<String>,
 
-    /// Disclosure level (0=minimal, 1=overview, 2=standard, 3=full, 4=complete)
+    /// Trial disclosure level (standard, full, complete, auto). Slices require full or complete.
     #[arg(long, short = 'l')]
     pub level: Option<String>,
 
@@ -389,6 +390,8 @@ pub(super) struct TrialStatus {
 }
 
 pub(super) fn trial_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<TrialStatus> {
+    // Inspection reports committed observations only. Publishing a pending
+    // learning journal is a writer's responsibility, even on a live MCP server.
     let record = get_experiment(ctx, &args.experiment_id)?;
     let variants = variants_for_experiment(&record)?;
     let observations = ctx.db.skill_experiment_observations(&record.id)?;
@@ -496,11 +499,14 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
 }
 
 fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
-    let record = get_experiment(ctx, &args.experiment_id)?;
     let context_json = match &args.context {
         Some(path) => Some(read_json_file(path)?),
         None => None,
     };
+    // Recover feedback before sampling and serialize the running-state check
+    // and assignment write with conclusion of the experiment.
+    let guard = LearningGuard::acquire(ctx)?;
+    let record = get_experiment(ctx, &args.experiment_id)?;
     let events = ctx.db.skill_experiment_observations(&record.id)?.events;
     let selection = select_variant_for_experiment(&record, args.metric.as_deref(), &events, None)?;
     validate_selected_variant(ctx, &record, &selection.variant, None)?;
@@ -511,6 +517,7 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
         context_json.as_deref(),
         args.session.as_deref(),
     )?;
+    drop(guard);
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
@@ -576,9 +583,14 @@ pub(super) fn load_trial(
     mut args: LoadArgs,
 ) -> Result<TrialLoad> {
     crate::core::skill::check_package_versions(&args.package_versions)?;
+    // An interrupted outcome must inform this allocation, not the next one.
+    // Release before rendering: record_load takes the lock again and checks
+    // that the experiment is still running before journaling the assignment.
+    let guard = LearningGuard::acquire(ctx)?;
     let record = get_experiment(ctx, experiment_id)?;
     let events = ctx.db.skill_experiment_observations(&record.id)?.events;
     let selection = select_variant_for_experiment(&record, metric, &events, variant)?;
+    drop(guard);
     let skill_id = loaded_variant_skill(&record, &selection.variant);
     args.skill = Some(skill_id.to_owned());
     args.experiment_id = Some(record.id.clone());
@@ -672,7 +684,7 @@ pub(super) fn record_metrics(
     metrics_json: &str,
     session: Option<&str>,
 ) -> Result<(ExperimentEventRecord, bool)> {
-    let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
+    let _guard = LearningGuard::acquire(ctx)?;
     let record = get_experiment(ctx, experiment_id)?;
     let variants = variants_for_experiment(&record)?;
     let variant = variants
@@ -735,7 +747,8 @@ fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
 }
 
 fn run_conclude(ctx: &AppContext, args: &ExperimentConcludeArgs) -> Result<()> {
-    let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
+    // Finish any interrupted trial publication before closing assignments.
+    let guard = LearningGuard::acquire(ctx)?;
     let record = get_experiment(ctx, &args.experiment_id)?;
     let variants = variants_for_experiment(&record)?;
     if !variants.iter().any(|variant| variant.id == args.winner) {
@@ -753,27 +766,27 @@ fn run_conclude(ctx: &AppContext, args: &ExperimentConcludeArgs) -> Result<()> {
             )));
         }
     }
-    // Persist the winner before marking the experiment concluded. If the
-    // status write is interrupted, repeating this command finishes it without
-    // introducing another conclusion or changing the winner.
-    let event = if let Some(event) = events.iter().find(|event| event.event_type == "conclude") {
-        event.clone()
-    } else {
-        let metrics_json = serde_json::json!({
-            "winner": args.winner,
-        })
-        .to_string();
-        ctx.db.record_skill_experiment_event(
-            &record.id,
-            &args.winner,
-            "conclude",
-            Some(&metrics_json),
-            None,
-            None,
-        )?
-    };
-    ctx.db
-        .update_skill_experiment_status(&record.id, "concluded")?;
+    // Publish both facts atomically. A retry can also finish an older,
+    // interrupted conclusion without writing a second winner.
+    let event = ctx.db.with_transaction(|db| {
+        let event = if let Some(event) = events.iter().find(|event| event.event_type == "conclude")
+        {
+            event.clone()
+        } else {
+            let metrics_json = serde_json::json!({"winner": args.winner}).to_string();
+            db.record_skill_experiment_event(
+                &record.id,
+                &args.winner,
+                "conclude",
+                Some(&metrics_json),
+                None,
+                None,
+            )?
+        };
+        db.update_skill_experiment_status(&record.id, "concluded")?;
+        Ok(event)
+    })?;
+    drop(guard);
 
     if ctx.output_format != OutputFormat::Human {
         let payload = serde_json::json!({
@@ -2083,6 +2096,158 @@ mod tests {
             }
             _ => panic!("expected load"),
         }
+    }
+
+    fn trial_args(experiment_id: &str) -> LoadArgs {
+        let cli = crate::cli::Cli::parse_from([
+            "ms",
+            "load",
+            "control-skill",
+            "--session",
+            "trial-agent",
+            "--experiment-id",
+            experiment_id,
+            "--variant-id",
+            "control",
+        ]);
+        let crate::cli::Commands::Load(args) = cli.command else {
+            panic!("expected a load");
+        };
+        args
+    }
+
+    #[test]
+    fn attributed_loads_must_expose_instructions_before_counting_a_trial() -> Result<()> {
+        use crate::cli::commands::load::load_skill_in_dir;
+
+        let (dir, mut ctx) = test_context();
+        test_skill(&ctx, "control-skill", "VERIFY_BEFORE_WRITING");
+        test_skill(
+            &ctx,
+            "treatment-skill",
+            "::: if file:enable.flag :::\nTRY_THE_ALTERNATIVE\n::: endif :::",
+        );
+        let experiment = test_experiment(&ctx);
+        let mut args = trial_args(&experiment.id);
+        for level in ["minimal", "overview"] {
+            args.level = Some(level.into());
+            let err = load_skill_in_dir(&ctx, &args, "control-skill", dir.path()).unwrap_err();
+            assert!(err.to_string().contains("disclose instructions"));
+        }
+        assert_eq!(ctx.db.count_skill_usage("control-skill")?, 0);
+        ctx.config.disclosure.default_level = "overview".into();
+        args.level = None;
+        let loaded = load_skill_in_dir(&ctx, &args, "control-skill", dir.path())?;
+        assert_eq!(loaded.disclosed.level, DisclosureLevel::Standard);
+        assert!(
+            loaded
+                .disclosed
+                .body
+                .unwrap()
+                .contains("VERIFY_BEFORE_WRITING")
+        );
+
+        // A short pack exposes real instructions even though its size maps to
+        // the same nominal level as a metadata-only view.
+        args.pack = Some(200);
+        let packed = load_skill_in_dir(&ctx, &args, "control-skill", dir.path())?;
+        assert_eq!(packed.disclosed.level, DisclosureLevel::Minimal);
+        assert!(
+            packed
+                .disclosed
+                .body
+                .unwrap()
+                .contains("VERIFY_BEFORE_WRITING")
+        );
+        assert_eq!(ctx.db.count_skill_usage("control-skill")?, 2);
+
+        args.variant_id = Some("treatment".into());
+        args.level = Some("full".into());
+        for budget in [None, Some(200)] {
+            args.pack = budget;
+            assert!(load_skill_in_dir(&ctx, &args, "treatment-skill", dir.path()).is_err());
+        }
+        assert_eq!(ctx.db.count_skill_usage("treatment-skill")?, 0);
+        std::fs::write(dir.path().join("enable.flag"), "")?;
+        let enabled = load_skill_in_dir(&ctx, &args, "treatment-skill", dir.path())?;
+        assert!(
+            enabled
+                .disclosed
+                .body
+                .unwrap()
+                .contains("TRY_THE_ALTERNATIVE")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_recovers_pending_trial_outcomes_but_status_is_read_only() -> Result<()> {
+        use crate::suggestions::bandit::{ContextualBandit, SignalBandit, SkillFeedback};
+        use crate::suggestions::tracking::FeedbackCollector;
+
+        let (dir, ctx) = test_context();
+        test_skill(&ctx, "control-skill", "CONTROL_GUIDANCE");
+        test_skill(&ctx, "treatment-skill", "TREATMENT_GUIDANCE");
+        let experiment = test_experiment(&ctx);
+        let load = |variant| {
+            load_trial(
+                &ctx,
+                &experiment.id,
+                None,
+                variant,
+                None,
+                dir.path(),
+                trial_args(&experiment.id),
+            )
+        };
+        let first = load(Some("control"))?;
+        let receipt = ctx.db.get_usage_receipt(&first.event.id)?.unwrap();
+        let mut tracking = FeedbackCollector::load_for_session(&ctx.ms_root, Some("trial-agent"))?;
+        let context = tracking
+            .context_for_skill(&receipt.skill_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut contextual = ContextualBandit::default();
+        contextual.update(
+            &receipt.skill_id,
+            &context.features,
+            &SkillFeedback::helpful(),
+        );
+        tracking.on_explicit_feedback_for_usage(&receipt.skill_id, Some(&receipt.id));
+        let pending = serde_json::to_vec(&serde_json::json!({
+            "observation": {"Outcome": {
+                "id": "interrupted-success", "skill_id": receipt.skill_id,
+                "usage_id": receipt.usage_id, "success": true,
+                "created_at": "2026-01-01T00:00:00Z"
+            }},
+            "tracking_session": receipt.session_id, "receipt_id": receipt.id,
+            "tracking": tracking, "contextual": contextual, "signals": SignalBandit::new(),
+        }))?;
+        let journal = ctx.ms_root.join("pending-feedback.json");
+        std::fs::write(&journal, &pending)?;
+        let status = trial_status(
+            &ctx,
+            &ExperimentStatusArgs {
+                experiment_id: experiment.id.clone(),
+                metric: None,
+            },
+        )?;
+        assert_eq!(status.variants[0].outcomes, 0);
+        assert_eq!(std::fs::read(&journal)?, pending);
+
+        let next = load(None)?;
+        let control = next
+            .selection
+            .stats
+            .iter()
+            .find(|stat| stat.id == "control")
+            .unwrap();
+        assert_eq!(
+            (control.assignments, control.outcomes, control.successes),
+            (1, 1, 1)
+        );
+        assert_eq!(std::fs::read(&journal)?, b"null\n");
+        Ok(())
     }
 
     #[test]

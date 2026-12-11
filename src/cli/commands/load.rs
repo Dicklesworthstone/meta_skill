@@ -1431,6 +1431,7 @@ fn load_skill_with_batch(
         args.variant_id.as_deref(),
     )?;
     experiment_usage.assignment = assignment;
+    let tracked_trial = experiment_usage.experiment_id.is_some() && !args.no_track && !args.dry_run;
     if let Some(replacement) = &experiment_usage.replacement {
         crate::cli::commands::experiment::substitute_slice(&mut spec, replacement)?;
         // A default/automatic truncated view can omit the experimental block
@@ -1452,6 +1453,15 @@ fn load_skill_with_batch(
         {
             disclosure_plan = DisclosurePlan::Level(DisclosureLevel::Full);
         }
+    } else if tracked_trial
+        && args.level.is_none()
+        && matches!(
+            disclosure_plan,
+            DisclosurePlan::Level(DisclosureLevel::Minimal | DisclosureLevel::Overview)
+        )
+    {
+        // A configured summary default would leave a trial without instructions.
+        disclosure_plan = DisclosurePlan::Level(DisclosureLevel::Standard);
     }
 
     // Apply any matching runtime overlays from <ms_root>/overlays/
@@ -1560,6 +1570,12 @@ fn load_skill_with_batch(
             let projected = crate::core::slicing::project_sections(&spec.sections, |predicate| {
                 predicate.evaluate_for(working_dir, &args.package_versions)
             });
+            if tracked_trial && projected.iter().all(|section| section.blocks.is_empty()) {
+                return Err(MsError::ValidationFailed(format!(
+                    "experiment variant '{}' has no applicable instructions in this project",
+                    skill.id
+                )));
+            }
             // Bind familiarity to this agent, project and effective instructions.
             // A different overlay, parent, or newly active conditional rule can
             // change the task even if the root skill's version is unchanged.
@@ -1606,6 +1622,21 @@ fn load_skill_with_batch(
             })?
         }
     };
+    // Reject metadata, headings and empty packs before recording even a
+    // prerequisite. Small nonempty packs also use the level name "minimal".
+    if tracked_trial
+        && match disclosed.slices_included {
+            Some(count) => count == 0,
+            None => matches!(
+                disclosed.level,
+                DisclosureLevel::Minimal | DisclosureLevel::Overview
+            ),
+        }
+    {
+        return Err(MsError::ValidationFailed(
+            "an experiment must disclose instructions. Use standard, full, complete, or a pack budget that includes content".into(),
+        ));
+    }
     let rule_exposures = rules::capture_exposures(&spec, &disclosed.exposed_rule_ids)?;
     let slices_included = disclosed.slices_included;
     let mut warnings = reference.warnings;

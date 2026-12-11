@@ -1422,6 +1422,8 @@ fn mcp_allocates_pinned_trials_and_reports_receipt_bound_metrics() -> Result<()>
         json!({"experiment_id":id,"no_track":true}),
         json!({"experiment_id":id,"skill":"rust-testing"}),
         json!({"experiment_id":id,"pack":1}),
+        json!({"experiment_id":id,"level":"minimal"}),
+        json!({"experiment_id":id,"level":"overview"}),
         json!({"experiment_id":id,"variant_id":"unknown"}),
     ] {
         assert!(
@@ -2671,7 +2673,7 @@ fn test_mcp_pack_shares_prerequisites_deduplicates_aliases_and_preserves_state()
         db.query_row(
             "SELECT COUNT(*) FROM resolved_skill_cache WHERE skill_id = ?1",
             ["pack-second"],
-            |row| row.get::<_, u64>(0),
+            |row| row.get::<_, i64>(0),
         )
         .expect("count cached resolutions")
     };
@@ -3174,7 +3176,7 @@ fn test_mcp_no_track_preserves_usage_feedback_and_resolution_state() -> Result<(
         db.query_row(
             "SELECT COUNT(*) FROM resolved_skill_cache WHERE skill_id = ?1",
             ["mcp-packing-child"],
-            |row| row.get::<_, u64>(0),
+            |row| row.get::<_, i64>(0),
         )
         .expect("count cached resolutions")
     };

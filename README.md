@@ -781,7 +781,11 @@ and its usage receipt are committed together. Report success through `outcome`
 using `data.skill_id` and `data.usage_id` from the result. For custom metrics,
 pass `experiment_id`, `experiment.variant.id` as `variant_id`, `data.usage_id`
 as `usage_id`, and a `metrics` object to `experiment_record`. Inspect the
-aggregate results with `experiment_status` and an optional `metric`.
+committed results with `experiment_status` and an optional `metric`.
+Trials require applicable instructions. Metadata, overviews, and empty packs
+cannot earn an assignment receipt. Allocation recovers interrupted feedback
+before selecting a variant, and conclusion saves the winner and final status
+in one transaction.
 
 Slice experiments replace a single canonical block while retaining the base
 skill's metadata, companions, and all other blocks. Use a block ID that exists in

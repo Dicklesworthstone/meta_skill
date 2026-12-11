@@ -1219,6 +1219,11 @@ fn define_tools() -> Vec<Tool> {
     props.remove("skill");
     props.remove("no_track");
     props.remove("for_ntm");
+    props.insert("level".into(), serde_json::json!({
+        "type": "string",
+        "enum": ["standard", "full", "complete", "auto"],
+        "description": "Trials must expose usable guidance. Use load for metadata or an overview."
+    }));
     for name in ["experiment_id", "variant_id", "metric"] {
         props.insert(
             name.into(),
