@@ -1389,6 +1389,18 @@ fn test_cross_project_mining_respects_marks_and_distinct_physical_paths() -> Res
             .unwrap();
         assert_eq!(kubectl["occurrences"], 3, "{report}");
         assert_eq!(kubectl["projects"].as_array().unwrap().len(), 3, "{report}");
+        assert_eq!(
+            kubectl["source_paths"],
+            json!([
+                "/first/shared.jsonl",
+                "/second/shared.jsonl",
+                "/sessions/gamma-1.jsonl"
+            ])
+        );
+        assert_eq!(
+            kubectl["build_requirements"]["additional_sessions_needed"],
+            0
+        );
     }
     let exports = fs::read_to_string(fixture.root.join("stand_in_cass_data/export.log"))?;
     assert_eq!(exports.lines().count(), 6, "{exports}");
@@ -1407,6 +1419,108 @@ fn test_cross_project_mining_respects_marks_and_distinct_physical_paths() -> Res
         !exports.contains("beta-1"),
         "counterexample must not be positive evidence"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_project_build_uses_only_the_reported_operation_and_sources() -> Result<()> {
+    let mut fixture = setup_minimal("cross_project_build_handoff")?;
+    let cass = paginated_cass(
+        &fixture,
+        &[json!({
+            "hits": [
+                {"source_path": "/sessions/gamma-1.jsonl", "workspace": "gamma"},
+                {"source_path": "/sessions/beta-1.jsonl", "workspace": "beta"},
+                {"source_path": "/sessions/alpha-1.jsonl", "workspace": "alpha"},
+                {"source_path": "/sessions/alpha-1.jsonl", "workspace": "alpha"}
+            ],
+            "_meta": {"next_cursor": null}
+        })],
+    )?;
+    let data = fixture.root.join("stand_in_cass_data");
+    fs::write(
+        data.join("gamma-1.json"),
+        json!([{
+            "role": "assistant",
+            "content": "Checking running pods",
+            "tool_calls": [{"id": "1", "name": "Bash", "arguments": {"command": "kubectl get pods"}}]
+        }]).to_string(),
+    )?;
+    let args = [
+        "--robot",
+        "cross-project",
+        "gaps",
+        "--cass-path",
+        cass.to_str().unwrap(),
+    ];
+    let output = fixture.run_ms(&args);
+    fixture.assert_success(&output, "find a shared rollout operation");
+    let report = output.json();
+    let gap = &report["gaps"][0];
+    assert_eq!(gap["label"], "Commands: kubectl rollout status");
+    assert_eq!(gap["occurrences"], 2);
+    assert_eq!(gap["projects"][0]["project"], "alpha");
+    assert_eq!(
+        gap["source_paths"],
+        json!(["/sessions/alpha-1.jsonl", "/sessions/beta-1.jsonl"])
+    );
+    assert_eq!(gap["build_requirements"]["additional_sessions_needed"], 1);
+    let argv = gap["build_argv"].as_array().unwrap();
+    assert!(argv.contains(&json!("--sessions=2")));
+    assert!(argv.contains(&json!(format!("--cass-path={}", cass.display()))));
+    let mut build = vec!["--robot"];
+    build.extend(argv[1..].iter().map(|arg| arg.as_str().unwrap()));
+    // Only this small synthetic example relaxes the default build gates.
+    build.extend([
+        "--min-sessions",
+        "2",
+        "--min-patterns",
+        "1",
+        "--min-confidence",
+        "0.1",
+        "--min-session-quality",
+        "0.0",
+    ]);
+    let published = fixture.run_ms(&build);
+    fixture.assert_success(&published, "build from the gap's exact source selection");
+    let exports = fs::read_to_string(data.join("export.log"))?;
+    assert_eq!(exports.lines().filter(|s| s.contains("gamma-1")).count(), 1);
+    for source in ["alpha-1", "beta-1"] {
+        assert_eq!(exports.lines().filter(|s| s.contains(source)).count(), 2);
+    }
+    let after = fixture.run_ms(&args);
+    fixture.assert_success(&after, "check coverage after publishing");
+    assert_eq!(after.json()["gaps"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn cross_project_coverage_requires_active_operation_matches() -> Result<()> {
+    let mut fixture = setup_minimal("cross_project_active_matches")?;
+    fixture.create_skill("kubectl-rollout", SKILL_KUBECTL)?;
+    fixture.create_skill(
+        "other-commands",
+        "---\nname: Other Commands\ndescription: kubectl get pods\ntags: [commands, auto-extracted]\n---\n\n# Other Commands\n\nkubectl get pods\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index matching and unrelated command skills");
+    let args = ["--robot", "cross-project", "gaps", "--search-limit", "1"];
+    let covered = run_ms_with_stand_in_cass(&mut fixture, &args)?;
+    fixture.assert_success(&covered, "active skill covers the rollout pattern");
+    assert_eq!(covered.json()["gaps"], json!([]));
+
+    // Leave the old Tantivy hit in place to exercise the registry check.
+    ms::storage::Database::open(fixture.ms_root.join("ms.db"))?.update_skill_deprecation(
+        "kubectl-rollout-operations",
+        true,
+        Some("retired"),
+    )?;
+    let uncovered = run_ms_with_stand_in_cass(&mut fixture, &args)?;
+    fixture.assert_success(&uncovered, "ignore a retired hit and unrelated operation");
+    let gap = &uncovered.json()["gaps"][0];
+    assert_eq!(gap["label"], "Commands: kubectl rollout status");
+    assert!(gap["best_match"].is_null());
     Ok(())
 }
 

@@ -2,18 +2,21 @@
 //!
 //! Provides lightweight summaries across projects using CASS session metadata.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand};
 use colored::Colorize;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::app::AppContext;
 use crate::cass::CassClient;
 use crate::cass::client::SourceScan;
-use crate::cass::mining::{ExtractedPattern, PatternType, extract_from_session};
+use crate::cass::mining::{
+    ExtractedPattern, PatternType, extract_from_session, semantic_pattern_key,
+};
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
 use crate::error::{MsError, Result};
@@ -247,23 +250,15 @@ fn run_patterns(ctx: &AppContext, args: &CrossProjectPatternsArgs) -> Result<()>
         ));
     }
 
-    let cass = cass_client(ctx, &args.cass_path);
-
-    if !cass.is_available() {
-        return Err(MsError::CassUnavailable(
-            "cass binary not found or not executable".to_string(),
-        ));
-    }
-
-    let (aggregates, scanned) =
-        collect_pattern_aggregates(ctx, &cass, &args.query, args.limit, args.include_unknown)?;
-
-    let mut patterns: Vec<PatternSummary> = aggregates
-        .into_iter()
-        .filter_map(|(_, agg)| agg.into_summary(args.min_occurrences, args.min_projects))
-        .collect();
-
-    patterns.sort_by(|a, b| b.occurrences.cmp(&a.occurrences));
+    let (mut patterns, scanned) = pattern_summaries(
+        ctx,
+        args.cass_path.as_deref(),
+        &args.query,
+        args.limit,
+        args.include_unknown,
+        args.min_occurrences,
+        args.min_projects,
+    )?;
 
     if args.top > 0 && patterns.len() > args.top {
         patterns.truncate(args.top);
@@ -300,37 +295,19 @@ fn run_gaps(ctx: &AppContext, args: &CrossProjectGapsArgs) -> Result<()> {
         ));
     }
 
-    let cass = cass_client(ctx, &args.cass_path);
-
-    if !cass.is_available() {
-        return Err(MsError::CassUnavailable(
-            "cass binary not found or not executable".to_string(),
-        ));
-    }
-
-    let (aggregates, scanned) =
-        collect_pattern_aggregates(ctx, &cass, &args.query, args.limit, args.include_unknown)?;
-
-    let mut summaries: Vec<PatternSummary> = aggregates
-        .into_iter()
-        .filter_map(|(_, agg)| agg.into_summary(args.min_occurrences, args.min_projects))
-        .collect();
-
-    summaries.sort_by(|a, b| b.occurrences.cmp(&a.occurrences));
+    let (summaries, scanned) = pattern_summaries(
+        ctx,
+        args.cass_path.as_deref(),
+        &args.query,
+        args.limit,
+        args.include_unknown,
+        args.min_occurrences,
+        args.min_projects,
+    )?;
 
     let mut gaps = Vec::new();
     for summary in summaries {
-        let best = if let Some(query) = build_search_query(&summary) {
-            let results = ctx.search.search(&query, args.search_limit)?;
-            results.first().map(|r| SkillMatch {
-                skill_id: r.skill_id.clone(),
-                name: r.name.clone(),
-                score: r.score,
-                layer: r.layer.clone(),
-            })
-        } else {
-            None
-        };
+        let best = best_active_match(ctx, &summary, args.search_limit)?;
 
         let covered = best
             .as_ref()
@@ -338,21 +315,13 @@ fn run_gaps(ctx: &AppContext, args: &CrossProjectGapsArgs) -> Result<()> {
 
         if !covered {
             gaps.push(GapSummary {
-                label: summary.label,
-                occurrences: summary.occurrences,
-                projects: summary.projects,
-                avg_confidence: summary.avg_confidence,
-                example: summary.example,
+                pattern: summary,
                 best_match: best,
-                tags: summary.tags,
             });
+            if args.top > 0 && gaps.len() >= args.top {
+                break;
+            }
         }
-    }
-
-    gaps.sort_by(|a, b| b.occurrences.cmp(&a.occurrences));
-
-    if args.top > 0 && gaps.len() > args.top {
-        gaps.truncate(args.top);
     }
 
     let report = CrossProjectGapsReport {
@@ -462,6 +431,41 @@ fn cass_client(ctx: &AppContext, override_path: &Option<PathBuf>) -> CassClient 
     }
 }
 
+/// Discovery has already selected the evidence. Pass paths as separate
+/// arguments so the build cannot broaden the query or split paths on spaces.
+fn exact_build_argv(
+    ctx: &AppContext,
+    topic: &str,
+    id: &str,
+    source_paths: &[String],
+    cass_override: Option<&Path>,
+) -> Result<Vec<String>> {
+    let output = std::path::absolute(ctx.ms_root.join("builds").join(id))?;
+    let output = output.to_str().ok_or_else(|| {
+        MsError::ValidationFailed("cannot represent a non-UTF-8 output path in build_argv".into())
+    })?;
+    let mut argv = vec![
+        "ms".to_string(),
+        "build".to_string(),
+        "--auto".to_string(),
+        format!("--from-cass={topic}"),
+        format!("--name={id}"),
+        format!("--tag={topic}"),
+        format!("--output={output}"),
+        format!("--sessions={}", source_paths.len()),
+    ];
+    if let Some(path) = cass_override {
+        let path = path.to_str().ok_or_else(|| {
+            MsError::ValidationFailed(
+                "cannot represent a non-UTF-8 CASS executable in build_argv".into(),
+            )
+        })?;
+        argv.push(format!("--cass-path={path}"));
+    }
+    argv.extend(source_paths.iter().map(|path| format!("--source={path}")));
+    Ok(argv)
+}
+
 /// A transcript is the unit of evidence, even when CASS returns many matching
 /// messages or names that transcript with more than one session ID.
 #[derive(Debug)]
@@ -560,6 +564,43 @@ fn group_sources(
     Ok(sources)
 }
 
+fn pattern_summaries(
+    ctx: &AppContext,
+    cass_path: Option<&Path>,
+    query: &str,
+    limit: usize,
+    include_unknown: bool,
+    min_occurrences: usize,
+    min_projects: usize,
+) -> Result<(Vec<PatternSummary>, usize)> {
+    let cass_override = cass_path
+        .map(super::build::resolve_cass_executable)
+        .transpose()?;
+    let cass = cass_client(ctx, &cass_override);
+    if !cass.is_available() {
+        return Err(MsError::CassUnavailable(
+            "cass binary not found or not executable".to_string(),
+        ));
+    }
+    let (aggregates, scanned) =
+        collect_pattern_aggregates(ctx, &cass, query, limit, include_unknown)?;
+    let mut summaries = Vec::new();
+    for (key, aggregate) in aggregates {
+        if aggregate.source_paths.len() < min_occurrences || aggregate.projects.len() < min_projects
+        {
+            continue;
+        }
+        summaries.push(aggregate.into_summary(ctx, &key, cass_override.as_deref())?);
+    }
+    summaries.sort_by(|a, b| {
+        b.occurrences
+            .cmp(&a.occurrences)
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.pattern_id.cmp(&b.pattern_id))
+    });
+    Ok((summaries, scanned))
+}
+
 fn collect_pattern_aggregates(
     ctx: &AppContext,
     cass: &CassClient,
@@ -598,13 +639,22 @@ fn collect_pattern_aggregates(
             .map_err(|err| MsError::MiningFailed(format!("extract patterns: {err}")))?;
 
         for pattern in patterns.into_iter().filter(|p| p.taint_label.is_none()) {
-            let label = pattern_label(&pattern);
-            let key = label.to_lowercase();
-            let entry = aggregates
-                .entry(key)
-                .or_insert_with(|| PatternAggregate::new(label.clone(), pattern.tags.clone()));
+            // Cross-project command patterns can vary in their targets, e.g.
+            // kubectl rollout status deploy/api vs deploy/worker. Preserve
+            // distinct operations and never use truncated UI labels as keys.
+            let key = match &pattern.pattern_type {
+                PatternType::CommandPattern { commands, .. } => {
+                    serde_json::to_string(&command_names(commands, usize::MAX))?
+                }
+                other => semantic_pattern_key(other)?,
+            };
+            let entry = aggregates.entry(key).or_insert_with(|| {
+                PatternAggregate::new(pattern_label(&pattern), pattern.tags.clone())
+            });
 
-            entry.total += 1;
+            if !entry.source_paths.insert(source.matched.path.clone()) {
+                continue;
+            }
             entry.confidence_sum += f64::from(pattern.confidence);
             *entry.projects.entry(project.clone()).or_insert(0) += 1;
 
@@ -700,10 +750,60 @@ fn pattern_example(pattern: &ExtractedPattern) -> Option<String> {
 
 fn command_names(commands: &[String], limit: usize) -> Vec<String> {
     let mut names = Vec::new();
+    let mut seen = HashSet::new();
     for cmd in commands {
-        if let Some(name) = cmd.split_whitespace().next() {
-            let label = truncate_string(name, 24);
-            if !names.contains(&label) {
+        let mut parts = cmd.split_whitespace();
+        if let Some(name) = parts.next() {
+            let executable = Path::new(name)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(name);
+            let mut label = executable.to_string();
+            // For CLIs with subcommands, keep the operation without copying
+            // arbitrary arguments (paths, search terms, credentials) into tags.
+            if matches!(
+                executable,
+                "cargo"
+                    | "git"
+                    | "kubectl"
+                    | "helm"
+                    | "docker"
+                    | "podman"
+                    | "npm"
+                    | "pnpm"
+                    | "yarn"
+                    | "go"
+                    | "rustup"
+                    | "gh"
+                    | "pip"
+                    | "uv"
+                    | "terraform"
+            ) {
+                for part in parts.take(2) {
+                    if !part.starts_with(|ch: char| ch.is_ascii_alphabetic())
+                        || !part
+                            .chars()
+                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+                    {
+                        break;
+                    }
+                    label.push(' ');
+                    label.push_str(part);
+                    if !matches!(
+                        label.as_str(),
+                        "kubectl rollout"
+                            | "docker compose"
+                            | "git remote"
+                            | "git stash"
+                            | "gh pr"
+                            | "gh issue"
+                            | "uv pip"
+                    ) {
+                        break;
+                    }
+                }
+            }
+            if seen.insert(label.clone()) {
                 names.push(label);
             }
         }
@@ -732,18 +832,47 @@ fn sanitize_query(input: &str) -> String {
     out
 }
 
-fn build_search_query(summary: &PatternSummary) -> Option<String> {
-    let mut combined = summary.label.clone();
-    if !summary.tags.is_empty() {
-        combined.push(' ');
-        combined.push_str(&summary.tags.join(" "));
+fn best_active_match(
+    ctx: &AppContext,
+    summary: &PatternSummary,
+    search_limit: usize,
+) -> Result<Option<SkillMatch>> {
+    // Generic tags such as "commands" and "auto-extracted" would otherwise
+    // suppress every gap after indexing a single unrelated generated skill.
+    let subject = summary.label.split_once(": ").map_or("", |(_, body)| body);
+    let query = sanitize_query(subject)
+        .split_whitespace()
+        .map(|word| format!("\"{word}\""))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    if query.is_empty() {
+        return Ok(None);
     }
-    let sanitized = sanitize_query(&combined);
-    if sanitized.trim().is_empty() {
-        None
-    } else {
-        Some(sanitized)
+    let docs = usize::try_from(ctx.search.num_docs()).unwrap_or(usize::MAX);
+    let mut limit = search_limit.min(docs);
+    let mut inspected = 0;
+    while limit > 0 {
+        let hits = ctx.search.search(&query, limit)?;
+        for hit in hits.iter().skip(inspected) {
+            if let Some(skill) = ctx.db.get_skill_candidate(&hit.skill_id)?
+                && !skill.is_deprecated
+            {
+                return Ok(Some(SkillMatch {
+                    skill_id: hit.skill_id.clone(),
+                    name: hit.name.clone(),
+                    score: hit.score,
+                    layer: hit.layer.clone(),
+                }));
+            }
+        }
+        if hits.len() < limit || limit == docs {
+            break;
+        }
+        // Stale or retired entries must not consume the active result limit.
+        inspected = hits.len();
+        limit = limit.saturating_mul(2).min(docs);
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -784,7 +913,7 @@ mod tests {
             "rg baz".to_string(),
         ];
         let names = command_names(&commands, 2);
-        assert_eq!(names, vec!["rg".to_string(), "cargo".to_string()]);
+        assert_eq!(names, vec!["rg".to_string(), "cargo check".to_string()]);
     }
 
     #[test]
@@ -847,7 +976,7 @@ struct ProjectAggregate {
 #[derive(Debug)]
 struct PatternAggregate {
     label: String,
-    total: usize,
+    source_paths: BTreeSet<String>,
     confidence_sum: f64,
     projects: HashMap<String, usize>,
     example: Option<String>,
@@ -858,7 +987,7 @@ impl PatternAggregate {
     fn new(label: String, tags: Vec<String>) -> Self {
         Self {
             label,
-            total: 0,
+            source_paths: BTreeSet::new(),
             confidence_sum: 0.0,
             projects: HashMap::new(),
             example: None,
@@ -866,31 +995,44 @@ impl PatternAggregate {
         }
     }
 
-    fn into_summary(self, min_occurrences: usize, min_projects: usize) -> Option<PatternSummary> {
-        if self.total < min_occurrences || self.projects.len() < min_projects {
-            return None;
-        }
-
+    fn into_summary(
+        self,
+        ctx: &AppContext,
+        key: &str,
+        cass_override: Option<&Path>,
+    ) -> Result<PatternSummary> {
         let mut projects: Vec<ProjectCount> = self
             .projects
             .into_iter()
             .map(|(project, count)| ProjectCount { project, count })
             .collect();
-        projects.sort_by(|a, b| b.count.cmp(&a.count));
+        projects.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.project.cmp(&b.project))
+        });
 
-        let avg_confidence = if self.total > 0 {
-            self.confidence_sum / self.total as f64
-        } else {
-            0.0
-        };
-
-        Some(PatternSummary {
+        let source_paths: Vec<_> = self.source_paths.into_iter().collect();
+        let occurrences = source_paths.len();
+        let digest = hex::encode(Sha256::digest(key.as_bytes()));
+        let id = format!("cross-project-{}", &digest[..16]);
+        let build_argv = exact_build_argv(ctx, &self.label, &id, &source_paths, cass_override)?;
+        let defaults = super::build::QualityGates::default();
+        Ok(PatternSummary {
+            pattern_id: format!("pattern_{digest}"),
             label: self.label,
-            occurrences: self.total,
+            occurrences,
             projects,
-            avg_confidence,
+            avg_confidence: self.confidence_sum / occurrences as f64,
             example: self.example,
             tags: self.tags,
+            source_paths,
+            build_argv,
+            build_requirements: BuildRequirements {
+                min_sessions: defaults.min_sessions,
+                min_patterns: defaults.min_patterns,
+                additional_sessions_needed: defaults.min_sessions.saturating_sub(occurrences),
+            },
         })
     }
 }
@@ -921,12 +1063,24 @@ struct CrossProjectPatternsReport {
 
 #[derive(Debug, Serialize)]
 struct PatternSummary {
+    pattern_id: String,
     label: String,
     occurrences: usize,
     projects: Vec<ProjectCount>,
     avg_confidence: f64,
     example: Option<String>,
     tags: Vec<String>,
+    source_paths: Vec<String>,
+    build_argv: Vec<String>,
+    build_requirements: BuildRequirements,
+}
+
+#[derive(Debug, Serialize)]
+struct BuildRequirements {
+    min_sessions: usize,
+    min_patterns: usize,
+    /// Lower bound, before session quality and confidence filtering.
+    additional_sessions_needed: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -944,13 +1098,9 @@ struct CrossProjectGapsReport {
 
 #[derive(Debug, Serialize)]
 struct GapSummary {
-    label: String,
-    occurrences: usize,
-    projects: Vec<ProjectCount>,
-    avg_confidence: f64,
-    example: Option<String>,
+    #[serde(flatten)]
+    pattern: PatternSummary,
     best_match: Option<SkillMatch>,
-    tags: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -959,6 +1109,16 @@ struct SkillMatch {
     name: String,
     score: f32,
     layer: String,
+}
+
+fn print_build_requirements(layout: &mut HumanLayout, pattern: &PatternSummary) {
+    let gates = &pattern.build_requirements;
+    if gates.additional_sessions_needed > 0 {
+        layout.push_line(format!(
+            "  Default build needs at least {} more session(s) and {} qualifying patterns in total.",
+            gates.additional_sessions_needed, gates.min_patterns
+        ));
+    }
 }
 
 fn print_patterns(report: &CrossProjectPatternsReport) {
@@ -1002,6 +1162,7 @@ fn print_patterns(report: &CrossProjectPatternsReport) {
         if let Some(example) = &pattern.example {
             layout.push_line(format!("  {}", truncate_string(example, 80).dimmed()));
         }
+        print_build_requirements(&mut layout, pattern);
     }
 
     println!("{}", layout.build());
@@ -1026,8 +1187,12 @@ fn print_gaps(report: &CrossProjectGapsReport) {
         ))
         .push_line("-".repeat(90));
 
-    for gap in &report.gaps {
-        let best = gap.best_match.as_ref().map_or_else(
+    for GapSummary {
+        pattern: gap,
+        best_match,
+    } in &report.gaps
+    {
+        let best = best_match.as_ref().map_or_else(
             || "-".to_string(),
             |m| format!("{} ({:.2})", m.skill_id, m.score),
         );
@@ -1043,6 +1208,7 @@ fn print_gaps(report: &CrossProjectGapsReport) {
         if let Some(example) = &gap.example {
             layout.push_line(format!("  {}", truncate_string(example, 80).dimmed()));
         }
+        print_build_requirements(&mut layout, gap);
     }
 
     println!("{}", layout.build());

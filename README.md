@@ -900,6 +900,13 @@ ms cross-project gaps                         # Patterns with weak/no skill matc
 ms cross-project gaps --min-score 1.0         # Treat low-scoring matches as gaps
 ```
 
+Cross-project reports group common command operations such as `cargo test`
+and `cargo fmt` separately. Each pattern includes the exact transcript paths,
+a `build_argv` array and the default build requirements. Check
+`additional_sessions_needed` before launching a build. The builder can learn
+other patterns from the same selected transcripts. Retired skills do not
+count as coverage.
+
 `ms coverage gaps` lists topics with eligible CASS sessions and no active indexed
 skill carrying the topic tag. `ms --robot coverage suggest` ranks them by distinct
 eligible sessions, breaking ties by exemplary sessions and then topic. It returns
