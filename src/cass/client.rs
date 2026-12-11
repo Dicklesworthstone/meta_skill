@@ -900,7 +900,7 @@ pub(super) fn session_from_export(
     use serde_json::Value;
 
     let first = output.iter().find(|byte| !byte.is_ascii_whitespace());
-    let records = match first {
+    let mut records = match first {
         Some(b'[') => serde_json::from_slice::<Vec<Value>>(output)?,
         Some(b'{') => serde_json::Deserializer::from_slice(output)
             .into_iter::<Value>()
@@ -911,6 +911,15 @@ pub(super) fn session_from_export(
             ));
         }
     };
+    // Some exported chats wrap the entire conversation in a single object.
+    // Never treat a nested "messages" argument inside an actual turn as one.
+    if let [envelope] = records.as_mut_slice()
+        && envelope.get("role").is_none()
+        && envelope.get("type").is_none()
+        && let Some(Value::Array(turns)) = envelope.get_mut("messages")
+    {
+        records = std::mem::take(turns);
+    }
     if !records.is_empty()
         && !records.iter().any(|record| {
             ["type", "role", "content", "tool_calls", "tool_results"]
@@ -959,48 +968,71 @@ pub(super) fn session_from_export(
 /// Native Codex rollouts use `response_item` envelopes. Their `event_msg`
 /// mirrors and reasoning records do not contribute additional observations.
 ///
-/// Detection is per record: anything carrying a `type` field is treated as a
-/// raw record (legacy flat objects have no `type`), so mixed payloads
-/// degrade gracefully.
+/// Flat recordings can also store tool calls as separate turns or as
+/// nested function objects with JSON-encoded arguments. Decode each sibling
+/// independently so one malformed invocation cannot erase other evidence.
 fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessage> {
+    use serde_json::Value;
+
     let mut messages = Vec::with_capacity(records.len());
     for record in records {
-        let Some(kind) = record.get("type").and_then(serde_json::Value::as_str) else {
-            // No `type`: the legacy flat shape (null role/content tolerated).
-            if let Ok(mut message) = serde_json::from_value::<SessionMessage>(record) {
-                if message.tool_calls.is_empty() {
-                    message.tool_calls =
-                        parse_inline_tool_markers(&message.content, messages.len());
+        let kind = record.get("type").and_then(Value::as_str);
+        let message = match kind {
+            Some("response_item" | "function_call" | "function_call_output") => {
+                let payload = if kind == Some("response_item") {
+                    record.get("payload")
+                } else {
+                    Some(&record)
+                };
+                if let Some(message) = payload.and_then(codex_response_message) {
+                    messages.push(message);
                 }
-                messages.push(message);
+                continue;
             }
-            continue;
-        };
-
-        if kind == "response_item" {
-            if let Some(message) = record.get("payload").and_then(codex_response_message) {
-                messages.push(message);
+            Some("user" | "assistant") => record.get("message").unwrap_or(&record),
+            Some("message" | "tool_use" | "tool_result" | "tool") | None if record.is_object() => {
+                &record
             }
-            continue;
-        }
-
-        // Raw-JSONL metadata records carry no conversation.
-        if !matches!(kind, "user" | "assistant") {
-            continue;
-        }
-        let Some(message) = record.get("message") else {
-            continue;
+            // Raw metadata, mirrored event_msg events, and reasoning records.
+            _ => continue,
         };
-        let role = message
+        let mut role = message
             .get("role")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(kind)
-            .to_string();
+            .and_then(Value::as_str)
+            .or(kind)
+            .unwrap_or_default();
+        if kind == Some("message") && !matches!(role, "assistant" | "user" | "tool" | "function") {
+            continue;
+        }
 
         let mut content_parts: Vec<String> = Vec::new();
-        let mut tool_calls: Vec<ToolCall> = Vec::new();
-        let mut tool_results: Vec<ToolResult> = Vec::new();
-        match message.get("content") {
+        let mut tool_calls: Vec<_> = message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(structured_call)
+            .collect();
+        let mut tool_results: Vec<_> = message
+            .get("tool_results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|result| result.is_object())
+            .map(structured_result)
+            .collect();
+        if role == "tool_use" {
+            if tool_calls.is_empty() {
+                tool_calls.extend(structured_call(message));
+            }
+            role = "assistant";
+        }
+        let standalone_result =
+            matches!(role, "tool_result" | "tool" | "function") && tool_results.is_empty();
+        if standalone_result {
+            tool_results.push(structured_result(message));
+        }
+        match message.get("content").filter(|_| !standalone_result) {
             Some(serde_json::Value::String(text)) => {
                 if !text.is_empty() {
                     content_parts.push(text.clone());
@@ -1009,7 +1041,7 @@ fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessa
             Some(serde_json::Value::Array(blocks)) => {
                 for block in blocks {
                     match block.get("type").and_then(serde_json::Value::as_str) {
-                        Some("text") => {
+                        Some("text" | "input_text" | "output_text") => {
                             if let Some(text) =
                                 block.get("text").and_then(serde_json::Value::as_str)
                             {
@@ -1022,34 +1054,8 @@ fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessa
                         // user-visible content and structured tool activity, so
                         // thinking would only dilute their signals.
                         Some("thinking") => {}
-                        Some("tool_use") => tool_calls.push(ToolCall {
-                            id: block
-                                .get("id")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            name: block
-                                .get("name")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            arguments: block
-                                .get("input")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::Null),
-                        }),
-                        Some("tool_result") => tool_results.push(ToolResult {
-                            tool_call_id: block
-                                .get("tool_use_id")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            content: stringify_tool_result_content(block.get("content")),
-                            is_error: block
-                                .get("is_error")
-                                .and_then(serde_json::Value::as_bool)
-                                .unwrap_or(false),
-                        }),
+                        Some("tool_use") => tool_calls.extend(structured_call(block)),
+                        Some("tool_result") => tool_results.push(structured_result(block)),
                         _ => {}
                     }
                 }
@@ -1059,22 +1065,124 @@ fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessa
 
         // A raw record that yielded neither content nor tool activity (e.g. a
         // thinking-only turn) contributes nothing to score or mine.
-        if content_parts.is_empty() && tool_calls.is_empty() && tool_results.is_empty() {
+        // Retain flat positions even for null role/content, as old evidence
+        // points to these positional indices.
+        if kind.is_some()
+            && content_parts.is_empty()
+            && tool_calls.is_empty()
+            && tool_results.is_empty()
+        {
             continue;
         }
+        if !tool_results.is_empty() && content_parts.is_empty() && tool_calls.is_empty() {
+            // Claude transports tool replies inside user turns. An empty
+            // user reply would incorrectly score as session abandonment.
+            role = "tool";
+        }
         let content = content_parts.join("\n");
-        if tool_calls.is_empty() {
+        if tool_calls.is_empty() && role == "assistant" && kind != Some("message") {
             tool_calls = parse_inline_tool_markers(&content, messages.len());
         }
         messages.push(SessionMessage {
             index: 0, // positional indices are assigned by the caller
-            role,
+            role: role.to_string(),
             content,
             tool_calls,
             tool_results,
         });
     }
     messages
+}
+
+fn structured_call(call: &serde_json::Value) -> Option<ToolCall> {
+    use serde_json::Value;
+    let function = call.get("function").unwrap_or(call);
+    let name = function
+        .get("name")
+        .or_else(|| function.get("tool"))?
+        .as_str()?
+        .trim();
+    if name.is_empty() {
+        return None;
+    }
+    let id = call
+        .get("call_id")
+        .or_else(|| call.get("tool_call_id"))
+        .or_else(|| call.get("tool_use_id"))
+        .or_else(|| call.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let raw = function
+        .get("arguments")
+        .or_else(|| function.get("parameters"))
+        .or_else(|| function.get("input"));
+    let mut arguments = structured_arguments(raw);
+    // Normalize the compact CASS file/edit vocabulary for every consumer,
+    // including workflow steps and before/after refactor extraction.
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "read" | "edit" | "write" | "notebookedit"
+    ) && let Some(fields) = arguments.as_object_mut()
+    {
+        for (short, canonical) in [
+            ("file", "file_path"),
+            ("old", "old_string"),
+            ("new", "new_string"),
+        ] {
+            if !fields.contains_key(canonical)
+                && let Some(value) = fields.remove(short)
+            {
+                fields.insert(canonical.into(), value);
+            }
+        }
+    }
+    Some(ToolCall {
+        id,
+        name: name.into(),
+        arguments,
+    })
+}
+
+fn structured_arguments(raw: Option<&serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+    match raw {
+        Some(Value::String(encoded)) => serde_json::from_str::<Value>(encoded).ok(),
+        Some(object @ Value::Object(_)) => Some(object.clone()),
+        _ => None,
+    }
+    .filter(Value::is_object)
+    .unwrap_or(Value::Null)
+}
+
+fn structured_result(result: &serde_json::Value) -> ToolResult {
+    use serde_json::Value;
+    let tool_call_id = result
+        .get("tool_call_id")
+        .or_else(|| result.get("tool_use_id"))
+        .or_else(|| result.get("call_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let content =
+        stringify_tool_result_content(result.get("content").or_else(|| result.get("output")));
+    let exit_code = result.get("exit_code").and_then(Value::as_i64);
+    let is_error = result.get("is_error").and_then(Value::as_bool) == Some(true)
+        || exit_code.is_some_and(|code| code != 0)
+        || process_status(&content) == Some(InvocationOutcome::Failed);
+    let mut result = ToolResult {
+        tool_call_id,
+        content,
+        is_error,
+    };
+    // A zero exit code is affirmative evidence for a retry, unlike an
+    // absent is_error flag. Retain it in the same header as shell exports.
+    if exit_code == Some(0) && result.observed_outcome().is_none() {
+        result.content.insert_str(0, "Exit code: 0\n");
+    }
+    result
 }
 
 /// Native Codex rollouts interleave response items with mirrored event_msg
@@ -1117,13 +1225,7 @@ fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage>
                 }
                 _ => name.to_string(),
             };
-            let arguments = match payload.get("arguments") {
-                Some(Value::String(encoded)) => serde_json::from_str::<Value>(encoded).ok(),
-                Some(object @ Value::Object(_)) => Some(object.clone()),
-                _ => None,
-            }
-            .filter(Value::is_object)
-            .unwrap_or(Value::Null);
+            let arguments = structured_arguments(payload.get("arguments"));
             message.role = "assistant".to_string();
             message.tool_calls.push(ToolCall {
                 id: id.to_string(),
@@ -1176,6 +1278,12 @@ fn stringify_tool_result_content(content: Option<&serde_json::Value>) -> String 
         Some(serde_json::Value::String(text)) => text.clone(),
         Some(serde_json::Value::Array(blocks)) => blocks
             .iter()
+            .filter(|block| {
+                matches!(
+                    block.get("type").and_then(serde_json::Value::as_str),
+                    None | Some("text" | "input_text" | "output_text")
+                )
+            })
             .filter_map(|block| {
                 block
                     .get("text")
@@ -2592,6 +2700,14 @@ esac
         for bytes in [
             serde_json::to_vec(&records).unwrap(),
             jsonl.as_bytes().to_vec(),
+            serde_json::to_vec(
+                &records
+                    .iter()
+                    .filter(|r| r["type"] == "response_item")
+                    .filter_map(|r| r.get("payload"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
         ] {
             let session = session_from_export("/sessions/rollout.jsonl", &bytes).unwrap();
             let m = &session.messages;

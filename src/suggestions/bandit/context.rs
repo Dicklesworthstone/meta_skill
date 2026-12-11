@@ -1,8 +1,44 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::types::SignalType;
+
+/// Use a stable identity across branches and subdirectories without writing a
+/// checkout path to either the model or a delayed feedback receipt.
+pub(super) fn project_key(collected: &crate::context::CollectedContext) -> Option<String> {
+    let root = collected
+        .git_context
+        .as_ref()
+        .map_or(&collected.cwd, |git| &git.repo_root);
+    let root = root.canonicalize().ok()?;
+    Some(hex::encode(Sha256::digest(
+        root.as_os_str().as_encoded_bytes(),
+    )))
+}
+
+/// Fractional evidence for one skill or signal in a particular project.
+/// Only observed pairs get an entry. Use the shared prediction as a prior
+/// worth four observations so a single outcome cannot dominate a new project.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct ProjectRewards {
+    reward_sum: f64,
+    weight: f64,
+}
+
+impl ProjectRewards {
+    pub(super) fn observe(&mut self, reward: f64, weight: f64, decay: f64) {
+        let retention = decay.clamp(0.0, 1.0).powf(weight);
+        self.reward_sum = self.reward_sum * retention + reward * weight;
+        self.weight = self.weight * retention + weight;
+    }
+
+    pub(super) fn estimate(&self, shared: f64) -> f64 {
+        const PRIOR_WEIGHT: f64 = 4.0;
+        (shared * PRIOR_WEIGHT + self.reward_sum) / (PRIOR_WEIGHT + self.weight)
+    }
+}
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum ContextKey {
@@ -142,6 +178,8 @@ impl ContextModifier {
 /// Context used by the bandit to adjust weights.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SuggestionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
     pub tech_stack: Option<String>,
     pub time_of_day: Option<TimeOfDay>,
     pub project_size: Option<ProjectSize>,
@@ -174,6 +212,7 @@ impl SuggestionContext {
             .first()
             .map(|p| p.project_type.id().to_string());
         Self {
+            project_key: project_key(collected),
             tech_stack,
             time_of_day,
             project_size,
@@ -197,5 +236,44 @@ impl SuggestionContext {
             keys.push(ContextKey::ActivityPattern(pattern.clone()));
         }
         keys
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{CollectedContext, CollectorFingerprint, GitContext};
+
+    #[test]
+    fn project_identity_follows_the_checkout_and_falls_back_to_the_working_directory() {
+        let checkout = tempfile::tempdir().unwrap();
+        let nested = checkout.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        let mut context = CollectedContext {
+            cwd: checkout.path().to_owned(),
+            detected_projects: Vec::new(),
+            recent_files: Vec::new(),
+            detected_tools: Default::default(),
+            git_context: None,
+            env_signals: HashMap::new(),
+            collected_at: chrono::Utc::now(),
+            fingerprint: CollectorFingerprint(0),
+        };
+        let root = project_key(&context).unwrap();
+        assert_eq!(root.len(), 64);
+        assert!(root.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        context.cwd = nested;
+        assert_ne!(project_key(&context).unwrap(), root);
+        context.git_context = Some(GitContext {
+            repo_root: context.cwd.join(".."),
+            branch: "feature".into(),
+            has_uncommitted_changes: true,
+            recent_commits: Vec::new(),
+        });
+        let signals = SuggestionContext::from_collected(&context, context.collected_at);
+        assert_eq!(signals.project_key, Some(root));
+        context.git_context = None;
+        context.cwd.push("unavailable");
+        assert!(project_key(&context).is_none());
     }
 }

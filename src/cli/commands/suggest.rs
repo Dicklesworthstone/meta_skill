@@ -471,8 +471,7 @@ pub(crate) fn recommend(
                 breakdown: ScoreBreakdown {
                     task_score,
                     contextual_score: relevance,
-                    // Use the score actually sampled for ranking. The bandit's
-                    // component explanation draws a separate Thompson sample.
+                    // Preserve the ranked skill score, split from its exploration bonus.
                     thompson_score: rec.score - exploration_bonus,
                     exploration_bonus,
                     personal_boost: 0.0,

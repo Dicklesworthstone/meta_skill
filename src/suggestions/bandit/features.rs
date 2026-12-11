@@ -20,6 +20,10 @@ pub const FEATURE_DIM: usize = 28;
 /// Context features for contextual bandit recommendations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextFeatures {
+    /// Routing metadata, deliberately outside the persisted numeric vector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+
     /// Project type one-hot encoding (18 dimensions).
     pub project_type: Vec<f32>,
 
@@ -36,6 +40,7 @@ pub struct ContextFeatures {
 impl Default for ContextFeatures {
     fn default() -> Self {
         Self {
+            project_key: None,
             project_type: vec![0.0; 18],
             time_features: vec![0.0; 4],
             activity_features: vec![0.0; 3],
@@ -54,6 +59,7 @@ impl ContextFeatures {
         history_features: Vec<f32>,
     ) -> Self {
         Self {
+            project_key: None,
             project_type,
             time_features,
             activity_features,
@@ -362,12 +368,14 @@ impl FeatureExtractor for DefaultFeatureExtractor {
             })
             .map(|d| d.project_type);
 
-        ContextFeatures::new(
+        let mut features = ContextFeatures::new(
             self.encode_project_type(primary_project),
             self.extract_time_features(),
             self.extract_activity_features_collected(context),
             self.extract_history_features(history),
-        )
+        );
+        features.project_key = super::context::project_key(context);
+        features
     }
 
     fn dim(&self) -> usize {
@@ -445,6 +453,7 @@ mod tests {
     #[test]
     fn test_dot_product() {
         let features = ContextFeatures {
+            project_key: None,
             project_type: vec![1.0, 0.0],
             time_features: vec![0.5, 0.5],
             activity_features: vec![1.0],

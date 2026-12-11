@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{MsError, Result};
 
+use super::context::ProjectRewards;
 use super::features::ContextFeatures;
 use super::rewards::SkillFeedback;
 
@@ -56,6 +57,10 @@ pub struct ContextualArm {
     /// Learned weights for context features.
     pub feature_weights: Vec<f32>,
 
+    /// Sparse project-specific evidence, separate from the shared feature model.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    project_rewards: HashMap<String, ProjectRewards>,
+
     /// Beta distribution alpha parameter (successes).
     pub alpha: f32,
 
@@ -83,6 +88,7 @@ impl ContextualArm {
             skill_id: skill_id.to_string(),
             // Initialize weights to small random values
             feature_weights: vec![0.0; feature_dim],
+            project_rewards: HashMap::new(),
             alpha: 1.0,
             beta: 1.0,
             pulls: 0,
@@ -139,6 +145,13 @@ pub struct RecommendationComponents {
 
     /// Average reward from past interactions.
     pub avg_reward: f64,
+}
+
+impl RecommendationComponents {
+    fn score(&self) -> f32 {
+        (self.contextual_score * 0.7 + self.thompson_score * 0.3 + self.exploration_bonus)
+            .clamp(0.0, 1.0)
+    }
 }
 
 /// Contextual multi-armed bandit for skill recommendations.
@@ -203,71 +216,17 @@ impl ContextualBandit {
     ///
     /// Combines contextual prediction with Thompson sampling and exploration bonus.
     pub fn sample(&mut self, skill_id: &str, features: &ContextFeatures) -> f32 {
-        // Copy config values to avoid borrow conflicts
-        let cold_start_threshold = self.config.cold_start_threshold;
-        let exploration_rate = self.config.exploration_rate;
-        let total_recommendations = self.total_recommendations;
-
-        let arm = self.get_or_create_arm(skill_id);
-
-        // Contextual score from feature weights
-        let contextual_score = sigmoid(features.dot(&arm.feature_weights));
-
-        // Thompson sample for exploration
-        let thompson_sample = arm.thompson_sample();
-
-        // Combine: weighted average of contextual and thompson
-        let combined = contextual_score * 0.7 + thompson_sample * 0.3;
-
-        // Exploration bonus for under-explored arms (UCB-style)
-        let exploration_bonus = if arm.pulls < cold_start_threshold {
-            let exploration_factor = 1.0 - (arm.pulls as f32 / cold_start_threshold as f32);
-            exploration_rate * exploration_factor
-        } else {
-            // UCB bonus decreases as we learn more
-            let t = total_recommendations.max(1) as f32;
-            let n = arm.pulls.max(1) as f32;
-            exploration_rate * (2.0 * t.ln() / n).sqrt()
-        };
-
-        (combined + exploration_bonus).clamp(0.0, 1.0)
+        self.register_skill(skill_id);
+        self.get_components(&self.arms[skill_id], features, true)
+            .score()
     }
 
     /// Get top-k skill recommendations for the given context.
     pub fn recommend(&mut self, features: &ContextFeatures, k: usize) -> Vec<Recommendation> {
-        // Get all known skill IDs
-        let skill_ids: Vec<String> = self.arms.keys().cloned().collect();
-
-        if skill_ids.is_empty() {
-            return vec![];
+        let recommendations = self.rank(features, k, true);
+        if !self.arms.is_empty() {
+            self.total_recommendations += 1;
         }
-
-        let mut recommendations: Vec<Recommendation> = skill_ids
-            .iter()
-            .map(|skill_id| {
-                let score = self.sample(skill_id, features);
-                let components = self.get_components(skill_id, features);
-                let reason = self.explain_score(skill_id, &components);
-
-                Recommendation {
-                    skill_id: skill_id.clone(),
-                    score,
-                    reason,
-                    components,
-                }
-            })
-            .collect();
-
-        // Sort by score descending
-        recommendations.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        recommendations.truncate(k);
-        self.total_recommendations += 1;
-
         recommendations
     }
 
@@ -278,21 +237,17 @@ impl ContextualBandit {
         features: &ContextFeatures,
         k: usize,
     ) -> Vec<Recommendation> {
+        self.rank(features, k, false)
+    }
+
+    fn rank(&self, features: &ContextFeatures, k: usize, explore: bool) -> Vec<Recommendation> {
         let mut recommendations: Vec<Recommendation> = self
             .arms
-            .keys()
-            .map(|skill_id| {
-                let arm = &self.arms[skill_id];
-                let contextual_score = sigmoid(features.dot(&arm.feature_weights));
-                let avg_reward = arm.avg_reward as f32;
-                let score = (contextual_score * 0.7 + avg_reward * 0.3).clamp(0.0, 1.0);
-                let components = RecommendationComponents {
-                    contextual_score,
-                    thompson_score: avg_reward,
-                    exploration_bonus: 0.0,
-                    pull_count: arm.pulls,
-                    avg_reward: arm.avg_reward,
-                };
+            .iter()
+            .map(|(skill_id, arm)| {
+                // Ranking and explanations must use the same Thompson draw.
+                let components = self.get_components(arm, features, explore);
+                let score = components.score();
                 let reason = self.explain_score(skill_id, &components);
                 Recommendation {
                     skill_id: skill_id.clone(),
@@ -339,6 +294,13 @@ impl ContextualBandit {
 
         let arm = self.get_or_create_arm(skill_id);
 
+        if let Some(project) = &features.project_key {
+            arm.project_rewards
+                .entry(project.clone())
+                .or_default()
+                .observe(f64::from(reward), 1.0, 1.0);
+        }
+
         // Update Beta distribution for Thompson sampling
         arm.alpha += reward;
         arm.beta += 1.0 - reward;
@@ -373,18 +335,25 @@ impl ContextualBandit {
     /// Get component scores for a skill.
     fn get_components(
         &self,
-        skill_id: &str,
+        arm: &ContextualArm,
         features: &ContextFeatures,
+        explore: bool,
     ) -> RecommendationComponents {
-        let arm = match self.arms.get(skill_id) {
-            Some(a) => a,
-            None => return RecommendationComponents::default(),
+        let shared = sigmoid(features.dot(&arm.feature_weights));
+        let contextual_score = features
+            .project_key
+            .as_ref()
+            .and_then(|key| arm.project_rewards.get(key))
+            .map_or(shared, |local| local.estimate(f64::from(shared)) as f32);
+        let thompson_score = if explore {
+            arm.thompson_sample()
+        } else {
+            arm.avg_reward as f32
         };
 
-        let contextual_score = sigmoid(features.dot(&arm.feature_weights));
-        let thompson_score = arm.thompson_sample();
-
-        let exploration_bonus = if arm.pulls < self.config.cold_start_threshold {
+        let exploration_bonus = if !explore {
+            0.0
+        } else if arm.pulls < self.config.cold_start_threshold {
             let factor = 1.0 - (arm.pulls as f32 / self.config.cold_start_threshold as f32);
             self.config.exploration_rate * factor
         } else {
@@ -639,11 +608,56 @@ mod tests {
 
     fn sample_features() -> ContextFeatures {
         ContextFeatures {
+            project_key: None,
             project_type: vec![1.0, 0.0, 0.0], // Rust
             time_features: vec![0.5, 0.5, 0.0, 1.0],
             activity_features: vec![0.3, 0.2, 1.0],
             history_features: vec![0.5, 0.8, 0.4],
         }
+    }
+
+    #[test]
+    fn project_feedback_changes_ranking_with_identical_feature_vectors() {
+        let shared = sample_features();
+        let first = ContextFeatures {
+            project_key: Some("one".into()),
+            ..shared.clone()
+        };
+        let second = ContextFeatures {
+            project_key: Some("two".into()),
+            ..shared.clone()
+        };
+        assert_eq!(first.as_vec(), second.as_vec());
+        let mut bandit = ContextualBandit::with_feature_dim(shared.dim());
+        bandit.register_skills(&["api".into(), "db".into()]);
+        // Existing models without any project data must remain usable.
+        let legacy = serde_json::to_string(&bandit).unwrap();
+        assert!(!legacy.contains("project_rewards"));
+        bandit = serde_json::from_str(&legacy).unwrap();
+        for _ in 0..32 {
+            for (features, helpful, unhelpful) in [(&first, "api", "db"), (&second, "db", "api")] {
+                bandit.update(helpful, features, &SkillFeedback::helpful());
+                bandit.update(unhelpful, features, &SkillFeedback::not_helpful(None));
+            }
+        }
+        let mut restored: ContextualBandit =
+            serde_json::from_slice(&serde_json::to_vec(&bandit).unwrap()).unwrap();
+        for (features, preferred) in [(&first, "api"), (&second, "db")] {
+            let ranked = restored.recommend_deterministic(features, 2);
+            assert_eq!(ranked[0].skill_id, preferred);
+            assert!(ranked[0].score > ranked[1].score);
+            let sampled = restored.recommend(features, 2);
+            assert_eq!(sampled[0].skill_id, preferred);
+            assert_eq!(sampled[0].score, sampled[0].components.score());
+        }
+        let new_project = ContextFeatures {
+            project_key: Some("three".into()),
+            ..shared.clone()
+        };
+        assert_eq!(
+            restored.recommend_deterministic(&new_project, 1)[0].score,
+            restored.recommend_deterministic(&shared, 1)[0].score,
+        );
     }
 
     #[test]
@@ -668,6 +682,7 @@ mod tests {
         bandit.register_skill("rust-errors");
 
         let features = ContextFeatures {
+            project_key: None,
             project_type: vec![1.0, 0.0],
             time_features: vec![0.5, 0.5],
             activity_features: vec![0.3, 0.2, 1.0],
@@ -849,6 +864,7 @@ mod tests {
 
         // Rust project context features
         let rust_features = ContextFeatures {
+            project_key: None,
             project_type: vec![1.0, 0.0, 0.0], // Rust
             time_features: vec![0.5, 0.5, 0.0, 1.0],
             activity_features: vec![0.3, 0.2, 1.0],
@@ -857,6 +873,7 @@ mod tests {
 
         // Python project context features
         let python_features = ContextFeatures {
+            project_key: None,
             project_type: vec![0.0, 0.0, 1.0], // Python
             time_features: vec![0.5, 0.5, 0.0, 1.0],
             activity_features: vec![0.3, 0.2, 1.0],

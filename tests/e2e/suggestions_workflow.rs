@@ -1777,6 +1777,17 @@ fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
     let attributed = tracking
         .signal_attribution_for_skill("rust-error-handling")
         .expect("weighted recommendation must preserve its per-skill scoring evidence");
+    let project_key = attributed.context.project_key.as_deref().unwrap();
+    assert_eq!(project_key.len(), 64);
+    assert_eq!(
+        tracking
+            .context_for_skill("rust-error-handling")
+            .unwrap()
+            .features
+            .project_key
+            .as_deref(),
+        Some(project_key),
+    );
     assert!(attributed.contributions[&SignalType::ProjectMatch] > 0.0);
     assert!(
         !attributed
@@ -1805,8 +1816,19 @@ fn test_feedback_learns_the_original_recommendation_context() -> Result<()> {
     assert_eq!(arm["pulls"], 1);
     assert!(arm["feature_weights"][0].as_f64().unwrap() > 0.0);
     assert_eq!(arm["feature_weights"][2], 0.0);
+    assert_eq!(arm["project_rewards"].as_object().unwrap().len(), 1);
+    assert_eq!(arm["project_rewards"][project_key]["reward_sum"], 1.0);
 
     let signals = SignalBandit::load(&fixture.ms_root.join("bandit.json"))?;
+    let signal_state = serde_json::to_value(&signals)?;
+    let projects = signal_state["project_rewards"].as_object().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert!(
+        projects[project_key]["project_match"]["reward_sum"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
     assert!(
         signals
             .context_modifiers
