@@ -8,9 +8,11 @@
 //! Cache sizes are configurable and default to reasonable limits that
 //! balance memory usage with hit rates for typical workloads.
 
+use std::borrow::Borrow;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 
@@ -58,17 +60,91 @@ pub struct SessionFingerprint {
     pub keywords: Vec<String>,
 }
 
+struct Entry<V> {
+    value: V,
+    stored: Instant,
+    bytes: usize,
+}
+
+/// Keep the existing entry limits as a second bound for small items. Account
+/// for retained payloads, including spare capacity in strings and vectors.
+struct BoundedCache<K: Hash + Eq, V> {
+    entries: LruCache<K, Entry<V>>,
+    ttl: Duration,
+    budget: usize,
+    used: usize,
+}
+
+impl<K: Hash + Eq, V> BoundedCache<K, V> {
+    fn new(count: usize, ttl: Duration, budget: usize) -> Self {
+        Self {
+            entries: LruCache::new(NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)),
+            ttl,
+            budget,
+            used: 0,
+        }
+    }
+
+    fn get_mut<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        if self.entries.peek(key)?.stored.elapsed() >= self.ttl {
+            if let Some(expired) = self.entries.pop(key) {
+                self.used -= expired.bytes;
+            }
+            return None;
+        }
+        Some(&mut self.entries.get_mut(key)?.value)
+    }
+
+    fn put(&mut self, key: K, value: V, heap_bytes: usize) {
+        // A replacement that exceeds the limit must also retire the old value.
+        if let Some(previous) = self.entries.pop(&key) {
+            self.used -= previous.bytes;
+        }
+        let bytes = heap_bytes.saturating_add(size_of::<(K, Entry<V>)>());
+        if self.ttl.is_zero() || bytes > self.budget {
+            return;
+        }
+        while self.used > self.budget - bytes {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                return;
+            };
+            self.used -= evicted.bytes;
+        }
+        let entry = Entry {
+            value,
+            stored: Instant::now(),
+            bytes,
+        };
+        if let Some((_, evicted)) = self.entries.push(key, entry) {
+            self.used -= evicted.bytes;
+        }
+        self.used += bytes;
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.used = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Thread-safe LRU caching layer for search operations.
 ///
 /// Caches are protected by mutexes for concurrent access.
 /// All cache operations are non-blocking (try-lock pattern).
 pub struct CacheLayer {
     /// Query result cache (query hash -> results)
-    query_cache: Mutex<LruCache<u64, CachedQueryResult>>,
+    query_cache: Mutex<BoundedCache<u64, CachedQueryResult>>,
     /// Embedding cache (skill ID -> embedding)
-    embedding_cache: Mutex<LruCache<String, CachedEmbedding>>,
+    embedding_cache: Mutex<BoundedCache<String, CachedEmbedding>>,
     /// Session fingerprint cache (session ID -> fingerprint)
-    fingerprint_cache: Mutex<LruCache<String, SessionFingerprint>>,
+    fingerprint_cache: Mutex<BoundedCache<String, SessionFingerprint>>,
     /// Cache statistics
     stats: Mutex<CacheStats>,
 }
@@ -145,16 +221,46 @@ impl CacheLayer {
     /// Create a new cache layer with custom sizes.
     #[must_use]
     pub fn with_sizes(query_size: usize, embedding_size: usize, fingerprint_size: usize) -> Self {
+        Self::with_limits(
+            [query_size, embedding_size, fingerprint_size],
+            Duration::MAX,
+            usize::MAX,
+        )
+    }
+
+    /// Apply the application's search cache policy. A zero TTL or byte budget
+    /// disables retention, including for successful provider responses.
+    #[must_use]
+    pub(crate) fn configured(enabled: bool, max_size_mb: u32, ttl_seconds: u64) -> Self {
+        let budget = if enabled {
+            (max_size_mb as usize).saturating_mul(1024 * 1024)
+        } else {
+            0
+        };
+        Self::with_limits(
+            [
+                DEFAULT_QUERY_CACHE_SIZE,
+                DEFAULT_EMBEDDING_CACHE_SIZE,
+                DEFAULT_FINGERPRINT_CACHE_SIZE,
+            ],
+            Duration::from_secs(ttl_seconds),
+            budget,
+        )
+    }
+
+    fn with_limits(
+        [queries, embeddings, fingerprints]: [usize; 3],
+        ttl: Duration,
+        budget: usize,
+    ) -> Self {
+        // Independent budgets keep the nonblocking caches free of lock ordering.
+        let query_budget = budget / 2;
+        let fingerprint_budget = budget / 8;
+        let embedding_budget = budget - query_budget - fingerprint_budget;
         Self {
-            query_cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(query_size).unwrap_or(NonZeroUsize::new(1).unwrap()),
-            )),
-            embedding_cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(embedding_size).unwrap_or(NonZeroUsize::new(1).unwrap()),
-            )),
-            fingerprint_cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(fingerprint_size).unwrap_or(NonZeroUsize::new(1).unwrap()),
-            )),
+            query_cache: Mutex::new(BoundedCache::new(queries, ttl, query_budget)),
+            embedding_cache: Mutex::new(BoundedCache::new(embeddings, ttl, embedding_budget)),
+            fingerprint_cache: Mutex::new(BoundedCache::new(fingerprints, ttl, fingerprint_budget)),
             stats: Mutex::new(CacheStats::default()),
         }
     }
@@ -191,6 +297,11 @@ impl CacheLayer {
     pub fn put_query(&self, query: &str, limit: usize, results: Vec<HybridResult>) {
         let key = Self::query_hash(query, limit);
         if let Ok(mut cache) = self.query_cache.try_lock() {
+            let bytes = results.capacity() * size_of::<HybridResult>()
+                + results
+                    .iter()
+                    .map(|hit| hit.skill_id.capacity())
+                    .sum::<usize>();
             cache.put(
                 key,
                 CachedQueryResult {
@@ -198,16 +309,30 @@ impl CacheLayer {
                     cached_at: std::time::Instant::now(),
                     hit_count: 0,
                 },
+                bytes,
             );
         }
+    }
+
+    fn query_embedding_key(embedder: &dyn Embedder, query: &str) -> (String, String) {
+        // Give each query its own LRU slot. Retain a digest instead of storing
+        // raw user queries alongside provider vectors in a long-lived server.
+        use sha2::{Digest, Sha256};
+        let digest = hex::encode(Sha256::digest(query.as_bytes()));
+        let key = format!(
+            "__query__:{}:{}:{digest}",
+            embedder.identity(),
+            embedder.dims()
+        );
+        (key, digest)
     }
 
     /// Cache only successful query embeddings, shared by retrieval modes.
     /// Keeping the original vector prevents cache hits from changing rankings
     /// merely because a prior request quantized the query.
     pub fn embed_query(&self, embedder: &dyn Embedder, query: &str) -> Result<Vec<f32>> {
-        let key = format!("__query__:{}:{}", embedder.identity(), embedder.dims());
-        if let Some(embedding) = self.get_embedding(&key, query) {
+        let (key, digest) = Self::query_embedding_key(embedder, query);
+        if let Some(embedding) = self.get_embedding(&key, &digest) {
             let norm = dot_product(&embedding, &embedding);
             if embedding.len() == embedder.dims() && norm.is_finite() && norm > 0.0 {
                 return Ok(embedding);
@@ -223,7 +348,7 @@ impl CacheLayer {
         // Tokenless local input legitimately produces zeros. It has no matches,
         // but unlike an API failure it does not make the provider unavailable.
         if norm > 0.0 {
-            self.put_embedding(&key, query, embedding.clone());
+            self.put_embedding(&key, &digest, embedding.clone());
         }
         Ok(embedding)
     }
@@ -235,7 +360,7 @@ impl CacheLayer {
         let mut cache = self.embedding_cache.try_lock().ok()?;
         let mut stats = self.stats.try_lock().ok()?;
 
-        if let Some(entry) = cache.get(skill_id) {
+        if let Some(entry) = cache.get_mut(skill_id) {
             if entry.content_hash == content_hash {
                 stats.embedding_hits += 1;
                 return Some(entry.embedding.clone());
@@ -254,7 +379,7 @@ impl CacheLayer {
         let mut cache = self.embedding_cache.try_lock().ok()?;
         let mut stats = self.stats.try_lock().ok()?;
 
-        if let Some(entry) = cache.get(skill_id) {
+        if let Some(entry) = cache.get_mut(skill_id) {
             if entry.content_hash == content_hash {
                 stats.embedding_hits += 1;
                 return Some(entry.quantized.clone());
@@ -270,6 +395,10 @@ impl CacheLayer {
     pub fn put_embedding(&self, skill_id: &str, content_hash: &str, embedding: Vec<f32>) {
         if let Ok(mut cache) = self.embedding_cache.try_lock() {
             let quantized = crate::search::embeddings::quantize_f16(&embedding);
+            let bytes = skill_id.len()
+                + content_hash.len()
+                + embedding.capacity() * size_of::<f32>()
+                + quantized.capacity() * size_of::<half::f16>();
             cache.put(
                 skill_id.to_string(),
                 CachedEmbedding {
@@ -277,6 +406,7 @@ impl CacheLayer {
                     quantized,
                     content_hash: content_hash.to_string(),
                 },
+                bytes,
             );
         }
     }
@@ -290,6 +420,10 @@ impl CacheLayer {
     ) {
         if let Ok(mut cache) = self.embedding_cache.try_lock() {
             let embedding = crate::search::embeddings::dequantize_f16(&quantized);
+            let bytes = skill_id.len()
+                + content_hash.len()
+                + embedding.capacity() * size_of::<f32>()
+                + quantized.capacity() * size_of::<half::f16>();
             cache.put(
                 skill_id.to_string(),
                 CachedEmbedding {
@@ -297,6 +431,7 @@ impl CacheLayer {
                     quantized,
                     content_hash: content_hash.to_string(),
                 },
+                bytes,
             );
         }
     }
@@ -308,7 +443,7 @@ impl CacheLayer {
         let mut cache = self.fingerprint_cache.try_lock().ok()?;
         let mut stats = self.stats.try_lock().ok()?;
 
-        if let Some(fp) = cache.get(session_id) {
+        if let Some(fp) = cache.get_mut(session_id) {
             stats.fingerprint_hits += 1;
             Some(fp.clone())
         } else {
@@ -322,7 +457,15 @@ impl CacheLayer {
     /// Silently fails if cache is locked.
     pub fn put_fingerprint(&self, session_id: &str, fingerprint: SessionFingerprint) {
         if let Ok(mut cache) = self.fingerprint_cache.try_lock() {
-            cache.put(session_id.to_string(), fingerprint);
+            let bytes = session_id.len()
+                + fingerprint.content_hash.capacity()
+                + fingerprint.keywords.capacity() * size_of::<String>()
+                + fingerprint
+                    .keywords
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>();
+            cache.put(session_id.to_string(), fingerprint, bytes);
         }
     }
 
@@ -385,9 +528,9 @@ mod tests {
         )
         .unwrap();
         let cache = CacheLayer::new();
-        let key = format!("__query__:{}:2", embedder.identity());
+        let (key, digest) = CacheLayer::query_embedding_key(&embedder, "rust");
         // Old or malformed cache entries must not hide provider failures.
-        cache.put_embedding(&key, "rust", vec![0.0, 0.0]);
+        cache.put_embedding(&key, &digest, vec![0.0, 0.0]);
         assert!(matches!(
             cache.embed_query(&embedder, "rust"),
             Err(MsError::EmbeddingFailed(_))
@@ -420,7 +563,8 @@ mod tests {
             vec![f32::NAN, 1.0],
             vec![f32::MAX, f32::MAX],
         ] {
-            cache.put_embedding("__query__:hash:2", "rust", invalid);
+            let (key, digest) = CacheLayer::query_embedding_key(&embedder, "rust");
+            cache.put_embedding(&key, &digest, invalid);
             assert_eq!(cache.embed_query(&embedder, "rust").unwrap(), expected);
         }
         let wider = crate::search::embeddings::HashEmbedder::new(4);
@@ -428,6 +572,78 @@ mod tests {
         assert_eq!(wide.len(), 4);
         assert_eq!(wide, wider.embed("rust"));
         assert_eq!(cache.embed_query(&embedder, "rust").unwrap(), expected);
+    }
+
+    #[test]
+    fn interleaved_query_vectors_survive_until_expiry_or_eviction() {
+        let cache = CacheLayer::configured(true, 1, 60);
+        let embedder = crate::search::embeddings::HashEmbedder::new(32);
+        let first = cache.embed_query(&embedder, "confidential query").unwrap();
+        cache.embed_query(&embedder, "other query").unwrap();
+        assert_eq!(
+            cache.embed_query(&embedder, "confidential query").unwrap(),
+            first
+        );
+        assert_eq!(cache.stats().embedding_hits, 1);
+        assert_eq!(cache.sizes().1, 2);
+        {
+            let mut vectors = cache.embedding_cache.lock().unwrap();
+            for (key, entry) in &mut vectors.entries {
+                assert!(!key.contains("confidential"));
+                assert!(!entry.value.content_hash.contains("confidential"));
+                entry.stored -= Duration::from_secs(61);
+            }
+        }
+        assert_eq!(
+            cache.embed_query(&embedder, "confidential query").unwrap(),
+            first
+        );
+        assert_eq!(cache.stats().embedding_hits, 1);
+        assert_eq!(cache.stats().embedding_misses, 3);
+    }
+
+    #[test]
+    fn disabled_and_zero_budget_caches_never_retain_results() {
+        for cache in [
+            CacheLayer::configured(false, 1, 60),
+            CacheLayer::configured(true, 0, 60),
+            CacheLayer::configured(true, 1, 0),
+        ] {
+            let embedder = crate::search::embeddings::HashEmbedder::new(32);
+            assert_eq!(
+                cache.embed_query(&embedder, "rust").unwrap(),
+                embedder.embed("rust")
+            );
+            cache.put_query("rust", 10, vec![]);
+            cache.put_fingerprint(
+                "s",
+                SessionFingerprint {
+                    content_hash: "h".into(),
+                    keywords: vec![],
+                },
+            );
+            assert_eq!(cache.sizes(), (0, 0, 0));
+            assert!(cache.get_query("rust", 10).is_none());
+        }
+    }
+
+    #[test]
+    fn cache_budget_evicts_by_size_and_expires_without_sliding_on_hits() {
+        let mut cache = BoundedCache::new(10, Duration::from_secs(60), 1024);
+        cache.put(1, "first", 400);
+        cache.put(2, "second", 400);
+        assert!(cache.get_mut(&1).is_some());
+        cache.put(3, "third", 400);
+        assert!(cache.get_mut(&2).is_none());
+        assert!(cache.get_mut(&1).is_some());
+        cache.entries.get_mut(&1).unwrap().stored -= Duration::from_secs(61);
+        assert!(cache.get_mut(&1).is_none());
+        cache.put(3, "oversized", 1025);
+        assert!(cache.get_mut(&3).is_none());
+        assert_eq!(cache.used, 0);
+        cache.put(4, "small", 1);
+        cache.clear();
+        assert_eq!(cache.used, 0);
     }
 
     #[test]

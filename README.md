@@ -408,6 +408,14 @@ ms search "async" --search-type bm25 # Lexical only
 ms search "async" --search-type semantic  # Semantic only
 ```
 
+Hybrid search combines full rankings before applying the result limit. A
+long-running server reuses query vectors across searches and refreshes rankings
+when the text index changes. Set `cache.enabled = false` to disable retention,
+or set `cache.ttl_seconds` and `cache.max_size_mb` to limit it. Zero for either
+limit disables retention. The size budget covers cached payloads and reserves
+half for rankings, three eighths for embeddings and one eighth for fingerprints.
+`ms --robot search "async" --explain` reports cache sizes and hit rates.
+
 ### Loading and Suggestions
 
 ```bash

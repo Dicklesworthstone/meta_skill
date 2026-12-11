@@ -371,8 +371,11 @@ fn hybrid_candidates(
         ));
     }
     let query_cache_key = format!(
-        "{}:{}:{}\0{query}",
-        config.k, config.bm25_weight, config.semantic_weight
+        "{}:{}:{}:{}\0{query}",
+        ctx.search.generation(),
+        config.k,
+        config.bm25_weight,
+        config.semantic_weight
     );
     if let Some(cached) = ctx.cache.get_query(&query_cache_key, ALL) {
         return Ok(Some(cached));

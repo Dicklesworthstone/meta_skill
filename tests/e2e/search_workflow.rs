@@ -179,6 +179,45 @@ fn test_search_hybrid() -> Result<()> {
 }
 
 #[test]
+fn hybrid_cache_settings_control_retention_without_changing_results() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_cache_policy")?;
+    let args = [
+        "--robot",
+        "search",
+        "zebradrive",
+        "--search-type",
+        "hybrid",
+        "--explain",
+    ];
+    let retained = fixture.run_ms_with_env(
+        &args,
+        &[
+            ("MS_CACHE_ENABLED", "true"),
+            ("MS_CACHE_MAX_SIZE_MB", "1"),
+            ("MS_CACHE_TTL_SECONDS", "60"),
+        ],
+    );
+    fixture.assert_success(&retained, "cache a hybrid ranking");
+    let baseline = retained.json();
+    assert_eq!(baseline["results"][0]["id"], "alpha-search");
+    assert_eq!(baseline["cache"]["sizes"]["query"], 1);
+    assert_eq!(baseline["cache"]["sizes"]["embedding"], 1);
+    for setting in [
+        ("MS_CACHE_ENABLED", "false"),
+        ("MS_CACHE_MAX_SIZE_MB", "0"),
+        ("MS_CACHE_TTL_SECONDS", "0"),
+    ] {
+        let output = fixture.run_ms_with_env(&args, &[setting]);
+        fixture.assert_success(&output, "search without retaining queries");
+        let result = output.json();
+        assert_eq!(result["results"], baseline["results"], "{setting:?}");
+        assert_eq!(result["cache"]["sizes"]["query"], 0, "{setting:?}");
+        assert_eq!(result["cache"]["sizes"]["embedding"], 0, "{setting:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_search_filters_tags() -> Result<()> {
     let mut fixture = setup_search_fixture("search_filters_tags")?;
 

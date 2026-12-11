@@ -322,6 +322,11 @@ impl AppContext {
             )?
         };
 
+        let cache = CacheLayer::configured(
+            config.cache.enabled,
+            config.cache.max_size_mb,
+            config.cache.ttl_seconds,
+        );
         let mut context = Self {
             ms_root: ms_root.clone(),
             config_path,
@@ -329,7 +334,7 @@ impl AppContext {
             db: Arc::new(db),
             git: Arc::new(git),
             search: Arc::new(search),
-            cache: Arc::new(CacheLayer::new()),
+            cache: Arc::new(cache),
             robot_mode,
             output_format,
             verbosity: cli.verbose,

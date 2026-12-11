@@ -153,6 +153,12 @@ impl Bm25Index {
         Ok(())
     }
 
+    /// Identifies the active reader snapshot, including replacements that
+    /// retain the same number of documents.
+    pub(crate) fn generation(&self) -> u64 {
+        self.reader.searcher().generation().generation_id()
+    }
+
     fn require_writer(&self) -> Result<&RwLock<IndexWriter>> {
         self.writer.as_ref().ok_or_else(|| {
             MsError::SearchIndex(tantivy::TantivyError::InternalError(
@@ -585,6 +591,26 @@ mod tests {
             assert_eq!(index.search_with_layer("", layer, 10).unwrap().len(), 2);
         }
         assert!(index.search_with_layer(query, "unrecognized", 10).is_err());
+    }
+
+    #[test]
+    fn revision_changes_when_an_external_writer_replaces_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Bm25Index::open(dir.path()).unwrap();
+        writer
+            .index_skills(&[make_test_skill("same", "Old", "Original", "beforecanary")])
+            .unwrap();
+        let reader = Bm25Index::open_readonly(dir.path()).unwrap();
+        let old = reader.generation();
+        assert_eq!(reader.search("beforecanary", 1).unwrap().len(), 1);
+        writer
+            .replace_skills(&[make_test_skill("same", "New", "Updated", "aftercanary")])
+            .unwrap();
+        reader.reload().unwrap();
+        assert_ne!(reader.generation(), old);
+        assert_eq!(reader.num_docs(), 1);
+        assert!(reader.search("beforecanary", 1).unwrap().is_empty());
+        assert_eq!(reader.search("aftercanary", 1).unwrap().len(), 1);
     }
 
     #[test]
