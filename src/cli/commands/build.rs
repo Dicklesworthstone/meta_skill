@@ -438,7 +438,8 @@ pub struct BuildArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<BuildCommand>,
 
-    /// Build from matching CASS sessions; "*" scans new or changed sources in --auto mode
+    /// Build from matching CASS sessions. In --auto mode "*" scans new or changed
+    /// sources and publishes each batch under its own ID and directory by default.
     #[arg(long)]
     pub from_cass: Option<String>,
 
@@ -480,7 +481,7 @@ pub struct BuildArgs {
     #[arg(long)]
     pub tui: bool,
 
-    /// Skill name (required for non-interactive builds)
+    /// Skill name and source for its ID. An existing skill ID cannot be replaced.
     #[arg(long)]
     pub name: Option<String>,
 
@@ -565,6 +566,13 @@ pub struct BuildArgs {
     /// Resolve pending uncertainties
     #[arg(long)]
     pub resolve_uncertainties: bool,
+}
+
+impl BuildArgs {
+    /// An explicit selection uses the query only as a topic, even for "*".
+    fn scans_changed_sessions(&self) -> bool {
+        self.from_cass.as_deref() == Some("*") && self.source_paths.is_empty()
+    }
 }
 
 /// Frozen external inputs. CM validation is recorded separately from CASS evidence.
@@ -2390,16 +2398,29 @@ fn run_auto(
         .as_deref()
         .filter(|query| !query.is_empty())
         .ok_or_else(|| MsError::Config("--from-cass is required for --auto builds".into()))?;
+    let mut session = BuildSession::new(query, gates_from_args(args));
+    let incremental = args.scans_changed_sessions();
     let output_dir = args.output.clone().unwrap_or_else(|| {
-        ctx.ms_root.join("builds").join(
-            query
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                .collect::<String>(),
-        )
+        let builds = ctx.ms_root.join("builds");
+        if incremental {
+            // A wildcard has no topic slug. Scope the source package to this
+            // durable build, never the builds directory shared by all skills.
+            builds.join(&session.session_id)
+        } else {
+            builds.join(
+                query
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                    .collect::<String>(),
+            )
+        }
     });
     let output_dir = checkpoint::absolute_path(&output_dir)?;
-    fs::create_dir_all(&output_dir)?;
+    // Incremental scans are often empty. Publication creates the destination
+    // only after a batch qualifies and ownership has been checked.
+    if !incremental {
+        fs::create_dir_all(&output_dir)?;
+    }
 
     let mut options = args.clone();
     options.output = Some(output_dir.clone());
@@ -2420,7 +2441,6 @@ fn run_auto(
             );
         }
     }
-    let mut session = BuildSession::new(query, gates_from_args(&options));
     configure_auto_attempt(&mut session, &options)?;
     let mut saved = AutoBuildCheckpoint::new(
         session.session_id.clone(),
@@ -2776,7 +2796,7 @@ fn run_auto_session_inner(
         .from_cass
         .as_deref()
         .expect("validated checkpoint query");
-    let incremental = query == "*" && args.source_paths.is_empty();
+    let incremental = args.scans_changed_sessions();
     if saved.source_marks.is_none()
         && (session.phase == BuildPhase::SearchSessions
             || (session.phase == BuildPhase::QualityFilter && incremental))
@@ -3167,13 +3187,9 @@ fn run_auto_session_inner(
     if session.is_timed_out() {
         return output_auto_timeout(ctx, session, saved);
     }
-    publish_auto_build(ctx, session, saved)?;
-    let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
-    for source in &saved.sources {
-        cache.update(&source.session.path, &source.session.content_hash)?;
-    }
-    for source in &saved.counterexamples {
-        cache.update(&source.session.path, &source.session.content_hash)?;
+    if !publish_auto_build(ctx, session, saved)? {
+        Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+        return output_no_new_sessions(ctx, session);
     }
     session.phase = BuildPhase::Complete;
     session.phase_progress = 1.0;
@@ -3585,10 +3601,18 @@ fn assemble_auto_build(
         let _ = crate::cass::refinement::refine_skill(&mut draft, &format!("name:{name}"));
     }
     let _ = crate::cass::refinement::refine_skill(&mut draft, "+tag:cass-mined");
+    // Keep explicit names authoritative. For incremental discovery the same
+    // session ID survives timeouts, offline replay and model review, but a
+    // later batch of changed sources receives its own registry identity.
+    let default_id = if args.scans_changed_sessions() {
+        saved.session_id.as_str()
+    } else {
+        query
+    };
     let skill_id = args
         .name
         .as_deref()
-        .unwrap_or(query)
+        .unwrap_or(default_id)
         .chars()
         .map(|character| {
             if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
@@ -3824,11 +3848,13 @@ fn archive_prior_manifest(path: &std::path::Path, expected: &str) -> Result<()> 
     Ok(())
 }
 
+/// Returns false if another completed build already consumed this entire
+/// incremental batch while this attempt was mining or paused.
 fn publish_auto_build(
     ctx: &AppContext,
     session: &mut BuildSession,
     saved: &mut AutoBuildCheckpoint,
-) -> Result<()> {
+) -> Result<bool> {
     let skill_path = saved.output_dir.join("SKILL.md");
     let prepared = saved.prepared.as_mut().ok_or_else(|| {
         MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
@@ -3852,6 +3878,19 @@ fn publish_auto_build(
         publication_state,
     )?;
     let _lock = publication::lock(ctx)?;
+    let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
+    if !publication_state.started && saved.options.scans_changed_sessions() {
+        let mut changed = false;
+        for source in batch_sources(saved) {
+            if cache.is_new_or_changed(&source.path, &source.content_hash)? {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+    }
     package.check_target(
         ctx,
         &skill_path,
@@ -3894,7 +3933,21 @@ fn publish_auto_build(
     atomic_write(
         &saved.output_dir.join("build-manifest.json"),
         prepared.manifest_json.as_bytes(),
-    )
+    )?;
+    // Keep publication and consumption under the same writer lock. A retry
+    // with recorded publication intent must still finish any interrupted writes.
+    for source in batch_sources(saved) {
+        cache.update(&source.path, &source.content_hash)?;
+    }
+    Ok(true)
+}
+
+fn batch_sources(saved: &AutoBuildCheckpoint) -> impl Iterator<Item = &crate::cass::Session> {
+    saved
+        .sources
+        .iter()
+        .map(|source| &source.session)
+        .chain(saved.counterexamples.iter().map(|source| &source.session))
 }
 
 fn output_auto_complete(

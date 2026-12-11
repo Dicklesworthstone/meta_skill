@@ -262,6 +262,114 @@ fn run_with_cass(fixture: &mut E2EFixture, cass: &std::path::Path, args: &[&str]
     fixture.run_ms_with_env(args, &[("MS_CASS_PATH", cass.to_str().unwrap())])
 }
 
+#[cfg(unix)]
+#[test]
+fn recurring_incremental_builds_resume_without_duplicate_or_overwritten_packages() -> Result<()> {
+    let mut fixture = E2EFixture::new("recurring_incremental_builds");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    // Discover the source before its export is available. Two attempts will
+    // hold independent checkpoints with the same unconsumed candidate.
+    let cass = paginated_cass(
+        &fixture,
+        &[json!({
+            "hits":[{"source_path":"/sessions/tainted.jsonl"}],
+            "_meta":{"next_cursor":null}
+        })],
+    )?;
+    let args = [
+        "--robot",
+        "build",
+        "--auto",
+        "--from-cass",
+        "*",
+        "--cass-path",
+        cass.to_str().unwrap(),
+        "--sessions",
+        "1",
+        "--min-sessions",
+        "1",
+        "--min-patterns",
+        "1",
+        "--min-session-quality",
+        "0",
+        "--min-confidence",
+        "0.1",
+        "--no-antipatterns",
+    ];
+    for _ in 0..2 {
+        let attempt = fixture.run_ms(&args);
+        assert!(!attempt.success, "missing export must be retried");
+    }
+    let list = fixture.run_ms(&["--robot", "build", "list"]);
+    fixture.assert_success(&list, "find both interrupted scans");
+    let saved = list.json();
+    let pending = saved["builds"].as_array().unwrap();
+    assert_eq!(pending.len(), 2, "{saved}");
+    let builds = fixture.ms_root.join("builds");
+    for item in pending {
+        assert_eq!(item["phase"], "quality_filter", "{item}");
+        assert_eq!(item["resume_supported"], true);
+        assert!(!builds.join(item["session_id"].as_str().unwrap()).exists());
+    }
+
+    let transcript = fixture.root.join("stand_in_cass_data/tainted.json");
+    let record = |cmd: &str| {
+        json!([{
+        "role":"assistant", "tool_calls":[{"id":"check","name":"Bash","arguments":{"command":cmd}}]
+    }]).to_string()
+    };
+    fs::write(&transcript, record("cargo test --locked"))?;
+    let first_id = pending[0]["session_id"].as_str().unwrap();
+    let first = fixture.run_ms(&["--robot", "build", "--resume", first_id]);
+    fixture.assert_success(&first, "resume with original generated destination");
+    let first = first.json();
+    assert_eq!(first["status"], "complete", "{first}");
+    assert_eq!(first["skill_id"], first_id);
+    let original = builds.join(first_id).join("SKILL.md");
+    assert_eq!(
+        PathBuf::from(first["skill_path"].as_str().unwrap()),
+        original
+    );
+    let previous = fs::read_to_string(&original)?;
+    assert!(previous.contains("cargo test --locked"));
+
+    let duplicate = pending[1]["session_id"].as_str().unwrap();
+    let second = fixture.run_ms(&["--robot", "build", "--resume", duplicate]);
+    fixture.assert_success(
+        &second,
+        "a competing build already consumed this transcript",
+    );
+    assert_eq!(second.json()["status"], "no_new_sessions");
+    assert!(!builds.join(duplicate).exists());
+    assert!(ms::core::recovery::Checkpoint::load(&fixture.ms_root, duplicate)?.is_none());
+
+    fs::write(&transcript, record("cargo check --locked"))?;
+    let changed = fixture.run_ms(&args);
+    fixture.assert_success(&changed, "publish a new batch without changing the command");
+    let changed = changed.json();
+    assert_eq!(changed["status"], "complete", "{changed}");
+    let changed_id = changed["skill_id"].as_str().unwrap();
+    assert_ne!(changed_id, first_id);
+    let new_skill = builds.join(changed_id).join("SKILL.md");
+    assert!(fs::read_to_string(&new_skill)?.contains("cargo check --locked"));
+    assert!(!builds.join("SKILL.md").exists());
+
+    let idle = fixture.run_ms(&args);
+    fixture.assert_success(&idle, "an unchanged scan creates no output directory");
+    assert_eq!(idle.json()["status"], "no_new_sessions");
+    assert!(
+        !builds
+            .join(idle.json()["session_id"].as_str().unwrap())
+            .exists()
+    );
+    assert_eq!(fs::read_to_string(&original)?, previous);
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(db.skill_came_from(first_id, &original)?);
+    assert!(db.skill_came_from(changed_id, &new_skill)?);
+    Ok(())
+}
+
 // ============================================================================
 // Skill definitions for gap analysis testing
 // ============================================================================
@@ -1515,8 +1623,13 @@ fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<(
     let suggest = ["--robot", "coverage", "suggest", "--min-sessions", "1"];
     let env_only = run_with_cass(&mut fixture, &cass, &suggest);
     fixture.assert_success(&env_only, "use the configured CASS by default");
-    assert!(env_only.json()["topics"][0]["build_argv"]
-        .as_array().unwrap().iter().all(|arg| !arg.as_str().unwrap().starts_with("--cass-path")));
+    assert!(
+        env_only.json()["topics"][0]["build_argv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|arg| !arg.as_str().unwrap().starts_with("--cass-path"))
+    );
 
     let relative_binary = "tools with spaces/catalog-cass";
     let executable = fixture.root.join(relative_binary);
@@ -1573,19 +1686,31 @@ fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<(
     fs::rename(&transcript, &parked)?;
     let interrupted = run_build(&build)?;
     assert!(!interrupted.status.success());
-    let checkpoints = fs::read_dir(fixture.ms_root.join("checkpoints"))?
-        .collect::<std::io::Result<Vec<_>>>()?;
-    assert_eq!(checkpoints.len(), 1, "{}", String::from_utf8_lossy(&interrupted.stderr));
+    let checkpoints =
+        fs::read_dir(fixture.ms_root.join("checkpoints"))?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&interrupted.stderr)
+    );
     let checkpoint: ms::core::recovery::Checkpoint =
         serde_json::from_slice(&fs::read(checkpoints[0].path())?)?;
     let snapshot: serde_json::Value =
         serde_json::from_str(checkpoint.get_state("auto_build_snapshot").unwrap())?;
     assert_eq!(snapshot["options"]["cass_path"], json!(executable));
-    assert_eq!(snapshot["options"]["source_paths"], recommendation["source_paths"]);
+    assert_eq!(
+        snapshot["options"]["source_paths"],
+        recommendation["source_paths"]
+    );
 
     fs::rename(parked, transcript)?;
     let built = run_build(&["--robot", "build", "--resume", &checkpoint.operation_id])?;
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let published: serde_json::Value = serde_json::from_slice(&built.stdout)?;
     assert_eq!(published["status"], "complete");
     let remaining = fixture.run_ms_with_env(&explicit, &[("MS_CASS_PATH", wrong_binary)]);
