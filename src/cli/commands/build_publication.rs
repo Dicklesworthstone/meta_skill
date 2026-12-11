@@ -243,8 +243,20 @@ impl BuildPackage {
 
 /// Take the publication lock only at completion, never throughout mining or review.
 pub(in crate::cli::commands) fn lock(ctx: &AppContext) -> Result<GlobalLock> {
+    lock_for_store(ctx, None)
+}
+
+pub(super) fn lock_for_store(
+    ctx: &AppContext,
+    expected: Option<crate::app::StoreIdentity>,
+) -> Result<GlobalLock> {
     ctx.require_writable_search()?;
     let lock = GlobalLock::acquire(&ctx.ms_root)?;
+    if expected.is_some_and(|opened| ctx.store_identity() != opened) {
+        return Err(MsError::ValidationFailed(
+            "Stores changed while mining. Resume the saved build to publish against current stores.".into(),
+        ));
+    }
     TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())?.recover()?;
     Ok(lock)
 }

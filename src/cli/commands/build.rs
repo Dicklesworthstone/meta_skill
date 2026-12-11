@@ -34,6 +34,9 @@ use crate::core::recovery::{Checkpoint, atomic_write};
 
 #[path = "build_checkpoint.rs"]
 mod checkpoint;
+#[path = "build_mcp.rs"]
+mod mcp_build;
+pub(super) use mcp_build::run as run_mcp;
 #[path = "build_publication.rs"]
 pub(super) mod publication;
 #[path = "build_review.rs"]
@@ -187,6 +190,8 @@ pub struct BuildSession {
     pub last_checkpoint: Instant,
     /// Checkpoint for persistence.
     checkpoint: Checkpoint,
+    /// A long-running server must never publish into replaced store handles.
+    server_stores: Option<crate::app::StoreIdentity>,
 }
 
 impl BuildSession {
@@ -214,6 +219,7 @@ impl BuildSession {
             checkpoint_interval: None,
             last_checkpoint: now,
             checkpoint,
+            server_stores: None,
         }
     }
 
@@ -1595,7 +1601,13 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
 
     // Auto mode
     if args.auto {
-        return run_auto(ctx, args, cm_context.as_ref(), bead_tracker);
+        return emit_auto_report(run_auto(
+            ctx,
+            args,
+            cm_context.as_ref(),
+            bead_tracker,
+            false,
+        )?);
     }
 
     // Default: interactive but not guided
@@ -1880,16 +1892,7 @@ fn run_guided(
     options.guided = true;
     options.auto = false;
     options.resume = None;
-    let mut cass_config = ctx.config.cass.clone();
-    if let Some(path) = cass_config.cass_path.as_deref() {
-        if std::path::Path::new(path).is_relative() && (path.contains('/') || path.contains('\\')) {
-            cass_config.cass_path = Some(
-                checkpoint::absolute_path(std::path::Path::new(path))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
+    let cass_config = auto_cass_config(ctx)?;
     let settings = GuidedBuildSettings {
         options,
         cass_config,
@@ -2387,12 +2390,22 @@ fn safe_build_text(text: &str, args: &BuildArgs) -> Option<String> {
 }
 
 /// Run automatic build (no user interaction).
+// Only the CLI writes a machine-readable build result to stdout. MCP owns
+// framing on its transport and must never receive a second JSON document.
+fn emit_auto_report(report: serde_json::Value) -> Result<()> {
+    if !report.is_null() {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    }
+    Ok(())
+}
+
 fn run_auto(
     ctx: &AppContext,
     args: &BuildArgs,
     cm_context: Option<&CmBuildContext>,
     tracker: Option<BeadsTracker>,
-) -> Result<()> {
+    mcp: bool,
+) -> Result<serde_json::Value> {
     let query = args
         .from_cass
         .as_deref()
@@ -2402,7 +2415,7 @@ fn run_auto(
     let incremental = args.scans_changed_sessions();
     let output_dir = args.output.clone().unwrap_or_else(|| {
         let builds = ctx.ms_root.join("builds");
-        if incremental {
+        if incremental || mcp {
             // A wildcard has no topic slug. Scope the source package to this
             // durable build, never the builds directory shared by all skills.
             builds.join(&session.session_id)
@@ -2418,7 +2431,7 @@ fn run_auto(
     let output_dir = checkpoint::absolute_path(&output_dir)?;
     // Incremental scans are often empty. Publication creates the destination
     // only after a batch qualifies and ownership has been checked.
-    if !incremental {
+    if !incremental && !mcp {
         fs::create_dir_all(&output_dir)?;
     }
 
@@ -2431,16 +2444,7 @@ fn run_auto(
         .transpose()?;
     options.auto = true;
     options.resume = None;
-    let mut cass_config = ctx.config.cass.clone();
-    if let Some(path) = cass_config.cass_path.as_deref() {
-        if std::path::Path::new(path).is_relative() && (path.contains('/') || path.contains('\\')) {
-            cass_config.cass_path = Some(
-                checkpoint::absolute_path(std::path::Path::new(path))?
-                    .to_string_lossy()
-                    .into_owned(),
-            );
-        }
-    }
+    let cass_config = auto_cass_config(ctx)?;
     configure_auto_attempt(&mut session, &options)?;
     let mut saved = AutoBuildCheckpoint::new(
         session.session_id.clone(),
@@ -2449,9 +2453,16 @@ fn run_auto(
         cass_config,
         cm_context.cloned(),
     )?;
+    saved.mcp = mcp;
+    if mcp {
+        mcp_build::validate_scope(ctx, &saved)?;
+    }
     freeze_auto_source_marks(ctx, &mut saved)?;
     session.save_auto_checkpoint(&ctx.ms_root, &mut saved)?;
 
+    if mcp {
+        return mcp_build::attempt(ctx, &mut session, &mut saved);
+    }
     if ctx.output_format != OutputFormat::Human {
         eprintln!(
             "{}",
@@ -2472,6 +2483,20 @@ fn run_auto(
         println!("  Output: {}", saved.output_dir.display());
     }
     run_auto_session(ctx, &mut session, &mut saved, tracker)
+}
+
+fn auto_cass_config(ctx: &AppContext) -> Result<crate::config::CassConfig> {
+    let mut config = ctx.config.cass.clone();
+    if let Some(path) = config.cass_path.as_deref() {
+        if Path::new(path).is_relative() && (path.contains('/') || path.contains('\\')) {
+            config.cass_path = Some(
+                checkpoint::absolute_path(Path::new(path))?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(config)
 }
 
 fn gates_from_args(args: &BuildArgs) -> QualityGates {
@@ -2511,7 +2536,7 @@ fn output_auto_timeout(
     ctx: &AppContext,
     session: &mut BuildSession,
     saved: &mut AutoBuildCheckpoint,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     session.save_auto_checkpoint(&ctx.ms_root, saved)?;
     output_timeout(ctx, session, &saved.output_dir)
 }
@@ -2770,7 +2795,7 @@ fn run_auto_session(
     session: &mut BuildSession,
     saved: &mut AutoBuildCheckpoint,
     tracker: Option<BeadsTracker>,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     match run_auto_session_inner(ctx, session, saved, tracker) {
         Err(MsError::Timeout(_)) if session.is_timed_out() => {
             // An interrupted search/export is unfinished work. Keep the exact
@@ -2786,7 +2811,7 @@ fn run_auto_session_inner(
     session: &mut BuildSession,
     saved: &mut AutoBuildCheckpoint,
     tracker: Option<BeadsTracker>,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     use crate::cass::mining::{extract_from_session_unredacted_until, extract_from_session_until};
 
     saved.validate()?;
@@ -3202,18 +3227,15 @@ fn run_auto_session_inner(
             if ctx.output_format == OutputFormat::Human {
                 println!("{message}");
             } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "status": "superseded",
-                        "session_id": session.session_id,
-                        "query": session.query,
-                        "sessions_used": 0,
-                        "message": message,
-                    }))?
-                );
+                return Ok(json!({
+                    "status": "superseded",
+                    "session_id": session.session_id,
+                    "query": session.query,
+                    "sessions_used": 0,
+                    "message": message,
+                }));
             }
-            return Ok(());
+            return Ok(serde_json::Value::Null);
         }
     }
     session.phase = BuildPhase::Complete;
@@ -3912,6 +3934,20 @@ fn publish_auto_build(
     session: &mut BuildSession,
     saved: &mut AutoBuildCheckpoint,
 ) -> Result<PublicationOutcome> {
+    // MCP normally keeps only a reader. Acquire a short-lived writer at
+    // publication, after the potentially long transcript scan and synthesis.
+    if saved.mcp {
+        mcp_build::validate_scope(ctx, saved)?;
+    }
+    let mut writer;
+    let ctx = if saved.mcp && ctx.search.is_readonly() {
+        writer = ctx.clone();
+        writer.search =
+            std::sync::Arc::new(crate::search::SearchIndex::open(ctx.ms_root.join("index"))?);
+        &writer
+    } else {
+        ctx
+    };
     let skill_path = saved.output_dir.join("SKILL.md");
     let prepared = saved.prepared.as_mut().ok_or_else(|| {
         MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
@@ -3934,7 +3970,7 @@ fn publish_auto_build(
         &prepared.evidence_json,
         publication_state,
     )?;
-    let _lock = publication::lock(ctx)?;
+    let _lock = publication::lock_for_store(ctx, session.server_stores)?;
     let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
     let updates =
         match saved.plan_consumption(publication_state.started, |path| cache.content_hash(path))? {
@@ -3997,40 +4033,37 @@ fn output_auto_complete(
     ctx: &AppContext,
     session: &BuildSession,
     saved: &AutoBuildCheckpoint,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     let prepared = saved.prepared.as_ref().expect("published build");
     let manifest: serde_json::Value = serde_json::from_str(&prepared.manifest_json)?;
     let spec: crate::core::SkillSpec = serde_json::from_str(&prepared.spec_json)?;
     let skill_id = &spec.metadata.id;
     if ctx.output_format != OutputFormat::Human {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "status": "complete",
-                "session_id": session.session_id,
-                "skill_id": skill_id,
-                "published": true,
-                "indexed": true,
-                "archive_path": ctx.git.skill_path(skill_id),
-                "query": session.query,
-                "sessions_used": saved.sources.len(),
-                "counterexample_sessions_used": saved.counterexamples.len(),
-                "patterns_extracted": saved.filtered_patterns.len(),
-                "progress": session.overall_progress(),
-                "elapsed_ms": session.elapsed().as_millis(),
-                "remaining_ms": session.remaining_time().map(|duration| duration.as_millis()),
-                "output_dir": saved.output_dir,
-                "skill_path": saved.output_dir.join("SKILL.md"),
-                "spec_path": saved.output_dir.join("skill.spec.json"),
-                "patterns_path": saved.output_dir.join("patterns.json"),
-                "manifest_path": saved.output_dir.join("build-manifest.json"),
-                "antipattern_error": prepared.antipattern_error,
-                "cm_context_requested": manifest["cm_context_requested"],
-                "cm_context_received": manifest["cm_context_received"],
-                "cm_context_used": manifest["cm_context_used"],
-                "cm": manifest["cm"],
-            }))?
-        );
+        return Ok(json!({
+            "status": "complete",
+            "session_id": session.session_id,
+            "skill_id": skill_id,
+            "published": true,
+            "indexed": true,
+            "archive_path": ctx.git.skill_path(skill_id),
+            "query": session.query,
+            "sessions_used": saved.sources.len(),
+            "counterexample_sessions_used": saved.counterexamples.len(),
+            "patterns_extracted": saved.filtered_patterns.len(),
+            "progress": session.overall_progress(),
+            "elapsed_ms": session.elapsed().as_millis(),
+            "remaining_ms": session.remaining_time().map(|duration| duration.as_millis()),
+            "output_dir": saved.output_dir,
+            "skill_path": saved.output_dir.join("SKILL.md"),
+            "spec_path": saved.output_dir.join("skill.spec.json"),
+            "patterns_path": saved.output_dir.join("patterns.json"),
+            "manifest_path": saved.output_dir.join("build-manifest.json"),
+            "antipattern_error": prepared.antipattern_error,
+            "cm_context_requested": manifest["cm_context_requested"],
+            "cm_context_received": manifest["cm_context_received"],
+            "cm_context_used": manifest["cm_context_used"],
+            "cm": manifest["cm"],
+        }));
     } else {
         if should_use_rich_for_build() {
             println!("\n{}", "─".repeat(terminal_width().clamp(40, 100)));
@@ -4043,7 +4076,7 @@ fn output_auto_complete(
         println!("  Indexed skill: {skill_id}");
         println!("  Load with: ms load {skill_id}");
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Output helper for timeout condition.
@@ -4051,7 +4084,7 @@ fn output_timeout(
     ctx: &AppContext,
     session: &mut BuildSession,
     _output_dir: &std::path::Path,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     // Save final checkpoint before exiting
     session.save_checkpoint(&ctx.ms_root)?;
 
@@ -4066,7 +4099,7 @@ fn output_timeout(
             "checkpoint_saved": true,
             "resume_command": format!("ms build --resume {}", session.session_id),
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(output);
     } else {
         println!(
             "\n{} Build timed out at phase: {}",
@@ -4076,30 +4109,31 @@ fn output_timeout(
         println!("  Checkpoint saved. Resume with:");
         println!("    ms build --resume {}", session.session_id);
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Output helper for a successfully exhausted incremental scan.
-fn output_no_new_sessions(ctx: &AppContext, session: &BuildSession) -> Result<()> {
+fn output_no_new_sessions(ctx: &AppContext, session: &BuildSession) -> Result<serde_json::Value> {
     if ctx.output_format != OutputFormat::Human {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "status": "no_new_sessions",
-                "session_id": session.session_id,
-                "query": session.query,
-                "sessions_used": 0,
-                "message": "No new or changed sessions found; existing build artifacts were preserved",
-            }))?
-        );
+        return Ok(json!({
+            "status": "no_new_sessions",
+            "session_id": session.session_id,
+            "query": session.query,
+            "sessions_used": 0,
+            "message": "No new or changed sessions found; existing build artifacts were preserved",
+        }));
     } else {
         println!("No new or changed sessions found. Existing build artifacts were preserved.");
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Output helper for no sessions found.
-fn output_no_sessions(ctx: &AppContext, session: &BuildSession, query: &str) -> Result<()> {
+fn output_no_sessions(
+    ctx: &AppContext,
+    session: &BuildSession,
+    query: &str,
+) -> Result<serde_json::Value> {
     if ctx.output_format != OutputFormat::Human {
         let output = json!({
             "status": "no_sessions",
@@ -4107,11 +4141,11 @@ fn output_no_sessions(ctx: &AppContext, session: &BuildSession, query: &str) -> 
             "query": query,
             "message": "No sessions found matching query"
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(output);
     } else {
         println!("{} No sessions found matching query: {}", "Error:", query);
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Output helper for no quality sessions.
@@ -4121,7 +4155,7 @@ fn output_no_quality(
     query: &str,
     skipped: &[(String, f32)],
     min_quality: f32,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     if ctx.output_format != OutputFormat::Human {
         let output = json!({
             "status": "no_quality_sessions",
@@ -4131,7 +4165,7 @@ fn output_no_quality(
             "min_quality": min_quality,
             "message": "No sessions passed quality threshold"
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(output);
     } else {
         println!(
             "{} No sessions passed quality threshold (min: {:.0}%)",
@@ -4145,7 +4179,7 @@ fn output_no_quality(
             }
         }
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Output helper for no patterns extracted.
@@ -4154,7 +4188,7 @@ fn output_no_patterns(
     session: &BuildSession,
     query: &str,
     sessions_processed: usize,
-) -> Result<()> {
+) -> Result<serde_json::Value> {
     if ctx.output_format != OutputFormat::Human {
         let output = json!({
             "status": "no_patterns",
@@ -4163,15 +4197,19 @@ fn output_no_patterns(
             "sessions_processed": sessions_processed,
             "message": "No patterns extracted from sessions"
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(output);
     } else {
         println!("{} No patterns extracted from sessions", "Error:");
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Output helper for quality gate failure.
-fn output_gate_fail(ctx: &AppContext, session: &BuildSession, error: &str) -> Result<()> {
+fn output_gate_fail(
+    ctx: &AppContext,
+    session: &BuildSession,
+    error: &str,
+) -> Result<serde_json::Value> {
     if ctx.output_format != OutputFormat::Human {
         let output = json!({
             "status": "quality_gate_failed",
@@ -4184,7 +4222,7 @@ fn output_gate_fail(ctx: &AppContext, session: &BuildSession, error: &str) -> Re
                 "actual_patterns": session.state.patterns_filtered,
             },
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        return Ok(output);
     } else {
         println!("{} Quality gate failed: {}", "Error:", error);
         println!(
@@ -4197,7 +4235,7 @@ fn output_gate_fail(ctx: &AppContext, session: &BuildSession, error: &str) -> Re
             session.state.patterns_filtered
         );
     }
-    Ok(())
+    Ok(serde_json::Value::Null)
 }
 
 /// Run interactive build (not guided)
@@ -4268,7 +4306,27 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
             "This checkpoint is autonomous; resume without --guided or --tui".into(),
         ));
     }
+    emit_auto_report(resume_auto(
+        ctx,
+        checkpoint,
+        args.duration.as_deref(),
+        args.checkpoint_interval.as_deref(),
+        false,
+    )?)
+}
+
+fn resume_auto(
+    ctx: &AppContext,
+    checkpoint: Checkpoint,
+    duration: Option<&str>,
+    checkpoint_interval: Option<&str>,
+    mcp: bool,
+) -> Result<serde_json::Value> {
     let mut saved = AutoBuildCheckpoint::restore(&checkpoint)?;
+    let session_id = &saved.session_id;
+    if mcp {
+        mcp_build::validate_scope(ctx, &saved)?;
+    }
     if saved.phase == BuildPhase::Failed {
         return Err(MsError::ValidationFailed(format!(
             "Build {session_id} stopped: {}. Start a new build to change its inputs or quality gates.",
@@ -4280,11 +4338,11 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
     }
     // Duration is the budget for this attempt, not a reason to immediately time out
     // again because a previous attempt exhausted its budget.
-    if let Some(duration) = &args.duration {
-        saved.options.duration = Some(duration.clone());
+    if let Some(duration) = duration {
+        saved.options.duration = Some(duration.to_owned());
     }
-    if let Some(interval) = &args.checkpoint_interval {
-        saved.options.checkpoint_interval = Some(interval.clone());
+    if let Some(interval) = checkpoint_interval {
+        saved.options.checkpoint_interval = Some(interval.to_owned());
     }
     let query = saved
         .options
@@ -4310,6 +4368,9 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
         }
     }
 
+    if mcp {
+        return mcp_build::attempt(ctx, &mut session, &mut saved);
+    }
     if ctx.output_format != OutputFormat::Human {
         eprintln!(
             "{}",

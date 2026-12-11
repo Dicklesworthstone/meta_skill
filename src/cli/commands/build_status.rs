@@ -73,6 +73,8 @@ struct BuildSummary {
     counts: BTreeMap<&'static str, usize>,
     resume_supported: bool,
     resume: Option<ResumeAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mcp_build_arguments: Option<serde_json::Value>,
     diagnostic: Option<String>,
 }
 
@@ -102,6 +104,7 @@ impl BuildSummary {
             counts: BTreeMap::new(),
             resume_supported: false,
             resume: None,
+            mcp_build_arguments: None,
             diagnostic: Some(public_text(&error.to_string())),
         }
     }
@@ -128,7 +131,7 @@ fn checkpoint_directory(root: &Path) -> Result<bool> {
     }
 }
 
-fn read_checkpoint(root: &Path, id: &str) -> Result<Checkpoint> {
+pub(super) fn read_checkpoint(root: &Path, id: &str) -> Result<Checkpoint> {
     Checkpoint::sanitize_operation_id(id)?;
     if !id
         .bytes()
@@ -190,11 +193,15 @@ fn summarize(root: &Path, id: &str) -> Result<BuildSummary> {
         counts: BTreeMap::new(),
         resume_supported: true,
         resume: None,
+        mcp_build_arguments: None,
         diagnostic: None,
     };
     match envelope.operation_type.as_str() {
         "build" => {
             let saved = AutoBuildCheckpoint::restore(&envelope)?;
+            if saved.mcp && saved.phase != BuildPhase::Failed {
+                summary.mcp_build_arguments = Some(serde_json::json!({"resume": id}));
+            }
             summary.mode = Some("auto");
             summary.topic = saved.options.from_cass.as_deref().map(public_text);
             summary.name = saved.options.name.as_deref().map(public_text);

@@ -77,6 +77,10 @@ pub(super) struct PreparedBuild {
 #[serde(deny_unknown_fields)]
 pub(super) struct AutoBuildCheckpoint {
     pub schema_version: u32,
+    /// Only builds started through the constrained MCP interface are eligible
+    /// for remote replay. Older and CLI-authored checkpoints are CLI-only.
+    #[serde(default)]
+    pub mcp: bool,
     pub algorithm_version: String,
     pub session_id: String,
     pub phase: BuildPhase,
@@ -197,6 +201,7 @@ impl AutoBuildCheckpoint {
             .transpose()?;
         Ok(Self {
             schema_version: SCHEMA_VERSION,
+            mcp: false,
             algorithm_version: ALGORITHM_VERSION.to_string(),
             session_id,
             phase: BuildPhase::SearchSessions,

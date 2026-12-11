@@ -1246,7 +1246,8 @@ pub struct CoverageArgs {
     pub cass_path: Option<PathBuf>,
 }
 
-#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CoverageView {
     Summary,
     Gaps,
@@ -1516,8 +1517,27 @@ pub fn run_mark(ctx: &AppContext, args: &MarkArgs) -> Result<()> {
     Ok(())
 }
 
-/// Execute `ms coverage`
-pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CoverageOutput {
+    Summary(CoverageReport),
+    Opportunities {
+        status: &'static str,
+        view: &'static str,
+        coverage_basis: &'static str,
+        cass_available: bool,
+        cass_error: Option<String>,
+        min_sessions: usize,
+        total_gaps: usize,
+        topics: Vec<BuildOpportunity>,
+    },
+}
+
+pub(super) fn coverage_json(ctx: &AppContext, args: &CoverageArgs) -> Result<serde_json::Value> {
+    Ok(serde_json::to_value(coverage_report(ctx, args)?)?)
+}
+
+fn coverage_report(ctx: &AppContext, args: &CoverageArgs) -> Result<CoverageOutput> {
     if args.limit == 0 {
         return Err(MsError::ValidationFailed(
             "limit must be greater than 0".to_string(),
@@ -1619,7 +1639,7 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
         topics.truncate(top);
     }
 
-    let report = CoverageReport {
+    Ok(CoverageOutput::Summary(CoverageReport {
         status: if cass_error.is_none() {
             "ok".to_string()
         } else {
@@ -1630,11 +1650,26 @@ pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
         min_sessions: args.min_sessions,
         total_topics,
         topics,
-    };
+    }))
+}
 
+/// Execute `ms coverage`.
+pub fn run_coverage(ctx: &AppContext, args: &CoverageArgs) -> Result<()> {
+    let result = coverage_report(ctx, args)?;
     if ctx.output_format != OutputFormat::Human {
-        return emit_json(&report);
+        return emit_json(&result);
     }
+    let report = match result {
+        CoverageOutput::Summary(report) => report,
+        CoverageOutput::Opportunities {
+            total_gaps,
+            topics,
+            cass_error,
+            ..
+        } => {
+            return display_build_opportunities(total_gaps, topics, cass_error);
+        }
+    };
 
     if let Some(err) = &report.cass_error {
         eprintln!(
@@ -1683,6 +1718,8 @@ struct BuildOpportunity {
     source_paths: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     build_argv: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_arguments: Option<serde_json::Value>,
 }
 
 fn build_opportunities(
@@ -1717,6 +1754,7 @@ fn build_opportunities(
             exemplary_sessions: sources.iter().filter(|(ordinary, _)| !ordinary).count(),
             source_paths: sources.into_iter().map(|(_, path)| path).collect(),
             build_argv: None,
+            build_arguments: None,
         });
     }
     gaps.sort_by(|a, b| {
@@ -1735,7 +1773,7 @@ fn report_build_opportunities(
     skills: &HashMap<String, usize>,
     cass_error: Option<String>,
     cass_override: Option<&Path>,
-) -> Result<()> {
+) -> Result<CoverageOutput> {
     use sha2::{Digest, Sha256};
     let mut items = build_opportunities(topics, skills, args.min_sessions);
     let total = items.len();
@@ -1745,16 +1783,6 @@ fn report_build_opportunities(
         items.truncate(top);
     }
     if suggesting {
-        let build_dir = std::path::absolute(ctx.ms_root.join("builds"))?;
-        let cass_argument = cass_override
-            .map(|path| {
-                path.to_str()
-                    .map(|value| format!("--cass-path={value}"))
-                    .ok_or_else(|| MsError::ValidationFailed(
-                        "cannot represent a non-UTF-8 CASS executable in build_argv".into(),
-                    ))
-            })
-            .transpose()?;
         for item in &mut items {
             // Unicode- and punctuation-only topics also need a stable, distinct ID.
             let slug = crate::import::formatting::slugify(&item.topic);
@@ -1764,30 +1792,43 @@ fn report_build_opportunities(
                 slug.chars().take(36).collect::<String>(),
                 &digest[..12]
             );
-            let mut argv = vec![
-                "ms".to_string(),
-                "build".to_string(),
-                "--auto".to_string(),
-                format!("--from-cass={}", item.topic),
-                format!("--name={id}"),
-                format!("--tag={}", item.topic),
-                format!("--output={}", build_dir.join(&id).display()),
-                format!("--sessions={}", item.eligible_sessions),
-            ];
-            argv.extend(cass_argument.iter().cloned());
-            argv.extend(item.source_paths.iter().map(|p| format!("--source={p}")));
-            item.build_argv = Some(argv);
+            item.build_argv = Some(exact_build_argv(
+                ctx,
+                &item.topic,
+                &id,
+                &item.source_paths,
+                cass_override,
+            )?);
+            // An explicit CLI executable cannot be replayed through the server.
+            if cass_override.is_none() && item.source_paths.len() <= 10_000 {
+                item.build_arguments = Some(serde_json::json!({
+                    "query": item.topic, "name": id, "tags": [&item.topic],
+                    "source_paths": item.source_paths,
+                }));
+            }
         }
     }
-    if ctx.output_format != OutputFormat::Human {
-        return emit_json(&serde_json::json!({
-            "status": if cass_error.is_some() { "partial" } else { "ok" },
-            "view": if suggesting { "suggest" } else { "gaps" },
-            "coverage_basis": "active_indexed_skill_tag", "cass_available": cass_error.is_none(),
-            "cass_error": cass_error, "min_sessions": args.min_sessions, "total_gaps": total,
-            "topics": items,
-        }));
-    }
+    Ok(CoverageOutput::Opportunities {
+        status: if cass_error.is_some() {
+            "partial"
+        } else {
+            "ok"
+        },
+        view: if suggesting { "suggest" } else { "gaps" },
+        coverage_basis: "active_indexed_skill_tag",
+        cass_available: cass_error.is_none(),
+        cass_error,
+        min_sessions: args.min_sessions,
+        total_gaps: total,
+        topics: items,
+    })
+}
+
+fn display_build_opportunities(
+    total: usize,
+    items: Vec<BuildOpportunity>,
+    cass_error: Option<String>,
+) -> Result<()> {
     if let Some(error) = cass_error {
         eprintln!("CASS coverage is incomplete: {error}");
     }

@@ -916,6 +916,28 @@ those exact CASS paths. The build rechecks the catalog and session marks, uses
 the normal quality gates, and tags the published skill so it counts toward coverage.
 Unresolved offline marks remain visible in the coverage summary.
 
+The MCP tool `coverage` runs the same metadata scan without exporting transcripts.
+For example, `{"view":"suggest","min_sessions":3,"top":5}` returns up to five
+topics. The default view is `summary`. If automatic discovery cannot find CASS,
+the tool flags the report as partial. A broken configured executable or a failed
+scan returns an error, so clients can distinguish missing data from zero gaps.
+
+To publish a skill, pass the selected topic's `build_arguments` object to the
+MCP `build` tool. Each source is checked against the server's CASS catalog and
+session marks. Heuristic refinement reuses the qualified transcripts in that
+selection. Builds use the CLI quality gates by default and publish into the
+server's archive and search index. The new skill is available immediately to
+`search` and `load`.
+
+You can also start with `{"query":"release engineering","sessions":12}` or
+use `{"query":"*"}` to mine changed sessions. Each attempt has a 60-second
+budget by default, adjustable with `duration_seconds` from 1 to 600. After a
+timeout, send the returned `mcp_build_arguments` to `build`. The same arguments
+are available from `build_status` after reconnecting. Resume accepts only
+the saved ID and a new time budget. CLI and guided builds remain resumable
+from the CLI. MCP callers cannot redirect output, change executables, disable
+redaction or disable injection filtering.
+
 Session counts and occurrence thresholds use distinct transcript paths, so repeated
 message hits do not inflate the evidence. Search cursors are followed to fill the
 requested source limit. Ignored sessions are excluded; anti-pattern sessions are

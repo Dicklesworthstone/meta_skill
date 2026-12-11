@@ -15,6 +15,190 @@ use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+mod mining {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn server(fixture: &mut E2EFixture) -> Result<McpClient> {
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let ignored = fixture.run_ms(&["--robot", "mark", "skipped", "--ignore"]);
+        fixture.assert_success(&ignored, "ignore one source");
+        let cass = fixture.root.join("catalog");
+        let dcg = fixture.root.join("guard");
+        fs::write(
+            &cass,
+            r#"#!/bin/sh
+case "$1" in
+    --version) echo 'cass 0.9.0' ;;
+    search)
+        echo '{"hits":[{"source_path":"/sessions/alpha.jsonl","workspace":"/projects/release-engineering"},{"source_path":"/sessions/alpha.jsonl","session_id":"alias","workspace":"/projects/release-engineering"},{"source_path":"/sessions/skipped.jsonl","workspace":"/projects/release-engineering"}],"_meta":{"next_cursor":null}}' ;;
+    export)
+        echo "$2" >> exports
+        test "$2" = /sessions/alpha.jsonl || exit 4
+        if test -f delay-first-export && test ! -f retried; then
+            touch retried
+            exec sleep 4
+        fi
+        echo '[{"role":"assistant","content":"Check the workspace.","tool_calls":[{"id":"check","name":"Bash","arguments":{"command":"cargo test --workspace"}}]}]' ;;
+    *) exit 3 ;;
+esac
+"#,
+        )?;
+        fs::write(
+            &dcg,
+            r#"#!/bin/sh
+if [ "$1" = --version ]; then echo 'dcg 0.0.0'; exit 0; fi
+echo '{"decision":"allow","reason":"test"}'
+"#,
+        )?;
+        for path in [&cass, &dcg] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+        let mut client = McpClient::spawn_with_env(
+            fixture,
+            false,
+            &[
+                ("MS_CASS_PATH", cass.to_str().unwrap()),
+                ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+            ],
+        )?;
+        assert!(client.initialize()?.is_success());
+        Ok(client)
+    }
+
+    fn suggest(client: &mut McpClient) -> Result<Value> {
+        let result = client.call_tool("coverage", json!({"view":"suggest","min_sessions":1}))?;
+        assert!(!result.tool_is_error(), "{}", result.raw);
+        Ok(serde_json::from_str(result.tool_text().unwrap())?)
+    }
+
+    fn small_build(report: &Value) -> Value {
+        let mut args = report["topics"][0]["build_arguments"].clone();
+        assert_eq!(args["source_paths"], json!(["/sessions/alpha.jsonl"]));
+        args["min_sessions"] = json!(1);
+        args["min_patterns"] = json!(1);
+        args["min_confidence"] = json!(0.1);
+        args["min_session_quality"] = json!(0.0);
+        args
+    }
+
+    #[test]
+    fn publish_selected_sources_and_load_from_the_same_server() -> Result<()> {
+        let mut fixture = E2EFixture::new("mcp_build_publish");
+        let mut client = server(&mut fixture)?;
+        let args = small_build(&suggest(&mut client)?);
+        for forbidden in [
+            json!({"query":"x","output":"/tmp/output"}),
+            json!({"query":"x","cass_path":"external"}),
+            json!({"query":"x","no_redact":true}),
+            json!({"query":"x","no_injection_filter":true}),
+            json!({"query":"x","source_paths":[]}),
+            json!({"query":"x","duration_seconds":0}),
+            json!({"resume":"../../bad"}),
+        ] {
+            assert!(client.call_tool("build", forbidden)?.tool_is_error());
+        }
+        let result = client.call_tool("build", args.clone())?;
+        assert!(!result.tool_is_error(), "{}", result.raw);
+        let built: Value = serde_json::from_str(result.tool_text().unwrap())?;
+        assert_eq!(built["status"], "complete");
+        assert_eq!(built["skill_id"], args["name"]);
+        assert_eq!(built["sessions_used"], 1);
+        assert!(!result.tool_text().unwrap().contains("Check the workspace."));
+        let output = fixture
+            .ms_root
+            .join("builds")
+            .join(built["session_id"].as_str().unwrap());
+        assert!(output.join("SKILL.md").is_file());
+        assert!(output.join("evidence.json").is_file());
+        let loaded = client.call_tool("load", json!({"skill":built["skill_id"],"level":"full"}))?;
+        assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+        assert!(loaded.tool_text().unwrap().contains("cargo test"));
+        let searched = client.call_tool("search", json!({"query":"release"}))?;
+        assert!(!searched.tool_is_error(), "{}", searched.raw);
+        assert!(
+            searched
+                .tool_text()
+                .unwrap()
+                .contains(built["skill_id"].as_str().unwrap())
+        );
+        assert_eq!(suggest(&mut client)?["total_gaps"], 0);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("exports"))?,
+            "/sessions/alpha.jsonl\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_mcp_build_restarts_from_saved_inputs() -> Result<()> {
+        let mut fixture = E2EFixture::new("mcp_build_resume");
+        let mut client = server(&mut fixture)?;
+        let mut args = small_build(&suggest(&mut client)?);
+        fs::write(fixture.root.join("delay-first-export"), b"")?;
+        args["duration_seconds"] = json!(1);
+        let first = client.call_tool("build", args)?;
+        assert!(first.tool_is_error(), "{}", first.raw);
+        let timeout: Value = serde_json::from_str(first.tool_text().unwrap())?;
+        assert_eq!(timeout["status"], "timeout", "{timeout}");
+        let id = &timeout["session_id"];
+        let status = client.call_tool("build_status", json!({"session_id": id}))?;
+        let report: Value = serde_json::from_str(status.tool_text().unwrap())?;
+        let resume = &report["builds"][0]["mcp_build_arguments"];
+        assert_eq!(resume, &json!({"resume":id}));
+        assert_eq!(*resume, timeout["mcp_build_arguments"]);
+        let changed = client.call_tool("build", json!({"resume":id, "query":"different"}))?;
+        assert!(changed.tool_is_error());
+        let second = client.call_tool("build", resume.clone())?;
+        assert!(!second.tool_is_error(), "{}", second.raw);
+        let built: Value = serde_json::from_str(second.tool_text().unwrap())?;
+        assert_eq!(built["status"], "complete");
+        assert_eq!(built["session_id"], *id);
+        assert!(
+            !fixture
+                .ms_root
+                .join("checkpoints")
+                .join(format!("{}.json", id.as_str().unwrap()))
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_matches_cli_without_exporting_transcripts() -> Result<()> {
+        let mut fixture = E2EFixture::new("mcp_coverage");
+        let mut client = server(&mut fixture)?;
+        let report = suggest(&mut client)?;
+        assert_eq!(report["total_gaps"], 1);
+        let item = &report["topics"][0];
+        assert_eq!(item["topic"], "release-engineering");
+        assert_eq!(item["source_paths"], json!(["/sessions/alpha.jsonl"]));
+        let cass = fixture.root.join("catalog");
+        let dcg = fixture.root.join("guard");
+        let cli = fixture.run_ms_with_env(
+            &["--robot", "coverage", "suggest", "--min-sessions", "1"],
+            &[
+                ("MS_CASS_PATH", cass.to_str().unwrap()),
+                ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+            ],
+        );
+        fixture.assert_success(&cli, "coverage suggest");
+        assert_eq!(cli.json(), report);
+        for args in [
+            json!({"limit":0}),
+            json!({"view":"invalid"}),
+            json!({"cass_path":"external"}),
+        ] {
+            assert!(client.call_tool("coverage", args)?.tool_is_error());
+        }
+        assert!(!fixture.root.join("exports").exists());
+        Ok(())
+    }
+}
+
 #[test]
 fn test_mcp_build_status_discovers_and_validates_saved_builds() -> Result<()> {
     let mut fixture = E2EFixture::new("mcp_build_status");
@@ -50,6 +234,11 @@ fn test_mcp_build_status_discovers_and_validates_saved_builds() -> Result<()> {
             .iter()
             .any(|tool| tool["name"] == "build_status")
     );
+    // Guided and CLI checkpoints may specify arbitrary local destinations or
+    // integration settings. The server may inspect them, never execute them.
+    let rejected = client.call_tool("build", json!({"resume": id}))?;
+    assert!(rejected.tool_is_error(), "{}", rejected.raw);
+    assert_eq!(std::fs::read(&checkpoint)?, original);
     // Checkpoint inspection must remain available without replaying an unrelated
     // interrupted publication or opening a new store generation.
     let transaction = fixture
@@ -195,6 +384,10 @@ struct McpClient {
 impl McpClient {
     /// Spawn MCP server process
     fn spawn(fixture: &E2EFixture, debug: bool) -> Result<Self> {
+        Self::spawn_with_env(fixture, debug, &[])
+    }
+
+    fn spawn_with_env(fixture: &E2EFixture, debug: bool, env: &[(&str, &str)]) -> Result<Self> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ms"));
         cmd.args(["mcp", "serve"])
             .env("HOME", &fixture.root)
@@ -202,6 +395,7 @@ impl McpClient {
             .env("MS_CONFIG", &fixture.config_path)
             .env("MS_PLAIN_OUTPUT", "1")
             .env_remove("MS_SESSION_ID")
+            .envs(env.iter().copied())
             .current_dir(&fixture.root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

@@ -785,6 +785,41 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "coverage".into(),
+            description: "Compare distinct CASS sessions and marks with active skill tags. Use gaps for uncovered topics or suggest for ranked build opportunities with exact eligible sources. Reads metadata only.".into(),
+            input_schema: serde_json::json!({
+                "type":"object", "additionalProperties":false,
+                "properties": {
+                    "view":{"type":"string", "enum":["summary","gaps","suggest"], "default":"summary"},
+                    "query":{"type":"string", "minLength":1, "default":"*"},
+                    "limit":{"type":"integer", "minimum":1, "maximum":10000, "default":500},
+                    "min_sessions":{"type":"integer", "minimum":1, "default":5},
+                    "top":{"type":"integer", "minimum":0, "description":"0 for all. Defaults to 1 suggestion or 20 topics."}
+                }
+            }),
+        },
+        Tool {
+            name: "build".into(),
+            description: "Mine CASS sessions, publish a new skill and index it. Pass a query or coverage suggestion's build_arguments. For interrupted MCP builds pass only resume and an optional new time budget. Uses server configuration, session marks, redaction and injection filtering.".into(),
+            input_schema: serde_json::json!({
+                "type":"object", "additionalProperties":false,
+                "oneOf":[{"required":["query"]},{"required":["resume"]}],
+                "properties":{
+                    "query":{"type":"string","minLength":1,"description":"CASS query or topic for selected sources. * alone mines changed sessions."},
+                    "resume":{"type":"string","minLength":1},
+                    "name":{"type":"string","minLength":1},
+                    "tags":{"type":"array","items":{"type":"string","minLength":1}},
+                    "source_paths":{"type":"array","minItems":1,"maxItems":10000,"uniqueItems":true,"items":{"type":"string","minLength":1},"description":"Exact transcript paths from the server's CASS catalog."},
+                    "sessions":{"type":"integer","minimum":1,"maximum":10000,"description":"Defaults to selected path count, or 5 for topic queries."},
+                    "min_sessions":{"type":"integer","minimum":1,"default":3},
+                    "min_patterns":{"type":"integer","minimum":1,"default":5},
+                    "min_confidence":{"type":"number","minimum":0,"maximum":1,"default":0.8},
+                    "min_session_quality":{"type":"number","minimum":0,"maximum":1,"default":0.6},
+                    "duration_seconds":{"type":"integer","minimum":1,"maximum":600,"default":60}
+                }
+            }),
+        },
+        Tool {
             name: "build_status".to_string(),
             description: "Inspect a saved autonomous or guided build, or list saved builds when session_id is omitted. Validates checkpoint integrity and reports progress, cached-work counts and resume arguments without running CASS or exposing saved source content. This is a checkpoint snapshot, not a process-liveness check.".to_string(),
             input_schema: serde_json::json!({
@@ -1984,6 +2019,8 @@ fn handle_tools_call(
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
         "version_history" => handle_tool_version_history(ctx, &arguments),
+        "coverage" => handle_tool_coverage(ctx, &arguments),
+        "build" => handle_tool_build(ctx, &arguments),
         "build_status" => handle_tool_build_status(ctx, &arguments),
         "version_diff" => handle_tool_version_diff(ctx, &arguments),
         "version_check" => handle_tool_version_check(ctx, &arguments),
@@ -2682,6 +2719,64 @@ struct BuildStatusToolArgs {
     session_id: Option<String>,
     limit: Option<u32>,
     offset: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CoverageToolArgs {
+    view: Option<super::cross_project::CoverageView>,
+    query: Option<String>,
+    limit: Option<usize>,
+    min_sessions: Option<usize>,
+    top: Option<usize>,
+}
+
+fn handle_tool_coverage(ctx: &AppContext, input: &Value) -> Result<ToolResult> {
+    use super::cross_project::{CoverageArgs, CoverageView, coverage_json};
+    let args: CoverageToolArgs = serde_json::from_value(input.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid coverage parameters: {err}")))?;
+    let request = CoverageArgs {
+        view: args.view.unwrap_or(CoverageView::Summary),
+        query: args.query.unwrap_or_else(|| "*".into()),
+        limit: args.limit.unwrap_or(500),
+        min_sessions: args.min_sessions.unwrap_or(5),
+        top: args.top,
+        cass_path: None,
+    };
+    if request.query.trim().is_empty()
+        || !(1..=10_000).contains(&request.limit)
+        || request.min_sessions == 0
+    {
+        return Err(MsError::ValidationFailed(
+            "coverage needs a nonempty query, limit from 1 to 10000 and positive min_sessions"
+                .into(),
+        ));
+    }
+    let report = coverage_json(ctx, &request)?;
+    let mut result = ToolResult::text(serde_json::to_string_pretty(&report)?);
+    if report["status"] == "partial" {
+        result.is_error = Some(true);
+    }
+    Ok(result)
+}
+
+fn handle_tool_build(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let mut report = super::build::run_mcp(ctx, args)?;
+    // Partial publication is recoverable. Keep the session ID even on a
+    // reader refresh failure, so the caller can inspect the existing build.
+    ctx.cache.clear();
+    if let Err(err) = ctx.search.reload() {
+        report["reload_error"] = Value::String(err.to_string());
+    }
+    let mut result = ToolResult::text(serde_json::to_string_pretty(&report)?);
+    if !matches!(
+        report["status"].as_str(),
+        Some("complete" | "no_new_sessions")
+    ) || !report["reload_error"].is_null()
+    {
+        result.is_error = Some(true);
+    }
+    Ok(result)
 }
 
 fn handle_tool_build_status(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
