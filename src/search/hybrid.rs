@@ -198,8 +198,12 @@ pub fn fuse_results(
             });
     }
 
-    // Sort by RRF score (descending)
-    let mut results: Vec<HybridResult> = scores.into_values().collect();
+    // A channel with weight zero may still explain an overlapping result,
+    // but it cannot nominate a skill for a later context boost on its own.
+    let mut results: Vec<HybridResult> = scores
+        .into_values()
+        .filter(|hit| hit.score.is_finite() && hit.score > 0.0)
+        .collect();
     results.sort_by(HybridResult::rank_order);
 
     results
@@ -224,12 +228,18 @@ pub fn admit_semantic_candidates(
     semantic_results: Vec<(String, f32)>,
     lexical_vectors: bool,
 ) -> Vec<(String, f32)> {
-    let lexical: std::collections::HashSet<&str> =
-        bm25_results.iter().map(|(id, _)| id.as_str()).collect();
+    let lexical = lexical_vectors.then(|| {
+        bm25_results
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<std::collections::HashSet<_>>()
+    });
     semantic_results
         .into_iter()
         .filter(|(id, similarity)| {
-            *similarity > 0.0 && (!lexical_vectors || lexical.contains(id.as_str()))
+            similarity.is_finite()
+                && *similarity > 0.0
+                && lexical.as_ref().is_none_or(|ids| ids.contains(id.as_str()))
         })
         .collect()
 }
@@ -305,9 +315,20 @@ mod tests {
             ("b".to_string(), 0.0),
             ("c".to_string(), -0.2),
             ("d".to_string(), f32::NAN),
+            ("e".to_string(), f32::INFINITY),
         ];
         let admitted = admit_semantic_candidates(&[], semantic, false);
         assert_eq!(ids(&admitted), ["a"]);
+    }
+
+    #[test]
+    fn zero_weight_channels_cannot_supply_unrelated_hits() {
+        let lexical = vec![("a".to_string(), 3.0), ("both".to_string(), 2.0)];
+        let semantic = vec![("b".to_string(), 0.9), ("both".to_string(), 0.5)];
+        let fuse = |lex, sem| fuse_simple(&lexical, &semantic, &RrfConfig::with_weights(lex, sem));
+        assert_eq!(ids(&fuse(1.0, 0.0)), ["a", "both"]);
+        assert_eq!(ids(&fuse(0.0, 1.0)), ["b", "both"]);
+        assert!(fuse(0.0, 0.0).is_empty());
     }
 
     #[test]

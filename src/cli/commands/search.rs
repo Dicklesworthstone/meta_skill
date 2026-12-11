@@ -174,18 +174,40 @@ fn execute_search(
         });
     }
 
-    // A rare tag or a large set of deprecated skills can hide every eligible
-    // hit in the initial window. Expand only when that window was exhausted.
+    let config = RrfConfig::with_weights(
+        ctx.config.search.bm25_weight,
+        ctx.config.search.semantic_weight,
+    );
+    // A blank layer query is a scoped browse. There is no text to embed.
+    let hybrid = ctx.config.search.use_embeddings
+        && args.search_type != "bm25"
+        && !(filters.layer.is_some() && args.query.trim().is_empty());
+    if args.limit == 0 {
+        return Ok(RankedSearch {
+            results: Vec::new(),
+            explanations: Vec::new(),
+            config,
+            filter_audit: FilterResult::new(0, filters),
+            search_ctx: SearchContext::default(),
+            search_type: match args.search_type.as_str() {
+                "semantic" => "semantic",
+                _ if hybrid => "hybrid",
+                _ => "bm25",
+            },
+        });
+    }
+    if args.search_type == "semantic" {
+        return search_semantic(ctx, args, filters, cwd);
+    }
+    if hybrid && let Some(fused) = hybrid_candidates(ctx, &args.query, &config)? {
+        return search_hybrid(ctx, args, filters, fused, config, cwd);
+    }
+
+    // BM25 on its own is already sorted by final score. Expand the lexical
+    // window only when a rare tag or other filter hides the requested hits.
     let mut fetch_limit = args.limit.saturating_mul(50);
     loop {
-        let ranked = match args.search_type.as_str() {
-            "semantic" => search_semantic(ctx, args, filters, fetch_limit, cwd)?,
-            "bm25" => search_bm25(ctx, args, filters, fetch_limit, cwd)?,
-            _ if ctx.config.search.use_embeddings => {
-                search_hybrid(ctx, args, filters, fetch_limit, cwd)?
-            }
-            _ => search_bm25(ctx, args, filters, fetch_limit, cwd)?,
-        };
+        let ranked = search_bm25(ctx, args, filters, fetch_limit, cwd)?;
         let next = fetch_limit.saturating_mul(2);
         if ranked.results.len() >= args.limit
             || ranked.filter_audit.total_before < fetch_limit
@@ -294,7 +316,7 @@ pub(super) fn task_matches(
         ctx.config.search.semantic_weight,
     );
     if ctx.config.search.use_embeddings
-        && let Some(hits) = hybrid_candidates(ctx, query, None, catalog_size, &config)?
+        && let Some(hits) = hybrid_candidates(ctx, query, &config)?
     {
         return Ok(hits
             .into_iter()
@@ -330,68 +352,51 @@ pub(super) fn task_matches(
 fn hybrid_candidates(
     ctx: &AppContext,
     query: &str,
-    layer: Option<&str>,
-    fetch_limit: usize,
     config: &RrfConfig,
 ) -> Result<Option<Vec<HybridResult>>> {
-    // Lexical retrieval is layer-scoped, so cached candidates must be as well.
-    let query_cache_key = format!("{}\0{query}", layer.unwrap_or_default());
-
-    let fused: Vec<HybridResult> = if let Some(cached) =
-        ctx.cache.get_query(&query_cache_key, fetch_limit)
+    // A candidate ranked 51st by BM25 and first by similarity can win even
+    // when --limit is 1. Rank both channels over the same full catalog, then
+    // apply filters, context and limits. Cache only the pre-filter ranking.
+    const ALL: usize = usize::MAX;
+    const MAX_CACHED_HITS: usize = 4096;
+    if !config.bm25_weight.is_finite()
+        || !config.semantic_weight.is_finite()
+        || config.bm25_weight < 0.0
+        || config.semantic_weight < 0.0
+        || (config.bm25_weight == 0.0 && config.semantic_weight == 0.0)
     {
-        cached
-    } else {
-        // Hybrid callers can still search the lexical index when the
-        // configured vector backend is unavailable. Explicit semantic
-        // searches continue to surface the underlying error.
-        let backend = build_embedder(&ctx.config.search).and_then(|embedder| {
-            let embeddings = ctx
-                .db
-                .get_embeddings_for(embedder.identity(), embedder.dims())?;
-            Ok((embedder, embeddings))
-        });
-        let (embedder, all_embeddings) = match backend {
-            Ok(backend) => backend,
-            Err(err) => {
-                debug!(target: "search", error = %err, "semantic backend unavailable; using BM25");
-                return Ok(None);
-            }
-        };
+        return Err(MsError::Config(
+            "search weights must be finite and non-negative with at least one positive weight"
+                .into(),
+        ));
+    }
+    let query_cache_key = format!(
+        "{}:{}:{}\0{query}",
+        config.k, config.bm25_weight, config.semantic_weight
+    );
+    if let Some(cached) = ctx.cache.get_query(&query_cache_key, ALL) {
+        return Ok(Some(cached));
+    }
 
-        // BM25 search (Tantivy, with substring-scan fallback)
-        let bm25_results = bm25_ranked(ctx, query, layer, fetch_limit)?;
-
-        let query_embedding = match ctx.cache.embed_query(embedder.as_ref(), query) {
-            Ok(embedding) => embedding,
-            Err(err) => {
-                // An available provider can still fail for this request. Do
-                // not cache its failure or a lexical-only result as hybrid:
-                // the next request must be able to recover automatically.
+    // With zero semantic weight, never send query text to an external provider.
+    let lexical = bm25_ranked(ctx, query, None, ALL)?;
+    let semantic = if config.semantic_weight > 0.0 {
+        match semantic_candidates(ctx, query, Some(&lexical)) {
+            Ok(hits) => hits,
+            Err(err) if config.bm25_weight > 0.0 => {
+                // Do not cache an outage. The next request can retry.
                 debug!(target: "search", error = %err, "semantic request failed; using BM25");
                 return Ok(None);
             }
-        };
-
-        // Load the embeddings that live in the query vector's space
-        let mut vector_index = VectorIndex::new(embedder.dims());
-        for (id, embedding) in all_embeddings {
-            let _ = vector_index.insert(id, embedding);
+            Err(err) => return Err(err),
         }
-
-        // Semantic search. Only candidates with relevance evidence reach RRF; the
-        // feature-hash embedder is lexical, so it re-ranks but never adds hits.
-        let semantic_results = admit_semantic_candidates(
-            &bm25_results,
-            vector_index.search(&query_embedding, fetch_limit),
-            embedder.name() == "hash",
-        );
-
-        let fused = fuse_results(&bm25_results, &semantic_results, config);
-        ctx.cache
-            .put_query(&query_cache_key, fetch_limit, fused.clone());
-        fused
+    } else {
+        Vec::new()
     };
+    let fused = fuse_results(&lexical, &semantic, config);
+    if fused.len() <= MAX_CACHED_HITS {
+        ctx.cache.put_query(&query_cache_key, ALL, fused.clone());
+    }
     Ok(Some(fused))
 }
 
@@ -399,23 +404,10 @@ fn search_hybrid(
     ctx: &AppContext,
     args: &SearchArgs,
     filters: &SearchFilters,
-    fetch_limit: usize,
+    fused: Vec<HybridResult>,
+    config: RrfConfig,
     cwd: Option<&std::path::Path>,
 ) -> Result<RankedSearch> {
-    let config = RrfConfig::with_weights(
-        ctx.config.search.bm25_weight,
-        ctx.config.search.semantic_weight,
-    );
-    let Some(fused) = hybrid_candidates(
-        ctx,
-        &args.query,
-        filters.layer.map(|layer| layer.as_str()),
-        fetch_limit,
-        &config,
-    )?
-    else {
-        return search_bm25(ctx, args, filters, fetch_limit, cwd);
-    };
     let search_ctx = build_search_context(ctx, cwd);
     let mut filter_audit = FilterResult::new(fused.len(), filters);
 
@@ -542,15 +534,15 @@ fn search_bm25(
     })
 }
 
-fn search_semantic(
+/// The vector index already scores and sorts every vector. Admit candidates
+/// once so filters never force another database scan or embedding request.
+fn semantic_candidates(
     ctx: &AppContext,
-    args: &SearchArgs,
-    filters: &SearchFilters,
-    fetch_limit: usize,
-    cwd: Option<&std::path::Path>,
-) -> Result<RankedSearch> {
+    query: &str,
+    lexical: Option<&[(String, f32)]>,
+) -> Result<Vec<(String, f32)>> {
     let embedder = build_embedder(&ctx.config.search)?;
-    let query_embedding = ctx.cache.embed_query(embedder.as_ref(), &args.query)?;
+    let query_embedding = ctx.cache.embed_query(embedder.as_ref(), query)?;
 
     // Load the embeddings that live in the query vector's space
     let mut vector_index = VectorIndex::new(embedder.dims());
@@ -558,20 +550,28 @@ fn search_semantic(
         .db
         .get_embeddings_for(embedder.identity(), embedder.dims())?;
 
+    // These rows were just decoded from f16. A cached vector keyed only by
+    // skill ID and model could replace the fresh row after a content update.
     for (id, embedding) in all_embeddings {
-        if let Some(q) = ctx.cache.get_embedding_quantized(&id, embedder.identity()) {
-            let _ = vector_index.insert_quantized(id, &q);
-        } else {
-            let _ = vector_index.insert(id.clone(), embedding);
-            if let Some(q) = vector_index.get_quantized(&id) {
-                ctx.cache
-                    .put_embedding_quantized(&id, embedder.identity(), q);
-            }
-        }
+        let _ = vector_index.insert(id, embedding);
     }
 
-    // Search more to allow filtering
-    let search_results = vector_index.search(&query_embedding, fetch_limit);
+    // Hash embeddings are lexical evidence. In hybrid mode, use them to
+    // re-rank matching skills without introducing collisions as new hits.
+    Ok(admit_semantic_candidates(
+        lexical.unwrap_or_default(),
+        vector_index.search(&query_embedding, vector_index.len()),
+        lexical.is_some() && embedder.name() == "hash",
+    ))
+}
+
+fn search_semantic(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    filters: &SearchFilters,
+    cwd: Option<&std::path::Path>,
+) -> Result<RankedSearch> {
+    let search_results = semantic_candidates(ctx, &args.query, None)?;
     let mut filter_audit = FilterResult::new(search_results.len(), filters);
 
     let mut results = Vec::new();

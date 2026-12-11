@@ -547,8 +547,92 @@ fn search_and_task_suggestions_follow_replacements_to_the_loadable_skill() -> Re
         assert!(!invalid.success, "cyclic references must fail");
         assert!(
             format!("{} {}", invalid.stdout, invalid.stderr).contains("cyclic skill alias chain"),
-            "stdout={} stderr={}", invalid.stdout, invalid.stderr
+            "stdout={} stderr={}",
+            invalid.stdout,
+            invalid.stderr
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn hybrid_winner_is_independent_of_the_requested_page_size() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_full_hybrid_ranking")?;
+    let term = "ornithology";
+    let mut skills = Vec::new();
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    let mut skill = db.get_skill("alpha-search")?.unwrap();
+    skill.body = term.to_string();
+    for n in 0..51 {
+        skill.id = format!("short-{n}");
+        skills.push(skill.clone());
+    }
+    // This skill ranks last lexically because of length normalization. Only
+    // this one has positive independent vector evidence for the query.
+    skill.id = "combined-winner".into();
+    skill.body = format!("{term} {}", "padding ".repeat(400));
+    skills.push(skill.clone());
+    let embedding = HashEmbedder::new(384).embed(term);
+    db.with_transaction(|db| {
+        for item in &skills {
+            db.upsert_skill(item)?;
+        }
+        db.upsert_embedding(&EmbeddingRecord {
+            skill_id: skill.id.clone(),
+            embedding,
+            dims: 384,
+            embedder_type: "hash".into(),
+            content_hash: Some(skill.content_hash.clone()),
+            computed_at: String::new(),
+        })
+    })?;
+    drop(db);
+    let index = ms::search::SearchIndex::open(fixture.ms_root.join("index"))?;
+    index.index_skills(&skills)?;
+    assert_eq!(index.search(term, 52)?[51].skill_id, skill.id);
+    drop(index);
+
+    let mut winners = Vec::new();
+    for limit in ["1", "2", "52"] {
+        let output = fixture.run_ms(&["--robot", "search", term, "--explain", "--limit", limit]);
+        fixture.assert_success(&output, "full hybrid ranking");
+        let winner = output.json()["results"][0].clone();
+        assert_eq!(winner["id"], skill.id);
+        assert_eq!(winner["explanation"]["bm25_rank"], 52);
+        assert_eq!(winner["explanation"]["semantic_rank"], 1);
+        winners.push(winner);
+    }
+    assert!(winners.windows(2).all(|pair| pair[0] == pair[1]));
+    Ok(())
+}
+
+#[test]
+fn semantic_search_excludes_negative_evidence_and_disabled_channels() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_disabled_channels")?;
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    let mut vector = db.get_embedding("alpha-search")?.unwrap();
+    vector.embedding = HashEmbedder::new(384)
+        .embed("zebradrive")
+        .into_iter()
+        .map(|v| -v)
+        .collect();
+    db.upsert_embedding(&vector)?;
+    drop(db);
+
+    let configured = fixture.run_ms(&["--robot", "config", "search.bm25_weight", "0.0"]);
+    fixture.assert_success(&configured, "disable lexical evidence");
+    for mode in ["semantic", "hybrid"] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "search",
+            "zebradrive",
+            "--tags",
+            "alpha",
+            "--search-type",
+            mode,
+        ]);
+        fixture.assert_success(&output, mode);
+        assert_eq!(output.json()["count"], 0);
     }
     Ok(())
 }
@@ -624,6 +708,13 @@ fn embedding_outage_preserves_lexical_search_and_recovers_on_retry() -> Result<(
     search.insert("api_endpoint".to_string(), server.url("/embeddings").into());
     search.insert("api_model".to_string(), "test-model".into());
     search.insert("api_key_env".to_string(), KEY_ENV.into());
+    search.insert("semantic_weight".to_string(), 0.0.into());
+    std::fs::write(&fixture.config_path, config.to_string())?;
+    let lexical = fixture.run_ms_with_env(&["--robot", "search", "zebradrive", "--explain"], &env);
+    fixture.assert_success(&lexical, "zero-weight semantic channel");
+    assert_eq!(lexical.json()["results"][0]["id"], "alpha-search");
+    available.assert_calls(0);
+    config["search"]["semantic_weight"] = 0.5.into();
     std::fs::write(&fixture.config_path, config.to_string())?;
     let indexed = fixture.run_ms_with_env(&["--robot", "index"], &env);
     fixture.assert_success(&indexed, "index with available embedding service");

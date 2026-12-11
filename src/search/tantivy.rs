@@ -7,13 +7,14 @@ use std::path::Path;
 use std::sync::RwLock;
 
 use tantivy::collector::TopDocs;
-use tantivy::query::QueryParser;
+use tantivy::query::{BooleanQuery, ConstScoreQuery, Query, QueryParser, TermQuery};
 use tantivy::schema::{
     Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions, Value,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument};
 
 use crate::error::{MsError, Result};
+use crate::search::context::SearchLayer;
 use crate::storage::sqlite::SkillRecord;
 
 /// BM25 search index using Tantivy
@@ -293,6 +294,30 @@ impl Bm25Index {
 
     /// Search skills by query
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<Bm25Result>> {
+        self.search_scoped(query, None, limit)
+    }
+
+    /// Search the complete query within a single layer.
+    pub fn search_with_layer(
+        &self,
+        query: &str,
+        layer: &str,
+        limit: usize,
+    ) -> Result<Vec<Bm25Result>> {
+        let layer = SearchLayer::from_str(layer)
+            .ok_or_else(|| MsError::QueryParse(format!("Invalid layer '{layer}'")))?;
+        self.search_scoped(query, Some(layer), limit)
+    }
+
+    fn search_scoped(
+        &self,
+        query: &str,
+        layer: Option<SearchLayer>,
+        limit: usize,
+    ) -> Result<Vec<Bm25Result>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
         let searcher = self.reader.searcher();
 
         // Multi-field query parser - search name, description, body, tags
@@ -307,9 +332,41 @@ impl Bm25Index {
             ],
         );
 
-        let parsed_query = query_parser
-            .parse_query(query)
-            .map_err(|e| MsError::QueryParse(format!("Failed to parse query: {e}")))?;
+        let parse_text = || {
+            query_parser
+                .parse_query(query)
+                .map_err(|e| MsError::QueryParse(format!("Failed to parse query: {e}")))
+        };
+        // Appending "AND layer:..." to free text allows an OR branch to
+        // escape the filter. Intersect parsed queries instead. Layer terms
+        // should restrict membership without changing text relevance.
+        let parsed_query: Box<dyn Query> = if let Some(layer) = layer {
+            let names: &[&str] = match layer {
+                SearchLayer::Base => &["base", "system"],
+                SearchLayer::Org => &["org", "global"],
+                SearchLayer::Project => &["project"],
+                SearchLayer::User => &["user", "local"],
+            };
+            let layer_query = BooleanQuery::union(
+                names
+                    .iter()
+                    .map(|name| {
+                        let term = tantivy::Term::from_field_text(self.fields.layer, name);
+                        Box::new(TermQuery::new(term, IndexRecordOption::Basic)) as Box<dyn Query>
+                    })
+                    .collect(),
+            );
+            if query.trim().is_empty() {
+                Box::new(ConstScoreQuery::new(Box::new(layer_query), 1.0))
+            } else {
+                Box::new(BooleanQuery::intersection(vec![
+                    parse_text()?,
+                    Box::new(ConstScoreQuery::new(Box::new(layer_query), 0.0)),
+                ]))
+            }
+        } else {
+            parse_text()?
+        };
 
         let top_docs =
             searcher.search(&parsed_query, &TopDocs::with_limit(limit).order_by_score())?;
@@ -347,74 +404,6 @@ impl Bm25Index {
         Ok(results)
     }
 
-    /// Search with layer filter
-    pub fn search_with_layer(
-        &self,
-        query: &str,
-        layer: &str,
-        limit: usize,
-    ) -> Result<Vec<Bm25Result>> {
-        let searcher = self.reader.searcher();
-
-        // Build query with layer filter
-        let query_parser = QueryParser::for_index(
-            &self.index,
-            vec![
-                self.fields.name,
-                self.fields.description,
-                self.fields.body,
-                self.fields.tags,
-                self.fields.aliases,
-            ],
-        );
-
-        // Combine text query with layer filter
-        let normalized_layer = normalize_layer(layer);
-        let filter_query = if query.trim().is_empty() {
-            format!("layer:{normalized_layer}")
-        } else {
-            format!("{query} AND layer:{normalized_layer}")
-        };
-        let parsed_query = query_parser
-            .parse_query(&filter_query)
-            .map_err(|e| MsError::QueryParse(format!("Failed to parse query: {e}")))?;
-
-        let top_docs =
-            searcher.search(&parsed_query, &TopDocs::with_limit(limit).order_by_score())?;
-
-        let mut results = Vec::with_capacity(top_docs.len());
-        for (score, doc_address) in top_docs {
-            let doc: TantivyDocument = searcher.doc(doc_address)?;
-
-            let skill_id = doc
-                .get_first(self.fields.id)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            let name = doc
-                .get_first(self.fields.name)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            let layer_val = doc
-                .get_first(self.fields.layer)
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-
-            results.push(Bm25Result {
-                skill_id,
-                score,
-                name,
-                layer: layer_val,
-            });
-        }
-
-        Ok(results)
-    }
-
     /// Get total number of indexed documents
     pub fn num_docs(&self) -> u64 {
         let searcher = self.reader.searcher();
@@ -424,17 +413,6 @@ impl Bm25Index {
     /// Check if index is empty
     pub fn is_empty(&self) -> bool {
         self.num_docs() == 0
-    }
-}
-
-fn normalize_layer(input: &str) -> &'static str {
-    // Normalize layer names to match stored values: base, org, project, user
-    match input.to_lowercase().as_str() {
-        "base" | "system" => "base",
-        "org" | "global" => "org",
-        "project" => "project",
-        "user" | "local" => "user",
-        _ => "project", // Default fallback
     }
 }
 
@@ -581,6 +559,32 @@ mod tests {
     fn test_open_in_memory() {
         let index = Bm25Index::open_in_memory().unwrap();
         assert!(index.is_empty());
+    }
+
+    #[test]
+    fn layer_applies_to_every_boolean_branch_without_boosting_matches() {
+        let index = Bm25Index::open_in_memory().unwrap();
+        let project = make_test_skill("p", "Local work", "", "crimson");
+        let mut org = make_test_skill("o", "Shared work", "", "turquoise");
+        org.source_layer = "org".into();
+        let mut legacy = make_test_skill("g", "Global work", "", "crimson");
+        legacy.source_layer = "global".into();
+        index.index_skills(&[project, org, legacy]).unwrap();
+
+        let query = "crimson OR turquoise";
+        let all = index.search(query, 10).unwrap();
+        assert_eq!(all.len(), 3);
+        for layer in ["global", "org"] {
+            let scoped = index.search_with_layer(query, layer, 10).unwrap();
+            assert_eq!(scoped.len(), 2);
+            for hit in scoped {
+                assert_ne!(hit.skill_id, "p");
+                let raw = all.iter().find(|r| r.skill_id == hit.skill_id).unwrap();
+                assert!((hit.score - raw.score).abs() < 1e-6);
+            }
+            assert_eq!(index.search_with_layer("", layer, 10).unwrap().len(), 2);
+        }
+        assert!(index.search_with_layer(query, "unrecognized", 10).is_err());
     }
 
     #[test]
