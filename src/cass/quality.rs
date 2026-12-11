@@ -290,7 +290,7 @@ fn has_tests_passed(messages: &[SessionMessage]) -> bool {
     false
 }
 
-fn test_tool_outcome(output: &str, is_error: bool) -> Option<bool> {
+pub(super) fn test_tool_outcome(output: &str, is_error: bool) -> Option<bool> {
     let text = output.to_ascii_lowercase();
     let mut previous = "";
     let mut before_previous = "";
@@ -380,9 +380,13 @@ fn has_clear_resolution(messages: &[SessionMessage]) -> bool {
 
 /// Check if code changes were made in the session
 fn has_code_changes(messages: &[SessionMessage]) -> bool {
+    let failed = super::client::failed_calls(messages);
     for msg in messages {
         // Check tool calls for write/edit operations
         for tool_call in &msg.tool_calls {
+            if failed.contains(tool_call.id.as_str()) {
+                continue;
+            }
             let name_lower = tool_call.name.to_lowercase();
             if name_lower.contains("write")
                 || name_lower.contains("edit")

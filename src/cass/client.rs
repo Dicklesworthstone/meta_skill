@@ -1127,11 +1127,11 @@ fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage>
                 return None;
             }
             message.role = "tool".to_string();
+            let content = codex_visible_text(payload.get("output")?);
             message.tool_results.push(ToolResult {
                 tool_call_id: id.to_string(),
-                content: codex_visible_text(payload.get("output")?),
-                // Codex does not serialize its internal success flag.
-                is_error: false,
+                is_error: process_exit_code(&content).is_some_and(|code| code != 0),
+                content,
             });
         }
         _ => return None,
@@ -1450,6 +1450,7 @@ impl SessionMessage {
 /// Tool call within a message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
@@ -1491,9 +1492,75 @@ impl ToolCall {
 /// Tool result within a message
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
+    #[serde(default)]
     pub tool_call_id: String,
     pub content: String,
+    #[serde(default)]
     pub is_error: bool,
+}
+
+/// Codex records process status in a short envelope, before the command's
+/// stdout. Never search stdout for status lines (it can contain copied logs).
+fn process_exit_code(content: &str) -> Option<i64> {
+    if content.starts_with('{') {
+        let envelope: serde_json::Value = serde_json::from_str(content).ok()?;
+        envelope.get("output")?.as_str()?;
+        return envelope.pointer("/metadata/exit_code")?.as_i64();
+    }
+    for line in content.lines().take(6).map(str::trim) {
+        if let Some(code) = line
+            .strip_prefix("Process exited with code ")
+            .or_else(|| line.strip_prefix("Exit code: "))
+        {
+            return code.trim().parse().ok();
+        }
+        if !line.is_empty() && !line.starts_with("Chunk ID: ") && !line.starts_with("Wall time: ") {
+            break;
+        }
+    }
+    None
+}
+
+impl ToolResult {
+    /// A missing result, arbitrary tool text, or "0 failed" is not a
+    /// confirmed failure. Conversely, absence of is_error alone does not
+    /// establish that an asynchronous command finished successfully.
+    pub(super) fn observed_success(&self) -> Option<bool> {
+        if self.is_error {
+            return Some(false);
+        }
+        let code = process_exit_code(&self.content);
+        if code.is_some_and(|code| code != 0) {
+            return Some(false);
+        }
+        if let Some(passed) = super::quality::test_tool_outcome(&self.content, false) {
+            return Some(passed);
+        }
+        let first = self
+            .content
+            .lines()
+            .next()?
+            .trim_start()
+            .to_ascii_lowercase();
+        if ["error:", "error[", "fatal:", "panic:", "exception:"]
+            .iter()
+            .any(|label| first.starts_with(label))
+        {
+            return Some(false);
+        }
+        code.map(|code| code == 0)
+    }
+}
+
+/// Build once per transcript. Parallel calls can finish out of order, and a
+/// failed invocation still belongs to its original turn, not the result turn.
+pub(super) fn failed_calls(messages: &[SessionMessage]) -> HashSet<&str> {
+    messages
+        .iter()
+        .flat_map(|message| &message.tool_results)
+        .filter(|result| result.observed_success() == Some(false))
+        .map(|result| result.tool_call_id.as_str())
+        .collect()
 }
 
 /// Session metadata

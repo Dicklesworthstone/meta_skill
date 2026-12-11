@@ -3643,25 +3643,79 @@ mod mined_anti_patterns {
             .unwrap_or(0)
     }
 
-    /// A resolution step cuts a command at 50 characters and an evidence snippet at 100. One
-    /// command sits across each cut, far enough in that the scan of the finished file can't
-    /// recognise what's left.
+    /// Keep a token across each historical cut position. The failed operation
+    /// precedes the two recovery calls, neither of which should be filtered.
     fn session_with_cut_tokens() -> Value {
         let across_50 = format!("{:<27}{TOKEN}", "make deploy-early");
         let across_100 = format!("{:<77}{TOKEN}", "make deploy-late");
         json!([{
+            "role": "tool",
+            "tool_results": [{
+                "tool_call_id": "initial-deploy",
+                "content": "error: deploy failed",
+                "is_error": true,
+            }],
+        }, {
             "role": "assistant",
             "content": "The deploy works now.",
             "tool_calls": [
                 {"id": "1", "name": "Bash", "arguments": {"command": across_50}},
                 {"id": "2", "name": "Bash", "arguments": {"command": across_100}},
             ],
-            "tool_results": [{
-                "tool_call_id": "1",
-                "content": "error: deploy failed",
-                "is_error": true,
-            }],
         }])
+    }
+
+    #[test]
+    fn build_publishes_verified_recovery_without_failed_invocations() -> Result<()> {
+        let call = |id: &str, cmd: &str| {
+            json!({
+                "type":"response_item", "payload":{
+                    "type":"function_call", "name":"exec_command", "call_id":id, "arguments":{"cmd":cmd}
+                }
+            })
+        };
+        let output = |id: &str, text: &str| {
+            json!({
+                "type":"response_item", "payload":{
+                    "type":"function_call_output", "call_id":id, "output":text
+                }
+            })
+        };
+        let session = json!([
+            call("bad", "make obsolete-target"),
+            output(
+                "bad",
+                "Chunk ID: c7\nWall time: 0.5 seconds\nProcess exited with code 2\nOutput:\nmissing target"
+            ),
+            call("initial", "cargo test --locked"),
+            output(
+                "initial",
+                "Exit code: 101\nOutput:\nerror: dependency not found"
+            ),
+            call("fix", "cargo fetch --locked"),
+            output("fix", "Exit code: 0\nOutput:\ndownloaded"),
+            call("retry", "cargo test --locked"),
+            output(
+                "retry",
+                "Process exited with code 0\nOutput:\ntest result: ok. 4 passed; 0 failed"
+            )
+        ]);
+        let (mut fixture, cass) = build_bench("build_verified_recovery", &session)?;
+        let skill = build(&mut fixture, &cass, &["--no-antipatterns"]);
+        assert!(!skill.contains("obsolete-target"), "{skill}");
+        assert!(skill.contains("cargo fetch --locked"), "{skill}");
+        assert!(skill.contains("cargo test --locked"), "{skill}");
+        let patterns: Vec<ms::cass::mining::ExtractedPattern> =
+            serde_json::from_slice(&fs::read(fixture.root.join("built/patterns.json"))?)?;
+        let recovery = patterns
+            .iter()
+            .find(|p| matches!(p.pattern_type, ms::cass::PatternType::ErrorPattern { .. }))
+            .expect("successful rerun is evidence even without a prose summary");
+        assert_eq!(recovery.evidence[0].message_indices, [2, 3, 4, 5, 6, 7]);
+        assert!(patterns.iter().any(|p| matches!(&p.pattern_type,
+            ms::cass::PatternType::CommandPattern { commands, .. } if commands == &["cargo fetch --locked", "cargo test --locked"]
+        )));
+        Ok(())
     }
 
     #[test]
