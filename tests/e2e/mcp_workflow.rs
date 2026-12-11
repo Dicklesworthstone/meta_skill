@@ -1598,6 +1598,18 @@ fn test_mcp_receipts_isolate_sessions_and_target_delayed_feedback() -> Result<()
     assert_eq!(recorded["usage_id"], receipts[0]);
     assert_eq!(recorded["replayed"], false);
     let retried = payload(client.call_tool("outcome", report)?);
+    for (session, expected) in [("agent-a", "standard"), ("agent-b", "full")] {
+        let adaptive = payload(client.call_tool(
+            "load",
+            json!({
+                "skill": "rust-error-handling", "level": "auto", "session_id": session,
+                "no_track": true
+            }),
+        )?);
+        assert_eq!(adaptive["level"], expected);
+        assert!(adaptive["usage_id"].is_null());
+    }
+    assert_eq!(receipt_count(&db_path), 3);
     assert_eq!(retried["replayed"], true);
     assert_eq!(outcome(&db_path, &receipts[0]), Some(1));
     assert_eq!(outcome(&db_path, &receipts[1]), None);

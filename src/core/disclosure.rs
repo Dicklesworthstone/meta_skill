@@ -346,6 +346,22 @@ fn disclose_level_in_dir(
     level: DisclosureLevel,
     working_dir: &Path,
 ) -> DisclosedContent {
+    let projected = if level == DisclosureLevel::Minimal {
+        Vec::new()
+    } else {
+        super::slicing::project_sections(&spec.sections, |pred| pred.evaluate(working_dir))
+    };
+    disclose_projected(spec, assets, level, projected)
+}
+
+/// The history lookup and rendering must use the same predicate evaluation,
+/// even if a file or tool version changes during the request.
+pub(crate) fn disclose_projected(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    level: DisclosureLevel,
+    projected: Vec<SkillSection>,
+) -> DisclosedContent {
     match level {
         DisclosureLevel::Minimal => {
             let frontmatter = minimal_frontmatter(&spec.metadata);
@@ -363,7 +379,7 @@ fn disclose_level_in_dir(
         }
         DisclosureLevel::Overview => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let body = Some(extract_headings(&spec.sections, working_dir));
+            let body = Some(extract_headings(&projected));
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
             DisclosedContent {
@@ -381,7 +397,7 @@ fn disclose_level_in_dir(
         DisclosureLevel::Standard => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
             let (rendered, exposed_rule_ids) =
-                render_standard_sections(&spec.sections, working_dir, 1500);
+                render_standard_sections(&spec.sections, projected, 1500);
             let body = Some(rendered);
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
@@ -399,7 +415,7 @@ fn disclose_level_in_dir(
         }
         DisclosureLevel::Full => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let (rendered, exposed_rule_ids) = render_sections(&spec.sections, working_dir);
+            let (rendered, exposed_rule_ids) = render_sections(&projected);
             let body = Some(rendered);
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref());
@@ -417,7 +433,7 @@ fn disclose_level_in_dir(
         }
         DisclosureLevel::Complete => {
             let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
-            let (rendered, exposed_rule_ids) = render_sections(&spec.sections, working_dir);
+            let (rendered, exposed_rule_ids) = render_sections(&projected);
             let body = Some(rendered);
             let token_estimate = estimate_tokens_frontmatter(&spec.metadata, false)
                 + estimate_tokens_body(body.as_deref())
@@ -436,7 +452,7 @@ fn disclose_level_in_dir(
         }
         DisclosureLevel::Auto => {
             // Default to Standard for Auto
-            disclose_level_in_dir(spec, assets, DisclosureLevel::Standard, working_dir)
+            disclose_projected(spec, assets, DisclosureLevel::Standard, projected)
         }
     }
 }
@@ -586,14 +602,18 @@ pub fn optimal_disclosure(context: &DisclosureContext) -> DisclosurePlan {
         });
     }
 
-    // If agent has used this skill before successfully, give standard
-    if context.usage_history.successful_uses > 0 {
-        return DisclosurePlan::Level(DisclosureLevel::Standard);
-    }
-
     // If remaining context budget is low, give minimal
     if context.remaining_tokens < 1000 {
         return DisclosurePlan::Level(DisclosureLevel::Minimal);
+    }
+
+    // Successful use can omit optional examples. Restore the complete
+    // instructions on a failed attempt, including for an automatic suggestion.
+    if context.usage_history.failed_uses > 0 {
+        return DisclosurePlan::Level(DisclosureLevel::Full);
+    }
+    if context.usage_history.successful_uses > 0 {
+        return DisclosurePlan::Level(DisclosureLevel::Standard);
     }
 
     // If this is a direct request for the skill, give full
@@ -632,9 +652,9 @@ fn minimal_frontmatter(meta: &SkillMetadata) -> DisclosedFrontmatter {
 }
 
 /// Extract just the headings from sections
-fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
+fn extract_headings(sections: &[SkillSection]) -> String {
     let mut out = String::new();
-    for section in super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir)) {
+    for section in sections {
         out.push_str("## ");
         out.push_str(&section.title);
         out.push('\n');
@@ -658,12 +678,10 @@ fn extract_headings(sections: &[SkillSection], working_dir: &Path) -> String {
     out
 }
 
-/// Render the sections that can be disclosed in this working directory.
-fn render_sections(sections: &[SkillSection], working_dir: &Path) -> (String, Vec<String>) {
-    let projected = super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir));
+fn render_sections(projected: &[SkillSection]) -> (String, Vec<String>) {
     (
-        render_projected_sections(&projected),
-        projected_rule_ids(&projected),
+        render_projected_sections(projected),
+        projected_rule_ids(projected),
     )
 }
 
@@ -697,13 +715,11 @@ fn render_projected_sections(sections: &[SkillSection]) -> String {
 /// Explicit token budgets go through the constrained packer instead.
 fn render_standard_sections(
     sections: &[SkillSection],
-    working_dir: &Path,
+    mut projected: Vec<SkillSection>,
     target_tokens: usize,
 ) -> (String, Vec<String>) {
     const OMITTED_EXAMPLE: &str = "[... example omitted; use --level full ...]";
 
-    let mut projected =
-        super::slicing::project_sections(sections, |pred| pred.evaluate(working_dir));
     let exposed_rule_ids = projected_rule_ids(&projected);
     let full_body = render_projected_sections(&projected);
     let target_bytes = target_tokens.saturating_mul(4);

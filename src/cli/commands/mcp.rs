@@ -473,8 +473,8 @@ fn define_tools() -> Vec<Tool> {
                     },
                     "level": {
                         "type": "string",
-                        "enum": ["minimal", "overview", "standard", "full", "complete"],
-                        "description": "Progressive disclosure level"
+                        "enum": ["minimal", "overview", "standard", "full", "complete", "auto"],
+                        "description": "Use auto to adapt to outcomes for these instructions in this project and session"
                     },
                     "pack": {
                         "type": "integer",
@@ -2155,10 +2155,11 @@ fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std:
     if let Some(level) = &args.level {
         if !matches!(
             level.as_str(),
-            "minimal" | "overview" | "standard" | "full" | "complete"
+            "minimal" | "overview" | "standard" | "full" | "complete" | "auto"
         ) {
             return Err(MsError::ValidationFailed(
-                "level must be one of: minimal, overview, standard, full, complete".to_string(),
+                "level must be one of: minimal, overview, standard, full, complete, auto"
+                    .to_string(),
             ));
         }
     }

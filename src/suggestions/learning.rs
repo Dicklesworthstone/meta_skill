@@ -37,6 +37,7 @@ pub(crate) struct LoadObservation<'a> {
     pub session_id: Option<&'a str>,
     pub learn_from_selection: bool,
     pub rule_exposures: &'a [super::rules::RuleExposure],
+    pub disclosure_key: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -452,6 +453,7 @@ pub(crate) fn record_load(
             .map(serde_json::to_string)
             .transpose()?,
         rule_exposures_json: Some(serde_json::to_string(observation.rule_exposures)?),
+        disclosure_key: observation.disclosure_key.map(str::to_owned),
     };
     LearningUpdate {
         observation: Observation::Load(record),
@@ -727,6 +729,7 @@ mod tests {
                 session_id: Some(session),
                 learn_from_selection: false,
                 rule_exposures: &[],
+                disclosure_key: None,
             },
         )
         .unwrap()
@@ -1052,6 +1055,7 @@ mod tests {
                 session_id: Some("agent-a"),
                 learn_from_selection: false,
                 rule_exposures: &[],
+                disclosure_key: None,
             },
         )
         .unwrap();
@@ -1121,6 +1125,7 @@ mod tests {
             context_json: None,
             signal_attribution_json: None,
             rule_exposures_json: Some(captured_rules.clone()),
+            disclosure_key: Some("original-disclosure".into()),
         };
         let pending = LearningUpdate {
             observation: Observation::Load(record),
@@ -1141,6 +1146,15 @@ mod tests {
         drop(LearningGuard::acquire(&ctx).unwrap());
         assert_eq!(ctx.db.count_skill_usage("subject").unwrap(), 2);
         assert_ne!(b.usage_id, id);
+        assert_eq!(
+            ctx.db
+                .get_usage_receipt(&id)
+                .unwrap()
+                .unwrap()
+                .disclosure_key
+                .as_deref(),
+            Some("original-disclosure")
+        );
         assert_eq!(
             ctx.db
                 .get_usage_receipt(&id)

@@ -149,7 +149,7 @@ pub struct LoadArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Disclosure level (0=minimal, 1=overview, 2=standard, 3=full, 4=complete)
+    /// Disclosure level (0=minimal, 1=overview, 2=standard, 3=full, 4=complete, auto=adapt to outcomes)
     #[arg(long, short = 'l')]
     pub level: Option<String>,
 
@@ -1512,17 +1512,58 @@ fn load_skill_with_batch(
         None
     };
 
-    let rule_weights = rules::calibrated_weights(&ctx.db, &spec)?;
-    let disclosed = disclose_in_dir(
-        &spec,
-        &assets,
-        &disclosure_plan,
-        working_dir,
-        Some(&rule_weights),
-    )
-    .map_err(|err| {
-        MsError::ValidationFailed(format!("cannot pack skill '{}': {err}", spec.metadata.id))
-    })?;
+    let mut disclosure_key = None;
+    let disclosed = match disclosure_plan {
+        DisclosurePlan::Level(mut level) if level != DisclosureLevel::Minimal => {
+            use crate::core::disclosure::{DisclosedFrontmatter, disclose_projected};
+            use sha2::{Digest, Sha256};
+
+            let projected = crate::core::slicing::project_sections(&spec.sections, |predicate| {
+                predicate.evaluate(working_dir)
+            });
+            // Bind familiarity to this agent, project and effective instructions.
+            // A different overlay, parent, or newly active conditional rule can
+            // change the task even if the root skill's version is unchanged.
+            if args.experiment_id.is_none()
+                && (level == DisclosureLevel::Auto || (!args.no_track && !args.dry_run))
+            {
+                let directory = std::fs::canonicalize(working_dir)
+                    .unwrap_or_else(|_| working_dir.to_path_buf());
+                let identity = serde_json::to_vec(&(
+                    directory.as_os_str().as_encoded_bytes(),
+                    session_id.as_deref(),
+                    DisclosedFrontmatter::from(&spec.metadata),
+                    &projected,
+                ))?;
+                disclosure_key = Some(hex::encode(Sha256::digest(identity)));
+            }
+            if level == DisclosureLevel::Auto {
+                let outcome = disclosure_key
+                    .as_deref()
+                    .map(|key| ctx.db.latest_disclosure_outcome(&skill.id, key))
+                    .transpose()?
+                    .flatten();
+                level = adaptive_level(args.auto, outcome);
+            }
+            disclose_projected(&spec, &assets, level, projected)
+        }
+        _ => {
+            let rule_weights = rules::calibrated_weights(&ctx.db, &spec)?;
+            disclose_in_dir(
+                &spec,
+                &assets,
+                &disclosure_plan,
+                working_dir,
+                Some(&rule_weights),
+            )
+            .map_err(|err| {
+                MsError::ValidationFailed(format!(
+                    "cannot pack skill '{}': {err}",
+                    spec.metadata.id
+                ))
+            })?
+        }
+    };
     let rule_exposures = rules::capture_exposures(&spec, &disclosed.exposed_rule_ids)?;
     let slices_included = disclosed.slices_included;
     let mut warnings = reference.warnings;
@@ -1597,7 +1638,8 @@ fn load_skill_with_batch(
                 ctx,
                 &dependency.skill_id,
                 &dependency.rule_exposures,
-                &DisclosurePlan::Level(dependency.disclosed.level),
+                dependency.disclosed.level,
+                None,
                 working_dir,
                 session_id.as_deref(),
                 None,
@@ -1609,7 +1651,8 @@ fn load_skill_with_batch(
             ctx,
             &skill.id,
             &result.rule_exposures,
-            &disclosure_plan,
+            result.disclosed.level,
+            disclosure_key.as_deref(),
             working_dir,
             session_id.as_deref(),
             Some(&experiment_usage),
@@ -1761,7 +1804,8 @@ pub(super) fn record_meta_usage_in_session(
             ctx,
             &skill_id,
             exposures,
-            &DisclosurePlan::Level(DisclosureLevel::Standard),
+            DisclosureLevel::Standard,
+            None,
             working_dir,
             session_id,
             None,
@@ -1956,35 +2000,41 @@ fn determine_disclosure_plan(
     // Consult configured default disclosure level (falling back to Standard)
     let default_level = DisclosureLevel::from_str_or_level(&disclosure_cfg.default_level)
         .unwrap_or(DisclosureLevel::Standard);
-    if default_level == DisclosureLevel::Auto
-        || args
-            .level
-            .as_deref()
-            .is_some_and(|l| l.eq_ignore_ascii_case("auto"))
+    if args
+        .level
+        .as_deref()
+        .is_some_and(|l| l.eq_ignore_ascii_case("auto"))
     {
-        let request_type = if args.auto {
-            crate::core::disclosure::RequestType::Suggestion
-        } else if !matches!(args.deps, DepsMode::Off) {
-            crate::core::disclosure::RequestType::Dependency
-        } else {
-            crate::core::disclosure::RequestType::Direct
-        };
-        let context = crate::core::disclosure::DisclosureContext {
-            explicit_level: None,
-            pack_budget: None,
-            pack_mode: Some(args.mode.into()),
-            max_per_group: Some(args.max_per_group),
-            remaining_tokens: if disclosure_cfg.token_budget > 0 {
-                disclosure_cfg.token_budget as usize
-            } else {
-                2000
-            },
-            usage_history: crate::core::disclosure::UsageHistory::default(),
-            request_type,
-        };
-        return crate::core::disclosure::optimal_disclosure(&context);
+        return DisclosurePlan::Level(DisclosureLevel::Auto);
     }
     DisclosurePlan::Level(default_level)
+}
+
+fn adaptive_level(automatic: bool, outcome: Option<bool>) -> DisclosureLevel {
+    use crate::core::disclosure::{
+        DisclosureContext, RequestType, UsageHistory, optimal_disclosure,
+    };
+
+    // Dependency expansion is independent of why the root was requested.
+    // The configured pack size is not the agent's remaining context window.
+    let context = DisclosureContext {
+        remaining_tokens: usize::MAX,
+        usage_history: UsageHistory {
+            successful_uses: u32::from(outcome == Some(true)),
+            failed_uses: u32::from(outcome == Some(false)),
+            last_used: None,
+        },
+        request_type: if automatic {
+            RequestType::Suggestion
+        } else {
+            RequestType::Direct
+        },
+        ..Default::default()
+    };
+    match optimal_disclosure(&context) {
+        DisclosurePlan::Level(level) => level,
+        DisclosurePlan::Pack(_) => unreachable!("no pack budget was requested"),
+    }
 }
 
 fn resolve_contract(ctx: &AppContext, args: &LoadArgs) -> Result<Option<PackContract>> {
@@ -2076,16 +2126,14 @@ fn record_usage(
     ctx: &AppContext,
     skill_id: &str,
     rule_exposures: &[RuleExposure],
-    plan: &DisclosurePlan,
+    level: DisclosureLevel,
+    disclosure_key: Option<&str>,
     working_dir: &Path,
     session_id: Option<&str>,
     experiment: Option<&ExperimentUsage>,
     learn_from_selection: bool,
 ) -> Result<UsageReceipt> {
-    let disclosure_level = match plan {
-        DisclosurePlan::Level(level) => level.level_num(),
-        DisclosurePlan::Pack(_) => DisclosureLevel::Standard.level_num(),
-    };
+    let disclosure_level = level.level_num();
     let project_path = working_dir.to_string_lossy();
 
     let load_context = match ContextCollector::new(ContextCollectorConfig::default())
@@ -2108,6 +2156,7 @@ fn record_usage(
         ctx,
         LoadObservation {
             skill_id,
+            disclosure_key,
             project_path: Some(project_path.as_ref()),
             disclosure_level,
             experiment_id: experiment.and_then(|usage| usage.experiment_id.as_deref()),

@@ -148,6 +148,75 @@ fn exposure_hash(loaded: &Value, rule: &str) -> String {
 }
 
 #[test]
+fn adaptive_load_uses_only_the_latest_matching_task_outcome() -> Result<()> {
+    let mut fixture = setup("adaptive_disclosure")?;
+    let automatic = &["--level", "auto"];
+    let preview = &["--level", "auto", "--no-track"];
+    let first = load(&mut fixture, automatic);
+    assert_eq!(first["disclosure_level"], "full");
+    let second = load(&mut fixture, automatic);
+    assert_eq!(
+        second["disclosure_level"], "full",
+        "loads alone prove nothing"
+    );
+    let report = |fixture: &mut E2EFixture, view: &Value, flag: &str| {
+        run_ok(
+            fixture,
+            &[
+                "--robot",
+                "outcome",
+                SKILL,
+                "--usage",
+                view["usage_id"].as_str().unwrap(),
+                flag,
+            ],
+        );
+    };
+    report(&mut fixture, &second, "--success");
+    let familiar = load(&mut fixture, automatic);
+    assert_eq!(familiar["disclosure_level"], "standard");
+    assert_eq!(
+        load(&mut fixture, &["--full", "--no-track"])["disclosure_level"],
+        "full"
+    );
+    assert_eq!(
+        run_ok(
+            &mut fixture,
+            &[
+                "--robot",
+                "load",
+                SKILL,
+                "--session",
+                "other-agent",
+                "--level",
+                "auto",
+                "--no-track",
+            ]
+        )["data"]["disclosure_level"],
+        "full"
+    );
+    report(&mut fixture, &familiar, "--failure");
+    report(&mut fixture, &first, "--success");
+    assert_eq!(load(&mut fixture, preview)["disclosure_level"], "full");
+    let retry = load(&mut fixture, automatic);
+    report(&mut fixture, &retry, "--success");
+    assert_eq!(load(&mut fixture, preview)["disclosure_level"], "standard");
+
+    // No reindex, version bump or edit: a newly visible rule changes the view.
+    fs::write(fixture.root.join("rule-enabled.flag"), "enabled")?;
+    let changed = load(&mut fixture, preview);
+    assert_eq!(changed["disclosure_level"], "full");
+    assert!(
+        changed["content"]
+            .as_str()
+            .unwrap()
+            .contains("CONDITIONAL_GUIDANCE")
+    );
+    assert!(changed["usage_id"].is_null());
+    Ok(())
+}
+
+#[test]
 fn native_load_receipts_capture_only_complete_disclosed_rules() -> Result<()> {
     let mut fixture = setup("rule_learning_exposure")?;
     let levels: &[&[&str]] = &[

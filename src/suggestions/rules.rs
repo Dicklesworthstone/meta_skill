@@ -502,6 +502,7 @@ mod tests {
                 session_id: Some("test-agent"),
                 learn_from_selection: false,
                 rule_exposures: &exposures,
+                disclosure_key: None,
             },
         )
         .unwrap()
@@ -675,6 +676,7 @@ mod tests {
             context_json: None,
             signal_attribution_json: None,
             rule_exposures_json: None,
+            disclosure_key: None,
         };
         ctx.db.store_skill_load(&legacy).unwrap();
         let error = record_rule_outcome(

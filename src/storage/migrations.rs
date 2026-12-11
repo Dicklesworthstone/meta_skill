@@ -4,7 +4,7 @@ use crate::storage::conn::Connection;
 
 use crate::error::{MsError, Result};
 
-const MIGRATIONS: [&str; 17] = [
+const MIGRATIONS: [&str; 18] = [
     include_str!("../../migrations/001_initial_schema.sql"),
     include_str!("../../migrations/002_add_fts.sql"),
     include_str!("../../migrations/003_add_vectors.sql"),
@@ -22,6 +22,7 @@ const MIGRATIONS: [&str; 17] = [
     include_str!("../../migrations/015_add_usage_receipts.sql"),
     include_str!("../../migrations/016_add_rule_observations.sql"),
     include_str!("../../migrations/017_add_experiment_trial_receipts.sql"),
+    include_str!("../../migrations/018_add_disclosure_history.sql"),
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -118,8 +119,26 @@ mod tests {
     }
 
     #[test]
-    fn schema_version_is_17() {
-        assert_eq!(SCHEMA_VERSION, 17);
+    fn schema_version_is_18() {
+        assert_eq!(SCHEMA_VERSION, 18);
+    }
+
+    #[test]
+    fn legacy_receipts_have_no_inferred_disclosure_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = version_fifteen_database(&dir.path().join("disclosure.db"));
+        apply_migration(&conn, 16, MIGRATIONS[15]).unwrap();
+        apply_migration(&conn, 17, MIGRATIONS[16]).unwrap();
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(run_migrations(&conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            count_via_query(
+                &conn,
+                "SELECT COUNT(*) FROM skill_usage_receipts
+                 WHERE id = 'retained-receipt' AND disclosure_key IS NULL"
+            ),
+            1
+        );
     }
 
     #[test]
