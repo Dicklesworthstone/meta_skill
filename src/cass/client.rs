@@ -305,6 +305,16 @@ impl CassClient {
         Ok(session)
     }
 
+    /// Capture the processed revision before exporting. Publication can be
+    /// delayed by review or a restart, during which another build may advance it.
+    pub(crate) fn export_for_build(&self, path: &str) -> Result<(Session, Option<String>)> {
+        let prior = match &self.fingerprint_cache {
+            Some(cache) => cache.content_hash(path)?,
+            None => None,
+        };
+        Ok((self.get_session(path)?, prior))
+    }
+
     /// Resolve a stored evidence reference to an exported session.
     ///
     /// Evidence from older builds contains a filename stem, while CASS export
@@ -1743,7 +1753,7 @@ impl FingerprintCache {
         }
     }
 
-    fn content_hash(&self, session_id: &str) -> Result<Option<String>> {
+    pub(crate) fn content_hash(&self, session_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
             .query_row_map(

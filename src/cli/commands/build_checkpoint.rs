@@ -37,6 +37,10 @@ pub(super) struct BuildCandidate {
 #[serde(deny_unknown_fields)]
 pub(super) struct QualifiedSource {
     pub candidate_id: String,
+    /// Legacy checkpoints may populate an empty cache, but cannot roll a
+    /// processed path back to an older export.
+    #[serde(default)]
+    pub prior_fingerprint: Option<String>,
     pub session: Session,
     pub quality: SessionQuality,
     pub patterns: Vec<ExtractedPattern>,
@@ -48,6 +52,8 @@ pub(super) struct QualifiedSource {
 #[serde(deny_unknown_fields)]
 pub(super) struct CounterexampleSource {
     pub candidate_id: String,
+    #[serde(default)]
+    pub prior_fingerprint: Option<String>,
     pub session: Session,
 }
 
@@ -119,7 +125,54 @@ pub(super) struct AutoBuildCheckpoint {
     pub failure_reason: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Consumption {
+    Advance(Vec<(String, String)>),
+    AlreadyProcessed,
+    Superseded,
+}
+
 impl AutoBuildCheckpoint {
+    /// Compare every export with its pre-export cache entry under the
+    /// publication lock. Never split frozen guidance or mutate its evidence.
+    pub(super) fn plan_consumption(
+        &self,
+        started: bool,
+        current: impl Fn(&str) -> Result<Option<String>>,
+    ) -> Result<Consumption> {
+        let incremental = self.options.scans_changed_sessions() && !started;
+        let mut updates = Vec::new();
+        let mut processed = false;
+        let positive = self
+            .sources
+            .iter()
+            .map(|s| (&s.session, &s.prior_fingerprint));
+        let negative = self
+            .counterexamples
+            .iter()
+            .map(|s| (&s.session, &s.prior_fingerprint));
+        for (source, baseline) in positive.chain(negative) {
+            let cached = current(&source.path)?;
+            if cached.as_deref() == Some(source.content_hash.as_str()) {
+                processed = true;
+            } else if &cached == baseline {
+                updates.push((source.path.clone(), source.content_hash.clone()));
+            } else if incremental {
+                return Ok(Consumption::Superseded);
+            }
+            // Explicit builds and interrupted publication must finish the
+            // requested package, while leaving a concurrent revision intact.
+        }
+        if incremental && processed {
+            return Ok(if updates.is_empty() {
+                Consumption::AlreadyProcessed
+            } else {
+                Consumption::Superseded
+            });
+        }
+        Ok(Consumption::Advance(updates))
+    }
+
     pub fn new(
         session_id: String,
         mut options: BuildArgs,
@@ -595,6 +648,7 @@ mod tests {
         saved.quality_cursor = 1;
         saved.sources.push(QualifiedSource {
             candidate_id: "candidate-id".into(),
+            prior_fingerprint: None,
             session: Session {
                 id: "actual-source-id".into(),
                 path: "/sessions/example.jsonl".into(),
@@ -669,6 +723,91 @@ mod tests {
         checkpoint.update_progress(saved.phase.to_string(), 0.6);
         saved.store(&mut checkpoint).unwrap();
         checkpoint
+    }
+
+    #[test]
+    fn incremental_publication_rechecks_the_original_export_baseline() {
+        let mut saved = extracted_snapshot();
+        saved.options.from_cass = Some("*".into());
+        saved.sources[0].prior_fingerprint = Some("before".into());
+        let frozen = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+        let session = &frozen.sources[0].session;
+        let update = (session.path.clone(), session.content_hash.clone());
+        assert_eq!(
+            frozen
+                .plan_consumption(false, |_| Ok(Some("before".into())))
+                .unwrap(),
+            Consumption::Advance(vec![update])
+        );
+        assert_eq!(
+            frozen
+                .plan_consumption(false, |_| Ok(Some(session.content_hash.clone())))
+                .unwrap(),
+            Consumption::AlreadyProcessed
+        );
+        assert_eq!(
+            frozen
+                .plan_consumption(false, |_| Ok(Some("newer".into())))
+                .unwrap(),
+            Consumption::Superseded
+        );
+        // Once publication began, a retry still has to complete all stores.
+        assert_eq!(
+            frozen
+                .plan_consumption(true, |_| Ok(Some("newer".into())))
+                .unwrap(),
+            Consumption::Advance(vec![])
+        );
+        saved.options.from_cass = Some("deploy".into());
+        assert_eq!(
+            saved
+                .plan_consumption(false, |_| Ok(Some("newer".into())))
+                .unwrap(),
+            Consumption::Advance(vec![])
+        );
+    }
+
+    #[test]
+    fn overlapping_incremental_batches_never_publish_split_evidence() {
+        let mut saved = extracted_snapshot();
+        saved.options.from_cass = Some("*".into());
+        saved.options.no_antipatterns = false;
+        let positive = &saved.sources[0].session;
+        let mut negative = positive.clone();
+        negative.path = "/sessions/counterexample.jsonl".into();
+        negative.id = "counterexample".into();
+        negative.content_hash = "negative".into();
+        saved.counterexamples.push(CounterexampleSource {
+            candidate_id: negative.id.clone(),
+            prior_fingerprint: None,
+            session: negative,
+        });
+        let overlap =
+            |path: &str| Ok((path == positive.path).then(|| positive.content_hash.clone()));
+        assert_eq!(
+            saved.plan_consumption(false, overlap).unwrap(),
+            Consumption::Superseded
+        );
+        assert_eq!(
+            saved.plan_consumption(true, overlap).unwrap(),
+            Consumption::Advance(vec![(
+                "/sessions/counterexample.jsonl".into(),
+                "negative".into()
+            ),])
+        );
+        assert_eq!(
+            saved
+                .plan_consumption(false, |path| Ok(
+                    (path != positive.path).then(|| "newer".into())
+                ))
+                .unwrap(),
+            Consumption::Superseded
+        );
+        assert!(
+            saved
+                .plan_consumption(false, |_| Err(invalid("read failure")))
+                .is_err()
+        );
     }
 
     #[test]
@@ -873,6 +1012,7 @@ mod tests {
         source.path = "/sessions/failed.jsonl".into();
         saved.counterexamples.push(CounterexampleSource {
             candidate_id: "failure-candidate".into(),
+            prior_fingerprint: None,
             session: source,
         });
         saved.excluded_positive_sources = vec!["failure-candidate".into()];

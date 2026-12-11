@@ -2720,8 +2720,8 @@ fn discover_auto_candidates(
         .chain(saved.inactive_paths.iter().cloned())
         .collect();
     loop {
-        // Topic builds have no fingerprint cache. Page through their search
-        // metadata too: a message hit is not a distinct, qualifying session.
+        // Topic builds use fingerprints only at export and publication.
+        // Page through their search metadata to find distinct sessions.
         let mode = if !incremental {
             SourceScan::Topic
         } else if marked_incremental {
@@ -2821,7 +2821,10 @@ fn run_auto_session_inner(
         if custom_dcg || gate.status().dcg_version.is_some() {
             client = client.with_safety(gate);
         }
-        if incremental {
+        if matches!(
+            session.phase,
+            BuildPhase::SearchSessions | BuildPhase::QualityFilter
+        ) {
             let cache =
                 crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
             client = client.with_fingerprint_cache(cache);
@@ -2885,13 +2888,14 @@ fn run_auto_session_inner(
                 if candidate.mark.as_deref() == Some("anti_pattern") {
                     if !args.no_antipatterns {
                         let client = cass_client.as_ref().expect("quality client");
-                        let source = match client.get_session(&candidate.matched.path) {
-                            Ok(source) => source,
-                            Err(error) => {
-                                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
-                                return Err(error);
-                            }
-                        };
+                        let (source, prior_fingerprint) =
+                            match client.export_for_build(&candidate.matched.path) {
+                                Ok(source) => source,
+                                Err(error) => {
+                                    session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                                    return Err(error);
+                                }
+                            };
                         let already_saved = saved
                             .sources
                             .iter()
@@ -2915,6 +2919,7 @@ fn run_auto_session_inner(
                             };
                             saved.counterexamples.push(CounterexampleSource {
                                 candidate_id: candidate.matched.session_id,
+                                prior_fingerprint,
                                 session: cached,
                             });
                         }
@@ -2923,15 +2928,16 @@ fn run_auto_session_inner(
                     && saved.sources.len() < args.sessions
                 {
                     let client = cass_client.as_ref().expect("quality client");
-                    let mut source = match client.get_session(&candidate.matched.path) {
-                        Ok(source) => source,
-                        Err(error) => {
-                            // Leave the failing candidate pending; never silently lose a source
-                            // merely because CASS went away partway through a long build.
-                            session.save_auto_checkpoint(&ctx.ms_root, saved)?;
-                            return Err(error);
-                        }
-                    };
+                    let (mut source, prior_fingerprint) =
+                        match client.export_for_build(&candidate.matched.path) {
+                            Ok(source) => source,
+                            Err(error) => {
+                                // Leave the failing candidate pending; never silently lose a source
+                                // merely because CASS went away partway through a long build.
+                                session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+                                return Err(error);
+                            }
+                        };
                     if source.metadata.message_count == 0 {
                         source.metadata.message_count = source.messages.len();
                     }
@@ -2999,6 +3005,7 @@ fn run_auto_session_inner(
                             };
                             saved.sources.push(QualifiedSource {
                                 candidate_id: candidate.matched.session_id,
+                                prior_fingerprint,
                                 session: cached,
                                 quality,
                                 patterns,
@@ -3187,9 +3194,31 @@ fn run_auto_session_inner(
     if session.is_timed_out() {
         return output_auto_timeout(ctx, session, saved);
     }
-    if !publish_auto_build(ctx, session, saved)? {
-        Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
-        return output_no_new_sessions(ctx, session);
+    match publish_auto_build(ctx, session, saved)? {
+        PublicationOutcome::Published => {}
+        PublicationOutcome::Consumed => {
+            Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+            return output_no_new_sessions(ctx, session);
+        }
+        PublicationOutcome::Superseded => {
+            Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+            let message = "A concurrent build processed overlapping sources. Run the incremental build again to mine the remaining changes.";
+            if ctx.output_format == OutputFormat::Human {
+                println!("{message}");
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "status": "superseded",
+                        "session_id": session.session_id,
+                        "query": session.query,
+                        "sessions_used": 0,
+                        "message": message,
+                    }))?
+                );
+            }
+            return Ok(());
+        }
     }
     session.phase = BuildPhase::Complete;
     session.phase_progress = 1.0;
@@ -3848,13 +3877,17 @@ fn archive_prior_manifest(path: &std::path::Path, expected: &str) -> Result<()> 
     Ok(())
 }
 
-/// Returns false if another completed build already consumed this entire
-/// incremental batch while this attempt was mining or paused.
+enum PublicationOutcome {
+    Published,
+    Consumed,
+    Superseded,
+}
+
 fn publish_auto_build(
     ctx: &AppContext,
     session: &mut BuildSession,
     saved: &mut AutoBuildCheckpoint,
-) -> Result<bool> {
+) -> Result<PublicationOutcome> {
     let skill_path = saved.output_dir.join("SKILL.md");
     let prepared = saved.prepared.as_mut().ok_or_else(|| {
         MsError::ValidationFailed("Checkpoint has no prepared build artifacts".into())
@@ -3879,18 +3912,12 @@ fn publish_auto_build(
     )?;
     let _lock = publication::lock(ctx)?;
     let cache = crate::cass::FingerprintCache::open(ctx.ms_root.join("cass_fingerprints.db"))?;
-    if !publication_state.started && saved.options.scans_changed_sessions() {
-        let mut changed = false;
-        for source in batch_sources(saved) {
-            if cache.is_new_or_changed(&source.path, &source.content_hash)? {
-                changed = true;
-                break;
-            }
-        }
-        if !changed {
-            return Ok(false);
-        }
-    }
+    let updates =
+        match saved.plan_consumption(publication_state.started, |path| cache.content_hash(path))? {
+            checkpoint::Consumption::Advance(updates) => updates,
+            checkpoint::Consumption::AlreadyProcessed => return Ok(PublicationOutcome::Consumed),
+            checkpoint::Consumption::Superseded => return Ok(PublicationOutcome::Superseded),
+        };
     package.check_target(
         ctx,
         &skill_path,
@@ -3936,18 +3963,10 @@ fn publish_auto_build(
     )?;
     // Keep publication and consumption under the same writer lock. A retry
     // with recorded publication intent must still finish any interrupted writes.
-    for source in batch_sources(saved) {
-        cache.update(&source.path, &source.content_hash)?;
+    for (path, fingerprint) in updates {
+        cache.update(&path, &fingerprint)?;
     }
-    Ok(true)
-}
-
-fn batch_sources(saved: &AutoBuildCheckpoint) -> impl Iterator<Item = &crate::cass::Session> {
-    saved
-        .sources
-        .iter()
-        .map(|source| &source.session)
-        .chain(saved.counterexamples.iter().map(|source| &source.session))
+    Ok(PublicationOutcome::Published)
 }
 
 fn output_auto_complete(

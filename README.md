@@ -260,6 +260,16 @@ Reports exclude cached source text and generated publication payloads. They
 describe saved state; process activity is not tracked, and completed builds
 normally remove their checkpoint. Resume revalidates publication conditions.
 
+#### Recurring builds from changed sessions
+
+Run `ms build --auto --from-cass '*'` to process new and changed CASS exports.
+Each batch gets a separate skill ID and output directory by default. A scan
+with no work returns `no_new_sessions`. If another build processes part of a
+batch before publication, the unstarted batch returns `superseded`. Run the
+same command again to pick up the remaining changes. A retry that already
+started writing its package finishes the saved version and preserves any
+newer session fingerprints.
+
 #### Model review of generated guidance
 
 `--generalize llm` and `--llm-critique` use an explicitly configured model to review the proposed guidance and its observations. Configure a Chat Completions endpoint that supports JSON-object responses in your user configuration, or in a file selected with `--config`:

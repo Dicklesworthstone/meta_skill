@@ -1969,6 +1969,9 @@ fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<
             0,
             "Partial publication must not consume sources"
         );
+        // Another build processed a later export during the outage. The
+        // frozen package still needs to finish, without rewinding that source.
+        cache.update(SESSION_PATH, "concurrent-export")?;
     }
     fs::rename(
         &pack_obstruction,
@@ -2003,6 +2006,10 @@ fn test_auto_build_retries_interrupted_publication_without_remining() -> Result<
     }
     assert!(!unexpected_call.exists());
     assert!(!checkpoint_path.exists());
+    {
+        let cache = ms::cass::FingerprintCache::open(fixture.ms_root.join("cass_fingerprints.db"))?;
+        assert!(!cache.is_new_or_changed(SESSION_PATH, "concurrent-export")?);
+    }
     let loaded = assert_registered_build(&mut fixture, &built, "workspace")?;
     assert!(
         loaded["data"]["assets"]
