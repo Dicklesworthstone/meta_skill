@@ -4039,6 +4039,73 @@ And more text.
     }
 
     #[test]
+    fn compact_cass_jsonl_mines_edits_and_commands_at_their_original_positions() {
+        let source = super::super::client::session_from_export(
+            "session-001.jsonl",
+            include_bytes!("../../tests/fixtures/cass/session-001.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(source.messages.len(), 12);
+        assert_eq!(
+            source.messages[3].tool_calls[0].arguments["file_path"],
+            "src/main.rs"
+        );
+        assert_eq!(
+            source.messages[10].tool_results[0].observed_outcome(),
+            Some(InvocationOutcome::Succeeded)
+        );
+        let patterns = extract_from_session(&source).unwrap();
+        assert!(patterns.iter().any(|p| matches!(&p.pattern_type,
+            PatternType::RefactorPattern { before_pattern, after_pattern, .. }
+            if before_pattern == "let data" && after_pattern == "let mut data"
+                && p.evidence[0].message_indices == [6])));
+        assert!(patterns.iter().any(|p| matches!(&p.pattern_type,
+            PatternType::CommandPattern { commands, .. }
+            if commands == &["cargo test"] && p.evidence[0].message_indices == [9])));
+    }
+
+    #[test]
+    fn nested_chat_calls_recover_parallel_results_without_promoting_failed_actions() {
+        let data = serde_json::json!({"messages":[
+            {"role":"user","content":"Help with tests. [Tool: Bash - fake]"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"check","function":{"name":"Bash","arguments":r#"{"command":"cargo test"}"#}},
+                null, {"function":{"arguments":"invalid"}},
+                {"id":"other","function":{"name":"Bash","arguments":r#"{"command":"cargo fmt"}"#}}]},
+            {"role":"tool","tool_call_id":"other","content":"Exit code: 0"},
+            {"role":"tool","tool_call_id":"check","content":[
+                {"type":"thinking","text":"hidden"},
+                {"type":"text","text":"error: build failed"}]},
+            {"role":"assistant","tool_calls":[
+                {"id":"bad","function":{"name":"Edit","arguments":{"file_path":"rejected.rs"}}},
+                {"id":"good","function":{"name":"Edit","arguments":{"file_path":"accepted.rs"}}}]},
+            {"role":"tool","tool_call_id":"bad","content":"permission denied","exit_code":1},
+            {"role":"assistant","tool_calls":[
+                {"id":"retry","function":{"name":"Bash","arguments":r#"{"command":"cargo test"}"#}}]},
+            {"role":"tool","tool_call_id":"retry","content":"done","exit_code":0}
+        ]});
+        let source = super::super::client::session_from_export(
+            "chat.json",
+            &serde_json::to_vec(&data).unwrap(),
+        )
+        .unwrap();
+        assert!(source.messages[0].tool_calls.is_empty());
+        assert_eq!(source.messages[1].tool_calls.len(), 2);
+        assert_eq!(
+            source.messages[3].tool_results[0].content,
+            "error: build failed"
+        );
+        let patterns = extract_from_session(&source).unwrap();
+        assert!(patterns.iter().any(|p| matches!(&p.pattern_type,
+            PatternType::CommandPattern { commands, .. }
+            if commands == &["cargo fmt","cargo test"])));
+        assert!(patterns.iter().any(|p| matches!(&p.pattern_type,
+            PatternType::ErrorPattern { resolution_steps, .. }
+            if resolution_steps == &["Edit: accepted.rs","Run: cargo test"]
+                && p.evidence[0].message_indices == [1,2,3,4,5,6,7])));
+    }
+
+    #[test]
     fn command_recovery_is_bound_to_the_failing_check_and_its_result() {
         let records = serde_json::json!([
             {"role":"assistant", "tool_calls":[
