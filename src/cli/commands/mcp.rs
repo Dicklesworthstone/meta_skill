@@ -415,7 +415,7 @@ fn define_tools() -> Vec<Tool> {
         "min_quality": {"type": "number", "minimum": 0, "maximum": 1},
         "include_deprecated": {"type": "boolean", "default": false}
     });
-    vec![
+    let mut tools = vec![
         Tool {
             name: "search".to_string(),
             description: "Search for skills using BM25 full-text and hybrid semantic search"
@@ -526,6 +526,36 @@ fn define_tools() -> Vec<Tool> {
                     }
                 },
                 "required": ["skill"]
+            }),
+        },
+        Tool {
+            name: "experiment_status".to_string(),
+            description: "Inspect trial assignments, observed outcomes, allocation statistics and the recorded winner. Reports without a verified trial are excluded.".into(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "experiment_id": {"type":"string","minLength":1},
+                    "metric": {"type":"string","minLength":1}
+                },
+                "required":["experiment_id"]
+            }),
+        },
+        Tool {
+            name: "experiment_record".to_string(),
+            description: "Attach a complete set of metrics to one experiment_load receipt. Identical retries are idempotent. Use outcome for simple success or failure.".into(),
+            input_schema: serde_json::json!({
+                "type": "object", "additionalProperties": false,
+                "properties": {
+                    "experiment_id": {"type":"string","minLength":1},
+                    "variant_id": {"type":"string","minLength":1},
+                    "usage_id": {"type":"string","minLength":1},
+                    "session_id": {"type":"string","minLength":1},
+                    "metrics": {
+                        "type":"object","minProperties":1,
+                        "additionalProperties":{"type":["boolean","number","string"]}
+                    }
+                },
+                "required":["experiment_id","variant_id","usage_id","metrics"]
             }),
         },
         Tool {
@@ -1166,7 +1196,34 @@ fn define_tools() -> Vec<Tool> {
                 }
             }),
         },
-    ]
+    ];
+    // Share the ordinary load schema for all disclosure options. Only the
+    // allocator can select the skill and a trial always requires a receipt.
+    let mut schema = tools
+        .iter()
+        .find(|tool| tool.name == "load")
+        .expect("load is a built-in tool")
+        .input_schema
+        .clone();
+    let props = schema["properties"].as_object_mut().expect("object schema");
+    props.remove("skill");
+    props.remove("no_track");
+    props.remove("for_ntm");
+    for name in ["experiment_id", "variant_id", "metric"] {
+        props.insert(
+            name.into(),
+            serde_json::json!({"type":"string","minLength":1}),
+        );
+    }
+    props.insert("context".into(), serde_json::json!({"type":"object","description":"Optional assignment metadata stored with this trial"}));
+    schema["required"] = serde_json::json!(["experiment_id"]);
+    schema["additionalProperties"] = Value::Bool(false);
+    tools.push(Tool {
+        name: "experiment_load".into(),
+        description: "Allocate and load a pinned skill or slice trial. Omit variant_id to use the experiment strategy. Returns experiment.variant.id, data.skill_id, data.content and data.usage_id for reporting outcomes.".into(),
+        input_schema: schema,
+    });
+    tools
 }
 
 // ============================================================================
@@ -1901,6 +1958,9 @@ fn handle_tools_call(
     let result = match name {
         "search" => handle_tool_search(ctx, &arguments),
         "load" => handle_tool_load(ctx, &arguments),
+        "experiment_load" => handle_tool_experiment_load(ctx, &arguments),
+        "experiment_status" => handle_tool_experiment_status(ctx, &arguments),
+        "experiment_record" => handle_tool_experiment_record(ctx, &arguments),
         "pack" => handle_tool_pack(ctx, &arguments),
         "deps" => handle_tool_deps(ctx, &arguments),
         "requirements" => handle_tool_requirements(ctx, &arguments),
@@ -2261,6 +2321,117 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     });
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrialToolArgs {
+    experiment_id: String,
+    variant_id: Option<String>,
+    metric: Option<String>,
+    context: Option<serde_json::Map<String, Value>>,
+    session_id: Option<String>,
+    cwd: Option<String>,
+    #[serde(default)]
+    full: bool,
+    level: Option<String>,
+    pack: Option<usize>,
+    mode: Option<String>,
+    contract: Option<String>,
+    contract_id: Option<String>,
+    max_per_group: Option<usize>,
+    deps: Option<String>,
+}
+
+fn handle_tool_experiment_load(ctx: &AppContext, input: &Value) -> Result<ToolResult> {
+    let args: TrialToolArgs = serde_json::from_value(input.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("invalid trial parameters: {err}")))?;
+    let (options, cwd) = load_tool_options(&LoadToolArgs {
+        skill: String::new(),
+        session_id: args.session_id,
+        cwd: args.cwd,
+        full: args.full,
+        level: args.level,
+        pack: args.pack,
+        mode: args.mode,
+        contract: args.contract,
+        contract_id: args.contract_id,
+        max_per_group: args.max_per_group,
+        no_track: false,
+        for_ntm: false,
+        deps: args.deps,
+    })?;
+    let trial = super::experiment::load_trial(
+        ctx,
+        &args.experiment_id,
+        args.metric.as_deref(),
+        args.variant_id.as_deref(),
+        args.context
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?,
+        &cwd,
+        options,
+    )?;
+    ToolResult::diagnostic(&trial.payload(), true)
+}
+
+fn handle_tool_experiment_status(ctx: &AppContext, input: &Value) -> Result<ToolResult> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Status {
+        experiment_id: String,
+        metric: Option<String>,
+    }
+    let args: Status = serde_json::from_value(input.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("invalid status parameters: {err}")))?;
+    let status = super::experiment::trial_status(
+        ctx,
+        &super::experiment::ExperimentStatusArgs {
+            experiment_id: args.experiment_id,
+            metric: args.metric,
+        },
+    )?;
+    ToolResult::diagnostic(&status, true)
+}
+
+fn handle_tool_experiment_record(ctx: &AppContext, input: &Value) -> Result<ToolResult> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Report {
+        experiment_id: String,
+        variant_id: String,
+        usage_id: String,
+        session_id: Option<String>,
+        metrics: serde_json::Map<String, Value>,
+    }
+    let args: Report = serde_json::from_value(input.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("invalid trial metrics: {err}")))?;
+    if args.metrics.is_empty()
+        || args.metrics.iter().any(|(key, value)| {
+            key.trim().is_empty()
+                || key.trim() != key
+                || !(value.is_boolean() || value.is_string() || value.is_number())
+        })
+    {
+        return Err(MsError::ValidationFailed(
+            "provide named metrics with boolean, string, or numeric values".into(),
+        ));
+    }
+    let (event, replayed) = super::experiment::record_metrics(
+        ctx,
+        &args.experiment_id,
+        &args.variant_id,
+        &args.usage_id,
+        &serde_json::to_string(&args.metrics)?,
+        args.session_id.as_deref(),
+    )?;
+    ToolResult::diagnostic(
+        &serde_json::json!({
+            "status": "ok", "event": event, "usage_id": args.usage_id, "replayed": replayed,
+        }),
+        true,
+    )
 }
 
 #[derive(Deserialize)]

@@ -38,6 +38,7 @@ pub(crate) struct LoadObservation<'a> {
     pub learn_from_selection: bool,
     pub rule_exposures: &'a [super::rules::RuleExposure],
     pub disclosure_key: Option<&'a str>,
+    pub assignment: Option<&'a crate::storage::sqlite::TrialAssignment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -401,6 +402,19 @@ pub(crate) fn record_load(
     super::rules::validate_exposures(observation.rule_exposures)?;
     let session_id = resolve_session_id(observation.session_id)?;
     let _guard = LearningGuard::acquire(ctx)?;
+    // The experiment could have concluded while the skill was being
+    // rendered. Check again under the same lock used by conclude, before
+    // writing a recoverable load intent.
+    if let Some(id) = observation.experiment_id
+        && ctx
+            .db
+            .get_skill_experiment(id)?
+            .is_none_or(|trial| trial.status != "running")
+    {
+        return Err(MsError::ValidationFailed(format!(
+            "experiment {id} is not running"
+        )));
+    }
     let mut tracking = FeedbackCollector::load_for_session(&ctx.ms_root, session_id.as_deref())?;
     let was_pending = tracking
         .suggestions
@@ -454,6 +468,7 @@ pub(crate) fn record_load(
             .transpose()?,
         rule_exposures_json: Some(serde_json::to_string(observation.rule_exposures)?),
         disclosure_key: observation.disclosure_key.map(str::to_owned),
+        assignment: observation.assignment.cloned(),
     };
     LearningUpdate {
         observation: Observation::Load(record),
@@ -730,6 +745,7 @@ mod tests {
                 learn_from_selection: false,
                 rule_exposures: &[],
                 disclosure_key: None,
+                assignment: None,
             },
         )
         .unwrap()
@@ -1056,6 +1072,7 @@ mod tests {
                 learn_from_selection: false,
                 rule_exposures: &[],
                 disclosure_key: None,
+                assignment: None,
             },
         )
         .unwrap();
@@ -1126,6 +1143,7 @@ mod tests {
             signal_attribution_json: None,
             rule_exposures_json: Some(captured_rules.clone()),
             disclosure_key: Some("original-disclosure".into()),
+            assignment: None,
         };
         let pending = LearningUpdate {
             observation: Observation::Load(record),

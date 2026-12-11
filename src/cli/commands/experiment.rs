@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::app::AppContext;
 use crate::cli::commands::load::{
-    CliPackContract, CliPackMode, DepsMode, LoadArgs, build_robot_payload, load_skill,
-    output_human as output_load_human,
+    CliPackContract, CliPackMode, DepsMode, LoadArgs, LoadResult, build_robot_payload,
+    load_allocated_trial, output_human as output_load_human,
 };
 use crate::cli::output::OutputFormat;
 use crate::cli::output::{HumanLayout, emit_json};
@@ -372,7 +372,19 @@ fn run_list(ctx: &AppContext, args: &ExperimentListArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
+#[derive(Serialize)]
+pub(super) struct TrialStatus {
+    status: &'static str,
+    experiment: ExperimentRecord,
+    metric: String,
+    variants: Vec<VariantStats>,
+    analysis: Option<ExperimentAnalysis>,
+    winner: Option<String>,
+    promotions: Vec<ExperimentEventRecord>,
+    unattributed_outcomes: usize,
+}
+
+pub(super) fn trial_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<TrialStatus> {
     let record = get_experiment(ctx, &args.experiment_id)?;
     let variants = variants_for_experiment(&record)?;
     let observations = ctx.db.skill_experiment_observations(&record.id)?;
@@ -382,24 +394,38 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
     let stats = compute_variant_stats(&variants, &events, &metric);
     let analysis = compute_experiment_analysis(&stats);
     let winner = recorded_winner(&events)?;
-    let promotions: Vec<_> = events
-        .iter()
+    let promotions = events
+        .into_iter()
         .filter(|event| event.event_type == "promote")
         .collect();
 
+    Ok(TrialStatus {
+        status: "ok",
+        experiment: record,
+        metric,
+        variants: stats,
+        analysis,
+        winner,
+        promotions,
+        unattributed_outcomes: observations.unattributed_outcomes,
+    })
+}
+
+fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
+    let status = trial_status(ctx, args)?;
     if ctx.output_format != OutputFormat::Human {
-        let payload = serde_json::json!({
-            "status": "ok",
-            "experiment": record,
-            "metric": metric,
-            "variants": stats,
-            "analysis": analysis,
-            "winner": winner,
-            "promotions": promotions,
-            "unattributed_outcomes": observations.unattributed_outcomes,
-        });
-        return emit_json(&payload);
+        return emit_json(&serde_json::to_value(status)?);
     }
+    let TrialStatus {
+        experiment: record,
+        metric,
+        variants: stats,
+        analysis,
+        winner,
+        promotions,
+        unattributed_outcomes,
+        ..
+    } = status;
 
     let mut layout = HumanLayout::new();
     layout
@@ -414,7 +440,7 @@ fn run_status(ctx: &AppContext, args: &ExperimentStatusArgs) -> Result<()> {
         .kv("Promoted skills", &promotions.len().to_string())
         .kv(
             "Unattributed reports (excluded)",
-            &observations.unattributed_outcomes.to_string(),
+            &unattributed_outcomes.to_string(),
         )
         .kv("Started", &record.started_at)
         .blank();
@@ -512,23 +538,70 @@ fn run_assign(ctx: &AppContext, args: &ExperimentAssignArgs) -> Result<()> {
     Ok(())
 }
 
-fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
-    let record = get_experiment(ctx, &args.experiment_id)?;
-    let context_json = match &args.context {
-        Some(path) => Some(read_json_file(path)?),
-        None => None,
-    };
-    let events = ctx.db.skill_experiment_observations(&record.id)?.events;
-    let selection = select_variant_for_experiment(
-        &record,
-        args.metric.as_deref(),
-        &events,
-        args.variant.as_deref(),
-    )?;
-    let skill_id = loaded_variant_skill(&record, &selection.variant);
+pub(super) struct TrialLoad {
+    record: ExperimentRecord,
+    selection: AssignmentSelection,
+    event: ExperimentEventRecord,
+    result: LoadResult,
+    args: LoadArgs,
+}
 
+impl TrialLoad {
+    pub(super) fn payload(&self) -> serde_json::Value {
+        let mut payload = build_robot_payload(&self.result, &self.args);
+        payload["experiment"] = serde_json::json!({
+            "id": self.record.id,
+            "scope": self.record.scope,
+            "scope_id": self.record.scope_id,
+            "metric": self.selection.metric,
+            "allocation_stats": self.selection.stats,
+            "variant": self.selection.variant,
+            "event": self.event,
+        });
+        payload
+    }
+}
+
+pub(super) fn load_trial(
+    ctx: &AppContext,
+    experiment_id: &str,
+    metric: Option<&str>,
+    variant: Option<&str>,
+    context_json: Option<String>,
+    working_dir: &Path,
+    mut args: LoadArgs,
+) -> Result<TrialLoad> {
+    let record = get_experiment(ctx, experiment_id)?;
+    let events = ctx.db.skill_experiment_observations(&record.id)?.events;
+    let selection = select_variant_for_experiment(&record, metric, &events, variant)?;
+    let skill_id = loaded_variant_skill(&record, &selection.variant);
+    args.skill = Some(skill_id.to_owned());
+    args.experiment_id = Some(record.id.clone());
+    args.variant_id = Some(selection.variant.id.clone());
+    let result = load_allocated_trial(
+        ctx,
+        &args,
+        skill_id,
+        working_dir,
+        crate::storage::sqlite::TrialAssignment { context_json },
+    )?;
+    let receipt = result.usage_id.as_deref().ok_or_else(|| {
+        MsError::TransactionFailed("experiment load returned no usage receipt".into())
+    })?;
+    let event = ctx.db.trial_assignment(receipt)?;
+    Ok(TrialLoad {
+        record,
+        selection,
+        event,
+        result,
+        args,
+    })
+}
+
+fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
+    let context_json = args.context.as_ref().map(read_json_file).transpose()?;
     let load_args = LoadArgs {
-        skill: Some(skill_id.to_string()),
+        skill: None,
         auto: false,
         no_track: false,
         session: args.session.clone(),
@@ -545,39 +618,31 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
         full: args.full,
         complete: args.complete,
         deps: args.deps,
-        experiment_id: Some(record.id.clone()),
-        variant_id: Some(selection.variant.id.clone()),
+        experiment_id: None,
+        variant_id: None,
         for_ntm: false,
     };
 
-    let load_result = load_skill(ctx, &load_args, skill_id)?;
-    let event = record_assignment_event(
+    let trial = load_trial(
         ctx,
-        &record.id,
-        &selection.variant.id,
-        context_json.as_deref(),
-        args.session.as_deref(),
+        &args.experiment_id,
+        args.metric.as_deref(),
+        args.variant.as_deref(),
+        context_json,
+        &std::env::current_dir()?,
+        load_args,
     )?;
 
     if ctx.output_format != OutputFormat::Human {
-        let mut payload = build_robot_payload(&load_result, &load_args);
-        if let Some(data) = payload.as_object_mut() {
-            data.insert(
-                "experiment".to_string(),
-                serde_json::json!({
-                    "id": record.id,
-                    "scope": record.scope,
-                    "scope_id": record.scope_id,
-                    "metric": selection.metric,
-                    "allocation_stats": selection.stats,
-                    "variant": selection.variant,
-                    "event": event,
-                }),
-            );
-        }
-        emit_json(&payload)?;
-        return Ok(());
+        return emit_json(&trial.payload());
     }
+    let TrialLoad {
+        record,
+        selection,
+        result: load_result,
+        args: load_args,
+        ..
+    } = trial;
 
     let mut layout = HumanLayout::new();
     layout
@@ -585,7 +650,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
         .kv("Experiment", &record.id)
         .kv("Metric", &selection.metric)
         .kv("Variant", &selection.variant.id)
-        .kv("Skill", skill_id)
+        .kv("Skill", &load_result.skill_id)
         .kv("Name", selection.variant.name.as_deref().unwrap_or("-"))
         .kv("Strategy", &selection.allocation.strategy);
     crate::cli::output::emit_human(layout);
@@ -593,19 +658,25 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
     output_load_human(ctx, &load_result, &load_args)
 }
 
-fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
+pub(super) fn record_metrics(
+    ctx: &AppContext,
+    experiment_id: &str,
+    variant_id: &str,
+    usage: &str,
+    metrics_json: &str,
+    session: Option<&str>,
+) -> Result<(ExperimentEventRecord, bool)> {
     let _guard = crate::suggestions::learning::LearningGuard::acquire(ctx)?;
-    let record = get_experiment(ctx, &args.experiment_id)?;
+    let record = get_experiment(ctx, experiment_id)?;
     let variants = variants_for_experiment(&record)?;
     let variant = variants
         .iter()
-        .find(|variant| variant.id == args.variant_id)
-        .ok_or_else(|| {
-            MsError::ValidationFailed(format!("unknown variant id: {}", args.variant_id))
-        })?;
-    let receipt = ctx.db.get_usage_receipt(&args.usage)?.ok_or_else(|| {
-        MsError::ValidationFailed(format!("usage receipt not found: {}", args.usage))
-    })?;
+        .find(|variant| variant.id == variant_id)
+        .ok_or_else(|| MsError::ValidationFailed(format!("unknown variant id: {variant_id}")))?;
+    let receipt = ctx
+        .db
+        .get_usage_receipt(usage)?
+        .ok_or_else(|| MsError::ValidationFailed(format!("usage receipt not found: {usage}")))?;
     // The receipt proves historical disclosure. Rechecking today's source
     // pins or running state would reject legitimate delayed observations.
     if receipt.skill_id != loaded_variant_skill(&record, variant) {
@@ -614,14 +685,25 @@ fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
         ));
     }
 
-    let metrics_json = parse_metric_pairs(&args.metric)?;
-    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
-    let (event, replayed) = ctx.db.record_experiment_trial_metrics(
+    let session_id = crate::suggestions::tracking::resolve_session_id(session)?;
+    ctx.db.record_experiment_trial_metrics(
         &record.id,
+        variant_id,
+        usage,
+        metrics_json,
+        session_id.as_deref(),
+    )
+}
+
+fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
+    let metrics_json = parse_metric_pairs(&args.metric)?;
+    let (event, replayed) = record_metrics(
+        ctx,
+        &args.experiment_id,
         &args.variant_id,
         &args.usage,
         &metrics_json,
-        session_id.as_deref(),
+        args.session.as_deref(),
     )?;
 
     if ctx.output_format != OutputFormat::Human {
@@ -637,7 +719,7 @@ fn run_record(ctx: &AppContext, args: &ExperimentRecordArgs) -> Result<()> {
     let mut layout = HumanLayout::new();
     layout
         .title("Outcome Recorded")
-        .kv("Experiment", &record.id)
+        .kv("Experiment", &args.experiment_id)
         .kv("Variant", &args.variant_id)
         .kv("Usage receipt", &args.usage)
         .kv("Replayed", &replayed.to_string())

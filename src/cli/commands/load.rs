@@ -354,8 +354,15 @@ impl AutoLoadBatch {
         working_dir: &Path,
         indexes: &DependencyIndexes,
     ) -> Result<LoadResult> {
-        let result =
-            load_skill_with_batch(ctx, args, skill_id, working_dir, Some(indexes), Some(self))?;
+        let result = load_skill_with_batch(
+            ctx,
+            args,
+            skill_id,
+            working_dir,
+            Some(indexes),
+            Some(self),
+            None,
+        )?;
         self.accept(&result);
         Ok(result)
     }
@@ -1295,6 +1302,7 @@ pub(super) fn pack_skills_in_dir(
             working_dir,
             Some(&indexes),
             Some(&batch),
+            None,
         ) {
             Ok(loaded) => {
                 request.status = PackRequestStatus::Packed;
@@ -1341,7 +1349,30 @@ pub(super) fn load_skill_with_indexes(
     working_dir: &Path,
     indexes: Option<&DependencyIndexes>,
 ) -> Result<LoadResult> {
-    load_skill_with_batch(ctx, args, skill_ref, working_dir, indexes, None)
+    load_skill_with_batch(ctx, args, skill_ref, working_dir, indexes, None, None)
+}
+
+pub(super) fn load_allocated_trial(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_ref: &str,
+    working_dir: &Path,
+    assignment: crate::storage::sqlite::TrialAssignment,
+) -> Result<LoadResult> {
+    if args.experiment_id.is_none() || args.no_track || args.dry_run || args.auto {
+        return Err(MsError::ValidationFailed(
+            "allocated trials require a tracked experiment load".into(),
+        ));
+    }
+    load_skill_with_batch(
+        ctx,
+        args,
+        skill_ref,
+        working_dir,
+        None,
+        None,
+        Some(assignment),
+    )
 }
 
 fn load_skill_with_batch(
@@ -1351,6 +1382,7 @@ fn load_skill_with_batch(
     working_dir: &Path,
     indexes: Option<&DependencyIndexes>,
     batch: Option<&AutoLoadBatch>,
+    assignment: Option<crate::storage::sqlite::TrialAssignment>,
 ) -> Result<LoadResult> {
     let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     // Resolve skill by ID or alias
@@ -1386,13 +1418,14 @@ fn load_skill_with_batch(
     let canonical_spec = spec;
     let mut spec = resolved.spec;
 
-    let experiment_usage = validate_experiment_usage(
+    let mut experiment_usage = validate_experiment_usage(
         ctx,
         &skill.id,
         &spec,
         args.experiment_id.as_deref(),
         args.variant_id.as_deref(),
     )?;
+    experiment_usage.assignment = assignment;
     if let Some(replacement) = &experiment_usage.replacement {
         crate::cli::commands::experiment::substitute_slice(&mut spec, replacement)?;
         // A default/automatic truncated view can omit the experimental block
@@ -1658,7 +1691,12 @@ fn load_skill_with_batch(
             Some(&experiment_usage),
             !args.auto,
         );
-        result.attach_usage(receipt);
+        if experiment_usage.experiment_id.is_some() {
+            // A trial without a durable receipt cannot accept an outcome.
+            result.attach_usage(Ok(receipt?));
+        } else {
+            result.attach_usage(receipt);
+        }
     }
 
     Ok(result)
@@ -2064,6 +2102,7 @@ struct ExperimentUsage {
     experiment_id: Option<String>,
     variant_id: Option<String>,
     replacement: Option<SkillBlock>,
+    assignment: Option<crate::storage::sqlite::TrialAssignment>,
 }
 
 fn validate_experiment_usage(
@@ -2119,6 +2158,7 @@ fn validate_experiment_usage(
         experiment_id: Some(experiment_id.to_string()),
         variant_id: Some(variant_id.to_string()),
         replacement,
+        assignment: None,
     })
 }
 
@@ -2157,6 +2197,7 @@ fn record_usage(
         LoadObservation {
             skill_id,
             disclosure_key,
+            assignment: experiment.and_then(|usage| usage.assignment.as_ref()),
             project_path: Some(project_path.as_ref()),
             disclosure_level,
             experiment_id: experiment.and_then(|usage| usage.experiment_id.as_deref()),

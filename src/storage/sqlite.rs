@@ -163,6 +163,13 @@ pub struct SkillFeedbackRecord {
     pub created_at: String,
 }
 
+/// Only allocated trials create an assignment alongside the load. A direct
+/// load with experiment labels may already have a separate assignment.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TrialAssignment {
+    pub context_json: Option<String>,
+}
+
 /// A prepared load carries its identity and attribution through journal replay.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct SkillLoadRecord {
@@ -182,6 +189,8 @@ pub(crate) struct SkillLoadRecord {
     /// Effective instructions and request scope for adaptive disclosure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disclosure_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<TrialAssignment>,
 }
 
 /// Exact usage row and immutable learning snapshots behind a public receipt.
@@ -561,10 +570,24 @@ impl Database {
                     || existing.session_id != record.session_id
                     || existing.rule_exposures_json != record.rule_exposures_json
                     || existing.disclosure_key != record.disclosure_key
+                    || existing.experiment_id != record.experiment_id
+                    || existing.variant_id != record.variant_id
                 {
                     return Err(MsError::ValidationFailed(
                         "usage receipt does not match the prepared load".to_string(),
                     ));
+                }
+                if let Some(assignment) = &record.assignment {
+                    let event = db.trial_assignment(&record.id)?;
+                    if event.context_json != assignment.context_json
+                        || Some(event.experiment_id) != record.experiment_id
+                        || Some(event.variant_id) != record.variant_id
+                        || event.session_id != record.session_id
+                    {
+                        return Err(MsError::ValidationFailed(
+                            "trial assignment does not match the prepared load".into(),
+                        ));
+                    }
                 }
                 return Ok(());
             }
@@ -579,8 +602,29 @@ impl Database {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![record.id, usage_id, record.skill_id, record.session_id, record.context_json, record.signal_attribution_json, record.rule_exposures_json, record.disclosure_key],
             )?;
+            if let Some(assignment) = &record.assignment {
+                // Reuse the load UUID as the assignment event ID. The separate
+                // usage_receipt_id column remains reserved for metric reports.
+                db.conn.execute_compat(
+                    "INSERT INTO skill_experiment_events
+                     (id, experiment_id, variant_id, event_type, context_json, session_id, created_at)
+                     VALUES (?, ?, ?, 'assign', ?, ?, ?)",
+                    params![record.id, record.experiment_id, record.variant_id, assignment.context_json, record.session_id, record.used_at],
+                )?;
+            }
             Ok(())
         })
+    }
+
+    pub(crate) fn trial_assignment(&self, usage_id: &str) -> Result<ExperimentEventRecord> {
+        self.conn
+            .query_row_map(
+                "SELECT id, experiment_id, variant_id, event_type, metrics_json, context_json, session_id, created_at, usage_receipt_id
+                 FROM skill_experiment_events WHERE id = ? AND event_type = 'assign'",
+                params![usage_id],
+                Self::decode_experiment_event,
+            )
+            .map_err(Into::into)
     }
 
     /// The most recent *load* with a known outcome wins. Delayed reports for
@@ -3851,6 +3895,57 @@ mod tests {
     }
 
     #[test]
+    fn assigned_trial_and_usage_commit_together_and_replay_once() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("trial.db")).unwrap();
+        db.upsert_skill(&origin_test_skill("base")).unwrap();
+        let experiment = db
+            .create_skill_experiment("base", "skill", None, "[]", "{}", "running")
+            .unwrap();
+        let mut trial = SkillLoadRecord {
+            id: "trial-uuid".into(),
+            skill_id: "base".into(),
+            session_id: Some("agent".into()),
+            project_path: None,
+            used_at: "2026-03-01T12:00:00Z".into(),
+            disclosure_level: 3,
+            experiment_id: Some(experiment.id.clone()),
+            variant_id: Some("control".into()),
+            context_json: None,
+            signal_attribution_json: None,
+            rule_exposures_json: None,
+            disclosure_key: None,
+            assignment: Some(TrialAssignment {
+                context_json: Some(r#"{"lang":"rust"}"#.into()),
+            }),
+        };
+        db.store_skill_load(&trial).unwrap();
+        db.store_skill_load(&trial).unwrap();
+        let event = db.trial_assignment(&trial.id).unwrap();
+        assert_eq!(event.session_id, trial.session_id);
+        assert_eq!(event.context_json.as_deref(), Some(r#"{"lang":"rust"}"#));
+        assert_eq!(db.count_skill_usage("base").unwrap(), 1);
+        assert_eq!(
+            db.skill_experiment_observations(&experiment.id)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        trial.assignment.as_mut().unwrap().context_json = None;
+        assert!(db.store_skill_load(&trial).is_err());
+        // Force the last insert to fail on the event primary key and verify
+        // neither the summary nor the linked receipt escaped the rollback.
+        let existing = db
+            .record_skill_experiment_event(&experiment.id, "control", "assign", None, None, None)
+            .unwrap();
+        trial.id = existing.id;
+        assert!(db.store_skill_load(&trial).is_err());
+        assert!(db.get_usage_receipt(&trial.id).unwrap().is_none());
+        assert_eq!(db.count_skill_usage("base").unwrap(), 1);
+    }
+
+    #[test]
     fn deleting_variant_skill_preserves_other_experiment_as_unattributed_history() {
         let dir = tempdir().unwrap();
         let db = Database::open(dir.path().join("test.db")).unwrap();
@@ -3872,6 +3967,7 @@ mod tests {
             signal_attribution_json: None,
             rule_exposures_json: None,
             disclosure_key: None,
+            assignment: None,
         })
         .unwrap();
         let (report, _) = db
@@ -3929,6 +4025,7 @@ mod tests {
             signal_attribution_json: None,
             rule_exposures_json: None,
             disclosure_key: None,
+            assignment: None,
         };
         db.store_skill_load(&record).unwrap();
         db.store_skill_load(&record).unwrap();

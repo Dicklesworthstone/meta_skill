@@ -1394,6 +1394,116 @@ required = true
 }
 
 #[test]
+fn mcp_allocates_pinned_trials_and_reports_receipt_bound_metrics() -> Result<()> {
+    fn payload(response: McpResponse) -> Value {
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        serde_json::from_str(response.tool_text().unwrap()).unwrap()
+    }
+    let mut fixture = setup_mcp_fixture("mcp_allocated_trials")?;
+    let created = fixture.run_ms(&[
+        "--robot",
+        "experiment",
+        "create",
+        "rust-error-handling",
+        "--variant",
+        "control",
+        "--variant",
+        "alternate",
+        "--variant-skill",
+        "alternate=rust-testing",
+        "--strategy",
+        "bandit",
+    ]);
+    fixture.assert_success(&created, "pin trial packages");
+    let id = created.json()["experiment"]["id"].clone();
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for invalid in [
+        json!({"experiment_id":id,"no_track":true}),
+        json!({"experiment_id":id,"skill":"rust-testing"}),
+        json!({"experiment_id":id,"pack":1}),
+        json!({"experiment_id":id,"variant_id":"unknown"}),
+    ] {
+        assert!(
+            client
+                .call_tool("experiment_load", invalid)?
+                .tool_is_error()
+        );
+    }
+    let trial = payload(client.call_tool(
+        "experiment_load",
+        json!({
+            "experiment_id":id, "variant_id":"alternate", "session_id":"agent-a",
+            "level":"full", "context":{"project":"fixture"}
+        }),
+    )?);
+    let usage = &trial["data"]["usage_id"];
+    assert!(usage.is_string());
+    assert_eq!(trial["experiment"]["variant"]["id"], "alternate");
+    assert_eq!(trial["data"]["skill_id"], "rust-testing");
+    assert!(
+        trial["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("test_example")
+    );
+    let event = &trial["experiment"]["event"];
+    assert_eq!(&event["id"], usage);
+    assert_eq!(event["session_id"], "agent-a");
+    assert_eq!(event["context_json"], r#"{"project":"fixture"}"#);
+    let report = json!({
+        "experiment_id":id, "variant_id":"alternate", "usage_id":usage,
+        "session_id":"agent-a", "metrics":{"task_success":true,"compiled":true}
+    });
+    for (key, value) in [
+        ("variant_id", json!("control")),
+        ("session_id", json!("agent-b")),
+        ("metrics", json!({})),
+        ("metrics", json!({"nested":[]})),
+    ] {
+        let mut rejected = report.clone();
+        rejected[key] = value;
+        assert!(
+            client
+                .call_tool("experiment_record", rejected)?
+                .tool_is_error()
+        );
+    }
+    for replayed in [false, true] {
+        let result = payload(client.call_tool("experiment_record", report.clone())?);
+        assert_eq!(result["replayed"], replayed);
+        assert_eq!(&result["event"]["usage_receipt_id"], usage);
+    }
+    let status = payload(client.call_tool(
+        "experiment_status",
+        json!({
+            "experiment_id":id, "metric":"compiled"
+        }),
+    )?);
+    let stats = status["variants"].as_array().unwrap();
+    assert_eq!(
+        stats
+            .iter()
+            .map(|v| v["assignments"].as_u64().unwrap())
+            .sum::<u64>(),
+        1
+    );
+    let observed = stats.iter().find(|v| v["id"] == "alternate").unwrap();
+    assert_eq!(observed["outcomes"], 1);
+    assert_eq!(observed["successes"], 1);
+    let next = payload(client.call_tool(
+        "experiment_load",
+        json!({
+            "experiment_id":id, "metric":"compiled"
+        }),
+    )?);
+    assert_eq!(next["experiment"]["allocation_stats"], status["variants"]);
+    assert_ne!(&next["data"]["usage_id"], usage);
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_outcomes_close_experiment_trials_without_duplicate_evidence() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_experiment_trial_outcomes")?;
     let created = fixture.run_ms(&[

@@ -748,6 +748,16 @@ Runtime overlays and prerequisite loading retain the normal `ms load` behavior.
 the allocation strategy. Paused or concluded experiments cannot assign or load
 variants.
 
+MCP agents can run a trial with `experiment_load`. Supply `experiment_id` and
+optionally `variant_id`, `metric`, `session_id`, an assignment `context` object,
+and ordinary disclosure options such as `cwd`, `level`, `pack`, and `deps`.
+Omitting `variant_id` uses the configured allocation strategy. The assignment
+and its usage receipt are committed together. Report success through `outcome`
+using `data.skill_id` and `data.usage_id` from the result. For custom metrics,
+pass `experiment_id`, `experiment.variant.id` as `variant_id`, `data.usage_id`
+as `usage_id`, and a `metrics` object to `experiment_record`. Inspect the
+aggregate results with `experiment_status` and an optional `metric`.
+
 Slice experiments replace a single canonical block while retaining the base
 skill's metadata, companions, and all other blocks. Use a block ID that exists in
 both indexed specs:
