@@ -148,6 +148,96 @@ fn exposure_hash(loaded: &Value, rule: &str) -> String {
 }
 
 #[test]
+fn adaptive_load_replays_pending_failures_before_selecting_the_level() -> Result<()> {
+    use ms::suggestions::bandit::{ContextualBandit, SignalBandit, SkillFeedback};
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup("adaptive_disclosure_recovery")?;
+    let automatic = &["--level", "auto"];
+    let overview = load(&mut fixture, &["--level", "overview"]);
+    run_ok(
+        &mut fixture,
+        &[
+            "--robot",
+            "outcome",
+            SKILL,
+            "--usage",
+            overview["usage_id"].as_str().unwrap(),
+            "--success",
+        ],
+    );
+    let full = load(&mut fixture, automatic);
+    assert_eq!(
+        full["disclosure_level"], "full",
+        "a summary does not teach the instructions"
+    );
+    run_ok(
+        &mut fixture,
+        &[
+            "--robot",
+            "outcome",
+            SKILL,
+            "--usage",
+            full["usage_id"].as_str().unwrap(),
+            "--success",
+        ],
+    );
+    let familiar = load(&mut fixture, automatic);
+    assert_eq!(familiar["disclosure_level"], "standard");
+
+    // Recreate the interruption after journaling a failure, before SQLite
+    // records it. Use the real receipt, session and post-feedback models.
+    let receipt = familiar["usage_id"].as_str().unwrap();
+    let usage: i64 = database(&fixture)
+        .query_row(
+            "SELECT usage_id FROM skill_usage_receipts WHERE id = ?1",
+            [receipt],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut tracking = FeedbackCollector::load_for_session(&fixture.ms_root, Some(SESSION))?;
+    let mut contextual = ContextualBandit::load(&fixture.ms_root.join("contextual_bandit.json"))?;
+    let context = tracking
+        .context_for_skill(SKILL)
+        .cloned()
+        .unwrap_or_default();
+    contextual.update(SKILL, &context.features, &SkillFeedback::not_helpful(None));
+    tracking.on_explicit_feedback_for_usage(SKILL, Some(receipt));
+    let pending = json!({
+        "observation": {"Outcome": {
+            "id": "interrupted-failure", "skill_id": SKILL, "usage_id": usage,
+            "success": false, "created_at": "2026-01-01T00:00:00Z"
+        }},
+        "tracking_session": SESSION,
+        "receipt_id": receipt,
+        "tracking": tracking,
+        "contextual": contextual,
+        "signals": SignalBandit::load(&fixture.ms_root.join("bandit.json"))?
+    });
+    let journal = fixture.ms_root.join("pending-feedback.json");
+    let bytes = serde_json::to_vec(&pending)?;
+    fs::write(&journal, &bytes)?;
+    let preview = load(&mut fixture, &["--level", "auto", "--no-track"]);
+    assert!(preview["usage_id"].is_null());
+    assert_eq!(
+        fs::read(&journal)?,
+        bytes,
+        "previews must leave recovery to a writer"
+    );
+
+    let recovered = load(&mut fixture, automatic);
+    assert_eq!(recovered["disclosure_level"], "full");
+    assert!(recovered["usage_id"].is_string());
+    assert_eq!(fs::read(&journal)?, b"null\n");
+    let replayed = run_ok(
+        &mut fixture,
+        &["--robot", "outcome", SKILL, "--usage", receipt, "--failure"],
+    );
+    assert_eq!(replayed["replayed"], true);
+    Ok(())
+}
+
+#[test]
 fn adaptive_load_uses_only_the_latest_matching_task_outcome() -> Result<()> {
     let mut fixture = setup("adaptive_disclosure")?;
     let automatic = &["--level", "auto"];

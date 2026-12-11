@@ -1557,7 +1557,10 @@ fn load_skill_with_batch(
             // Bind familiarity to this agent, project and effective instructions.
             // A different overlay, parent, or newly active conditional rule can
             // change the task even if the root skill's version is unchanged.
+            // Overview only shows headings and excerpts, so even a successful
+            // outcome there cannot establish familiarity with these instructions.
             if args.experiment_id.is_none()
+                && level != DisclosureLevel::Overview
                 && (level == DisclosureLevel::Auto || (!args.no_track && !args.dry_run))
             {
                 let directory = std::fs::canonicalize(working_dir)
@@ -1571,12 +1574,7 @@ fn load_skill_with_batch(
                 disclosure_key = Some(hex::encode(Sha256::digest(identity)));
             }
             if level == DisclosureLevel::Auto {
-                let outcome = disclosure_key
-                    .as_deref()
-                    .map(|key| ctx.db.latest_disclosure_outcome(&skill.id, key))
-                    .transpose()?
-                    .flatten();
-                level = adaptive_level(args.auto, outcome);
+                level = adaptive_level(ctx, args, &skill.id, disclosure_key.as_deref())?;
             }
             disclose_projected(&spec, &assets, level, projected)
         }
@@ -2048,9 +2046,34 @@ fn determine_disclosure_plan(
     DisclosurePlan::Level(default_level)
 }
 
-fn adaptive_level(automatic: bool, outcome: Option<bool>) -> DisclosureLevel {
+fn adaptive_level(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    skill_id: &str,
+    disclosure_key: Option<&str>,
+) -> Result<DisclosureLevel> {
     use crate::core::disclosure::{
         DisclosureContext, RequestType, UsageHistory, optimal_disclosure,
+    };
+
+    // An interrupted outcome may still be in the journal. Tracked requests
+    // recover it before deciding what to omit. Release the lock before
+    // record_usage acquires its own guard. Previews never publish journal state.
+    let outcome = if let Some(key) = disclosure_key {
+        let _guard = if args.no_track || args.dry_run {
+            None
+        } else {
+            match crate::suggestions::learning::LearningGuard::acquire(ctx) {
+                Ok(guard) => Some(guard),
+                Err(error) => {
+                    tracing::warn!(%error, skill_id, "could not recover disclosure history; showing full instructions");
+                    return Ok(DisclosureLevel::Full);
+                }
+            }
+        };
+        ctx.db.latest_disclosure_outcome(skill_id, key)?
+    } else {
+        None
     };
 
     // Dependency expansion is independent of why the root was requested.
@@ -2062,7 +2085,7 @@ fn adaptive_level(automatic: bool, outcome: Option<bool>) -> DisclosureLevel {
             failed_uses: u32::from(outcome == Some(false)),
             last_used: None,
         },
-        request_type: if automatic {
+        request_type: if args.auto {
             RequestType::Suggestion
         } else {
             RequestType::Direct
@@ -2070,7 +2093,7 @@ fn adaptive_level(automatic: bool, outcome: Option<bool>) -> DisclosureLevel {
         ..Default::default()
     };
     match optimal_disclosure(&context) {
-        DisclosurePlan::Level(level) => level,
+        DisclosurePlan::Level(level) => Ok(level),
         DisclosurePlan::Pack(_) => unreachable!("no pack budget was requested"),
     }
 }
