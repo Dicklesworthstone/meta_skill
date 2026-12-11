@@ -1907,11 +1907,14 @@ mod meta_source_resolution {
         index_spec(&mut fixture, &spec)?;
         write_meta(&fixture, vec![source_ref("versioned-source", &[], true)])?;
 
-        for (requirement, legacy, modern) in [
-            ("<16.0.0", true, false),
-            ("^16 || ^17", false, true),
-            ("^15 || ^16", false, false),
-            ("file:../next-16.0.0", false, false),
+        for (requirement, exact, legacy, modern) in [
+            ("<16.0.0", None, true, false),
+            ("^16 || ^17", None, false, true),
+            ("^15 || ^16", None, false, false),
+            ("file:../next-16.0.0", None, false, false),
+            ("^15 || ^16", Some("next=16.1.0"), false, true),
+            ("^15 || ^16", Some("next=15.3.2"), true, false),
+            ("^16", Some("next=15.3.2"), true, false),
         ] {
             std::fs::write(
                 fixture.root.join("package.json"),
@@ -1919,7 +1922,7 @@ mod meta_source_resolution {
                     "dependencies": {"next": requirement}
                 }))?,
             )?;
-            for args in [
+            for mut args in [
                 vec![
                     "--robot",
                     "load",
@@ -1944,6 +1947,14 @@ mod meta_source_resolution {
                     "--no-track",
                 ],
             ] {
+                if let Some(version) = exact {
+                    args.extend([
+                        "--package-version",
+                        version,
+                        "--package-version",
+                        "@org/lib=1.2.3",
+                    ]);
+                }
                 let output = fixture.run_ms(&args);
                 fixture.assert_success(&output, "disclose only guaranteed version guidance");
                 let result = output.json();
@@ -1960,6 +1971,19 @@ mod meta_source_resolution {
                     "{requirement} with {args:?}: {content}"
                 );
             }
+        }
+        for invalid in [
+            vec!["--package-version", "next=^16"],
+            vec![
+                "--package-version",
+                "next=16.1.0",
+                "--package-version",
+                "next=15.3.2",
+            ],
+        ] {
+            let mut args = vec!["--robot", "load", "versioned-source", "--full"];
+            args.extend(invalid);
+            assert!(!fixture.run_ms(&args).success, "{args:?}");
         }
         Ok(())
     }

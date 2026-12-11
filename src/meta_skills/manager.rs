@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 
 use crate::app::AppContext;
 use crate::core::dependencies::DependencyLoadMode;
-use crate::core::disclosure::{DisclosureLevel, DisclosurePlan, TokenBudget, disclose_in_dir};
+use crate::core::disclosure::{DisclosureLevel, DisclosurePlan, TokenBudget, disclose_for_project};
 use crate::core::overlay::{OverlayContext, apply_overlays_from_dir_with_warnings};
 use crate::core::packing::{ConstrainedPacker, MandatorySlice, PackConstraints};
 use crate::core::requirements::{
@@ -17,7 +17,7 @@ use crate::core::resolution::{
     DbSkillRepository, SkillRepository, resolve_full, resolve_skill_reference,
 };
 use crate::core::skill::{
-    PackContract, SkillAssets, SkillMetadata, SkillSlice, SkillSpec, SliceType,
+    PackContract, PackageVersion, SkillAssets, SkillMetadata, SkillSlice, SkillSpec, SliceType,
 };
 use crate::core::slicing::SkillSlicer;
 use crate::error::{MsError, Result};
@@ -187,6 +187,7 @@ struct SourcePins {
 }
 
 struct PrerequisiteContext<'a, 'b> {
+    package_versions: &'a [PackageVersion],
     specs: &'a HashMap<String, SkillSpec>,
     catalog: &'a DependencyCatalog,
     conditions: &'a ConditionContext<'b>,
@@ -221,7 +222,7 @@ impl ConditionContext<'_> {
                 .any(|s| s.eq_ignore_ascii_case(value)),
             SliceCondition::FileExists { value } => {
                 if is_safe_relative_path(value) {
-                    self.working_dir.join(value).exists()
+                    crate::core::skill::project_file_matches(self.working_dir, value)
                 } else {
                     false
                 }
@@ -260,12 +261,22 @@ fn is_safe_relative_path(path_str: &str) -> bool {
 /// Manager for loading and resolving meta-skills.
 pub struct MetaSkillManager<'a> {
     ctx: &'a AppContext,
+    package_versions: &'a [PackageVersion],
 }
 
 impl<'a> MetaSkillManager<'a> {
     #[must_use]
     pub const fn new(ctx: &'a AppContext) -> Self {
-        Self { ctx }
+        Self {
+            ctx,
+            package_versions: &[],
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_package_versions(mut self, versions: &'a [PackageVersion]) -> Self {
+        self.package_versions = versions;
+        self
     }
 
     /// Load a meta-skill and resolve all slices.
@@ -395,6 +406,7 @@ impl<'a> MetaSkillManager<'a> {
                                 Some(self.build_dependency_catalog(&mut parsed_skills_cache)?);
                         }
                         let prerequisites = PrerequisiteContext {
+                            package_versions: self.package_versions,
                             specs: &parsed_skills_cache,
                             catalog: dependency_catalog.as_ref().expect("catalog initialized"),
                             conditions: condition_ctx,
@@ -914,21 +926,26 @@ impl<'a> MetaSkillManager<'a> {
                 });
             }
         }
-        Self::select_source_slices(slice_ref, SkillSlicer::slice(spec).slices, condition_ctx)
+        Self::select_source_slices(
+            slice_ref,
+            SkillSlicer::slice(spec).slices,
+            condition_ctx,
+            self.package_versions,
+        )
     }
 
     fn select_source_slices(
         slice_ref: &MetaSkillSliceRef,
         all_slices: Vec<SkillSlice>,
         condition_ctx: &ConditionContext,
+        versions: &[PackageVersion],
     ) -> SliceResolution {
         let active_ids: HashSet<&str> = all_slices
             .iter()
             .filter(|slice| {
-                slice
-                    .condition
-                    .as_ref()
-                    .is_none_or(|predicate| predicate.evaluate(condition_ctx.working_dir))
+                slice.condition.as_ref().is_none_or(|predicate| {
+                    predicate.evaluate_for(condition_ctx.working_dir, versions)
+                })
             })
             .map(|slice| slice.id.as_str())
             .collect();
@@ -1222,6 +1239,7 @@ impl<'a> MetaSkillManager<'a> {
                 loaded_slices: &HashSet::new(),
             };
             let resolver = PrerequisiteContext {
+                package_versions: self.package_versions,
                 specs: &cache,
                 catalog: &catalog,
                 conditions: &conditions,
@@ -1519,13 +1537,14 @@ impl<'a> MetaSkillManager<'a> {
         spec: &SkillSpec,
         mode: DependencyLoadMode,
         condition_ctx: &ConditionContext,
+        versions: &[PackageVersion],
     ) -> std::result::Result<SliceSelection, String> {
         let mut slices = SkillSlicer::slice(spec).slices;
         let active = |slice: &SkillSlice| {
             slice
                 .condition
                 .as_ref()
-                .is_none_or(|predicate| predicate.evaluate(condition_ctx.working_dir))
+                .is_none_or(|predicate| predicate.evaluate_for(condition_ctx.working_dir, versions))
         };
         if !slices.iter().any(active) {
             return Err(format!(
@@ -1541,12 +1560,13 @@ impl<'a> MetaSkillManager<'a> {
             // Rule-only skills still have an overview. Reuse ordinary
             // disclosure's projected headings and summaries, never an empty
             // placeholder that claims to have supplied a capability.
-            let disclosed = disclose_in_dir(
+            let disclosed = disclose_for_project(
                 spec,
                 &SkillAssets::default(),
                 &DisclosurePlan::Level(DisclosureLevel::Overview),
                 condition_ctx.working_dir,
                 None,
+                versions,
             )
             .map_err(|error| error.to_string())?;
             let summary = disclosed.body.unwrap_or_default();
@@ -1590,7 +1610,7 @@ impl<'a> MetaSkillManager<'a> {
             required: true,
             conditions: Vec::new(),
         };
-        match Self::select_source_slices(&reference, slices, condition_ctx) {
+        match Self::select_source_slices(&reference, slices, condition_ctx, versions) {
             SliceResolution::Resolved(selection) if !selection.slices.is_empty() => Ok(selection),
             SliceResolution::Resolved(_) => Err(format!(
                 "prerequisite '{}' has no active content",
@@ -2633,6 +2653,7 @@ impl PrerequisiteContext<'_, '_> {
                             provider_spec,
                             self.mode,
                             self.conditions,
+                            self.package_versions,
                         )?;
                         trial.selections.insert(provider.clone(), selection);
                     }
@@ -3040,6 +3061,7 @@ mod tests {
             loaded_slices: &HashSet::new(),
         };
         PrerequisiteContext {
+            package_versions: &[],
             specs: &specs,
             catalog: &catalog,
             conditions: &conditions,
@@ -3561,6 +3583,7 @@ mod tests {
             loaded_slices: &HashSet::new(),
         };
         let context = PrerequisiteContext {
+            package_versions: &[],
             specs: &specs,
             catalog: &catalog,
             conditions: &conditions,

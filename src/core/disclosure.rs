@@ -319,12 +319,27 @@ pub(crate) fn disclose_in_dir(
     working_dir: &Path,
     rule_weights: Option<&HashMap<String, f32>>,
 ) -> Result<DisclosedContent, PackError> {
+    disclose_for_project(spec, assets, plan, working_dir, rule_weights, &[])
+}
+
+pub(crate) fn disclose_for_project(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    plan: &DisclosurePlan,
+    working_dir: &Path,
+    rule_weights: Option<&HashMap<String, f32>>,
+    versions: &[super::skill::PackageVersion],
+) -> Result<DisclosedContent, PackError> {
     match plan {
-        DisclosurePlan::Level(level) => {
-            Ok(disclose_level_in_dir(spec, assets, *level, working_dir))
-        }
+        DisclosurePlan::Level(level) => Ok(disclose_level_for_project(
+            spec,
+            assets,
+            *level,
+            working_dir,
+            versions,
+        )),
         DisclosurePlan::Pack(budget) => {
-            disclose_packed(spec, assets, budget, working_dir, rule_weights)
+            disclose_packed(spec, assets, budget, working_dir, rule_weights, versions)
         }
     }
 }
@@ -346,10 +361,22 @@ fn disclose_level_in_dir(
     level: DisclosureLevel,
     working_dir: &Path,
 ) -> DisclosedContent {
+    disclose_level_for_project(spec, assets, level, working_dir, &[])
+}
+
+fn disclose_level_for_project(
+    spec: &SkillSpec,
+    assets: &SkillAssets,
+    level: DisclosureLevel,
+    working_dir: &Path,
+    versions: &[super::skill::PackageVersion],
+) -> DisclosedContent {
     let projected = if level == DisclosureLevel::Minimal {
         Vec::new()
     } else {
-        super::slicing::project_sections(&spec.sections, |pred| pred.evaluate(working_dir))
+        super::slicing::project_sections(&spec.sections, |pred| {
+            pred.evaluate_for(working_dir, versions)
+        })
     };
     disclose_projected(spec, assets, level, projected)
 }
@@ -464,6 +491,7 @@ fn disclose_packed(
     budget: &TokenBudget,
     working_dir: &Path,
     rule_weights: Option<&HashMap<String, f32>>,
+    versions: &[super::skill::PackageVersion],
 ) -> Result<DisclosedContent, PackError> {
     // Start with frontmatter (always included)
     let frontmatter = DisclosedFrontmatter::from(&spec.metadata);
@@ -484,7 +512,7 @@ fn disclose_packed(
             slice
                 .condition
                 .as_ref()
-                .is_none_or(|pred| pred.evaluate(working_dir))
+                .is_none_or(|pred| pred.evaluate_for(working_dir, versions))
         })
         .map(|mut slice| {
             // Learned utility only changes preference among optional content.
@@ -1177,14 +1205,11 @@ mod tests {
     fn conditional_scope_is_filtered_at_every_disclosure_level() {
         let dir = tempfile::tempdir().unwrap();
         let gate = dir.path().join("enabled.flag");
-        let md = format!(
-            "# Scoped Skill\n\nDescription.\n\n## Conditional Rules\n\n\
-             ::: if file:{} :::\nGATED_FIRST\n\nGATED_SECOND\n\n\
+        let md = "# Scoped Skill\n\nDescription.\n\n## Conditional Rules\n\n\
+             ::: if file:enabled.flag :::\nGATED_FIRST\n\nGATED_SECOND\n\n\
              ```sh\necho GATED_CODE\n```\n::: endif :::\n\n\
-             ## Always\n\nALWAYS_VISIBLE\n",
-            gate.display()
-        );
-        let spec = crate::core::spec_lens::parse_markdown(&md).unwrap();
+             ## Always\n\nALWAYS_VISIBLE\n";
+        let spec = crate::core::spec_lens::parse_markdown(md).unwrap();
         let assets = SkillAssets::default();
         for level in [
             DisclosureLevel::Overview,
@@ -1192,22 +1217,24 @@ mod tests {
             DisclosureLevel::Full,
             DisclosureLevel::Complete,
         ] {
-            let disclosed = disclose_level(&spec, &assets, level);
+            let disclosed = disclose_level_in_dir(&spec, &assets, level, dir.path());
             let body = disclosed.body.unwrap();
             assert!(body.contains("ALWAYS_VISIBLE"), "{level:?}: {body}");
             assert!(!body.contains("GATED_"), "{level:?}: {body}");
             assert!(!body.contains("Conditional Rules"), "{level:?}: {body}");
             assert!(!body.contains("::: if"), "{level:?}: {body}");
         }
-        let packed = disclose(
+        let packed = disclose_in_dir(
             &spec,
             &assets,
             &DisclosurePlan::Pack(TokenBudget::new(2000)),
+            dir.path(),
+            None,
         )
         .unwrap();
         assert!(!packed.body.unwrap().contains("GATED_"));
         std::fs::write(gate, "").unwrap();
-        let full = disclose_level(&spec, &assets, DisclosureLevel::Full);
+        let full = disclose_level_in_dir(&spec, &assets, DisclosureLevel::Full, dir.path());
         let body = full.body.unwrap();
         for expected in [
             "GATED_FIRST",
@@ -1217,12 +1244,14 @@ mod tests {
         ] {
             assert!(body.contains(expected), "{body}");
         }
-        let overview = disclose_level(&spec, &assets, DisclosureLevel::Overview);
+        let overview = disclose_level_in_dir(&spec, &assets, DisclosureLevel::Overview, dir.path());
         assert!(overview.body.unwrap().contains("GATED_FIRST"));
-        let packed = disclose(
+        let packed = disclose_in_dir(
             &spec,
             &assets,
             &DisclosurePlan::Pack(TokenBudget::new(2000)),
+            dir.path(),
+            None,
         )
         .unwrap();
         let body = packed.body.unwrap();

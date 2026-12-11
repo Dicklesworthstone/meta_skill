@@ -77,6 +77,7 @@ pub fn run(ctx: &AppContext, args: &BrowseArgs) -> Result<()> {
     if let Some(skill_id) = result {
         let load_args = LoadArgs {
             skill: Some(skill_id.clone()),
+            package_versions: Vec::new(),
             auto: false,
             no_track: false,
             session: None,

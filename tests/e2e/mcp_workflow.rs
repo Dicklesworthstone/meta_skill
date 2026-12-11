@@ -2160,6 +2160,16 @@ fn setup_mcp_scoped_source_fixture(scenario: &str) -> Result<E2EFixture> {
                         context.to_uppercase()
                     ),
                 })
+                .chain(
+                    [("legacy", "<"), ("modern", ">=")].map(|(era, op)| SkillBlock {
+                        id: format!("{era}-guidance"),
+                        block_type: BlockType::Rule,
+                        content: format!(
+                            "::: if package:next {op} 16.0.0 :::\n{marker}_{}_NEXT\n::: endif :::",
+                            era.to_uppercase()
+                        ),
+                    }),
+                )
                 .collect(),
         });
         fixture.create_skill_in_layer(
@@ -2177,6 +2187,100 @@ fn setup_mcp_scoped_source_fixture(scenario: &str) -> Result<E2EFixture> {
     let indexed = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&indexed, "index scoped source and prerequisite");
     Ok(fixture)
+}
+
+#[test]
+fn mcp_exact_package_versions_are_local_to_load_and_pack_requests() -> Result<()> {
+    let fixture = setup_mcp_scoped_source_fixture("mcp_package_versions")?;
+    let project = fixture.root.join("alpha");
+    let manifest = project.join("package.json");
+    let legacy_manifest = r#"{"dependencies":{"next":"^15.0.0"}}"#;
+    std::fs::write(&manifest, legacy_manifest)?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let tools = client.list_tools()?;
+    let tools = tools.result().unwrap()["tools"].as_array().unwrap();
+    for (tool, base) in [
+        (
+            "load",
+            json!({
+                "skill": "scoped-source", "level": "full", "cwd": project,
+                "deps": "full", "no_track": true
+            }),
+        ),
+        (
+            "pack",
+            json!({
+                "skill_ids": ["scoped-source"], "budget_tokens": 2000,
+                "cwd": project, "deps": "full", "max_per_group": 5
+            }),
+        ),
+    ] {
+        let definition = tools.iter().find(|entry| entry["name"] == tool).unwrap();
+        let schema = &definition["inputSchema"]["properties"]["package_versions"];
+        assert_eq!(schema["type"], "array");
+        assert_eq!(schema["items"]["type"], "string");
+
+        // Keep the same server, project and source. The manifest must govern
+        // both sets of instructions again on the very next request.
+        for overridden in [false, true, false] {
+            let mut arguments = base.clone();
+            if overridden {
+                arguments["package_versions"] = json!(["next=16.1.0"]);
+            }
+            let response = client.call_tool(tool, arguments)?;
+            assert!(!response.tool_is_error(), "{}", response.raw);
+            let payload: Value = serde_json::from_str(response.tool_text().unwrap())?;
+            let root = if tool == "pack" {
+                &payload["skills"][0]
+            } else {
+                &payload
+            };
+            let dependency = &payload["dependencies"][0];
+            assert_eq!(dependency["skill_id"], "scoped-prerequisite");
+            for (view, marker) in [(root, "ROOT"), (dependency, "DEPENDENCY")] {
+                let content = view["content"].as_str().unwrap();
+                assert!(
+                    content.contains(&format!("{marker}_ALPHA_GUIDANCE")),
+                    "{content}"
+                );
+                assert_eq!(
+                    content.contains(&format!("{marker}_MODERN_NEXT")),
+                    overridden,
+                    "{tool}: {content}"
+                );
+                assert_eq!(
+                    content.contains(&format!("{marker}_LEGACY_NEXT")),
+                    !overridden,
+                    "{tool}: {content}"
+                );
+            }
+        }
+
+        for invalid in [
+            json!("next=16.1.0"),
+            json!([42]),
+            json!(["next=^16.1.0"]),
+            json!(["next=16.1"]),
+            json!(["next=16.1.0", "next=15.0.0"]),
+            json!(["next=16.1.0", "next=16.1.0"]),
+        ] {
+            let mut arguments = base.clone();
+            arguments["package_versions"] = invalid;
+            if tool == "load" {
+                arguments["no_track"] = json!(false);
+            }
+            let response = client.call_tool(tool, arguments)?;
+            assert!(response.tool_is_error(), "{}", response.raw);
+        }
+    }
+    client.kill();
+    assert_eq!(std::fs::read_to_string(manifest)?, legacy_manifest);
+    let db = ms::storage::Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["scoped-source", "scoped-prerequisite"] {
+        assert_eq!(db.count_skill_usage(id)?, 0);
+    }
+    Ok(())
 }
 
 #[test]

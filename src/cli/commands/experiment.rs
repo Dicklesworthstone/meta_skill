@@ -134,6 +134,10 @@ pub struct ExperimentLoadArgs {
     /// Experiment ID
     pub experiment_id: String,
 
+    /// Exact installed version for conditional guidance, repeat once per package
+    #[arg(long = "package-version", value_name = "NAME=VERSION")]
+    pub package_versions: Vec<crate::core::skill::PackageVersion>,
+
     /// Load a specific variant instead of choosing one through traffic allocation
     #[arg(long)]
     pub variant: Option<String>,
@@ -571,6 +575,7 @@ pub(super) fn load_trial(
     working_dir: &Path,
     mut args: LoadArgs,
 ) -> Result<TrialLoad> {
+    crate::core::skill::check_package_versions(&args.package_versions)?;
     let record = get_experiment(ctx, experiment_id)?;
     let events = ctx.db.skill_experiment_observations(&record.id)?.events;
     let selection = select_variant_for_experiment(&record, metric, &events, variant)?;
@@ -602,6 +607,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
     let context_json = args.context.as_ref().map(read_json_file).transpose()?;
     let load_args = LoadArgs {
         skill: None,
+        package_versions: args.package_versions.clone(),
         auto: false,
         no_track: false,
         session: args.session.clone(),
@@ -1092,6 +1098,7 @@ pub(crate) fn constrain_slice_disclosure(
     replacement: &SkillBlock,
     plan: &mut DisclosurePlan,
     working_dir: &Path,
+    versions: &[crate::core::skill::PackageVersion],
 ) -> Result<()> {
     let actual = scoped_block(spec, &replacement.id)?;
     if actual.block_type != replacement.block_type || actual.content != replacement.content {
@@ -1101,7 +1108,7 @@ pub(crate) fn constrain_slice_disclosure(
         )));
     }
     let visible = crate::core::slicing::project_sections(&spec.sections, |predicate| {
-        predicate.evaluate(working_dir)
+        predicate.evaluate_for(working_dir, versions)
     });
     if !visible
         .iter()
@@ -2274,7 +2281,7 @@ mod tests {
         .unwrap();
         let selected = scoped_block(&spec, "rules-block-1").unwrap().clone();
         let mut plan = DisclosurePlan::Pack(TokenBudget::new(500));
-        constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
+        constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path(), &[]).unwrap();
         let packed =
             disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path(), None).unwrap();
         let body = packed.body.unwrap();
@@ -2286,7 +2293,7 @@ mod tests {
             contract.description = "User contract".to_string();
             budget.tokens = 1;
         }
-        constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).unwrap();
+        constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path(), &[]).unwrap();
         assert!(disclose_in_dir(&spec, &SkillAssets::default(), &plan, dir.path(), None).is_err());
         if let DisclosurePlan::Pack(budget) = &plan {
             let contract = budget.contract.as_ref().unwrap();
@@ -2297,19 +2304,19 @@ mod tests {
             );
         }
         let mut plan = DisclosurePlan::Level(DisclosureLevel::Minimal);
-        assert!(constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path()).is_err());
+        assert!(constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path(), &[]).is_err());
         let mut hidden = selected.clone();
         hidden.content = "::: if file:absent.flag :::\nHIDDEN_VARIANT\n::: endif :::".to_string();
         substitute_slice(&mut spec, &hidden).unwrap();
         let mut plan = DisclosurePlan::Level(DisclosureLevel::Full);
         assert!(
-            constrain_slice_disclosure(&spec, &hidden, &mut plan, dir.path())
+            constrain_slice_disclosure(&spec, &hidden, &mut plan, dir.path(), &[])
                 .unwrap_err()
                 .to_string()
                 .contains("unavailable in this project")
         );
         assert!(
-            constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path())
+            constrain_slice_disclosure(&spec, &selected, &mut plan, dir.path(), &[])
                 .unwrap_err()
                 .to_string()
                 .contains("runtime overlays changed")

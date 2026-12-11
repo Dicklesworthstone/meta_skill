@@ -405,6 +405,7 @@ ms deps rust-error-handling                  # Inspect prerequisite load order
 ms deps rust-error-handling --graph --format json  # Include providers and capability edges
 ms load rust-error-handling --level overview  # Progressive disclosure
 ms load rust-error-handling --level auto      # Adapt to recorded task outcomes
+ms load next-routing --package-version next=16.1.0  # Select guidance for the installed release
 ms load rust-error-handling --pack 2000       # Token-constrained packing
 ms load rust-error-handling --pack 800 --contract debug   # Contracted packing (debug/refactor/learn/quickref/codegen)
 ms suggest                           # Context-aware recommendations
@@ -413,7 +414,11 @@ ms suggest --file ui/new.tsx         # Rank skills for the active file, includin
 ms suggest --query "review the database migration" --explain
 ```
 
-Package version predicates use the nearest `Cargo.toml` or `package.json` and
+With `--level auto`, a successful task with the same instructions, session and
+project lets the next direct load use standard detail. A failure brings full
+instructions back. Reading an overview alone never counts as familiarity.
+
+By default, package version predicates use the nearest `Cargo.toml` or `package.json` and
 include guidance only when every matching dependency declaration guarantees the
 comparison. Cargo requirements follow Cargo semver rules. npm requirements
 support exact and partial versions, comparison operators, caret and tilde ranges,
@@ -421,8 +426,18 @@ wildcards, hyphen ranges, whitespace conjunctions, and `||` alternatives.
 Ambiguous ranges, missing dependencies, and unsupported nonversion sources do
 not enable a slice. Cargo members resolve explicitly inherited workspace
 dependencies and Rust editions, including renamed and development/build
-dependencies. These checks describe manifest constraints rather than a version
-selected from a lockfile.
+dependencies. These checks use manifest constraints.
+
+When a manifest permits multiple releases, pass the resolved version with
+`--package-version next=16.1.0` to `ms load` or `ms experiment load`. Repeat
+the flag for distinct packages. MCP `load`, `pack` and `experiment_load` accept
+`"package_versions": ["next=16.1.0", "@org/lib=2.3.0"]`. These exact versions
+override the corresponding manifest entries only for the current request,
+including its prerequisites and meta-skill sources.
+
+File conditions such as `::: if file:src/**/*.tsx :::` match within the
+requested project directory. Absolute paths, parent traversal and symlinks
+are excluded. Wildcard searches stop after 20,000 entries or 32 levels.
 
 ### NTM Team Planning
 

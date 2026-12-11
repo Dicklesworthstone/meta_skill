@@ -621,6 +621,104 @@ fn pattern_matches(pattern: &str, filename: &str) -> bool {
     glob.matches_with(filename, options)
 }
 
+/// Evaluate a file condition relative to the project directory. Unlike
+/// matching a supplied editor filename, `*.rs` searches one directory and
+/// `**/*.rs` may descend. Literal prefixes avoid scanning unrelated trees.
+pub(crate) fn project_file_matches(working_dir: &std::path::Path, pattern: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+
+    const MAX_DEPTH: usize = 32;
+    const MAX_ENTRIES: usize = 20_000;
+
+    if pattern.is_empty()
+        || pattern.len() > 4096
+        || pattern.contains('\0')
+        || !std::fs::symlink_metadata(working_dir).is_ok_and(|metadata| metadata.is_dir())
+    {
+        return false;
+    }
+    let directories_only = pattern.ends_with(std::path::is_separator);
+    let mut root = working_dir.to_path_buf();
+    let mut relative = PathBuf::new();
+    let mut directory = true;
+    for part in Path::new(pattern).components() {
+        let name = match part {
+            Component::CurDir => continue,
+            Component::Normal(name) => name,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        };
+        // On Windows a drive prefix embedded mid-path can look like a
+        // normal component until it is pushed separately onto a PathBuf.
+        if !directory || Path::new(name).file_name() != Some(name) {
+            return false;
+        }
+        if !relative.as_os_str().is_empty() || name.to_string_lossy().contains(['*', '?', '[']) {
+            relative.push(name);
+            continue;
+        }
+        // Check each ancestor separately. Checking the final path alone
+        // would follow a symlink in a literal prefix such as src/vendor.
+        root.push(name);
+        let Ok(metadata) = std::fs::symlink_metadata(&root) else {
+            return false;
+        };
+        directory = metadata.is_dir();
+        if !directory && !metadata.is_file() {
+            return false;
+        }
+    }
+    let Some(suffix) = relative.to_str() else {
+        return false;
+    };
+    if suffix.is_empty() {
+        return root != working_dir && (directory || !directories_only);
+    }
+
+    // Route directories such as app/[id]/page.tsx are real literal paths.
+    // Try that interpretation before treating brackets as character classes,
+    // checking each component just as we do for the literal prefix.
+    if suffix.contains('[') && !suffix.contains(['*', '?']) {
+        let mut literal = root.clone();
+        if relative.iter().all(|name| {
+            literal.push(name);
+            std::fs::symlink_metadata(&literal).is_ok_and(|metadata| {
+                metadata.is_dir() || (!directories_only && metadata.is_file())
+            })
+        }) {
+            return true;
+        }
+    }
+
+    let Ok(matcher) = glob::Pattern::new(suffix) else {
+        return false;
+    };
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..glob::MatchOptions::new()
+    };
+    let max_depth = if suffix.contains("**") {
+        MAX_DEPTH
+    } else {
+        relative.components().count().min(MAX_DEPTH)
+    };
+    walkdir::WalkDir::new(&root)
+        .follow_root_links(false)
+        .follow_links(false)
+        .min_depth(1)
+        .max_depth(max_depth)
+        .into_iter()
+        .take(MAX_ENTRIES)
+        .flatten()
+        .any(|entry| {
+            let kind = entry.file_type();
+            (kind.is_dir() || (!directories_only && kind.is_file()))
+                && entry
+                    .path()
+                    .strip_prefix(&root)
+                    .is_ok_and(|path| matcher.matches_path_with(path, options))
+        })
+}
+
 // =============================================================================
 // SKILL SLICES (TOKEN PACKING)
 // =============================================================================
@@ -780,7 +878,76 @@ impl VersionOp {
     }
 }
 
+/// An exact package version supplied by the caller for a single disclosure.
+/// These are never saved in an indexed skill or shared across MCP requests.
+#[derive(Clone, Debug)]
+pub struct PackageVersion {
+    name: String,
+    version: semver::Version,
+}
+
+impl std::str::FromStr for PackageVersion {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (name, version) = value.split_once('=').ok_or("expected NAME=VERSION")?;
+        let valid_name = |part: &str| {
+            !part.is_empty()
+                && !matches!(part, "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if !valid_name(name)
+            && !name
+                .strip_prefix('@')
+                .and_then(|scoped| scoped.split_once('/'))
+                .is_some_and(|(scope, package)| valid_name(scope) && valid_name(package))
+        {
+            return Err("expected a package name or @scope/name".into());
+        }
+        let version = semver::Version::parse(version.strip_prefix('v').unwrap_or(version))
+            .map_err(|_| "expected an exact semantic version such as 16.1.0")?;
+        Ok(Self {
+            name: name.into(),
+            version,
+        })
+    }
+}
+
+pub(crate) fn check_package_versions(versions: &[PackageVersion]) -> crate::error::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for package in versions {
+        if !seen.insert(&package.name) {
+            return Err(crate::error::MsError::ValidationFailed(format!(
+                "multiple versions supplied for package '{}'",
+                package.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl SlicePredicate {
+    pub(crate) fn evaluate_for(
+        &self,
+        working_dir: &std::path::Path,
+        versions: &[PackageVersion],
+    ) -> bool {
+        if let PredicateType::PackageVersion {
+            package,
+            op,
+            version,
+        } = &self.predicate_type
+            && let Some(exact) = versions.iter().find(|entry| entry.name == *package)
+        {
+            // Share partial boundary, prerelease and build-metadata semantics
+            // with an exact dependency declaration in a manifest.
+            return dependency_range_matches(&format!("={}", exact.version), false, *op, version);
+        }
+        self.evaluate(working_dir)
+    }
+
     /// Parse a predicate expression such as:
     /// - `env:VAR` or `env:VAR=VAL`
     /// - `file:Cargo.toml` or `exists:src/lib.rs`
@@ -874,21 +1041,7 @@ impl SlicePredicate {
                     std::env::var(var.trim()).is_ok_and(|v| !v.is_empty())
                 }
             }
-            PredicateType::FileExists { pattern } => {
-                if working_dir.join(pattern).exists() {
-                    return true;
-                }
-                if let Ok(entries) = std::fs::read_dir(working_dir) {
-                    for entry in entries.flatten() {
-                        if let Some(name) = entry.file_name().to_str() {
-                            if pattern_matches(pattern, name) {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                false
-            }
+            PredicateType::FileExists { pattern } => project_file_matches(working_dir, pattern),
             PredicateType::RustEdition { op, edition } => CargoPredicateContext::read(working_dir)
                 .and_then(|context| context.edition().map(str::to_string))
                 .is_some_and(|actual| {
@@ -1800,6 +1953,42 @@ mod tests {
     }
 
     #[test]
+    fn exact_package_context_is_scoped_and_uses_semver_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions: Vec<PackageVersion> = ["next=16.1.0+local", "@org/ui=v3.0.0-rc.1"]
+            .iter()
+            .map(|value| value.parse().unwrap())
+            .collect();
+        check_package_versions(&versions).unwrap();
+        let check = |expr: &str| {
+            SlicePredicate::parse(expr)
+                .unwrap()
+                .evaluate_for(dir.path(), &versions)
+        };
+        assert!(check("package:next == 16.1"));
+        assert!(!check("package:next < 16"));
+        assert!(check("package:@org/ui < 3.0.0"));
+        assert!(!check("package:@org/ui >= 3"));
+        assert!(!check("package:absent != 0"));
+        assert!(
+            !SlicePredicate::parse("package:next >= 16")
+                .unwrap()
+                .evaluate(dir.path())
+        );
+        assert!(check_package_versions(&[versions[0].clone(), versions[0].clone()]).is_err());
+        for invalid in [
+            "next",
+            "next=^16",
+            "=1.0.0",
+            "next=1.0",
+            "@scope/=3.2.1",
+            "a/b=2.0.0",
+        ] {
+            assert!(invalid.parse::<PackageVersion>().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn cargo_predicates_resolve_explicit_workspace_inheritance_and_aliases() {
         let root = tempfile::tempdir().unwrap();
         let member = root.path().join("crates/member");
@@ -2144,6 +2333,130 @@ context:
         let json = serde_json::to_string(&metadata).unwrap();
         // Empty context should not be in the JSON
         assert!(!json.contains("context"));
+    }
+
+    #[test]
+    fn project_globs_follow_explicit_path_components() {
+        let temp = tempfile::tempdir().unwrap();
+        // The working directory itself is a literal, not part of the glob.
+        let root = temp.path().join("app[1]");
+        std::fs::create_dir_all(root.join("src/ui/widgets")).unwrap();
+        std::fs::create_dir_all(root.join("app/[id]")).unwrap();
+        for file in [
+            "Cargo.toml",
+            "app/[id]/page.tsx",
+            "src/index.js",
+            "src/ui/widgets/item2.ts",
+            "src/ui/λ.rs",
+        ] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        for pattern in [
+            "Cargo.toml",
+            "app/[id]/page.tsx",
+            "app/[[]id[]]/page.tsx",
+            "src/ui/widgets/item[1-3].ts",
+            "Cargo.*",
+            "./src",
+            "src/ui/",
+            "src/ui/λ.rs",
+            "src/**/*.ts",
+            "src/**/*.js",
+            "**/Cargo.toml",
+            "s?c/[au]i/*/item[1-3].ts",
+            "*/ui/**/?.rs",
+        ] {
+            assert!(project_file_matches(&root, pattern), "{pattern}");
+        }
+        for pattern in [
+            "",
+            ".",
+            "src/*.ts",
+            "*.ts",
+            "src/*/*.ts",
+            "src/**/item[4-6].ts",
+            "src/ui/**/*.js",
+            "src/[bad",
+            "app/[id]/missing.tsx",
+            "app/[id]/page.tsx/",
+            "Cargo.toml/",
+            "Cargo.*/",
+            "Cargo.toml/*",
+        ] {
+            assert!(!project_file_matches(&root, pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn project_globs_stay_inside_the_project_and_bound_recursive_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let outside = temp.path().join("outside.ts");
+        std::fs::write(&outside, "").unwrap();
+        let deep = format!("{}deep.ts", "inner/".repeat(40));
+        std::fs::create_dir_all(root.join(&deep).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&deep), "").unwrap();
+        for pattern in [
+            outside.to_str().unwrap(),
+            "../outside.ts",
+            "inner/../../*.ts",
+            "**/../outside.ts",
+            "**/*.ts",
+        ] {
+            assert!(!project_file_matches(&root, pattern), "{pattern}");
+        }
+        // A known literal path needs no discovery and remains usable.
+        assert!(project_file_matches(&root, &deep));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_globs_do_not_follow_links_or_accept_link_targets() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let outside = temp.path().join("other");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("private.ts"), "").unwrap();
+        symlink(&outside, root.join("src/vendor")).unwrap();
+        symlink(&outside, root.join("src/[id]")).unwrap();
+        symlink(outside.join("private.ts"), root.join("linked.ts")).unwrap();
+        symlink(&root, root.join("src/loop")).unwrap();
+        for pattern in [
+            "linked.ts",
+            "*.ts",
+            "src/vendor",
+            "src/vendor/private.ts",
+            "src/[id]/private.ts",
+            "src/vendor/**/*.ts",
+            "src/*/*.ts",
+            "**/*.ts",
+            "src/loop",
+        ] {
+            assert!(!project_file_matches(&root, pattern), "{pattern}");
+        }
+        assert!(!project_file_matches(
+            &root.join("src/vendor"),
+            "private.ts"
+        ));
+    }
+
+    #[test]
+    fn file_and_exists_predicates_use_the_project_glob_matcher() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src/nested")).unwrap();
+        std::fs::write(root.path().join("src/nested/app.ts"), "").unwrap();
+        for prefix in ["file", "exists"] {
+            let check = |pattern: &str| {
+                SlicePredicate::parse(&format!("{prefix}:{pattern}"))
+                    .unwrap()
+                    .evaluate(root.path())
+            };
+            assert!(check("src/**/*.ts"));
+            assert!(!check("src/*.ts"));
+            assert!(!check("../**/*.ts"));
+        }
     }
 
     #[test]

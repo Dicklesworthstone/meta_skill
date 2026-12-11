@@ -191,6 +191,7 @@ fn test_load_args(step: &LoadSkillStep, skill_id: &str) -> Result<LoadArgs> {
     })?;
     Ok(LoadArgs {
         skill: Some(skill_id.to_string()),
+        package_versions: Vec::new(),
         auto: false,
         no_track: true,
         session: None,

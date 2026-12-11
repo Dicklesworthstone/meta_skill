@@ -1081,6 +1081,7 @@ fn suggestion_load_args(
     use super::load::{DepsMode, LoadArgs};
     LoadArgs {
         skill: Some(skill_id.to_owned()),
+        package_versions: Vec::new(),
         // The internal loader uses this to enforce automatic eligibility
         // for the effective skill and its prerequisite providers as well.
         auto: true,

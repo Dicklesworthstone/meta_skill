@@ -16,7 +16,7 @@ use crate::core::dependencies::{
     DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel as DepDisclosure,
 };
 use crate::core::disclosure::{
-    DisclosedContent, DisclosureLevel, DisclosurePlan, PackMode, TokenBudget, disclose_in_dir,
+    DisclosedContent, DisclosureLevel, DisclosurePlan, PackMode, TokenBudget, disclose_for_project,
 };
 use crate::core::pack_contracts::{
     PackContractPreset, custom_contracts_path, find_custom_contract,
@@ -120,6 +120,10 @@ pub struct LoadArgs {
     /// Skill ID or name to load (optional when using --auto)
     #[arg(required_unless_present = "auto")]
     pub skill: Option<String>,
+
+    /// Exact installed version for conditional guidance, repeat once per package
+    #[arg(long = "package-version", value_name = "NAME=VERSION")]
+    pub package_versions: Vec<crate::core::skill::PackageVersion>,
 
     /// Automatically detect and load relevant skills based on context
     #[arg(long)]
@@ -271,6 +275,7 @@ impl LoadResult {
 }
 
 pub fn run(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
+    crate::core::skill::check_package_versions(&args.package_versions)?;
     debug!(target: "load", mode = ?ctx.output_format, "output mode selected");
     crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
 
@@ -1463,6 +1468,7 @@ fn load_skill_with_batch(
             replacement,
             &mut disclosure_plan,
             working_dir,
+            &args.package_versions,
         )?;
     }
 
@@ -1552,7 +1558,7 @@ fn load_skill_with_batch(
             use sha2::{Digest, Sha256};
 
             let projected = crate::core::slicing::project_sections(&spec.sections, |predicate| {
-                predicate.evaluate(working_dir)
+                predicate.evaluate_for(working_dir, &args.package_versions)
             });
             // Bind familiarity to this agent, project and effective instructions.
             // A different overlay, parent, or newly active conditional rule can
@@ -1575,17 +1581,22 @@ fn load_skill_with_batch(
             }
             if level == DisclosureLevel::Auto {
                 level = adaptive_level(ctx, args, &skill.id, disclosure_key.as_deref())?;
+                // An automatic suggestion may itself resolve to a summary.
+                if matches!(level, DisclosureLevel::Minimal | DisclosureLevel::Overview) {
+                    disclosure_key = None;
+                }
             }
             disclose_projected(&spec, &assets, level, projected)
         }
         _ => {
             let rule_weights = rules::calibrated_weights(&ctx.db, &spec)?;
-            disclose_in_dir(
+            disclose_for_project(
                 &spec,
                 &assets,
                 &disclosure_plan,
                 working_dir,
                 Some(&rule_weights),
+                &args.package_versions,
             )
             .map_err(|err| {
                 MsError::ValidationFailed(format!(
@@ -1765,7 +1776,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
     let contract = resolve_contract(ctx, args)?;
 
     // Found a meta-skill, load it
-    let manager = MetaSkillManager::new(ctx);
+    let manager = MetaSkillManager::new(ctx).with_package_versions(&args.package_versions);
     let tech_stacks = detect_tech_stacks(working_dir);
 
     let condition_ctx = ConditionContext {
@@ -3471,6 +3482,7 @@ mod tests {
 
         let base_args = LoadArgs {
             skill: Some("test".to_string()),
+            package_versions: Vec::new(),
             auto: false,
             no_track: false,
             session: None,

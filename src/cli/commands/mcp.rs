@@ -462,6 +462,11 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "description": "Skill or meta-skill ID, or skill alias to load"
                     },
+                    "package_versions": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Exact NAME=VERSION overrides for this request and its prerequisites, one per package"
+                    },
                     "cwd": {
                         "type": "string",
                         "description": "Existing working directory for source conditions, prerequisites, and project-local meta-skills"
@@ -570,6 +575,11 @@ fn define_tools() -> Vec<Tool> {
                         "minItems": 1,
                         "items": {"type": "string", "minLength": 1},
                         "description": "Indexed skill IDs or aliases, highest priority first. Canonical duplicates are charged once. Meta-skills use the load tool."
+                    },
+                    "package_versions": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "description": "Exact NAME=VERSION overrides for this request and its prerequisites, one per package"
                     },
                     "budget_tokens": {
                         "type": "integer",
@@ -2151,6 +2161,8 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[derive(Deserialize)]
 struct LoadToolArgs {
     skill: String,
+    #[serde(default)]
+    package_versions: Vec<String>,
     session_id: Option<String>,
     cwd: Option<String>,
     #[serde(default)]
@@ -2169,6 +2181,15 @@ struct LoadToolArgs {
 }
 
 fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std::path::PathBuf)> {
+    let package_versions = args
+        .package_versions
+        .iter()
+        .map(|raw| {
+            raw.parse::<crate::core::skill::PackageVersion>()
+                .map_err(MsError::ValidationFailed)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    crate::core::skill::check_package_versions(&package_versions)?;
     let session = crate::suggestions::tracking::resolve_session_id(args.session_id.as_deref())?;
     let mode = args
         .mode
@@ -2239,6 +2260,7 @@ fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std:
     // return the metadata already available from `show`.
     let load_args = super::load::LoadArgs {
         skill: Some(args.skill.clone()),
+        package_versions,
         auto: false,
         no_track: args.no_track,
         session,
@@ -2327,6 +2349,8 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[serde(deny_unknown_fields)]
 struct TrialToolArgs {
     experiment_id: String,
+    #[serde(default)]
+    package_versions: Vec<String>,
     variant_id: Option<String>,
     metric: Option<String>,
     context: Option<serde_json::Map<String, Value>>,
@@ -2348,6 +2372,7 @@ fn handle_tool_experiment_load(ctx: &AppContext, input: &Value) -> Result<ToolRe
         .map_err(|err| MsError::ValidationFailed(format!("invalid trial parameters: {err}")))?;
     let (options, cwd) = load_tool_options(&LoadToolArgs {
         skill: String::new(),
+        package_versions: args.package_versions,
         session_id: args.session_id,
         cwd: args.cwd,
         full: args.full,
@@ -2438,6 +2463,8 @@ fn handle_tool_experiment_record(ctx: &AppContext, input: &Value) -> Result<Tool
 #[serde(deny_unknown_fields)]
 struct PackToolArgs {
     skill_ids: Vec<String>,
+    #[serde(default)]
+    package_versions: Vec<String>,
     budget_tokens: usize,
     cwd: Option<String>,
     mode: Option<String>,
@@ -2454,6 +2481,7 @@ fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         .map_err(|err| MsError::ValidationFailed(format!("Invalid pack parameters: {err}")))?;
     let options = LoadToolArgs {
         skill: String::new(),
+        package_versions: args.package_versions,
         session_id: None,
         cwd: args.cwd,
         full: false,
