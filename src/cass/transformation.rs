@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{MsError, Result};
 use crate::search::embeddings::HashEmbedder;
 
-use super::client::{CassClient, Session, SessionMatch};
+use super::client::{CassClient, ExcludedCalls, Session, SessionMatch};
 use super::mining::{EvidenceRef, ExtractedPattern, PatternType};
 pub use super::model_refinement::RefinementCritique;
 use super::model_refinement::{CandidateReview, ModelRefinementError, ModelRefiner, ReviewExample};
@@ -623,7 +623,7 @@ fn observation_ref(session: &str, index: usize, content: &str) -> EvidenceRef {
 fn matching_command_recipe(
     session: &Session,
     expected: &[String],
-    failed: &HashSet<&str>,
+    excluded: &ExcludedCalls<'_>,
 ) -> Option<(String, Vec<EvidenceRef>)> {
     if expected.is_empty() {
         return None;
@@ -635,7 +635,7 @@ fn matching_command_recipe(
         }
         for call in &msg.tool_calls {
             if let Some(command) = call.shell_command() {
-                calls.push((msg.index, command, failed.contains(call.id.as_str())));
+                calls.push((msg.index, command, excluded.contains(msg.index, call)));
             }
         }
     }
@@ -1119,7 +1119,7 @@ impl SpecificToGeneralTransformer {
                 matching_command_recipe(
                     &clean,
                     commands,
-                    &super::client::failed_calls(&source.messages),
+                    &ExcludedCalls::from_messages(&source.messages),
                 )
             } else {
                 clean
@@ -1689,8 +1689,8 @@ mod tests {
         ]"#)?;
         let clean = super::super::mining::without_tainted_messages(&source, false);
         assert!(clean.messages[1].tool_results.is_empty());
-        let failed = super::super::client::failed_calls(&source.messages);
-        assert!(matching_command_recipe(&clean, &["cargo test".into()], &failed).is_none());
+        let excluded = ExcludedCalls::from_messages(&source.messages);
+        assert!(matching_command_recipe(&clean, &["cargo test".into()], &excluded).is_none());
         Ok(())
     }
 

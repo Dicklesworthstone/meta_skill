@@ -264,7 +264,10 @@ fn has_tests_passed(messages: &[SessionMessage]) -> bool {
     for message in messages.iter().rev() {
         for result in message.tool_results.iter().rev() {
             if let Some(passed) = test_tool_outcome(&result.content, result.is_error) {
-                return passed;
+                // One suite can pass while the overall command is still running.
+                return passed
+                    && result.observed_outcome()
+                        == Some(super::client::InvocationOutcome::Succeeded);
             }
         }
     }
@@ -380,11 +383,14 @@ fn has_clear_resolution(messages: &[SessionMessage]) -> bool {
 
 /// Check if code changes were made in the session
 fn has_code_changes(messages: &[SessionMessage]) -> bool {
-    let failed = super::client::failed_calls(messages);
-    for msg in messages {
+    let excluded = super::client::ExcludedCalls::from_messages(messages);
+    for msg in messages
+        .iter()
+        .filter(|msg| msg.role.eq_ignore_ascii_case("assistant"))
+    {
         // Check tool calls for write/edit operations
         for tool_call in &msg.tool_calls {
-            if failed.contains(tool_call.id.as_str()) {
+            if excluded.contains(msg.index, tool_call) {
                 continue;
             }
             let name_lower = tool_call.name.to_lowercase();
@@ -752,6 +758,18 @@ mod tests {
             !has_tests_passed(&messages),
             "cargo test with failure should not indicate success"
         );
+    }
+
+    #[test]
+    fn partial_suite_output_cannot_satisfy_the_session_quality_gate() {
+        for envelope in [
+            "Chunk ID: c7\nWall time: 0.5 seconds\nProcess running with session ID 12\nOutput:\ntest result: ok. 3 passed; 0 failed",
+            "Exit code: 1\nOutput:\ntest result: ok. 3 passed; 0 failed",
+            r#"{"output":"test result: ok. 3 passed; 0 failed","metadata":{"session_id":12}}"#,
+        ] {
+            let message = make_message_with_tool_result("assistant", "All tests passed.", envelope);
+            assert!(!has_tests_passed(&[message]), "{envelope}");
+        }
     }
 
     #[test]

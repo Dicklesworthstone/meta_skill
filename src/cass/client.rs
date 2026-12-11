@@ -1130,7 +1130,7 @@ fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage>
             let content = codex_visible_text(payload.get("output")?);
             message.tool_results.push(ToolResult {
                 tool_call_id: id.to_string(),
-                is_error: process_exit_code(&content).is_some_and(|code| code != 0),
+                is_error: process_status(&content) == Some(InvocationOutcome::Failed),
                 content,
             });
         }
@@ -1499,20 +1499,53 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InvocationOutcome {
+    Running,
+    Failed,
+    Succeeded,
+}
+
+impl InvocationOutcome {
+    fn from_exit_code(code: i64) -> Self {
+        if code == 0 {
+            Self::Succeeded
+        } else {
+            Self::Failed
+        }
+    }
+}
+
 /// Codex records process status in a short envelope, before the command's
 /// stdout. Never search stdout for status lines (it can contain copied logs).
-fn process_exit_code(content: &str) -> Option<i64> {
+fn process_status(content: &str) -> Option<InvocationOutcome> {
     if content.starts_with('{') {
         let envelope: serde_json::Value = serde_json::from_str(content).ok()?;
         envelope.get("output")?.as_str()?;
-        return envelope.pointer("/metadata/exit_code")?.as_i64();
+        if let Some(code) = envelope
+            .pointer("/metadata/exit_code")
+            .and_then(serde_json::Value::as_i64)
+        {
+            return Some(InvocationOutcome::from_exit_code(code));
+        }
+        return envelope
+            .pointer("/metadata/session_id")
+            .filter(|id| !id.is_null())
+            .map(|_| InvocationOutcome::Running);
     }
     for line in content.lines().take(6).map(str::trim) {
+        if line.starts_with("Process running with session ID ") {
+            return Some(InvocationOutcome::Running);
+        }
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
             .or_else(|| line.strip_prefix("Exit code: "))
         {
-            return code.trim().parse().ok();
+            return code
+                .trim()
+                .parse()
+                .ok()
+                .map(InvocationOutcome::from_exit_code);
         }
         if !line.is_empty() && !line.starts_with("Chunk ID: ") && !line.starts_with("Wall time: ") {
             break;
@@ -1525,16 +1558,23 @@ impl ToolResult {
     /// A missing result, arbitrary tool text, or "0 failed" is not a
     /// confirmed failure. Conversely, absence of is_error alone does not
     /// establish that an asynchronous command finished successfully.
-    pub(super) fn observed_success(&self) -> Option<bool> {
+    pub(super) fn observed_outcome(&self) -> Option<InvocationOutcome> {
         if self.is_error {
-            return Some(false);
+            return Some(InvocationOutcome::Failed);
         }
-        let code = process_exit_code(&self.content);
-        if code.is_some_and(|code| code != 0) {
-            return Some(false);
+        let status = process_status(&self.content);
+        if matches!(
+            status,
+            Some(InvocationOutcome::Failed | InvocationOutcome::Running)
+        ) {
+            return status;
         }
         if let Some(passed) = super::quality::test_tool_outcome(&self.content, false) {
-            return Some(passed);
+            return Some(if passed {
+                InvocationOutcome::Succeeded
+            } else {
+                InvocationOutcome::Failed
+            });
         }
         let first = self
             .content
@@ -1546,21 +1586,73 @@ impl ToolResult {
             .iter()
             .any(|label| first.starts_with(label))
         {
-            return Some(false);
+            return Some(InvocationOutcome::Failed);
         }
-        code.map(|code| code == 0)
+        status
     }
 }
 
-/// Build once per transcript. Parallel calls can finish out of order, and a
-/// failed invocation still belongs to its original turn, not the result turn.
-pub(super) fn failed_calls(messages: &[SessionMessage]) -> HashSet<&str> {
-    messages
-        .iter()
-        .flat_map(|message| &message.tool_results)
-        .filter(|result| result.observed_success() == Some(false))
-        .map(|result| result.tool_call_id.as_str())
-        .collect()
+/// A failed or unfinished call must not become positive evidence. Named
+/// results can arrive out of order. An anonymous result only implicates
+/// anonymous calls on its own turn or the immediately preceding call batch.
+#[derive(Default)]
+pub(super) struct ExcludedCalls<'a> {
+    ids: HashSet<&'a str>,
+    anonymous_turns: HashSet<usize>,
+}
+
+impl<'a> ExcludedCalls<'a> {
+    pub(super) fn from_messages(messages: &'a [SessionMessage]) -> Self {
+        let mut excluded = Self::default();
+        let mut pending = HashSet::new();
+        let mut settled = HashSet::new();
+        let mut anonymous_turn = None;
+        for message in messages {
+            if !message.tool_calls.is_empty() || message.tool_results.is_empty() {
+                anonymous_turn = message
+                    .tool_calls
+                    .iter()
+                    .any(|call| call.id.trim().is_empty())
+                    .then_some(message.index);
+            }
+            for result in &message.tool_results {
+                let Some(outcome) = result.observed_outcome() else {
+                    continue;
+                };
+                let id = result.tool_call_id.as_str();
+                if id.trim().is_empty() {
+                    // With no IDs we cannot choose among parallel siblings.
+                    if outcome != InvocationOutcome::Succeeded
+                        && let Some(index) = anonymous_turn
+                    {
+                        excluded.anonymous_turns.insert(index);
+                    }
+                    continue;
+                }
+                match outcome {
+                    InvocationOutcome::Running => {
+                        pending.insert(id);
+                    }
+                    InvocationOutcome::Succeeded => {
+                        settled.insert(id);
+                    }
+                    InvocationOutcome::Failed => {
+                        excluded.ids.insert(id);
+                    }
+                }
+            }
+        }
+        excluded.ids.extend(pending.difference(&settled).copied());
+        excluded
+    }
+
+    pub(super) fn contains(&self, turn: usize, call: &ToolCall) -> bool {
+        if call.id.trim().is_empty() {
+            self.anonymous_turns.contains(&turn)
+        } else {
+            self.ids.contains(call.id.as_str())
+        }
+    }
 }
 
 /// Session metadata
