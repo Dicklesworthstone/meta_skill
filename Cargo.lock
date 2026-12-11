@@ -1897,7 +1897,7 @@ dependencies = [
  "bitflags 2.13.2",
  "fsqlite-ast",
  "fsqlite-core",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-ext-fts5",
  "fsqlite-ext-icu",
  "fsqlite-ext-json",
@@ -1930,7 +1930,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "127fa58a9dd3bc4014201cb875d528df1e6d6e1791b7ed1f67c54ab5c7a535f4"
 dependencies = [
  "foldhash",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-pager",
  "fsqlite-types",
@@ -1952,7 +1952,7 @@ dependencies = [
  "foldhash",
  "fsqlite-ast",
  "fsqlite-btree",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-ext-fts5",
  "fsqlite-ext-icu",
  "fsqlite-ext-json",
@@ -1991,21 +1991,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "fsqlite-error"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a88c30513a45c78e4344f0ebee3fe64f54a7a5d272f9cfbeb4f567d3b260797d"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "fsqlite-ext-fts5"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ec9621929fe7a44af02426f2e9a24dcb57a8b2a0f6722dbf9d35ed566a07baf"
 dependencies = [
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-types",
  "smallvec",
@@ -2018,7 +2009,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62192922a849d2080c8537d0a48e3939b5e01d08f1f00e4cef01e3f8e65dec67"
 dependencies = [
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-types",
  "tracing",
@@ -2030,7 +2021,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b50c31cebb7d4e0c0e7bb7c323738a5fbf8a8e3de30f497203f9c98ced3a0af6"
 dependencies = [
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-types",
  "json5",
@@ -2045,7 +2036,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66bcad82f0360890564add99d1840e968a5cf65bda03f86f5b209140de640def"
 dependencies = [
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-types",
  "getrandom 0.4.3",
@@ -2059,7 +2050,7 @@ version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb5f2924939576f921e9ea448f6528315432a456db475d575c3ccaab41842107"
 dependencies = [
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-types",
 ]
@@ -2071,7 +2062,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7498f2d2634db0cd74e83ad472363f7e88056d2c32e52fd71da2382c6aaf0af4"
 dependencies = [
  "chrono",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-types",
  "rand 0.10.4",
  "tracing",
@@ -2089,7 +2080,7 @@ dependencies = [
  "crossbeam-epoch",
  "foldhash",
  "fsqlite-btree",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-pager",
  "fsqlite-types",
@@ -2129,7 +2120,7 @@ dependencies = [
  "chacha20poly1305",
  "dashmap",
  "foldhash",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
  "fsqlite-vfs",
@@ -2149,7 +2140,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2728de95b1e11685261161161a91702cf8ae1386a775042fe2aa48a349ee771"
 dependencies = [
  "fsqlite-ast",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-types",
  "hashbrown 0.17.1",
  "memchr",
@@ -2164,7 +2155,7 @@ checksum = "f30230c7aa9e846ca36aa36b644f0414b3b06726578ff6cac280d4d11cda5e14"
 dependencies = [
  "blake3",
  "fsqlite-ast",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-parser",
  "fsqlite-types",
  "lru 0.19.2",
@@ -2183,7 +2174,7 @@ dependencies = [
  "asupersync",
  "bitflags 2.13.2",
  "blake3",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "memchr",
  "parking_lot 0.13.0",
  "serde",
@@ -2204,7 +2195,7 @@ dependencies = [
  "crossbeam-deque",
  "fsqlite-ast",
  "fsqlite-btree",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-func",
  "fsqlite-mvcc",
  "fsqlite-observability",
@@ -2226,7 +2217,7 @@ checksum = "2f9ee4c34255b26a3303a9af587c44497c9a24200f234b7488e9be9101648531"
 dependencies = [
  "advisory-lock",
  "asupersync",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
  "io-uring",
@@ -2246,7 +2237,7 @@ dependencies = [
  "asupersync",
  "blake3",
  "crc32c",
- "fsqlite-error 0.5.1",
+ "fsqlite-error",
  "fsqlite-observability",
  "fsqlite-types",
  "fsqlite-vfs",
@@ -4420,7 +4411,6 @@ dependencies = [
  "flate2",
  "fs2",
  "fsqlite",
- "fsqlite-error 0.6.0",
  "fsqlite-types",
  "git2",
  "glob",

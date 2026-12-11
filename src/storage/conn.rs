@@ -15,10 +15,8 @@
 //! `query_row_map`, `query_map_collect`), so the call sites are unchanged
 //! across the 0.1 → 0.3 upgrade.
 
-use fsqlite::AsyncConnection;
-use fsqlite::Row;
 use fsqlite::compat::ParamValue;
-use fsqlite_error::FrankenError;
+use fsqlite::{AsyncConnection, FrankenError, Row};
 use fsqlite_types::value::SqliteValue;
 
 /// A blocking handle to one frankensqlite database.

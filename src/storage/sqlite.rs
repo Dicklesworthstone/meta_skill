@@ -8,9 +8,8 @@
 use std::path::Path;
 
 use crate::storage::conn::{Connection, ConnectionExt};
-use fsqlite::Row;
 use fsqlite::compat::RowExt;
-use fsqlite_error::FrankenError;
+use fsqlite::{FrankenError, Row};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 

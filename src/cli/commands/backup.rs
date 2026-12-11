@@ -1245,7 +1245,7 @@ fn recover_restore(ctx: &BackupPaths<'_>, staged: &mut StagedRestore) -> Result<
     let lease =
         match fsqlite::begin_database_namespace_generation_transition(&database, original_identity)
         {
-            Err(fsqlite_error::FrankenError::CannotOpen { .. })
+            Err(fsqlite::FrankenError::CannotOpen { .. })
                 if staged.sealed && staged.target == RestoreTarget::Backup =>
             {
                 // Publication may already have advanced the ledger to B. Only
@@ -1258,7 +1258,7 @@ fn recover_restore(ctx: &BackupPaths<'_>, staged: &mut StagedRestore) -> Result<
             result => result,
         };
     let mut transition = lease.map_err(|error| match error {
-        fsqlite_error::FrankenError::Busy => recovery_error(
+        fsqlite::FrankenError::Busy => recovery_error(
             "another database connection is open; close other ms commands and MCP servers, then retry",
         ),
         error => recovery_error(format!("database namespace cannot resume either exact generation: {error}")),
@@ -1377,7 +1377,7 @@ fn activate_restore(ms_root: &Path, staged: &mut StagedRestore) -> Result<()> {
         match fsqlite::begin_database_namespace_generation_transition(&database, original_identity)
         {
             Ok(transition) => transition,
-            Err(fsqlite_error::FrankenError::Busy) => {
+            Err(fsqlite::FrankenError::Busy) => {
                 archive_restore_journal(ms_root, &staged.directory, "refused.json")?;
                 return Err(MsError::TransactionFailed(
                     "cannot restore while another database connection is open; close other ms \

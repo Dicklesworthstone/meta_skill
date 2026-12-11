@@ -61,9 +61,7 @@ toon_rust = { package = "tru", git = "https://github.com/Dicklesworthstone/toon_
 # `src/storage/conn.rs` — which is what the `async-api` feature gates.
 fsqlite = { version = "0.5.1", features = ["fts5", "async-api"] }
 fsqlite-types = "0.5.1"
-fsqlite-error = "0.6.0"
-# Keep the facade, value types, and error type in the same family. The 0.5
-# family owns the Asupersync runtime behind this synchronous boundary.
+# Use fsqlite::FrankenError so the error type always matches the driver.
 
 # Search
 tantivy = "0.27.0"
