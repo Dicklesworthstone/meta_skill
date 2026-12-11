@@ -1590,6 +1590,10 @@ pub(crate) fn is_shell_tool(name: &str) -> bool {
 }
 
 impl ToolCall {
+    fn is_stdin(&self) -> bool {
+        matches!(self.name.as_str(), "write_stdin" | "functions.write_stdin")
+    }
+
     /// Only structured invocation arguments are executable evidence. A display
     /// description from an inline marker cannot reconstruct the original command.
     pub(crate) fn shell_command(&self) -> Option<&str> {
@@ -1619,7 +1623,7 @@ pub struct ToolResult {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InvocationOutcome {
-    Running,
+    Running(Option<u64>),
     Failed,
     Succeeded,
 }
@@ -1632,6 +1636,10 @@ impl InvocationOutcome {
             Self::Failed
         }
     }
+}
+
+fn process_id(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
 
 /// Codex records process status in a short envelope, before the command's
@@ -1649,11 +1657,11 @@ fn process_status(content: &str) -> Option<InvocationOutcome> {
         return envelope
             .pointer("/metadata/session_id")
             .filter(|id| !id.is_null())
-            .map(|_| InvocationOutcome::Running);
+            .map(|id| InvocationOutcome::Running(process_id(id)));
     }
     for line in content.lines().take(6).map(str::trim) {
-        if line.starts_with("Process running with session ID ") {
-            return Some(InvocationOutcome::Running);
+        if let Some(id) = line.strip_prefix("Process running with session ID ") {
+            return Some(InvocationOutcome::Running(id.trim().parse().ok()));
         }
         if let Some(code) = line
             .strip_prefix("Process exited with code ")
@@ -1683,7 +1691,7 @@ impl ToolResult {
         let status = process_status(&self.content);
         if matches!(
             status,
-            Some(InvocationOutcome::Failed | InvocationOutcome::Running)
+            Some(InvocationOutcome::Failed | InvocationOutcome::Running(_))
         ) {
             return status;
         }
@@ -1710,6 +1718,61 @@ impl ToolResult {
     }
 }
 
+/// A process may outlive its launch call. Codex returns each subsequent
+/// chunk on a new call ID. Associate read-only polls with the unique shell
+/// launch that was running when the poll began, never just the last command.
+#[derive(Default)]
+struct ShellProcesses<'a> {
+    active: HashMap<u64, Option<&'a str>>,
+    polls: HashMap<&'a str, (u64, &'a str)>,
+}
+
+impl<'a> ShellProcesses<'a> {
+    fn launch(&mut self, session: u64, id: &'a str) {
+        let owner = self.active.entry(session).or_insert(Some(id));
+        if *owner != Some(id) {
+            // Two outstanding launches claim the same process. No future
+            // poll can reliably distinguish them.
+            *owner = None;
+        }
+    }
+
+    fn start_poll(&mut self, call: &'a ToolCall, unique: bool) {
+        let Some(session) = call.arguments.get("session_id").and_then(process_id) else {
+            return;
+        };
+        if call
+            .arguments
+            .get("chars")
+            .is_some_and(|chars| chars.as_str() != Some(""))
+        {
+            // Input changes the operation. Replaying the original command
+            // alone would not reproduce its result, even after another poll.
+            self.active.remove(&session);
+        } else if unique && let Some(&Some(id)) = self.active.get(&session) {
+            self.polls.insert(&call.id, (session, id));
+        }
+    }
+
+    fn poll_owner(&mut self, result: &ToolResult) -> Option<&'a str> {
+        let (session, owner) = self.polls.remove(result.tool_call_id.as_str())?;
+        if self.active.get(&session) != Some(&Some(owner)) {
+            return None;
+        }
+        // A failed transport or output resembling a test summary is not
+        // confirmation that the underlying process exited.
+        match process_status(&result.content)? {
+            InvocationOutcome::Running(current) if current == Some(session) => {}
+            InvocationOutcome::Succeeded if result.is_error => return None,
+            InvocationOutcome::Succeeded | InvocationOutcome::Failed => {
+                self.active.remove(&session);
+            }
+            _ => return None,
+        }
+        Some(owner)
+    }
+}
+
 /// A failed or unfinished call must not become positive evidence. Named
 /// results can arrive out of order. An anonymous result only implicates
 /// anonymous calls on its own turn or the immediately preceding call batch.
@@ -1717,15 +1780,41 @@ impl ToolResult {
 pub(super) struct ExcludedCalls<'a> {
     ids: HashSet<&'a str>,
     anonymous_turns: HashSet<usize>,
+    pub(super) calls: HashMap<&'a str, Option<(usize, &'a ToolCall)>>,
+    poll_sources: HashMap<(usize, usize), &'a str>,
 }
 
 impl<'a> ExcludedCalls<'a> {
     pub(super) fn from_messages(messages: &'a [SessionMessage]) -> Self {
         let mut excluded = Self::default();
         let mut pending = HashSet::new();
-        let mut settled = HashSet::new();
+        let mut processes = ShellProcesses::default();
         let mut anonymous_turn = None;
-        for message in messages {
+        for (pos, message) in messages.iter().enumerate() {
+            if message.role == "assistant" {
+                for call in &message.tool_calls {
+                    if !call.id.trim().is_empty() {
+                        // Neither a retry nor a poll can safely be matched to
+                        // duplicate launch or transport identifiers.
+                        excluded
+                            .calls
+                            .entry(&call.id)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some((pos, call)));
+                    }
+                }
+            }
+        }
+        for (pos, message) in messages.iter().enumerate() {
+            if message.role == "assistant" {
+                for call in message.tool_calls.iter().filter(|call| call.is_stdin()) {
+                    let unique = excluded
+                        .calls
+                        .get(call.id.as_str())
+                        .is_some_and(Option::is_some);
+                    processes.start_poll(call, unique);
+                }
+            }
             if !message.tool_calls.is_empty() || message.tool_results.is_empty() {
                 anonymous_turn = message
                     .tool_calls
@@ -1733,11 +1822,11 @@ impl<'a> ExcludedCalls<'a> {
                     .any(|call| call.id.trim().is_empty())
                     .then_some(message.index);
             }
-            for result in &message.tool_results {
+            for (ordinal, result) in message.tool_results.iter().enumerate() {
                 let Some(outcome) = result.observed_outcome() else {
                     continue;
                 };
-                let id = result.tool_call_id.as_str();
+                let mut id = result.tool_call_id.as_str();
                 if id.trim().is_empty() {
                     // With no IDs we cannot choose among parallel siblings.
                     if outcome != InvocationOutcome::Succeeded
@@ -1747,12 +1836,31 @@ impl<'a> ExcludedCalls<'a> {
                     }
                     continue;
                 }
+                if let Some(Some((start, call))) = excluded.calls.get(id)
+                    && *start <= pos
+                {
+                    if call.is_stdin() {
+                        let Some(owner) = processes.poll_owner(result) else {
+                            continue;
+                        };
+                        excluded.poll_sources.insert((pos, ordinal), owner);
+                        id = owner;
+                    } else if let InvocationOutcome::Running(Some(session)) = outcome
+                        && call.shell_command().is_some()
+                    {
+                        processes.launch(session, id);
+                    }
+                }
                 match outcome {
-                    InvocationOutcome::Running => {
+                    InvocationOutcome::Running(_) => {
                         pending.insert(id);
+                        if super::quality::test_tool_outcome(&result.content, false) == Some(false)
+                        {
+                            excluded.ids.insert(id);
+                        }
                     }
                     InvocationOutcome::Succeeded => {
-                        settled.insert(id);
+                        pending.remove(id);
                     }
                     InvocationOutcome::Failed => {
                         excluded.ids.insert(id);
@@ -1760,11 +1868,46 @@ impl<'a> ExcludedCalls<'a> {
                 }
             }
         }
-        excluded.ids.extend(pending.difference(&settled).copied());
+        excluded.ids.extend(pending);
         excluded
     }
 
+    /// Resolve a result for analysis without changing the original evidence.
+    pub(super) fn source_id<'b>(
+        &'b self,
+        pos: usize,
+        ordinal: usize,
+        result: &'b ToolResult,
+    ) -> &'b str {
+        self.poll_sources
+            .get(&(pos, ordinal))
+            .copied()
+            .unwrap_or(&result.tool_call_id)
+    }
+
+    /// Test output in an early chunk only counts if the owning command
+    /// finished. Unmatched polls and ambiguous launch IDs cannot prove it.
+    pub(super) fn confirms_test_result(
+        &self,
+        pos: usize,
+        ordinal: usize,
+        result: &ToolResult,
+    ) -> bool {
+        let id = self.source_id(pos, ordinal, result);
+        match self.calls.get(id) {
+            Some(Some((start, call))) => {
+                *start <= pos && !call.is_stdin() && !self.ids.contains(id)
+            }
+            Some(None) => false,
+            None => result.observed_outcome() == Some(InvocationOutcome::Succeeded),
+        }
+    }
+
     pub(super) fn contains(&self, turn: usize, call: &ToolCall) -> bool {
+        if call.is_stdin() {
+            // Polling is transport, never a standalone action in a skill.
+            return true;
+        }
         if call.id.trim().is_empty() {
             self.anonymous_turns.contains(&turn)
         } else {

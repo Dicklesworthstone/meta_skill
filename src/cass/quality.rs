@@ -7,7 +7,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Session, SessionMessage};
+use super::{Session, SessionMessage, client::ExcludedCalls};
 
 /// Quality score and contributing signals for a session
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,7 +186,8 @@ impl QualityScorer {
         }
 
         // Positive signals
-        if has_tests_passed(&session.messages) {
+        let excluded = ExcludedCalls::from_messages(&session.messages);
+        if observed_tests_passed(&session.messages, &excluded) {
             score += self.config.weight_tests_passed;
             signals.push("tests_passed".to_string());
         } else {
@@ -200,7 +201,7 @@ impl QualityScorer {
             missing.push(MissingSignal::NoClearResolution);
         }
 
-        if has_code_changes(&session.messages) {
+        if has_code_changes(&session.messages, &excluded) {
             score += self.config.weight_code_changes;
             signals.push("code_changes".to_string());
         } else {
@@ -257,17 +258,21 @@ impl Default for QualityScorer {
 // Signal Detection Functions
 // =============================================================================
 
-/// Check if tests were run and passed
+#[cfg(test)]
 fn has_tests_passed(messages: &[SessionMessage]) -> bool {
+    observed_tests_passed(messages, &ExcludedCalls::from_messages(messages))
+}
+
+/// Check if tests were run and passed
+fn observed_tests_passed(messages: &[SessionMessage], excluded: &ExcludedCalls<'_>) -> bool {
     // A later successful rerun can supersede a failure. Prefer observed tool
     // outcomes to prose, which may describe earlier runs or expectations.
-    for message in messages.iter().rev() {
-        for result in message.tool_results.iter().rev() {
+    for (pos, message) in messages.iter().enumerate().rev() {
+        for (ordinal, result) in message.tool_results.iter().enumerate().rev() {
             if let Some(passed) = test_tool_outcome(&result.content, result.is_error) {
-                // One suite can pass while the overall command is still running.
-                return passed
-                    && result.observed_outcome()
-                        == Some(super::client::InvocationOutcome::Succeeded);
+                // A suite can pass in an earlier chunk while the check is
+                // running. Require a correlated terminal success in that case.
+                return passed && excluded.confirms_test_result(pos, ordinal, result);
             }
         }
     }
@@ -382,8 +387,7 @@ fn has_clear_resolution(messages: &[SessionMessage]) -> bool {
 }
 
 /// Check if code changes were made in the session
-fn has_code_changes(messages: &[SessionMessage]) -> bool {
-    let excluded = super::client::ExcludedCalls::from_messages(messages);
+fn has_code_changes(messages: &[SessionMessage], excluded: &ExcludedCalls<'_>) -> bool {
     for msg in messages
         .iter()
         .filter(|msg| msg.role.eq_ignore_ascii_case("assistant"))
