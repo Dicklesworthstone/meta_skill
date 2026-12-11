@@ -398,7 +398,8 @@ fn has_code_changes(messages: &[SessionMessage], excluded: &ExcludedCalls<'_>) -
                 continue;
             }
             let name_lower = tool_call.name.to_lowercase();
-            if name_lower.contains("write")
+            if tool_call.is_patch()
+                || name_lower.contains("write")
                 || name_lower.contains("edit")
                 || name_lower.contains("create")
                 || name_lower.contains("modify")

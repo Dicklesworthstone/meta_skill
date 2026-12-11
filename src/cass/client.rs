@@ -978,7 +978,13 @@ fn normalize_export_records(records: Vec<serde_json::Value>) -> Vec<SessionMessa
     for record in records {
         let kind = record.get("type").and_then(Value::as_str);
         let message = match kind {
-            Some("response_item" | "function_call" | "function_call_output") => {
+            Some(
+                "response_item"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output",
+            ) => {
                 let payload = if kind == Some("response_item") {
                     record.get("payload")
                 } else {
@@ -1209,7 +1215,7 @@ fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage>
                 return None;
             }
         }
-        "function_call" => {
+        kind @ ("function_call" | "custom_tool_call") => {
             let name = payload.get("name")?.as_str()?.trim();
             let id = payload.get("call_id")?.as_str()?.trim();
             if name.is_empty() || id.is_empty() {
@@ -1225,7 +1231,24 @@ fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage>
                 }
                 _ => name.to_string(),
             };
-            let arguments = structured_arguments(payload.get("arguments"));
+            let arguments = if kind == "custom_tool_call" {
+                // Codex custom tools receive raw text. Keep the patch intact
+                // for evidence, secret redaction and injection screening.
+                if !matches!(name.as_str(), "apply_patch" | "functions.apply_patch") {
+                    return None;
+                }
+                if payload
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s != "completed")
+                {
+                    Value::Null
+                } else {
+                    serde_json::json!({"input":payload.get("input")?.as_str()?})
+                }
+            } else {
+                structured_arguments(payload.get("arguments"))
+            };
             message.role = "assistant".to_string();
             message.tool_calls.push(ToolCall {
                 id: id.to_string(),
@@ -1233,16 +1256,30 @@ fn codex_response_message(payload: &serde_json::Value) -> Option<SessionMessage>
                 arguments,
             });
         }
-        "function_call_output" => {
+        kind @ ("function_call_output" | "custom_tool_call_output") => {
             let id = payload.get("call_id")?.as_str()?.trim();
             if id.is_empty() {
                 return None;
             }
             message.role = "tool".to_string();
-            let content = codex_visible_text(payload.get("output")?);
+            let output = payload.get("output")?;
+            let content = if kind == "custom_tool_call_output" || output.is_object() {
+                stringify_tool_result_content(Some(output))
+            } else {
+                codex_visible_text(output)
+            };
             message.tool_results.push(ToolResult {
                 tool_call_id: id.to_string(),
-                is_error: process_status(&content) == Some(InvocationOutcome::Failed),
+                is_error: process_status(&content) == Some(InvocationOutcome::Failed)
+                    || payload.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || payload
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .is_some_and(|code| code != 0)
+                    || payload
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s != "completed"),
                 content,
             });
         }
@@ -1594,6 +1631,62 @@ impl ToolCall {
         matches!(self.name.as_str(), "write_stdin" | "functions.write_stdin")
     }
 
+    pub(super) fn is_patch(&self) -> bool {
+        matches!(self.name.as_str(), "apply_patch" | "functions.apply_patch")
+    }
+
+    /// Decode only top-level patch directives. Lines in diff hunks are
+    /// prefixed with a space, '+' or '-' and never establish file targets.
+    fn patch_targets(&self) -> Option<Vec<(&'static str, &str)>> {
+        let input = self
+            .arguments
+            .get("input")
+            .or_else(|| self.arguments.get("patch"))?
+            .as_str()?;
+        let mut lines = input.trim().lines().peekable();
+        if lines.next()? != "*** Begin Patch" || lines.next_back()? != "*** End Patch" {
+            return None;
+        }
+        let mut targets = Vec::new();
+        while let Some(line) = lines.next() {
+            if !line.starts_with("*** ") || line == "*** End of File" {
+                continue;
+            }
+            let (op, path) = if let Some(path) = line.strip_prefix("*** Update File: ") {
+                if let Some(dest) = lines.peek().and_then(|s| s.strip_prefix("*** Move to: ")) {
+                    lines.next();
+                    ("M", dest)
+                } else {
+                    ("M", path)
+                }
+            } else if let Some(path) = line.strip_prefix("*** Add File: ") {
+                ("A", path)
+            } else if let Some(path) = line.strip_prefix("*** Delete File: ") {
+                ("D", path)
+            } else {
+                return None;
+            };
+            let path = path.trim();
+            if path.is_empty() || path.chars().any(char::is_control) {
+                return None;
+            }
+            targets.push((op, path));
+        }
+        (!targets.is_empty()).then_some(targets)
+    }
+
+    pub(super) fn patch_actions(&self) -> Vec<String> {
+        self.patch_targets()
+            .into_iter()
+            .flatten()
+            .map(|(op, path)| match op {
+                "A" => format!("Add: {path}"),
+                "D" => format!("Delete: {path}"),
+                _ => format!("Edit: {path}"),
+            })
+            .collect()
+    }
+
     /// Only structured invocation arguments are executable evidence. A display
     /// description from an inline marker cannot reconstruct the original command.
     pub(crate) fn shell_command(&self) -> Option<&str> {
@@ -1681,6 +1774,35 @@ fn process_status(content: &str) -> Option<InvocationOutcome> {
 }
 
 impl ToolResult {
+    /// A completed call merely records the model's request. Require the
+    /// patch tool's own success receipt for the same set of operations.
+    fn confirms_patch(&self, call: &ToolCall) -> bool {
+        if self.is_error
+            || matches!(
+                process_status(&self.content),
+                Some(InvocationOutcome::Failed | InvocationOutcome::Running(_))
+            )
+        {
+            return false;
+        }
+        let Some(expected) = call.patch_targets() else {
+            return false;
+        };
+        let envelope = serde_json::from_str::<serde_json::Value>(&self.content).ok();
+        let output = envelope
+            .as_ref()
+            .and_then(|value| value.get("output")?.as_str())
+            .unwrap_or(&self.content);
+        let mut lines = output.trim().lines();
+        if lines.next() != Some("Success. Updated the following files:") {
+            return false;
+        }
+        let mut remaining = expected.iter().copied().collect::<HashSet<_>>();
+        remaining.len() == expected.len()
+            && lines.all(|line| line.split_once(' ').is_some_and(|op| remaining.remove(&op)))
+            && remaining.is_empty()
+    }
+
     /// A missing result, arbitrary tool text, or "0 failed" is not a
     /// confirmed failure. Conversely, absence of is_error alone does not
     /// establish that an asynchronous command finished successfully.
@@ -1782,6 +1904,7 @@ pub(super) struct ExcludedCalls<'a> {
     anonymous_turns: HashSet<usize>,
     pub(super) calls: HashMap<&'a str, Option<(usize, &'a ToolCall)>>,
     poll_sources: HashMap<(usize, usize), &'a str>,
+    pub(super) patch_results: HashMap<&'a str, usize>,
 }
 
 impl<'a> ExcludedCalls<'a> {
@@ -1823,10 +1946,21 @@ impl<'a> ExcludedCalls<'a> {
                     .then_some(message.index);
             }
             for (ordinal, result) in message.tool_results.iter().enumerate() {
+                let mut id = result.tool_call_id.as_str();
+                if let Some(Some((start, call))) = excluded.calls.get(id)
+                    && call.is_patch()
+                {
+                    if *start > pos
+                        || !result.confirms_patch(call)
+                        || excluded.patch_results.insert(id, pos).is_some()
+                    {
+                        excluded.ids.insert(id);
+                    }
+                    continue;
+                }
                 let Some(outcome) = result.observed_outcome() else {
                     continue;
                 };
-                let mut id = result.tool_call_id.as_str();
                 if id.trim().is_empty() {
                     // With no IDs we cannot choose among parallel siblings.
                     if outcome != InvocationOutcome::Succeeded
@@ -1896,7 +2030,7 @@ impl<'a> ExcludedCalls<'a> {
         let id = self.source_id(pos, ordinal, result);
         match self.calls.get(id) {
             Some(Some((start, call))) => {
-                *start <= pos && !call.is_stdin() && !self.ids.contains(id)
+                *start <= pos && !call.is_stdin() && !call.is_patch() && !self.ids.contains(id)
             }
             Some(None) => false,
             None => result.observed_outcome() == Some(InvocationOutcome::Succeeded),
@@ -1904,6 +2038,9 @@ impl<'a> ExcludedCalls<'a> {
     }
 
     pub(super) fn contains(&self, turn: usize, call: &ToolCall) -> bool {
+        if call.is_patch() && !self.patch_results.contains_key(call.id.as_str()) {
+            return true;
+        }
         if call.is_stdin() {
             // Polling is transport, never a standalone action in a skill.
             return true;
