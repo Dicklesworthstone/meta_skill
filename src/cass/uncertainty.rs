@@ -1193,7 +1193,8 @@ pub struct QueueStats {
     pub average_queries_needed: f32,
 }
 
-/// The uncertainty queue for managing low-confidence patterns
+/// Cloned handles share pending items, statistics and the query generator.
+#[derive(Clone)]
 pub struct UncertaintyQueue {
     /// All items in the queue
     items: Arc<RwLock<VecDeque<UncertaintyItem>>>,
@@ -1205,7 +1206,7 @@ pub struct UncertaintyQueue {
     stats: Arc<RwLock<QueueStats>>,
 
     /// Query generator
-    query_generator: Box<dyn QueryGenerator>,
+    query_generator: Arc<dyn QueryGenerator>,
 }
 
 impl UncertaintyQueue {
@@ -1216,7 +1217,7 @@ impl UncertaintyQueue {
             items: Arc::new(RwLock::new(VecDeque::new())),
             config,
             stats: Arc::new(RwLock::new(QueueStats::default())),
-            query_generator: Box::new(DefaultQueryGenerator::default()),
+            query_generator: Arc::new(DefaultQueryGenerator::default()),
         }
     }
 
@@ -1229,7 +1230,7 @@ impl UncertaintyQueue {
     /// Set a custom query generator
     #[must_use]
     pub fn with_query_generator(mut self, generator: Box<dyn QueryGenerator>) -> Self {
-        self.query_generator = generator;
+        self.query_generator = generator.into();
         self
     }
 
@@ -1947,6 +1948,16 @@ mod tests {
             pattern.id,
             queue.create_pattern_from_cluster(&source, &cluster).id
         );
+    }
+
+    #[test]
+    fn refinement_sink_and_reader_share_the_same_queue() {
+        let reader = UncertaintyQueue::with_defaults();
+        let sink = reader.clone();
+        let id = sink.enqueue(make_test_item());
+        assert!(reader.get(&id).is_some());
+        assert_eq!(reader.list(None).len(), 1);
+        assert_eq!(reader.stats().total_queued, 1);
     }
 
     #[test]

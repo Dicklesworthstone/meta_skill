@@ -1171,7 +1171,7 @@ fn committed_skill_ids(ctx: &AppContext) -> Result<Vec<String>> {
         if entry.kind() != Some(git2::ObjectType::Tree) {
             continue;
         }
-        let id = entry.name().ok_or_else(|| {
+        let id = entry.name().map_err(|_| {
             MsError::ValidationFailed("Committed archive skill ID is not UTF-8".to_string())
         })?;
         if ctx.git.skill_path(id).is_none() {
