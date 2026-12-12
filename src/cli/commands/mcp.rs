@@ -799,6 +799,25 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "cross_project".into(),
+            description: "Find repeated patterns across distinct CASS workspaces. The summary reads metadata only. Patterns and gaps inspect eligible sessions, omit excerpts, and provide exact source selections for build. Gaps exclude matches to active indexed skills.".into(),
+            input_schema: serde_json::json!({
+                "type":"object","additionalProperties":false,
+                "properties":{
+                    "view":{"type":"string","enum":["summary","patterns","gaps"],"default":"summary"},
+                    "query":{"type":"string","minLength":1,"default":"*"},
+                    "limit":{"type":"integer","minimum":1,"maximum":10000,"description":"Maximum distinct sources. Defaults to 1000 for summary and 200 for mining."},
+                    "include_unknown":{"type":"boolean","default":false},
+                    "top":{"type":"integer","minimum":0,"default":20,"description":"Maximum returned rows, or 0 for all"},
+                    "min_sessions":{"type":"integer","minimum":1,"default":1,"description":"Summary only, per project"},
+                    "min_occurrences":{"type":"integer","minimum":1,"default":2,"description":"Patterns and gaps only, distinct sources per pattern"},
+                    "min_projects":{"type":"integer","minimum":1,"default":2,"description":"Patterns and gaps only"},
+                    "search_limit":{"type":"integer","minimum":1,"default":3,"description":"Gaps only, initial search results per pattern"},
+                    "min_score":{"type":"number","minimum":0,"default":0,"description":"Gaps only, minimum BM25 score for coverage"}
+                }
+            }),
+        },
+        Tool {
             name: "build".into(),
             description: "Mine CASS sessions, publish a new skill and index it. Pass a query or coverage suggestion's build_arguments. For interrupted MCP builds pass only resume and an optional new time budget. Uses server configuration, session marks, redaction and injection filtering.".into(),
             input_schema: serde_json::json!({
@@ -2033,6 +2052,7 @@ fn handle_tools_call(
         "show" => handle_tool_show(ctx, &arguments),
         "version_history" => handle_tool_version_history(ctx, &arguments),
         "coverage" => handle_tool_coverage(ctx, &arguments),
+        "cross_project" => handle_tool_cross_project(ctx, &arguments),
         "build" => handle_tool_build(ctx, &arguments),
         "build_status" => handle_tool_build_status(ctx, &arguments),
         "version_diff" => handle_tool_version_diff(ctx, &arguments),
@@ -2772,6 +2792,105 @@ fn handle_tool_coverage(ctx: &AppContext, input: &Value) -> Result<ToolResult> {
         result.is_error = Some(true);
     }
     Ok(result)
+}
+
+#[derive(Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+enum ProjectView {
+    #[default]
+    Summary,
+    Patterns,
+    Gaps,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrossProjectToolArgs {
+    #[serde(default)]
+    view: ProjectView,
+    query: Option<String>,
+    limit: Option<usize>,
+    top: Option<usize>,
+    #[serde(default)]
+    include_unknown: bool,
+    min_sessions: Option<usize>,
+    min_occurrences: Option<usize>,
+    min_projects: Option<usize>,
+    search_limit: Option<usize>,
+    min_score: Option<f32>,
+}
+
+fn handle_tool_cross_project(ctx: &AppContext, input: &Value) -> Result<ToolResult> {
+    use super::cross_project::{
+        CrossProjectCommand, CrossProjectGapsArgs, CrossProjectPatternsArgs,
+        CrossProjectSummaryArgs, analysis_json,
+    };
+    let args: CrossProjectToolArgs = serde_json::from_value(input.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid cross_project parameters: {err}"))
+    })?;
+    let summary = args.view == ProjectView::Summary;
+    let query = args.query.unwrap_or_else(|| "*".into());
+    let limit = args.limit.unwrap_or(if summary { 1000 } else { 200 });
+    let top = args.top.unwrap_or(20);
+    let include_unknown = args.include_unknown;
+    if query.trim().is_empty()
+        || query.chars().any(char::is_control)
+        || !(1..=10_000).contains(&limit)
+        || args.min_sessions == Some(0)
+        || args.min_occurrences == Some(0)
+        || args.min_projects == Some(0)
+        || args.search_limit == Some(0)
+        || args
+            .min_score
+            .is_some_and(|score| !score.is_finite() || score < 0.0)
+    {
+        return Err(MsError::ValidationFailed(
+            "Use a nonempty query, limit from 1 to 10000, positive thresholds and a finite nonnegative score".into(),
+        ));
+    }
+    if (summary && (args.min_occurrences.is_some() || args.min_projects.is_some()))
+        || (!summary && args.min_sessions.is_some())
+        || (args.view != ProjectView::Gaps
+            && (args.search_limit.is_some() || args.min_score.is_some()))
+    {
+        return Err(MsError::ValidationFailed(
+            "min_sessions is for summary, min_projects and min_occurrences are for patterns or gaps, and score and search thresholds require gaps".into(),
+        ));
+    }
+    let min_occurrences = args.min_occurrences.unwrap_or(2);
+    let min_projects = args.min_projects.unwrap_or(2);
+    let command = match args.view {
+        ProjectView::Summary => CrossProjectCommand::Summary(CrossProjectSummaryArgs {
+            query,
+            limit,
+            top,
+            include_unknown,
+            min_sessions: args.min_sessions.unwrap_or(1),
+            cass_path: None,
+        }),
+        ProjectView::Patterns => CrossProjectCommand::Patterns(CrossProjectPatternsArgs {
+            query,
+            limit,
+            top,
+            include_unknown,
+            min_occurrences,
+            min_projects,
+            cass_path: None,
+        }),
+        ProjectView::Gaps => CrossProjectCommand::Gaps(CrossProjectGapsArgs {
+            query,
+            limit,
+            top,
+            include_unknown,
+            min_occurrences,
+            min_projects,
+            cass_path: None,
+            search_limit: args.search_limit.unwrap_or(3),
+            min_score: args.min_score.unwrap_or(0.0),
+        }),
+    };
+    let report = analysis_json(ctx, &command)?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
 fn handle_tool_build(ctx: &AppContext, args: &Value) -> Result<ToolResult> {

@@ -136,14 +136,60 @@ pub struct CrossProjectGapsArgs {
 }
 
 pub fn run(ctx: &AppContext, args: &CrossProjectArgs) -> Result<()> {
-    match &args.command {
-        CrossProjectCommand::Summary(summary) => run_summary(ctx, summary),
-        CrossProjectCommand::Patterns(patterns) => run_patterns(ctx, patterns),
-        CrossProjectCommand::Gaps(gaps) => run_gaps(ctx, gaps),
+    let report = analyze(ctx, &args.command)?;
+    if ctx.output_format != OutputFormat::Human {
+        return emit_json(&report);
+    }
+    match report {
+        Analysis::Summary(summary) if summary.total_sessions == 0 => {
+            println!("{}", "No sessions matched the query.".dimmed());
+        }
+        Analysis::Summary(summary) => print_summary(&summary),
+        Analysis::Patterns(patterns) => print_patterns(&patterns),
+        Analysis::Gaps(gaps) => print_gaps(&gaps),
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Analysis {
+    Summary(CrossProjectReport),
+    Patterns(CrossProjectPatternsReport),
+    Gaps(CrossProjectGapsReport),
+}
+
+fn analyze(ctx: &AppContext, command: &CrossProjectCommand) -> Result<Analysis> {
+    match command {
+        CrossProjectCommand::Summary(args) => summary_report(ctx, args).map(Analysis::Summary),
+        CrossProjectCommand::Patterns(args) => patterns_report(ctx, args).map(Analysis::Patterns),
+        CrossProjectCommand::Gaps(args) => gaps_report(ctx, args).map(Analysis::Gaps),
     }
 }
 
-fn run_summary(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<()> {
+/// Return actionable selections without sending examples from transcripts or
+/// server-local shell arguments to an agent.
+pub(super) fn analysis_json(
+    ctx: &AppContext,
+    command: &CrossProjectCommand,
+) -> Result<serde_json::Value> {
+    let mut report = analyze(ctx, command)?;
+    let prepare = |pattern: &mut PatternSummary| {
+        pattern.example = None;
+        pattern.build_argv.clear();
+    };
+    match &mut report {
+        Analysis::Summary(_) => {}
+        Analysis::Patterns(report) => report.patterns.iter_mut().for_each(prepare),
+        Analysis::Gaps(report) => report
+            .gaps
+            .iter_mut()
+            .for_each(|gap| prepare(&mut gap.pattern)),
+    }
+    Ok(serde_json::to_value(report)?)
+}
+
+fn summary_report(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<CrossProjectReport> {
     if args.limit == 0 {
         return Err(MsError::ValidationFailed(
             "limit must be greater than 0".to_string(),
@@ -160,21 +206,6 @@ fn run_summary(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<()> {
 
     let marks = load_session_marks(&ctx.ms_root)?;
     let sources = collect_sources(&cass, &args.query, args.limit, &marks)?;
-    if sources.is_empty() {
-        if ctx.output_format != OutputFormat::Human {
-            let report = CrossProjectReport {
-                query: args.query.clone(),
-                total_sessions: 0,
-                total_projects: 0,
-                projects: Vec::new(),
-            };
-            return emit_json(&report);
-        }
-
-        println!("{}", "No sessions matched the query.".dimmed());
-        return Ok(());
-    }
-
     let mut aggregates: HashMap<String, ProjectAggregate> = HashMap::new();
     for source in sources {
         if source.is_ignored(&marks) {
@@ -223,22 +254,18 @@ fn run_summary(ctx: &AppContext, args: &CrossProjectSummaryArgs) -> Result<()> {
         projects.truncate(args.top);
     }
 
-    let report = CrossProjectReport {
+    Ok(CrossProjectReport {
         query: args.query.clone(),
         total_sessions,
         total_projects: projects.len(),
         projects,
-    };
-
-    if ctx.output_format != OutputFormat::Human {
-        return emit_json(&report);
-    }
-
-    print_summary(&report);
-    Ok(())
+    })
 }
 
-fn run_patterns(ctx: &AppContext, args: &CrossProjectPatternsArgs) -> Result<()> {
+fn patterns_report(
+    ctx: &AppContext,
+    args: &CrossProjectPatternsArgs,
+) -> Result<CrossProjectPatternsReport> {
     if args.limit == 0 {
         return Err(MsError::ValidationFailed(
             "limit must be greater than 0".to_string(),
@@ -264,21 +291,14 @@ fn run_patterns(ctx: &AppContext, args: &CrossProjectPatternsArgs) -> Result<()>
         patterns.truncate(args.top);
     }
 
-    let report = CrossProjectPatternsReport {
+    Ok(CrossProjectPatternsReport {
         query: args.query.clone(),
         scanned_sessions: scanned,
         patterns,
-    };
-
-    if ctx.output_format != OutputFormat::Human {
-        return emit_json(&report);
-    }
-
-    print_patterns(&report);
-    Ok(())
+    })
 }
 
-fn run_gaps(ctx: &AppContext, args: &CrossProjectGapsArgs) -> Result<()> {
+fn gaps_report(ctx: &AppContext, args: &CrossProjectGapsArgs) -> Result<CrossProjectGapsReport> {
     if args.limit == 0 {
         return Err(MsError::ValidationFailed(
             "limit must be greater than 0".to_string(),
@@ -324,18 +344,11 @@ fn run_gaps(ctx: &AppContext, args: &CrossProjectGapsArgs) -> Result<()> {
         }
     }
 
-    let report = CrossProjectGapsReport {
+    Ok(CrossProjectGapsReport {
         query: args.query.clone(),
         scanned_sessions: scanned,
         gaps,
-    };
-
-    if ctx.output_format != OutputFormat::Human {
-        return emit_json(&report);
-    }
-
-    print_gaps(&report);
-    Ok(())
+    })
 }
 
 fn print_summary(report: &CrossProjectReport) {
@@ -615,6 +628,8 @@ fn collect_pattern_aggregates(
     }
 
     let mut aggregates: HashMap<String, PatternAggregate> = HashMap::new();
+    let mut recipes = crate::cass::mining::SharedRecipeCollector::default();
+    let mut projects_by_path = HashMap::new();
     let mut scanned = 0usize;
 
     for source in sources {
@@ -637,29 +652,27 @@ fn collect_pattern_aggregates(
         scanned += 1;
         let patterns = extract_from_session(&session)
             .map_err(|err| MsError::MiningFailed(format!("extract patterns: {err}")))?;
-
+        projects_by_path.insert(source.matched.path.clone(), project.clone());
+        recipes.observe(&source.matched.path, &session, &patterns);
         for pattern in patterns.into_iter().filter(|p| p.taint_label.is_none()) {
-            // Cross-project command patterns can vary in their targets, e.g.
-            // kubectl rollout status deploy/api vs deploy/worker. Preserve
-            // distinct operations and never use truncated UI labels as keys.
-            let key = match &pattern.pattern_type {
-                PatternType::CommandPattern { commands, .. } => {
-                    serde_json::to_string(&command_names(commands, usize::MAX))?
-                }
-                other => semantic_pattern_key(other)?,
-            };
+            let key = pattern_id(&pattern)?;
             let entry = aggregates.entry(key).or_insert_with(|| {
                 PatternAggregate::new(pattern_label(&pattern), pattern.tags.clone())
             });
-
-            if !entry.source_paths.insert(source.matched.path.clone()) {
-                continue;
-            }
-            entry.confidence_sum += f64::from(pattern.confidence);
-            *entry.projects.entry(project.clone()).or_insert(0) += 1;
-
-            if entry.example.is_none() {
-                entry.example = pattern_example(&pattern);
+            entry.record(&source.matched.path, &project, &pattern);
+        }
+    }
+    // Only retain compact command histories between exports. A recipe has one
+    // citation per step, but one vote per distinct transcript. Keep confirmed
+    // sequences separate from operation groups that lack terminal results.
+    for pattern in recipes.finish()? {
+        let key = pattern_id(&pattern)?;
+        let entry = aggregates.entry(key).or_insert_with(|| {
+            PatternAggregate::new(pattern_label(&pattern), pattern.tags.clone())
+        });
+        for reference in &pattern.evidence {
+            if let Some(project) = projects_by_path.get(&reference.session_id) {
+                entry.record(&reference.session_id, project, &pattern);
             }
         }
     }
@@ -667,9 +680,35 @@ fn collect_pattern_aggregates(
     Ok((aggregates, scanned))
 }
 
+pub(super) fn pattern_id(pattern: &ExtractedPattern) -> Result<String> {
+    // Recipes require an exact sequence. Ordinary command patterns may vary
+    // in their targets (e.g. kubectl rollout status deploy/api vs deploy/web).
+    // Never use truncated UI labels as keys.
+    let key = match &pattern.pattern_type {
+        kind if pattern.tags.iter().any(|tag| tag == "shared-recipe") => {
+            format!("recipe:{}", semantic_pattern_key(kind)?)
+        }
+        PatternType::CommandPattern { commands, .. } => {
+            serde_json::to_string(&command_names(commands, usize::MAX))?
+        }
+        other => semantic_pattern_key(other)?,
+    };
+    Ok(format!(
+        "pattern_{}",
+        hex::encode(Sha256::digest(key.as_bytes()))
+    ))
+}
+
 fn pattern_label(pattern: &ExtractedPattern) -> String {
     match &pattern.pattern_type {
         PatternType::CommandPattern { commands, .. } => {
+            if pattern.tags.iter().any(|tag| tag == "shared-recipe") {
+                let steps = commands
+                    .iter()
+                    .flat_map(|command| command_names(std::slice::from_ref(command), 1))
+                    .collect::<Vec<_>>();
+                return format!("Recipe: {}", steps.join(" → "));
+            }
             let names = command_names(commands, 3);
             if names.is_empty() {
                 "Command pattern".to_string()
@@ -984,6 +1023,16 @@ struct PatternAggregate {
 }
 
 impl PatternAggregate {
+    fn record(&mut self, path: &str, project: &str, pattern: &ExtractedPattern) {
+        if self.source_paths.insert(path.to_owned()) {
+            self.confidence_sum += f64::from(pattern.confidence);
+            *self.projects.entry(project.to_owned()).or_default() += 1;
+            if self.example.is_none() {
+                self.example = pattern_example(pattern);
+            }
+        }
+    }
+
     fn new(label: String, tags: Vec<String>) -> Self {
         Self {
             label,
@@ -998,7 +1047,7 @@ impl PatternAggregate {
     fn into_summary(
         self,
         ctx: &AppContext,
-        key: &str,
+        pattern_id: &str,
         cass_override: Option<&Path>,
     ) -> Result<PatternSummary> {
         let mut projects: Vec<ProjectCount> = self
@@ -1014,12 +1063,13 @@ impl PatternAggregate {
 
         let source_paths: Vec<_> = self.source_paths.into_iter().collect();
         let occurrences = source_paths.len();
-        let digest = hex::encode(Sha256::digest(key.as_bytes()));
+        let digest = pattern_id.trim_start_matches("pattern_");
         let id = format!("cross-project-{}", &digest[..16]);
         let build_argv = exact_build_argv(ctx, &self.label, &id, &source_paths, cass_override)?;
+        let build_arguments = build_arguments(&self.label, &id, &source_paths, cass_override);
         let defaults = super::build::QualityGates::default();
         Ok(PatternSummary {
-            pattern_id: format!("pattern_{digest}"),
+            pattern_id: pattern_id.to_owned(),
             label: self.label,
             occurrences,
             projects,
@@ -1028,6 +1078,7 @@ impl PatternAggregate {
             tags: self.tags,
             source_paths,
             build_argv,
+            build_arguments,
             build_requirements: BuildRequirements {
                 min_sessions: defaults.min_sessions,
                 min_patterns: defaults.min_patterns,
@@ -1068,10 +1119,14 @@ struct PatternSummary {
     occurrences: usize,
     projects: Vec<ProjectCount>,
     avg_confidence: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     example: Option<String>,
     tags: Vec<String>,
     source_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     build_argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_arguments: Option<serde_json::Value>,
     build_requirements: BuildRequirements,
 }
 
@@ -1766,6 +1821,25 @@ fn build_opportunities(
     gaps
 }
 
+/// Only a server-configured catalog can be replayed through MCP.
+fn build_arguments(
+    topic: &str,
+    id: &str,
+    sources: &[String],
+    cass_override: Option<&Path>,
+) -> Option<serde_json::Value> {
+    let valid = |s: &str| !s.trim().is_empty() && !s.chars().any(char::is_control);
+    (cass_override.is_none()
+        && (1..=10_000).contains(&sources.len())
+        && valid(topic)
+        && sources.iter().all(|source| valid(source)))
+    .then(|| {
+        serde_json::json!({
+            "query": topic, "name": id, "tags": [topic], "source_paths": sources,
+        })
+    })
+}
+
 fn report_build_opportunities(
     ctx: &AppContext,
     args: &CoverageArgs,
@@ -1799,13 +1873,8 @@ fn report_build_opportunities(
                 &item.source_paths,
                 cass_override,
             )?);
-            // An explicit CLI executable cannot be replayed through the server.
-            if cass_override.is_none() && item.source_paths.len() <= 10_000 {
-                item.build_arguments = Some(serde_json::json!({
-                    "query": item.topic, "name": id, "tags": [&item.topic],
-                    "source_paths": item.source_paths,
-                }));
-            }
+            item.build_arguments =
+                build_arguments(&item.topic, &id, &item.source_paths, cass_override);
         }
     }
     Ok(CoverageOutput::Opportunities {

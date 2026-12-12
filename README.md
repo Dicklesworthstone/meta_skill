@@ -934,6 +934,17 @@ a `build_argv` array and the default build requirements. Check
 other patterns from the same selected transcripts. Retired skills do not
 count as coverage.
 
+The MCP `cross_project` tool provides the same three views. Start with
+`{"view":"summary"}` for a metadata scan or
+`{"view":"gaps","min_projects":2,"top":5}` to inspect eligible transcripts.
+The `patterns` and `gaps` views report shared command sequences even when
+each project has different setup steps. A recipe needs successful results
+for each step in at least two distinct transcripts. Repeated hits in one
+transcript count once. The miner considers sequences of two to eight steps
+and retains up to 32 non-overlapping recipes, prioritizing broader support.
+MCP omits transcript examples and local shell arguments. Use a returned
+`build_arguments` object with the `build` tool to publish from that selection.
+
 `ms coverage gaps` lists topics with eligible CASS sessions and no active indexed
 skill carrying the topic tag. `ms --robot coverage suggest` ranks them by distinct
 eligible sessions, breaking ties by exemplary sessions and then topic. It returns

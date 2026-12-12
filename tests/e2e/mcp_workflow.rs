@@ -34,9 +34,18 @@ mod mining {
 case "$1" in
     --version) echo 'cass 0.9.0' ;;
     search)
+        if test -f projects.json; then cat projects.json; exit 0; fi
         echo '{"hits":[{"source_path":"/sessions/alpha.jsonl","workspace":"/projects/release-engineering"},{"source_path":"/sessions/alpha.jsonl","session_id":"alias","workspace":"/projects/release-engineering"},{"source_path":"/sessions/skipped.jsonl","workspace":"/projects/release-engineering"}],"_meta":{"next_cursor":null}}' ;;
     export)
         echo "$2" >> exports
+        if test -f projects.json; then
+            case "$2" in
+                /sessions/alpha.jsonl) cat alpha.json ;;
+                /sessions/beta.jsonl) cat beta.json ;;
+                *) exit 4 ;;
+            esac
+            exit $?
+        fi
         test "$2" = /sessions/alpha.jsonl || exit 4
         if test -f delay-first-export && test ! -f retried; then
             touch retried
@@ -273,6 +282,99 @@ esac
             assert_eq!(report["recorded"], recorded);
             assert_eq!(report["replayed"], replayed);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cross_project_recipes_select_sources_and_observe_publication() -> Result<()> {
+        let mut fixture = E2EFixture::new("mcp_cross_project");
+        let mut client = server(&mut fixture)?;
+        fs::write(
+            fixture.root.join("projects.json"),
+            serde_json::to_vec(&json!({
+                "hits":[
+                    {"source_path":"/sessions/alpha.jsonl","workspace":"/projects/alpha"},
+                    {"source_path":"/sessions/alpha.jsonl","workspace":"/projects/alpha"},
+                    {"source_path":"/sessions/beta.jsonl","workspace":"/projects/beta"},
+                    {"source_path":"/sessions/skipped.jsonl","workspace":"/projects/skipped"}
+                ], "_meta":{"next_cursor":null}
+            }))?,
+        )?;
+        for (file, setup) in [("alpha.json", "git status"), ("beta.json", "pwd")] {
+            let mut turns = Vec::new();
+            for (index, command) in [setup, "cargo fmt --check", "cargo test --workspace"]
+                .iter()
+                .enumerate()
+            {
+                let id = format!("call-{index}");
+                turns.push(json!({"role":"assistant","tool_calls":[{"name":"Bash","id":id,"arguments":{"command":command}}]}));
+                turns.push(json!({"role":"tool","tool_results":[{"tool_call_id":id,"content":"Exit code: 0\nprivate report"}]}));
+            }
+            fs::write(fixture.root.join(file), serde_json::to_vec(&turns)?)?;
+        }
+        for bad in [
+            json!({"view":"gaps","cass_path":"external"}),
+            json!({"view":"patterns","min_projects":0}),
+            json!({"view":"summary","min_occurrences":1}),
+            json!({"view":"gaps","limit":0}),
+            json!({"view":"gaps","min_score":-1}),
+        ] {
+            assert!(client.call_tool("cross_project", bad)?.tool_is_error());
+        }
+        let summary = client.call_tool("cross_project", json!({}))?;
+        assert!(!summary.tool_is_error(), "{}", summary.raw);
+        let report: Value = serde_json::from_str(summary.tool_text().unwrap())?;
+        assert_eq!(report["total_projects"], 2);
+        assert_eq!(report["total_sessions"], 2);
+        assert!(!fixture.root.join("exports").exists());
+        let mut build = Value::Null;
+        let mut id = Value::Null;
+        for view in ["patterns", "gaps"] {
+            let response = client.call_tool("cross_project", json!({"view":view}))?;
+            assert!(!response.tool_is_error(), "{}", response.raw);
+            assert!(!response.raw.contains("private report"));
+            let report: Value = serde_json::from_str(response.tool_text().unwrap())?;
+            assert_eq!(report["scanned_sessions"], 2);
+            let recipe = report[view]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["label"] == "Recipe: cargo fmt → cargo test")
+                .unwrap_or_else(|| panic!("missing recipe in {report}"));
+            assert_eq!(recipe["occurrences"], 2);
+            assert_eq!(recipe["projects"].as_array().unwrap().len(), 2);
+            assert!(recipe.get("example").is_none());
+            assert!(recipe.get("build_argv").is_none());
+            assert_eq!(
+                recipe["build_arguments"]["source_paths"],
+                json!(["/sessions/alpha.jsonl", "/sessions/beta.jsonl"])
+            );
+            if view == "patterns" {
+                build = recipe["build_arguments"].clone();
+                id = recipe["pattern_id"].clone();
+            } else {
+                assert_eq!(recipe["build_arguments"], build);
+                assert_eq!(recipe["pattern_id"], id);
+            }
+        }
+        build["min_sessions"] = json!(2);
+        build["min_patterns"] = json!(1);
+        build["min_confidence"] = json!(0.1);
+        build["min_session_quality"] = json!(0.0);
+        let result = client.call_tool("build", build)?;
+        assert!(!result.tool_is_error(), "{}", result.raw);
+        let built: Value = serde_json::from_str(result.tool_text().unwrap())?;
+        assert_eq!(built["sessions_used"], 2);
+        let after = client.call_tool("cross_project", json!({"view":"gaps"}))?;
+        assert!(!after.tool_is_error(), "{}", after.raw);
+        let report: Value = serde_json::from_str(after.tool_text().unwrap())?;
+        assert!(
+            !report["gaps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|gap| gap["pattern_id"] == id)
+        );
         Ok(())
     }
 
