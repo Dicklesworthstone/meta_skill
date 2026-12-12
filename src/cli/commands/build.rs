@@ -3121,12 +3121,12 @@ fn run_auto_session_inner(
         // Refinement can time out after aggregation has been checkpointed.
         // Corroboration is not idempotent: always rebuild from the immutable
         // per-session observations so resume cannot increase confidence again.
-        saved.patterns = crate::cass::mining::aggregate_patterns(
+        saved.patterns = crate::cass::mining::aggregate_session_patterns(
             saved
                 .sources
                 .iter()
-                .flat_map(|source| source.patterns.iter().cloned())
-                .collect(),
+                .map(|source| (&source.session, source.patterns.as_slice())),
+            deadline,
         )?;
         if saved.patterns.is_empty() {
             save_auto_failure(ctx, session, saved, "No patterns extracted from sessions")?;
