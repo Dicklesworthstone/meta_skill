@@ -110,6 +110,9 @@ pub struct CognitiveMove {
 /// Evidence supporting a cognitive move
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveEvidence {
+    /// Captured at selection time, while the filtered source is still available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
     /// Session ID where found
     pub session_id: String,
     /// Message indices containing the evidence
@@ -202,6 +205,7 @@ impl SelectedSession {
 
     pub(crate) fn evidence_for(&self, msg: &SessionMessage) -> MoveEvidence {
         MoveEvidence {
+            source_hash: super::provenance::message_hash(std::slice::from_ref(msg)),
             session_id: self.session.id.clone(),
             message_indices: vec![msg.index],
             excerpt: guided_message_excerpt(msg),
@@ -330,6 +334,8 @@ impl BrennerSkillDraft {
 /// CASS location supporting a reviewed excerpt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSource {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
     pub session_id: String,
     pub message_range: (u32, u32),
 }
@@ -344,6 +350,7 @@ impl RuleSource {
         let first = u32::try_from(*evidence.message_indices.iter().min()?).ok()?;
         let last = u32::try_from(*evidence.message_indices.iter().max()?).ok()?;
         Some(Self {
+            source_hash: evidence.source_hash.clone(),
             session_id: evidence.session_id.clone(),
             message_range: (first, last),
         })
@@ -2405,6 +2412,7 @@ mod tests {
                 description: "Run staging smoke checks before deploying.".into(),
                 evidence: vec!["Staging checks caught the regression before deployment.".into()],
                 source: Some(RuleSource {
+                    source_hash: None,
                     session_id: "source-session".into(),
                     message_range: (4, 4),
                 }),
@@ -2754,6 +2762,7 @@ mod tests {
             tag,
             description: id.to_string(),
             evidence: MoveEvidence {
+                source_hash: None,
                 session_id: "source".into(),
                 message_indices: vec![5],
                 excerpt: "Source excerpt".into(),
@@ -2843,6 +2852,7 @@ mod tests {
             tag: CognitiveMoveTag::InnerTruth,
             description: "Check error context".to_string(),
             evidence: MoveEvidence {
+                source_hash: None,
                 session_id: "s1".to_string(),
                 message_indices: vec![0],
                 excerpt: "context excerpt".to_string(),

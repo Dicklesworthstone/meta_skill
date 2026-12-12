@@ -1101,6 +1101,7 @@ mod tests {
             tag,
             description: format!("Move {id}"),
             evidence: MoveEvidence {
+                source_hash: None,
                 session_id: "sess-1".to_string(),
                 message_indices: vec![0],
                 excerpt: "Evidence excerpt".to_string(),

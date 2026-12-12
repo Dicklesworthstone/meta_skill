@@ -690,6 +690,7 @@ fn guided_completion_keeps_deferred_candidates_after_checkpoint_removal() -> Res
             tag: CognitiveMoveTag::InnerTruth,
             description: description.into(),
             evidence: MoveEvidence {
+                source_hash: None,
                 session_id: "guided-source".into(),
                 message_indices: vec![0],
                 excerpt: "Verify source references before publication.".into(),

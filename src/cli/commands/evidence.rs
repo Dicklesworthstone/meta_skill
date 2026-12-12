@@ -125,7 +125,12 @@ pub fn run(ctx: &AppContext, args: &EvidenceArgs) -> Result<()> {
 /// the same snapshot and use the same normalized message indices as mining.
 struct EvidenceHydrator {
     client: crate::cass::CassClient,
-    sessions: HashMap<String, crate::cass::Session>,
+    sessions: HashMap<String, HydratedSession>,
+}
+
+struct HydratedSession {
+    source: crate::cass::Session,
+    filtered: Option<crate::cass::Session>,
 }
 
 impl EvidenceHydrator {
@@ -147,9 +152,32 @@ impl EvidenceHydrator {
                 let session = self
                     .client
                     .resolve_session_reference(&reference.session_id)?;
-                self.sessions.insert(reference.session_id.clone(), session);
+                self.sessions.insert(
+                    reference.session_id.clone(),
+                    HydratedSession {
+                        source: crate::cass::mining::without_tainted_messages(&session, true),
+                        filtered: None,
+                    },
+                );
             }
-            let session = &self.sessions[&reference.session_id];
+            let cached = self
+                .sessions
+                .get_mut(&reference.session_id)
+                .expect("resolved source");
+            if let Some(expected) = &reference.source_hash {
+                let view = cached
+                    .filtered
+                    .get_or_insert_with(|| crate::cass::provenance::evidence_view(&cached.source));
+                if crate::cass::provenance::range_hash(view, reference.message_range)
+                    .is_none_or(|actual| !actual.eq_ignore_ascii_case(expected))
+                {
+                    return Err(MsError::ValidationFailed(format!(
+                        "CASS source changed for {:?} messages {}–{}. Run ms evidence verify before relying on this citation.",
+                        reference.session_id, reference.message_range.0, reference.message_range.1
+                    )));
+                }
+            }
+            let session = &cached.source;
             let selected = session.expand_messages(
                 reference.message_range.0 as usize,
                 reference.message_range.1 as usize,
@@ -644,6 +672,7 @@ mod tests {
             confidence,
             level: EvidenceLevel::Excerpt,
             snippet_hash: "abcdef1234567890abcdef".to_string(),
+            source_hash: None,
             excerpt: Some("Example excerpt content".to_string()),
         }
     }

@@ -888,6 +888,7 @@ fn prepare_publication(
             session_id: reference.session_id.clone(),
             message_range: (first, last),
             snippet_hash: hash,
+            source_hash: None,
             level: if excerpt.is_some() {
                 EvidenceLevel::Excerpt
             } else {

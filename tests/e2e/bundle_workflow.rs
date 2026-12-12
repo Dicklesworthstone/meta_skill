@@ -823,6 +823,7 @@ fn test_archive_bundle_preserves_companions_evidence_and_publishes_updates() -> 
                 session_id: "original-session".into(),
                 message_range: (2, 4),
                 snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                source_hash: None,
                 level: EvidenceLevel::Excerpt,
                 excerpt: Some(excerpt.into()),
                 confidence: 0.9,

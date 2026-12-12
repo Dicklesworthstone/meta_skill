@@ -986,6 +986,7 @@ mod tests {
                 session_id: format!("session-{id}"),
                 message_range: (1, 2),
                 snippet_hash: "pointer-hash".into(),
+                source_hash: None,
                 excerpt: None,
                 level: EvidenceLevel::Pointer,
                 confidence: 0.8,

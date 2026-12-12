@@ -27,6 +27,7 @@ fn export_from_source_message_and_narrow_back_to_one_rule() -> Result<()> {
                 confidence: 0.75,
                 level: EvidenceLevel::Excerpt,
                 snippet_hash: format!("{skill}-{rule}-fingerprint"),
+                source_hash: None,
                 excerpt: Some("private cached excerpt".into()),
             };
             db.upsert_evidence(skill, rule, &[citation], &EvidenceCoverage::default())?;

@@ -1268,6 +1268,7 @@ mod tests {
                     session_id: "source-session".into(),
                     message_range: (12, 15),
                     snippet_hash: "snippet-hash".into(),
+                    source_hash: None,
                     excerpt: None,
                     level: EvidenceLevel::Pointer,
                     confidence: 0.9,

@@ -808,6 +808,7 @@ impl CmBuildContext {
                     tag: CognitiveMoveTag::InnerTruth,
                     description: seed.content(),
                     evidence: MoveEvidence {
+                        source_hash: None,
                         session_id: String::new(),
                         message_indices: Vec::new(),
                         excerpt: format!(
@@ -2270,6 +2271,7 @@ fn guided_evidence_index(
             refs.push(crate::core::EvidenceRef {
                 session_id: source.session_id.clone(),
                 message_range: source.message_range,
+                source_hash: source.source_hash.clone(),
                 snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
                 excerpt: Some(excerpt.clone()),
                 level: crate::core::EvidenceLevel::Excerpt,
@@ -3552,6 +3554,7 @@ fn append_build_antipatterns(
             refs.push(crate::core::EvidenceRef {
                 session_id: source.id.clone(),
                 message_range: (*first as u32, *last as u32),
+                source_hash: None,
                 snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
                 level: if excerpt.is_empty() {
                     crate::core::EvidenceLevel::Pointer
@@ -3613,6 +3616,7 @@ fn append_build_antipatterns(
                 session_id: source.session.id.clone(),
                 message_range: (0, (source.session.messages.len() - 1) as u32),
                 snippet_hash: source.session.content_hash.clone(),
+                source_hash: None,
                 level: crate::core::EvidenceLevel::Pointer,
                 excerpt: None,
                 confidence: 0.5,
@@ -3792,6 +3796,7 @@ fn assemble_auto_build(
                 session_id: evidence.session_id.clone(),
                 message_range: (first, last),
                 snippet_hash: hash,
+                source_hash: None,
                 level: if excerpt.is_some() {
                     crate::core::EvidenceLevel::Excerpt
                 } else {
@@ -3811,6 +3816,37 @@ fn assemble_auto_build(
         }
     }
     rules.extend(antipattern_evidence);
+    // Fingerprint the frozen inputs, never a fresh export that might have
+    // changed during a review or while a checkpoint was suspended. References
+    // to external corroborating sessions have no frozen source here.
+    let mut by_source =
+        std::collections::HashMap::<String, Vec<&mut crate::core::EvidenceRef>>::new();
+    for reference in rules.values_mut().flatten() {
+        by_source
+            .entry(reference.session_id.clone())
+            .or_default()
+            .push(reference);
+    }
+    for source in saved
+        .sources
+        .iter()
+        .map(|s| &s.session)
+        .chain(saved.counterexamples.iter().map(|s| &s.session))
+    {
+        if let Some(references) = by_source.remove(source.id.as_str()) {
+            let sanitized;
+            let view = if args.no_redact || args.no_injection_filter {
+                sanitized = crate::cass::provenance::evidence_view(source);
+                &sanitized
+            } else {
+                source
+            };
+            for reference in references {
+                reference.source_hash =
+                    crate::cass::provenance::range_hash(view, reference.message_range);
+            }
+        }
+    }
     let total_rules = rules.len();
     let total_confidence: f32 = rules
         .values()

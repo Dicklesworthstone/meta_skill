@@ -1,5 +1,4 @@
-//! Read-only verification of live CASS source locations. Cached excerpts may
-//! have been redacted or synthesized, so their hash is not a transcript hash.
+//! Read-only verification of live CASS source locations and recorded contents.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -16,6 +15,8 @@ use crate::error::{MsError, Result};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum CitationStatus {
+    Verified,
+    SourceChanged,
     Reachable,
     MissingSessionId,
     SessionNotFound,
@@ -29,7 +30,9 @@ enum CitationStatus {
 impl CitationStatus {
     fn description(self) -> &'static str {
         match self {
-            Self::Reachable => "source messages are reachable",
+            Self::Verified => "source messages match the recorded content",
+            Self::SourceChanged => "source messages no longer match the recorded content",
+            Self::Reachable => "source messages are reachable (no source hash recorded)",
             Self::MissingSessionId => "citation has no session ID",
             Self::SessionNotFound => "session ID was not found in the CASS index",
             Self::AmbiguousSession => "session ID matches several CASS paths",
@@ -46,6 +49,8 @@ struct CitationCheck {
     rule_id: String,
     session_id: String,
     message_range: (u32, u32),
+    #[serde(skip)]
+    expected_hash: Option<String>,
     status: CitationStatus,
 }
 
@@ -69,6 +74,7 @@ fn check_sources(index: &SkillEvidenceIndex, client: &CassClient) -> Vec<Citatio
                 rule_id: rule.clone(),
                 session_id: reference.session_id.clone(),
                 message_range: reference.message_range,
+                expected_hash: reference.source_hash.clone(),
                 status,
             });
         }
@@ -107,12 +113,31 @@ fn check_sources(index: &SkillEvidenceIndex, client: &CassClient) -> Vec<Citatio
     // transcript in memory and share its normalized positions among all rules.
     for (path, rows) in paths {
         if let Ok(session) = client.get_session(path) {
+            let filtered = rows
+                .iter()
+                .any(|&row| checks[row].expected_hash.is_some())
+                .then(|| crate::cass::provenance::evidence_view(&session));
+            let mut hashes = BTreeMap::new();
             for row in rows {
                 let check = &mut checks[row];
                 let (start, end) = check.message_range;
-                check.status = match session.messages.get(start as usize..=end as usize) {
-                    None => CitationStatus::InvalidRange,
-                    Some(messages)
+                let messages = session.messages.get(start as usize..=end as usize);
+                check.status = match (messages, check.expected_hash.as_deref(), filtered.as_ref()) {
+                    (None, _, _) => CitationStatus::InvalidRange,
+                    (Some(_), Some(expected), Some(view)) => {
+                        let actual = hashes.entry(check.message_range).or_insert_with(|| {
+                            crate::cass::provenance::range_hash(view, check.message_range)
+                        });
+                        if actual
+                            .as_deref()
+                            .is_some_and(|hash| hash.eq_ignore_ascii_case(expected))
+                        {
+                            CitationStatus::Verified
+                        } else {
+                            CitationStatus::SourceChanged
+                        }
+                    }
+                    (Some(messages), None, _)
                         if messages.iter().any(|msg| {
                             !msg.content.trim().is_empty()
                                 || !msg.tool_calls.is_empty()
@@ -121,7 +146,7 @@ fn check_sources(index: &SkillEvidenceIndex, client: &CassClient) -> Vec<Citatio
                     {
                         CitationStatus::Reachable
                     }
-                    Some(_) => CitationStatus::EmptyRange,
+                    _ => CitationStatus::EmptyRange,
                 };
             }
         }
@@ -137,6 +162,9 @@ pub(crate) struct EvidenceAudit {
     warnings: Vec<String>,
     checked: usize,
     reachable: usize,
+    verified: usize,
+    location_only: usize,
+    changed: usize,
     failed: usize,
     citations: Vec<CitationCheck>,
 }
@@ -168,10 +196,11 @@ pub(crate) fn audit(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result
         None => ctx.db.get_evidence(&skill_id)?,
     };
     let checks = check_sources(&index, &CassClient::from_context(ctx));
-    let reachable = checks
-        .iter()
-        .filter(|check| check.status == CitationStatus::Reachable)
-        .count();
+    let count = |status| checks.iter().filter(|check| check.status == status).count();
+    let verified = count(CitationStatus::Verified);
+    let location_only = count(CitationStatus::Reachable);
+    let changed = count(CitationStatus::SourceChanged);
+    let reachable = verified + location_only;
     let status = if checks.is_empty() {
         "no_evidence"
     } else if reachable == checks.len() {
@@ -186,6 +215,9 @@ pub(crate) fn audit(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result
         warnings: resolved.warnings,
         checked: checks.len(),
         reachable,
+        verified,
+        location_only,
+        changed,
         failed: checks.len() - reachable,
         citations: checks,
     })
@@ -204,8 +236,13 @@ pub(super) fn run(ctx: &AppContext, skill: &str, rule: Option<&str>) -> Result<(
             );
         } else {
             println!(
-                "{}: {}/{} live CASS citations reachable",
-                report.skill_id, report.reachable, report.checked
+                "{}: {}/{} live CASS citations passed ({} verified, {} location only, {} changed)",
+                report.skill_id,
+                report.reachable,
+                report.checked,
+                report.verified,
+                report.location_only,
+                report.changed
             );
             for check in &report.citations {
                 println!(

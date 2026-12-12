@@ -1310,6 +1310,7 @@ fn canonical_package(
                 session_id: "/sessions/rust-tests.jsonl".to_string(),
                 message_range: (3, 3),
                 snippet_hash: hex::encode(Sha256::digest(excerpt.as_bytes())),
+                source_hash: None,
                 excerpt: Some(excerpt.to_string()),
                 level: EvidenceLevel::Excerpt,
                 confidence: 0.8,

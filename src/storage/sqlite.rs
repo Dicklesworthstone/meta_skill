@@ -3514,6 +3514,7 @@ mod tests {
                 session_id: "sess-001".to_string(),
                 message_range: (5, 12),
                 snippet_hash: "hash-abc".to_string(),
+                source_hash: Some("a".repeat(64)),
                 excerpt: Some("Example code pattern".to_string()),
                 level: EvidenceLevel::Excerpt,
                 confidence: 0.85,
@@ -3522,6 +3523,7 @@ mod tests {
                 session_id: "sess-002".to_string(),
                 message_range: (20, 25),
                 snippet_hash: "hash-def".to_string(),
+                source_hash: None,
                 excerpt: None,
                 level: EvidenceLevel::Pointer,
                 confidence: 0.72,
@@ -3536,6 +3538,8 @@ mod tests {
 
         // Get evidence for specific rule
         let fetched = db.get_rule_evidence("test-skill", "rule-1").unwrap();
+        assert_eq!(fetched[0].source_hash, Some("a".repeat(64)));
+        assert!(fetched[1].source_hash.is_none());
         assert_eq!(fetched.len(), 2);
         assert_eq!(fetched[0].session_id, "sess-001");
         assert_eq!(fetched[0].message_range, (5, 12));
@@ -3592,6 +3596,7 @@ mod tests {
                 session_id: format!("sess-{:03}", i),
                 message_range: (i as u32 * 10, i as u32 * 10 + 5),
                 snippet_hash: format!("hash-{}", i),
+                source_hash: None,
                 excerpt: None,
                 level: EvidenceLevel::Pointer,
                 confidence: 0.7 + (i as f32 * 0.05),
@@ -3661,6 +3666,7 @@ mod tests {
             session_id: "sess-v1".to_string(),
             message_range: (1, 5),
             snippet_hash: "v1-hash".to_string(),
+            source_hash: None,
             excerpt: None,
             level: EvidenceLevel::Pointer,
             confidence: 0.6,
@@ -3675,6 +3681,7 @@ mod tests {
                 session_id: "sess-v2".to_string(),
                 message_range: (10, 20),
                 snippet_hash: "v2-hash".to_string(),
+                source_hash: None,
                 excerpt: Some("Updated excerpt".to_string()),
                 level: EvidenceLevel::Excerpt,
                 confidence: 0.9,
@@ -3683,6 +3690,7 @@ mod tests {
                 session_id: "sess-v2b".to_string(),
                 message_range: (30, 35),
                 snippet_hash: "v2b-hash".to_string(),
+                source_hash: None,
                 excerpt: None,
                 level: EvidenceLevel::Pointer,
                 confidence: 0.8,

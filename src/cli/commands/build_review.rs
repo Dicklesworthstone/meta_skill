@@ -575,6 +575,7 @@ mod tests {
         EvidenceRef {
             session_id: id.into(),
             message_range: (2, 4),
+            source_hash: None,
             snippet_hash: hex::encode(Sha256::digest(
                 excerpt.unwrap_or("source fingerprint").as_bytes(),
             )),

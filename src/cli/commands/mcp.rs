@@ -680,7 +680,7 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "evidence".to_string(),
-            description: "Inspect skill provenance and redacted excerpts, or verify live CASS source locations and return per-citation diagnostics.".to_string(),
+            description: "Inspect skill provenance and redacted excerpts, or check live CASS citations against their recorded content. References without a digest receive location-only checks.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -689,7 +689,7 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "enum": ["show", "verify"],
                         "default": "show",
-                        "description": "Show provenance or verify current source locations. Verify reports citation statuses and excludes transcript text."
+                        "description": "Show provenance or verify current sources. Verify reports per-citation statuses including source_changed and excludes transcript text."
                     },
                     "skill": {
                         "type": "string",

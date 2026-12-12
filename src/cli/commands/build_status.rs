@@ -643,6 +643,7 @@ mod tests {
                 description: "Run staging smoke checks before deployment.".into(),
                 evidence: vec!["Staging checks caught a regression before deployment.".into()],
                 source: Some(RuleSource {
+                    source_hash: None,
                     session_id: "source-session".into(),
                     message_range: (4, 4),
                 }),

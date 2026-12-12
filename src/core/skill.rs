@@ -1696,6 +1696,11 @@ pub struct EvidenceRef {
     pub message_range: (u32, u32),
     /// Hash of the snippet
     pub snippet_hash: String,
+    /// SHA-256 of the cited, safety-filtered CASS messages. Separate from
+    /// the snippet, which can be abbreviated or synthesized. Older evidence
+    /// can be located but has no recorded source content to compare against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
     /// Optional excerpt (may be redacted)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excerpt: Option<String>,

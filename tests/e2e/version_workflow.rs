@@ -52,6 +52,7 @@ fn write_evidence(path: &std::path::Path, spec: &SkillSpec, session: &str) -> Re
                 session_id: session.into(),
                 message_range: (2, 4),
                 snippet_hash: hex::encode(Sha256::digest(session.as_bytes())),
+                source_hash: None,
                 excerpt: None,
                 level: EvidenceLevel::Pointer,
                 confidence: 0.75,

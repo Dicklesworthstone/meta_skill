@@ -42,6 +42,7 @@ case "$1" in
             touch retried
             exec sleep 4
         fi
+        if test -f live-source.json; then cat live-source.json; exit 0; fi
         echo '[{"role":"assistant","content":"Check the workspace.","tool_calls":[{"id":"check","name":"Bash","arguments":{"command":"cargo test --workspace"}}]}]' ;;
     *) exit 3 ;;
 esac
@@ -130,6 +131,47 @@ echo '{"decision":"allow","reason":"test"}'
             fs::read_to_string(fixture.root.join("exports"))?,
             "/sessions/alpha.jsonl\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_mined_evidence_detects_replaced_command_in_the_same_turn() -> Result<()> {
+        let mut fixture = E2EFixture::new("mcp_source_drift");
+        let mut client = server(&mut fixture)?;
+        let args = small_build(&suggest(&mut client)?);
+        let result = client.call_tool("build", args)?;
+        assert!(!result.tool_is_error(), "{}", result.raw);
+        let built: Value = serde_json::from_str(result.tool_text().unwrap())?;
+        let id = &built["skill_id"];
+        let request = json!({"action":"verify","skill":id});
+        let path = fixture.root.join("live-source.json");
+        let mut export = json!([
+            {"tool_calls":[{"arguments":{"command":"cargo test --workspace"},"name":"Bash","id":"check"}],
+             "content":"Check the workspace.","role":"assistant"},
+            {"role":"user","content":"private followup"}
+        ]);
+        fs::write(&path, serde_json::to_vec(&export)?)?;
+        let initial = client.call_tool("evidence", request.clone())?;
+        assert!(!initial.tool_is_error(), "{}", initial.raw);
+        let audit: Value = serde_json::from_str(initial.tool_text().unwrap())?;
+        assert!(audit["verified"].as_u64().unwrap() > 0, "{audit}");
+        assert_eq!(audit["verified"], audit["checked"]);
+        assert_eq!(audit["citations"][0]["status"], "verified");
+
+        export[0]["tool_calls"][0]["arguments"]["command"] =
+            json!("cargo check --features private");
+        fs::write(&path, serde_json::to_vec(&export)?)?;
+        let altered = client.call_tool("evidence", request)?;
+        assert!(altered.tool_is_error(), "{}", altered.raw);
+        let failed: Value = serde_json::from_str(altered.tool_text().unwrap())?;
+        assert_eq!(failed["changed"], audit["checked"]);
+        assert_eq!(failed["failed"], failed["changed"]);
+        assert_eq!(failed["citations"][0]["status"], "source_changed");
+        let expanded = client.call_tool("evidence", json!({"skill":id,"expand_context":1}))?;
+        assert!(expanded.tool_is_error(), "{}", expanded.raw);
+        for response in [initial, altered, expanded] {
+            assert!(!response.raw.contains("private"));
+        }
         Ok(())
     }
 
@@ -3802,6 +3844,7 @@ esac
             session_id: source.to_string(),
             message_range: range,
             snippet_hash: format!("hash-{rule}"),
+            source_hash: None,
             excerpt,
             level,
             confidence: 0.9,
@@ -3830,6 +3873,9 @@ esac
         let report: Value = serde_json::from_str(&result.stdout)?;
         assert_eq!(report["checked"], 5);
         assert_eq!(report["reachable"], 2);
+        assert_eq!(report["location_only"], 2);
+        assert_eq!(report["verified"], 0);
+        assert_eq!(report["changed"], 0);
         assert_eq!(report["failed"], 3);
         let statuses = report["citations"]
             .as_array()

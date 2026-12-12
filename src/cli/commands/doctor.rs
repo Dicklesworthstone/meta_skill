@@ -2025,6 +2025,7 @@ mod tests {
                 session_id: "doctor-provenance".to_string(),
                 message_range: (2, 4),
                 snippet_hash: "committed-evidence-hash".to_string(),
+                source_hash: None,
                 excerpt: Some("committed evidence".to_string()),
                 level: crate::core::EvidenceLevel::Excerpt,
                 confidence: 0.9,

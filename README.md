@@ -868,13 +868,21 @@ ms bandit reset                      # Reset learning
 ```bash
 ms evidence show rust-error-handling           # All evidence for skill
 ms evidence show rust-error-handling --rule overview --excerpts
-ms evidence verify rust-error-handling        # Check live CASS source locations
+ms evidence verify rust-error-handling        # Check live CASS sources and recorded contents
 ms evidence verify rust-error-handling --rule overview
 ms evidence list --limit 100
 ms evidence export --format dot --output graph.dot
 ```
 
-Verification checks cached and pointer-only citations against live CASS sources. A nonzero exit status identifies a failed check or an empty selection. Use `--robot` to see the status of each citation, including missing sessions, ambiguous IDs, and invalid message ranges.
+Verification checks cached and pointer-only citations against live CASS sources.
+New builds record a SHA-256 digest of the filtered messages in each cited range
+when the build has the source snapshot. Changing a cited command, argument,
+result or message causes a `source_changed` failure and blocks live expansion.
+Appending messages outside the range leaves the citation valid. Cached excerpts
+remain available offline. Use `--robot` for per-citation results. The report
+distinguishes `verified` matches from `location_only` checks on older or external
+references without a digest. Those citations can be `reachable` without a content
+match. Failed checks and empty selections return a nonzero exit status.
 
 ### Anti-Patterns
 

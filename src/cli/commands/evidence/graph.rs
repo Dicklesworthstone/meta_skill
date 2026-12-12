@@ -46,6 +46,8 @@ enum EdgeKind<'a> {
     Evidence {
         message_range: (u32, u32),
         snippet_hash: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source_hash: Option<&'a str>,
         confidence: f32,
         level: EvidenceLevel,
     },
@@ -87,6 +89,7 @@ impl<'a> ProvenanceGraph<'a> {
                     .cmp(&b.session_id)
                     .then(a.message_range.cmp(&b.message_range))
                     .then(a.snippet_hash.cmp(&b.snippet_hash))
+                    .then(a.source_hash.cmp(&b.source_hash))
                     .then(a.confidence.total_cmp(&b.confidence))
                     .then((a.level as u8).cmp(&(b.level as u8)))
             });
@@ -125,6 +128,7 @@ impl<'a> ProvenanceGraph<'a> {
                     kind: EdgeKind::Evidence {
                         message_range: citation.message_range,
                         snippet_hash: &citation.snippet_hash,
+                        source_hash: citation.source_hash.as_deref(),
                         confidence: citation.confidence,
                         level: citation.level,
                     },
@@ -164,11 +168,15 @@ impl<'a> ProvenanceGraph<'a> {
                 EdgeKind::Evidence {
                     message_range: (start, end),
                     snippet_hash,
+                    source_hash,
                     confidence,
                     level,
                 } => {
+                    let source = source_hash
+                        .map(|hash| format!("\nsource {hash}"))
+                        .unwrap_or_default();
                     format!(
-                        "messages {start}..={end}\n{snippet_hash}\n{level:?}, confidence {confidence}"
+                        "messages {start}..={end}\n{snippet_hash}{source}\n{level:?}, confidence {confidence}"
                     )
                 }
             };

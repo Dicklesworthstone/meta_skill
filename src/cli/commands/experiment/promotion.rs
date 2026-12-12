@@ -504,6 +504,7 @@ mod tests {
                         session_id: session.to_string(),
                         message_range: (1, 2),
                         snippet_hash: "a".repeat(64),
+                        source_hash: None,
                         excerpt: None,
                         level: crate::core::EvidenceLevel::Pointer,
                         confidence: 0.8,

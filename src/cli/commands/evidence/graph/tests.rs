@@ -8,6 +8,7 @@ fn cite(session: &str, range: (u32, u32), hash: &str) -> EvidenceRef {
         message_range: range,
         confidence: 0.75,
         snippet_hash: hash.into(),
+        source_hash: None,
         level: EvidenceLevel::Excerpt,
         excerpt: Some("private transcript text".into()),
     }

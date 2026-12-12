@@ -332,6 +332,7 @@ mod tests {
             tag: CognitiveMoveTag::InnerTruth,
             description: "Publish only validated packages.".into(),
             evidence: MoveEvidence {
+                source_hash: None,
                 session_id: "source-id".into(),
                 message_indices: vec![0],
                 excerpt: "Validate before publishing.".into(),

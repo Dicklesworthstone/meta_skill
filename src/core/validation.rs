@@ -206,6 +206,9 @@ fn validate_package_evidence(
         for reference in refs {
             if reference.session_id.trim().is_empty()
                 || reference.message_range.0 > reference.message_range.1
+                || reference.source_hash.as_deref().is_some_and(|hash| {
+                    hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
                 || !reference.confidence.is_finite()
                 || !(0.0..=1.0).contains(&reference.confidence)
             {

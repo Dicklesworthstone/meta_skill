@@ -2929,6 +2929,7 @@ mod tests {
                         session_id: label.to_string(),
                         message_range: (1, 3),
                         snippet_hash: "original-session-hash".to_string(),
+                        source_hash: None,
                         excerpt: Some(format!("Verified {label}")),
                         level: EvidenceLevel::Excerpt,
                         confidence: 0.9,
