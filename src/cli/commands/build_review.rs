@@ -482,6 +482,21 @@ impl AutoModelReview {
         manifest["model_refinement"]["reviews"] = serde_json::to_value(&self.reviews)?;
         manifest["patterns_extracted"] = json!(patterns.len());
         manifest["pattern_ir_count"] = json!(patterns.len());
+        if manifest["pattern_id"].is_string() {
+            // A discovery ID may include several variants. Sessions backing
+            // only deferred variants did not contribute to the final skill.
+            let cited: BTreeSet<_> = patterns
+                .iter()
+                .flat_map(|pattern| &pattern.evidence)
+                .map(|reference| reference.session_id.as_str())
+                .collect();
+            for (list, key) in [("sessions_used", "id"), ("session_phases", "session_id")] {
+                if let Some(entries) = manifest[list].as_array_mut() {
+                    entries
+                        .retain(|entry| entry[key].as_str().is_some_and(|id| cited.contains(id)));
+                }
+            }
+        }
         if let Some(cm) = manifest.get_mut("cm").filter(|cm| cm.is_object()) {
             for field in ["rules", "pitfalls"] {
                 if let Some(entries) = cm.get_mut(field).and_then(serde_json::Value::as_array_mut) {
@@ -749,6 +764,30 @@ mod tests {
                 .to_string()
                 .contains("every publication guidance block")
         );
+    }
+
+    #[test]
+    fn pattern_selection_manifest_omits_sources_of_deferred_variants() {
+        let mut state = decided();
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&state.draft.manifest_json).unwrap();
+        manifest["pattern_id"] = json!(format!("pattern_{}", "ef".repeat(32)));
+        manifest["sessions_used"] = json!([{"id":"source-one"}, {"id":"source-two"}]);
+        manifest["session_phases"] =
+            json!([{"session_id":"source-one"}, {"session_id":"source-two"}]);
+        state.draft.manifest_json = serde_json::to_string(&manifest).unwrap();
+        let prepared = state.finish().unwrap();
+        let final_manifest: serde_json::Value =
+            serde_json::from_str(&prepared.manifest_json).unwrap();
+        assert_eq!(
+            final_manifest["sessions_used"],
+            json!([{"id":"source-one"}])
+        );
+        assert_eq!(
+            final_manifest["session_phases"],
+            json!([{"session_id":"source-one"}])
+        );
+        state.validate_prepared(&prepared).unwrap();
     }
 
     #[test]

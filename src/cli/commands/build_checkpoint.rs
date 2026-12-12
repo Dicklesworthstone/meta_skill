@@ -275,6 +275,89 @@ impl AutoBuildCheckpoint {
         Ok(saved)
     }
 
+    /// Pattern selections count the union of corroborating sources, never
+    /// unrelated sessions that happened to pass the quality filter.
+    pub(super) fn supporting_sources<'a>(
+        &'a self,
+        patterns: &'a [ExtractedPattern],
+    ) -> impl Iterator<Item = &'a QualifiedSource> {
+        let cited = self.options.pattern_id.as_ref().map(|_| {
+            patterns
+                .iter()
+                .flat_map(|pattern| &pattern.evidence)
+                .map(|evidence| evidence.session_id.as_str())
+                .collect::<HashSet<_>>()
+        });
+        self.sources.iter().filter(move |source| {
+            cited
+                .as_ref()
+                .is_none_or(|ids| ids.contains(source.session.id.as_str()))
+        })
+    }
+
+    fn validate_pattern_scope(&self, id: &str) -> Result<()> {
+        super::parse_pattern_id(id).map_err(invalid)?;
+        if self.options.source_paths.is_empty()
+            || self.options.with_cm
+            || self.cm_context.is_some()
+            || !self.counterexamples.is_empty()
+            || self.refinement_note.is_some()
+            || self.refinement_critique.is_some()
+            || !self.refinement_evidence.is_empty()
+        {
+            return Err(invalid(
+                "a pattern selection requires exact sources and cannot include unrelated guidance",
+            ));
+        }
+        let sources: HashSet<_> = self.sources.iter().map(|s| s.session.id.as_str()).collect();
+        for pattern in self.patterns.iter().chain(&self.filtered_patterns) {
+            if pattern.taint_label.is_some()
+                || super::super::cross_project::pattern_id(pattern)? != id
+                || pattern.evidence.is_empty()
+                || pattern
+                    .evidence
+                    .iter()
+                    .any(|e| !sources.contains(e.session_id.as_str()))
+            {
+                return Err(invalid(
+                    "checkpoint contains evidence outside the selected pattern",
+                ));
+            }
+        }
+        if matches!(self.phase, BuildPhase::Synthesize | BuildPhase::Complete) {
+            let gates = super::gates_from_args(&self.options);
+            if self.filtered_patterns.len() < gates.min_patterns.max(1)
+                || self
+                    .filtered_patterns
+                    .iter()
+                    .any(|p| p.confidence < gates.min_pattern_confidence)
+                || self.supporting_sources(&self.filtered_patterns).count()
+                    < gates.min_sessions.max(1)
+            {
+                return Err(invalid(
+                    "selected pattern no longer meets the publication gates",
+                ));
+            }
+        }
+        for draft in self
+            .prepared
+            .iter()
+            .chain(self.model_review.iter().map(|review| &review.draft))
+        {
+            let manifest: serde_json::Value = serde_json::from_str(&draft.manifest_json)?;
+            let patterns: Vec<ExtractedPattern> = serde_json::from_str(&draft.patterns_json)?;
+            if manifest["pattern_id"] != id || patterns.is_empty() {
+                return Err(invalid("publication does not match the selected pattern"));
+            }
+            for pattern in &patterns {
+                if super::super::cross_project::pattern_id(pattern)? != id {
+                    return Err(invalid("publication contains an unrelated pattern"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION || self.algorithm_version != ALGORITHM_VERSION {
             return Err(invalid(
@@ -284,6 +367,9 @@ impl AutoBuildCheckpoint {
         if self.session_id.is_empty() || self.options.from_cass.as_deref().is_none_or(str::is_empty)
         {
             return Err(invalid("checkpoint is missing the build identity or query"));
+        }
+        if let Some(id) = &self.options.pattern_id {
+            self.validate_pattern_scope(id)?;
         }
         if !self.options.auto
             || self.options.command.is_some()
@@ -400,6 +486,8 @@ impl AutoBuildCheckpoint {
                     .iter()
                     .any(|candidate| {
                         candidate.matched.session_id == source.candidate_id
+                            && (self.options.pattern_id.is_none()
+                                || candidate.matched.path == source.session.path)
                             && !matches!(candidate.mark.as_deref(), Some("ignore" | "anti_pattern"))
                     })
             {
@@ -565,6 +653,7 @@ mod tests {
             command: None,
             cass_path: None,
             source_paths: Vec::new(),
+            pattern_id: None,
             tags: Vec::new(),
             from_cass: Some("deploy: staging".into()),
             since: Some("2026-10-01".into()),
@@ -728,6 +817,99 @@ mod tests {
         checkpoint.update_progress(saved.phase.to_string(), 0.6);
         saved.store(&mut checkpoint).unwrap();
         checkpoint
+    }
+
+    #[test]
+    fn pattern_selection_is_frozen_and_requires_support_after_filtering() {
+        let mut saved = extracted_snapshot();
+        saved.options.with_cm = false;
+        saved.cm_context = None;
+        saved.cm_queries_used.clear();
+        saved.refinement_note = None;
+        saved.refinement_evidence.clear();
+        saved.options.source_paths = vec![saved.sources[0].session.path.clone()];
+        saved.patterns[0].taint_label = None;
+        saved.sources[0].patterns = saved.patterns.clone();
+        let id = crate::cli::commands::cross_project::pattern_id(&saved.patterns[0]).unwrap();
+        saved.options.pattern_id = Some(id.clone());
+        // Recipe and command-operation IDs are deliberately distinct, even
+        // when their command text happens to be the same.
+        let mut unrelated = saved.patterns[0].clone();
+        unrelated.tags.push("shared-recipe".into());
+        let mut candidates = vec![unrelated.clone()];
+        candidates.extend(saved.patterns.clone());
+        saved.filtered_patterns = super::super::select_pattern(candidates.clone(), &id).unwrap();
+        assert_eq!(saved.filtered_patterns.len(), 1);
+        assert!(
+            super::super::select_pattern(candidates, &format!("pattern_{}", "0".repeat(64)))
+                .unwrap()
+                .is_empty()
+        );
+        saved.phase = BuildPhase::Synthesize;
+        let mut restored = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+        assert_eq!(restored.options.pattern_id.as_ref(), Some(&id));
+        restored.filtered_patterns.push(unrelated);
+        assert!(restored.validate().is_err());
+        restored = saved.clone();
+        restored.refinement_note = Some("An unrelated generalization".into());
+        assert!(restored.validate().is_err());
+        restored = saved.clone();
+        restored.options.min_patterns = Some(2);
+        assert!(restored.validate().is_err());
+        restored = saved;
+        // Both sources passed quality. Only the first supports this pattern.
+        let mut other = restored.sources[0].clone();
+        other.candidate_id = "second".into();
+        other.session.id = "second".into();
+        other.session.path = "/sessions/second.jsonl".into();
+        other.patterns.clear();
+        let mut candidate = restored.candidates[0].clone();
+        candidate.matched.session_id = other.candidate_id.clone();
+        candidate.matched.path = other.session.path.clone();
+        restored
+            .options
+            .source_paths
+            .push(other.session.path.clone());
+        restored.sources.push(other);
+        restored.candidates.push(candidate);
+        restored.options.sessions = 2;
+        restored.quality_cursor = 2;
+        restored.extraction_cursor = 2;
+        restored.validate().unwrap();
+        assert_eq!(
+            restored
+                .supporting_sources(&restored.filtered_patterns)
+                .count(),
+            1
+        );
+        restored.options.min_sessions = Some(2);
+        assert!(restored.validate().is_err());
+    }
+
+    #[test]
+    fn pattern_selection_cli_requires_exact_sources_and_canonical_digest() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            options: BuildArgs,
+        }
+        let id = format!("pattern_{}", "a3".repeat(32));
+        let parse = |id: &str, extra: &[&str]| {
+            Cli::try_parse_from(
+                ["ms", "--auto", "--from-cass", "testing", "--pattern-id", id]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let source = ["--source", "/sessions/source.jsonl"];
+        let options = parse(&id, &source).unwrap().options;
+        assert_eq!(options.pattern_id.as_ref(), Some(&id));
+        assert!(!options.include_antipatterns());
+        assert!(parse(&id, &[]).is_err());
+        assert!(parse(&id, &["--source", "/sessions/source.jsonl", "--with-cm"]).is_err());
+        assert!(parse(&id[..id.len() - 1], &source).is_err());
+        assert!(parse(&id.replace('a', "A"), &source).is_err());
     }
 
     #[test]

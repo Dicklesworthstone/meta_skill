@@ -1065,8 +1065,16 @@ impl PatternAggregate {
         let occurrences = source_paths.len();
         let digest = pattern_id.trim_start_matches("pattern_");
         let id = format!("cross-project-{}", &digest[..16]);
-        let build_argv = exact_build_argv(ctx, &self.label, &id, &source_paths, cass_override)?;
-        let build_arguments = build_arguments(&self.label, &id, &source_paths, cass_override);
+        // A recommendation deliberately selects one operation. Make this
+        // explicit to both callers, leaving general build defaults unchanged.
+        let mut build_argv = exact_build_argv(ctx, &self.label, &id, &source_paths, cass_override)?;
+        build_argv.push(format!("--pattern-id={pattern_id}"));
+        build_argv.push("--min-patterns=1".into());
+        let mut build_arguments = build_arguments(&self.label, &id, &source_paths, cass_override);
+        if let Some(args) = &mut build_arguments {
+            args["pattern_id"] = pattern_id.into();
+            args["min_patterns"] = 1.into();
+        }
         let defaults = super::build::QualityGates::default();
         Ok(PatternSummary {
             pattern_id: pattern_id.to_owned(),
@@ -1081,7 +1089,7 @@ impl PatternAggregate {
             build_arguments,
             build_requirements: BuildRequirements {
                 min_sessions: defaults.min_sessions,
-                min_patterns: defaults.min_patterns,
+                min_patterns: 1,
                 additional_sessions_needed: defaults.min_sessions.saturating_sub(occurrences),
             },
         })
@@ -1170,8 +1178,8 @@ fn print_build_requirements(layout: &mut HumanLayout, pattern: &PatternSummary) 
     let gates = &pattern.build_requirements;
     if gates.additional_sessions_needed > 0 {
         layout.push_line(format!(
-            "  Default build needs at least {} more session(s) and {} qualifying patterns in total.",
-            gates.additional_sessions_needed, gates.min_patterns
+            "  The selected pattern needs at least {} more qualifying session(s).",
+            gates.additional_sessions_needed
         ));
     }
 }

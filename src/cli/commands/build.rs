@@ -252,11 +252,22 @@ impl BuildSession {
         saved.phase = self.phase;
         saved.phase_progress = self.phase_progress;
         saved.elapsed_ms = self.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        self.state.qualified_session_ids = saved
-            .sources
-            .iter()
-            .map(|source| source.candidate_id.clone())
-            .collect();
+        self.state.qualified_session_ids = if saved.options.pattern_id.is_some()
+            && matches!(
+                self.phase,
+                BuildPhase::Synthesize | BuildPhase::Complete | BuildPhase::Failed
+            ) {
+            saved
+                .supporting_sources(&saved.filtered_patterns)
+                .map(|source| source.candidate_id.clone())
+                .collect()
+        } else {
+            saved
+                .sources
+                .iter()
+                .map(|source| source.candidate_id.clone())
+                .collect()
+        };
         self.state.patterns_extracted = saved
             .sources
             .iter()
@@ -462,6 +473,13 @@ pub struct BuildArgs {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_paths: Vec<String>,
 
+    /// Publish only this cross-project discovery pattern from the selected sources.
+    /// Session, pattern count, quality and confidence gates still apply.
+    #[arg(long, requires_all = ["auto", "from_cass", "source_paths"],
+        conflicts_with = "with_cm", value_parser = parse_pattern_id)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_id: Option<String>,
+
     /// Attach a topic tag to the published skill (repeatable)
     #[arg(long = "tag", value_name = "TAG", requires = "auto", conflicts_with_all = ["redaction_report", "resolve_uncertainties"])]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -505,7 +523,7 @@ pub struct BuildArgs {
 
     /// Resume saved inputs/options; only duration and checkpoint interval may change
     #[arg(long, conflicts_with_all = [
-        "from_cass", "cass_path", "source_paths", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
+        "from_cass", "cass_path", "source_paths", "pattern_id", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
         "with_cm", "min_session_quality", "redaction_report", "no_redact",
         "no_antipatterns", "no_injection_filter", "generalize", "llm_critique",
         "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
@@ -578,6 +596,20 @@ impl BuildArgs {
     /// An explicit selection uses the query only as a topic, even for "*".
     fn scans_changed_sessions(&self) -> bool {
         self.from_cass.as_deref() == Some("*") && self.source_paths.is_empty()
+    }
+
+    fn include_antipatterns(&self) -> bool {
+        !self.no_antipatterns && self.pattern_id.is_none()
+    }
+}
+
+fn parse_pattern_id(value: &str) -> std::result::Result<String, &'static str> {
+    if value.strip_prefix("pattern_").is_some_and(|hash| {
+        hash.len() == 64 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        Ok(value.to_owned())
+    } else {
+        Err("Expected a cross-project pattern ID (pattern_ followed by 64 lowercase hex digits)")
     }
 }
 
@@ -2510,6 +2542,24 @@ fn gates_from_args(args: &BuildArgs) -> QualityGates {
     }
 }
 
+/// Discovery groups equivalent operations, so one public pattern ID can
+/// correspond to several exact mined variants. Preserve each one's evidence.
+fn select_pattern(
+    patterns: Vec<crate::cass::mining::ExtractedPattern>,
+    id: &str,
+) -> Result<Vec<crate::cass::mining::ExtractedPattern>> {
+    let mut selected = Vec::new();
+    for pattern in patterns {
+        if pattern.taint_label.is_none()
+            && !pattern.evidence.is_empty()
+            && super::cross_project::pattern_id(&pattern)? == id
+        {
+            selected.push(pattern);
+        }
+    }
+    Ok(selected)
+}
+
 fn configure_auto_attempt(session: &mut BuildSession, args: &BuildArgs) -> Result<()> {
     session.max_duration = args.duration.as_deref().map(parse_duration).transpose()?;
     // Phase boundaries are always durable; this limits lost work within a long phase.
@@ -2651,13 +2701,23 @@ fn append_auto_candidates(
     matches: Vec<crate::cass::SessionMatch>,
     incremental: Option<&CassClient>,
 ) -> Result<usize> {
-    validate_session_match_sources(
-        saved
-            .candidates
+    // Two projects often use the same transcript basename. A pattern
+    // selection has explicit, catalog-validated paths. Keep them as the
+    // identities from discovery through publication and later verification.
+    // Apply marks against *all* aliases before replacing the identifier.
+    let exact = saved.options.pattern_id.is_some()
+        && matches
             .iter()
-            .map(|candidate| &candidate.matched)
-            .chain(matches.iter()),
-    )?;
+            .all(|hit| crate::cass::client::direct_evidence_path(&hit.path));
+    if !exact {
+        validate_session_match_sources(
+            saved
+                .candidates
+                .iter()
+                .map(|candidate| &candidate.matched)
+                .chain(matches.iter()),
+        )?;
+    }
     let marks = auto_marks_by_path(
         &matches,
         saved
@@ -2686,6 +2746,9 @@ fn append_auto_candidates(
             continue;
         }
         let mark = marks.get(&matched.path).copied();
+        if exact {
+            matched.session_id.clone_from(&matched.path);
+        }
         // Search snippets are not needed to replay a fetch and may contain secrets.
         matched.snippet = None;
         candidates.push(BuildCandidate {
@@ -2914,7 +2977,7 @@ fn run_auto_session_inner(
                 }
                 let candidate = saved.candidates[saved.quality_cursor].clone();
                 if candidate.mark.as_deref() == Some("anti_pattern") {
-                    if !args.no_antipatterns {
+                    if args.include_antipatterns() {
                         let client = cass_client.as_ref().expect("quality client");
                         let (source, prior_fingerprint) =
                             match client.export_for_build(&candidate.matched.path) {
@@ -2968,6 +3031,9 @@ fn run_auto_session_inner(
                         };
                     if source.metadata.message_count == 0 {
                         source.metadata.message_count = source.messages.len();
+                    }
+                    if args.pattern_id.is_some() && candidate.matched.session_id == source.path {
+                        source.id.clone_from(&source.path);
                     }
                     let already_saved = saved
                         .sources
@@ -3106,7 +3172,11 @@ fn run_auto_session_inner(
                 return output_auto_timeout(ctx, session, saved);
             }
             let source = &saved.sources[saved.extraction_cursor];
-            saved.patterns.extend(source.patterns.iter().cloned());
+            // A selected recipe may emerge only after combining histories.
+            // Never expose unrelated per-source observations as its draft.
+            if args.pattern_id.is_none() {
+                saved.patterns.extend(source.patterns.iter().cloned());
+            }
             saved.extraction_cursor += 1;
             session.phase_progress = saved.extraction_cursor as f64 / saved.sources.len() as f64
                 * if model_refinement_requested(&args) {
@@ -3128,6 +3198,31 @@ fn run_auto_session_inner(
                 .map(|source| (&source.session, source.patterns.as_slice())),
             deadline,
         )?;
+        if let Some(id) = &args.pattern_id {
+            saved.patterns = select_pattern(std::mem::take(&mut saved.patterns), id)?;
+            if !saved
+                .patterns
+                .iter()
+                .any(|p| p.confidence >= args.min_confidence)
+            {
+                let reason = if saved.patterns.is_empty() {
+                    format!(
+                        "Selected pattern {id} was not found in the qualified sources. The evidence may have changed since discovery."
+                    )
+                } else {
+                    persist_auto_uncertainties(ctx, session, saved)?;
+                    format!(
+                        "Selected pattern {id} does not meet the minimum confidence of {}",
+                        args.min_confidence
+                    )
+                };
+                save_auto_failure(ctx, session, saved, &reason)?;
+                if let Some(tracker) = &tracker {
+                    tracker.on_failure(&reason)?;
+                }
+                return output_gate_fail(ctx, session, &reason);
+            }
+        }
         if saved.patterns.is_empty() {
             save_auto_failure(ctx, session, saved, "No patterns extracted from sessions")?;
             if let Some(tracker) = &tracker {
@@ -3139,7 +3234,7 @@ fn run_auto_session_inner(
             // Review the complete, frozen publication draft, including CM rules
             // and pitfalls. Each verdict survives an interrupted later request.
             run_auto_model_review(ctx, session, saved)?;
-        } else {
+        } else if args.pattern_id.is_none() {
             // Heuristic generalization remains an optional source-backed note.
             // Exact selections use only qualified, checkpointed transcripts.
             run_auto_heuristic_refinement(ctx, session, saved, cass_client.take())?;
@@ -3170,6 +3265,12 @@ fn run_auto_session_inner(
         };
         persist_auto_uncertainties(ctx, session, saved)?;
         session.state.patterns_filtered = saved.filtered_patterns.len();
+        if args.pattern_id.is_some() {
+            session.state.qualified_session_ids = saved
+                .supporting_sources(&saved.filtered_patterns)
+                .map(|source| source.candidate_id.clone())
+                .collect();
+        }
         let quality = if saved.model_review.as_ref().is_some_and(|review| {
             !review
                 .reviews
@@ -3181,6 +3282,10 @@ fn run_auto_session_inner(
             session.check_quality_gates()
         };
         if let Err(reason) = quality {
+            let reason = match &args.pattern_id {
+                Some(id) => format!("Selected pattern {id}: {reason}"),
+                None => reason,
+            };
             save_auto_failure(ctx, session, saved, &reason)?;
             if let Some(tracker) = &tracker {
                 tracker.on_failure(&format!("Quality gate failed: {reason}"))?;
@@ -3746,7 +3851,7 @@ fn assemble_auto_build(
 
     let mut antipattern_error = None;
     let mut antipattern_evidence = std::collections::BTreeMap::new();
-    if !args.no_antipatterns {
+    if args.include_antipatterns() {
         // Cached sources and their explicit marks were filtered before checkpointing.
         match append_build_antipatterns(&mut spec, saved) {
             Ok(evidence) => antipattern_evidence = evidence,
@@ -3874,7 +3979,7 @@ fn assemble_auto_build(
         .cm_context
         .as_ref()
         .map(|context| context.provenance(&spec, &saved.cm_queries_used));
-    let manifest = json!({
+    let mut manifest = json!({
         "version": "1.0.0",
         "session_id": session.session_id,
         "skill_id": spec.metadata.id,
@@ -3891,7 +3996,7 @@ fn assemble_auto_build(
             "model": model_refinement_requested(args).then_some(&saved.cass_config.refinement.model),
             "critique": saved.refinement_critique,
         },
-        "sessions_used": saved.sources.iter().map(|source| json!({
+        "sessions_used": saved.supporting_sources(patterns).map(|source| json!({
             "id": source.session.id,
             "content_hash": source.session.content_hash,
             "quality_score": source.quality.score,
@@ -3900,7 +4005,7 @@ fn assemble_auto_build(
             "id": source.session.id,
             "content_hash": source.session.content_hash,
         })).collect::<Vec<_>>(),
-        "session_phases": saved.sources.iter().map(|source| &source.phase_summary).collect::<Vec<_>>(),
+        "session_phases": saved.supporting_sources(patterns).map(|source| &source.phase_summary).collect::<Vec<_>>(),
         "patterns_extracted": patterns.len(),
         "pattern_ir_count": patterns.len(),
         "skill_path": saved.output_dir.join("SKILL.md"),
@@ -3923,6 +4028,9 @@ fn assemble_auto_build(
         "created_at": session.checkpoint.created_at.to_rfc3339(),
         "algorithm_version": saved.algorithm_version,
     });
+    if let Some(id) = &args.pattern_id {
+        manifest["pattern_id"] = json!(id);
+    }
     Ok(PreparedBuild {
         patterns_json,
         spec_json,
@@ -4074,8 +4182,9 @@ fn output_auto_complete(
     let manifest: serde_json::Value = serde_json::from_str(&prepared.manifest_json)?;
     let spec: crate::core::SkillSpec = serde_json::from_str(&prepared.spec_json)?;
     let skill_id = &spec.metadata.id;
+    let sessions_used = saved.supporting_sources(&saved.filtered_patterns).count();
     if ctx.output_format != OutputFormat::Human {
-        return Ok(json!({
+        let mut report = json!({
             "status": "complete",
             "session_id": session.session_id,
             "skill_id": skill_id,
@@ -4083,7 +4192,7 @@ fn output_auto_complete(
             "indexed": true,
             "archive_path": ctx.git.skill_path(skill_id),
             "query": session.query,
-            "sessions_used": saved.sources.len(),
+            "sessions_used": sessions_used,
             "counterexample_sessions_used": saved.counterexamples.len(),
             "patterns_extracted": saved.filtered_patterns.len(),
             "progress": session.overall_progress(),
@@ -4099,14 +4208,18 @@ fn output_auto_complete(
             "cm_context_received": manifest["cm_context_received"],
             "cm_context_used": manifest["cm_context_used"],
             "cm": manifest["cm"],
-        }));
+        });
+        if let Some(id) = &saved.options.pattern_id {
+            report["pattern_id"] = json!(id);
+        }
+        return Ok(report);
     } else {
         if should_use_rich_for_build() {
             println!("\n{}", "─".repeat(terminal_width().clamp(40, 100)));
         }
         println!("\nSuccess: Auto build complete!");
         println!("  Session: {}", session.session_id);
-        println!("  Sessions processed: {}", saved.sources.len());
+        println!("  Sessions processed: {sessions_used}");
         println!("  Patterns extracted: {}", saved.filtered_patterns.len());
         println!("  Skill: {}", saved.output_dir.join("SKILL.md").display());
         println!("  Indexed skill: {skill_id}");
@@ -5724,6 +5837,7 @@ esac
             command: None,
             cass_path: None,
             source_paths: Vec::new(),
+            pattern_id: None,
             tags: Vec::new(),
             from_cass: Some("error handling".to_string()),
             since: Some("7 days".to_string()),

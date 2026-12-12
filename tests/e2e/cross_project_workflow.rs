@@ -1468,6 +1468,11 @@ fn cross_project_build_uses_only_the_reported_operation_and_sources() -> Result<
     assert_eq!(gap["build_requirements"]["additional_sessions_needed"], 1);
     let argv = gap["build_argv"].as_array().unwrap();
     assert!(argv.contains(&json!("--sessions=2")));
+    assert!(argv.contains(&json!(format!(
+        "--pattern-id={}",
+        gap["pattern_id"].as_str().unwrap()
+    ))));
+    assert!(argv.contains(&json!("--min-patterns=1")));
     assert!(argv.contains(&json!(format!("--cass-path={}", cass.display()))));
     let mut build = vec!["--robot"];
     build.extend(argv[1..].iter().map(|arg| arg.as_str().unwrap()));
@@ -1475,8 +1480,6 @@ fn cross_project_build_uses_only_the_reported_operation_and_sources() -> Result<
     build.extend([
         "--min-sessions",
         "2",
-        "--min-patterns",
-        "1",
         "--min-confidence",
         "0.1",
         "--min-session-quality",
@@ -1484,6 +1487,7 @@ fn cross_project_build_uses_only_the_reported_operation_and_sources() -> Result<
     ]);
     let published = fixture.run_ms(&build);
     fixture.assert_success(&published, "build from the gap's exact source selection");
+    assert_eq!(published.json()["pattern_id"], gap["pattern_id"]);
     let exports = fs::read_to_string(data.join("export.log"))?;
     assert_eq!(exports.lines().filter(|s| s.contains("gamma-1")).count(), 1);
     for source in ["alpha-1", "beta-1"] {

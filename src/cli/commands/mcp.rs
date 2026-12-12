@@ -819,7 +819,7 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "build".into(),
-            description: "Mine CASS sessions, publish a new skill and index it. Pass a query or coverage suggestion's build_arguments. For interrupted MCP builds pass only resume and an optional new time budget. Uses server configuration, session marks, redaction and injection filtering.".into(),
+            description: "Mine CASS sessions, publish a new skill and index it. Pass a query or build_arguments from coverage or cross_project. Pattern selections are rechecked against qualified evidence. For interrupted MCP builds pass only resume and an optional new time budget.".into(),
             input_schema: serde_json::json!({
                 "type":"object", "additionalProperties":false,
                 "oneOf":[{"required":["query"]},{"required":["resume"]}],
@@ -829,13 +829,15 @@ fn define_tools() -> Vec<Tool> {
                     "name":{"type":"string","minLength":1},
                     "tags":{"type":"array","items":{"type":"string","minLength":1}},
                     "source_paths":{"type":"array","minItems":1,"maxItems":10000,"uniqueItems":true,"items":{"type":"string","minLength":1},"description":"Exact transcript paths from the server's CASS catalog."},
+                    "pattern_id":{"type":"string","pattern":"^pattern_[0-9a-f]{64}$","description":"Publish only this cross_project operation or recipe. Requires source_paths."},
                     "sessions":{"type":"integer","minimum":1,"maximum":10000,"description":"Defaults to selected path count, or 5 for topic queries."},
                     "min_sessions":{"type":"integer","minimum":1,"default":3},
                     "min_patterns":{"type":"integer","minimum":1,"default":5},
                     "min_confidence":{"type":"number","minimum":0,"maximum":1,"default":0.8},
                     "min_session_quality":{"type":"number","minimum":0,"maximum":1,"default":0.6},
                     "duration_seconds":{"type":"integer","minimum":1,"maximum":600,"default":60}
-                }
+                },
+                "dependentRequired":{"pattern_id":["source_paths"]}
             }),
         },
         Tool {

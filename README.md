@@ -929,10 +929,17 @@ ms cross-project gaps --min-score 1.0         # Treat low-scoring matches as gap
 
 Cross-project reports group common command operations such as `cargo test`
 and `cargo fmt` separately. Each pattern includes the exact transcript paths,
-a `build_argv` array and the default build requirements. Check
-`additional_sessions_needed` before launching a build. The builder can learn
-other patterns from the same selected transcripts. Retired skills do not
+a `build_argv` array and its build requirements. Check
+`additional_sessions_needed` before launching a build. Retired skills do not
 count as coverage.
+
+Cross-project recommendations set `--pattern-id` and `--min-patterns=1`
+explicitly so the resulting skill covers the selected operation or recipe.
+The builder checks that the pattern still occurs in enough qualified sources.
+Unrelated setup commands and other patterns cannot satisfy those checks.
+The ordinary session quality, confidence and minimum session gates still
+apply. To mine the whole selection, omit both options. The MCP equivalents
+are `pattern_id` and `min_patterns`.
 
 The MCP `cross_project` tool provides the same three views. Start with
 `{"view":"summary"}` for a metadata scan or

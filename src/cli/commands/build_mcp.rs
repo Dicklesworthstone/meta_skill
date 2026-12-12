@@ -15,6 +15,7 @@ struct Request {
     name: Option<String>,
     tags: Option<Vec<String>>,
     source_paths: Option<Vec<String>>,
+    pattern_id: Option<String>,
     sessions: Option<usize>,
     min_sessions: Option<usize>,
     min_patterns: Option<usize>,
@@ -43,6 +44,12 @@ impl Request {
             ));
         }
         let sources = self.source_paths.unwrap_or_default();
+        if let Some(id) = &self.pattern_id {
+            super::parse_pattern_id(id).map_err(invalid)?;
+            if sources.is_empty() {
+                return Err(invalid("pattern_id requires explicit source_paths"));
+            }
+        }
         let sessions = self
             .sessions
             .unwrap_or(if sources.is_empty() { 5 } else { sources.len() });
@@ -78,6 +85,7 @@ impl Request {
             from_cass: Some(query),
             cass_path: None,
             source_paths: sources,
+            pattern_id: self.pattern_id,
             tags,
             since: None,
             bead_id: None,
@@ -133,6 +141,9 @@ pub(in crate::cli::commands) fn run(ctx: &AppContext, input: &Value) -> Result<V
     }
     if input.get("source_paths").is_some_and(Value::is_null) {
         return Err(invalid("Pass a nonempty array of source paths or omit it"));
+    }
+    if input.get("pattern_id").is_some_and(Value::is_null) {
+        return Err(invalid("Pass a pattern ID or omit pattern_id"));
     }
     let options = request.options(duration)?;
     run_auto(&ctx, &options, None, None, true)
@@ -214,4 +225,29 @@ pub(super) fn attempt(
         result["mcp_build_arguments"] = json!({"resume":session.session_id});
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pattern_selection_mcp_requires_paths_and_preserves_gates() {
+        let id = format!("pattern_{}", "ae".repeat(32));
+        let parse = |input| {
+            serde_json::from_value::<Request>(input)
+                .unwrap()
+                .options("30s".into())
+        };
+        let mut input = json!({"query":"checking", "pattern_id":id});
+        assert!(parse(input.clone()).is_err());
+        input["source_paths"] = json!(["a.jsonl", "b.jsonl"]);
+        let args = parse(input.clone()).unwrap();
+        assert_eq!(args.pattern_id.as_ref(), Some(&id));
+        assert_eq!(args.sessions, 2);
+        assert_eq!(super::super::gates_from_args(&args).min_patterns, 5);
+        assert!(!args.include_antipatterns());
+        input["pattern_id"] = json!("pattern_123");
+        assert!(parse(input).is_err());
+    }
 }

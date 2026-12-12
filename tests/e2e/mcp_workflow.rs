@@ -40,8 +40,8 @@ case "$1" in
         echo "$2" >> exports
         if test -f projects.json; then
             case "$2" in
-                /sessions/alpha.jsonl) cat alpha.json ;;
-                /sessions/beta.jsonl) cat beta.json ;;
+                /sessions/alpha/run.jsonl) cat alpha.json ;;
+                /sessions/beta/run.jsonl) cat beta.json ;;
                 *) exit 4 ;;
             esac
             exit $?
@@ -293,9 +293,9 @@ esac
             fixture.root.join("projects.json"),
             serde_json::to_vec(&json!({
                 "hits":[
-                    {"source_path":"/sessions/alpha.jsonl","workspace":"/projects/alpha"},
-                    {"source_path":"/sessions/alpha.jsonl","workspace":"/projects/alpha"},
-                    {"source_path":"/sessions/beta.jsonl","workspace":"/projects/beta"},
+                    {"source_path":"/sessions/alpha/run.jsonl","workspace":"/projects/alpha"},
+                    {"source_path":"/sessions/alpha/run.jsonl","workspace":"/projects/alpha"},
+                    {"source_path":"/sessions/beta/run.jsonl","workspace":"/projects/beta"},
                     {"source_path":"/sessions/skipped.jsonl","workspace":"/projects/skipped"}
                 ], "_meta":{"next_cursor":null}
             }))?,
@@ -347,7 +347,7 @@ esac
             assert!(recipe.get("build_argv").is_none());
             assert_eq!(
                 recipe["build_arguments"]["source_paths"],
-                json!(["/sessions/alpha.jsonl", "/sessions/beta.jsonl"])
+                json!(["/sessions/alpha/run.jsonl", "/sessions/beta/run.jsonl"])
             );
             if view == "patterns" {
                 build = recipe["build_arguments"].clone();
@@ -357,14 +357,56 @@ esac
                 assert_eq!(recipe["pattern_id"], id);
             }
         }
+        assert_eq!(build["pattern_id"], id);
+        assert_eq!(build["min_patterns"], 1);
         build["min_sessions"] = json!(2);
-        build["min_patterns"] = json!(1);
         build["min_confidence"] = json!(0.1);
         build["min_session_quality"] = json!(0.0);
+        let mut stale = build.clone();
+        stale["name"] = json!("missing-recipe");
+        stale["pattern_id"] = json!(format!("pattern_{}", "0".repeat(64)));
+        let rejected = client.call_tool("build", stale)?;
+        assert!(rejected.tool_is_error(), "{}", rejected.raw);
+        assert!(
+            client
+                .call_tool("load", json!({"skill":"missing-recipe"}))?
+                .tool_is_error()
+        );
         let result = client.call_tool("build", build)?;
         assert!(!result.tool_is_error(), "{}", result.raw);
         let built: Value = serde_json::from_str(result.tool_text().unwrap())?;
         assert_eq!(built["sessions_used"], 2);
+        assert_eq!(built["pattern_id"], id);
+        let load = client.call_tool("load", json!({"skill":built["skill_id"],"level":"full"}))?;
+        assert!(!load.tool_is_error(), "{}", load.raw);
+        let contents: Value = serde_json::from_str(load.tool_text().unwrap())?;
+        let text = contents["content"].as_str().unwrap();
+        assert!(
+            text.contains("cargo fmt") && text.contains("cargo test"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("git status") && !text.contains("pwd"),
+            "{text}"
+        );
+        let verify = client.call_tool(
+            "evidence",
+            json!({"action":"verify","skill":built["skill_id"]}),
+        )?;
+        assert!(!verify.tool_is_error(), "{}", verify.raw);
+        let audit: Value = serde_json::from_str(verify.tool_text().unwrap())?;
+        assert_eq!(audit["verified"], 4, "{audit}");
+        for path in ["/sessions/alpha/run.jsonl", "/sessions/beta/run.jsonl"] {
+            assert_eq!(
+                audit["citations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|entry| entry["session_id"] == path)
+                    .count(),
+                2
+            );
+        }
         let after = client.call_tool("cross_project", json!({"view":"gaps"}))?;
         assert!(!after.tool_is_error(), "{}", after.raw);
         let report: Value = serde_json::from_str(after.tool_text().unwrap())?;
