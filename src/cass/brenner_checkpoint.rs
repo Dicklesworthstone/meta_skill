@@ -237,6 +237,7 @@ mod tests {
             quality: QualityScorer::with_defaults().score(&session),
             session,
             confirmed: true,
+            evidence_hashes: None,
         }
     }
 

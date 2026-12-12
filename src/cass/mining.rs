@@ -2269,12 +2269,70 @@ pub(crate) fn aggregate_session_patterns<'a>(
 ) -> Result<Vec<ExtractedPattern>> {
     let mut observations = Vec::new();
     let mut collector = SharedRecipeCollector::default();
+    let mut receipts = HashMap::new();
     for (session, patterns) in sources {
         check_extraction_deadline(deadline)?;
         observations.extend_from_slice(patterns);
         collector.observe_filtered(&session.id, session, patterns, true);
+        receipts.insert(session.id.as_str(), receipt_indices(session));
     }
-    collector.combine(observations, deadline)
+    let mut patterns = collector.combine(observations, deadline)?;
+    // Count launches before linking the results. Otherwise a single command
+    // would increase frequency twice and duplicate a matching recipe step.
+    for pattern in &mut patterns {
+        if !matches!(
+            pattern.pattern_type,
+            PatternType::CommandPattern { .. }
+                | PatternType::ToolPattern { .. }
+                | PatternType::RefactorPattern { .. }
+                | PatternType::WorkflowPattern { .. }
+        ) {
+            continue;
+        }
+        for evidence in &mut pattern.evidence {
+            let Some(results) = receipts.get(evidence.session_id.as_str()) else {
+                continue;
+            };
+            let indices = &mut evidence.message_indices;
+            let original = indices.len();
+            for pos in 0..original {
+                if let Some(&receipt) = results.get(&indices[pos]) {
+                    indices.push(receipt);
+                }
+            }
+            if indices.len() > original {
+                indices.sort_unstable();
+                indices.dedup();
+            }
+        }
+    }
+    Ok(patterns)
+}
+
+/// Map a launch turn to the last result belonging to its accepted calls.
+/// Citation ranges are inclusive, so this also captures intermediate polls
+/// and earlier responses in a parallel batch. Never guess anonymous links.
+fn receipt_indices(session: &Session) -> HashMap<usize, usize> {
+    let excluded = ExcludedCalls::from_messages(&session.messages);
+    let mut receipts = HashMap::new();
+    for (pos, message) in session.messages.iter().enumerate() {
+        for (ordinal, result) in message.tool_results.iter().enumerate() {
+            let id = excluded.source_id(pos, ordinal, result);
+            if let Some(&Some((start, call))) = excluded.calls.get(id)
+                && start < pos
+                && !result.is_error
+                && !excluded.contains(session.messages[start].index, call)
+                && (excluded.patch_results.get(id) == Some(&pos)
+                    || !matches!(
+                        result.observed_outcome(),
+                        Some(InvocationOutcome::Running(_) | InvocationOutcome::Failed)
+                    ))
+            {
+                receipts.insert(session.messages[start].index, message.index);
+            }
+        }
+    }
+    receipts
 }
 
 /// Keep only the commands, source identities and receipt positions needed to
@@ -3804,6 +3862,34 @@ And more text.
     }
 
     #[test]
+    fn ordinary_citations_cover_terminal_receipts_without_inflating_frequency() {
+        let source = super::super::client::session_from_export("async.jsonl", br#"
+            {"type":"function_call","call_id":"a","name":"exec_command","arguments":{"cmd":"cargo test"}}
+            {"type":"function_call_output","call_id":"a","output":"Process running with session ID 12"}
+            {"type":"function_call","call_id":"b","name":"write_stdin","arguments":{"session_id":12,"chars":""}}
+            {"type":"function_call_output","call_id":"b","output":"Process exited with code 0"}
+            {"role":"assistant","tool_calls":[{"id":"edit","name":"Edit","arguments":{"old_string":"old","new_string":"new"}}]}
+            {"role":"tool","tool_call_id":"edit","content":"Updated"}
+            {"role":"assistant","tool_calls":[{"id":"c","name":"Bash","arguments":{"command":"cargo check"}}]}
+            {"role":"tool","tool_call_id":"other","content":"Exit code: 0"}
+        "#).unwrap();
+        let patterns = session_patterns(&[source]);
+        let command = patterns
+            .iter()
+            .find(|p| matches!(p.pattern_type, PatternType::CommandPattern { .. }))
+            .unwrap();
+        assert_eq!(command.frequency, 2);
+        assert_eq!(command.evidence[0].message_indices, [0, 3]);
+        assert_eq!(command.evidence[1].message_indices, [6]);
+        let edit = patterns
+            .iter()
+            .find(|p| matches!(p.pattern_type, PatternType::RefactorPattern { .. }))
+            .unwrap();
+        assert_eq!(edit.frequency, 1);
+        assert_eq!(edit.evidence[0].message_indices, [4, 5]);
+    }
+
+    #[test]
     fn streamed_recipes_distinguish_source_paths_and_keep_only_confirmed_evidence() {
         let mut collector = SharedRecipeCollector::default();
         for project in ["alpha", "beta", "alpha", "tainted", "failed"] {
@@ -4744,6 +4830,10 @@ And more text.
         };
         let patterns = extract_from_session(&source).unwrap();
         assert!(changed(&source));
+        let mined = session_patterns(std::slice::from_ref(&source));
+        assert!(mined.iter().any(|p| matches!(&p.pattern_type,
+            PatternType::ToolPattern { tool_name, .. }
+                if tool_name.ends_with("apply_patch") && p.evidence[0].message_indices == [2, 5])));
         assert!(
             source.messages[2]
                 .evidence_text()

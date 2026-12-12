@@ -1092,6 +1092,7 @@ mod tests {
             session,
             quality,
             confirmed: true,
+            evidence_hashes: None,
         }
     }
 

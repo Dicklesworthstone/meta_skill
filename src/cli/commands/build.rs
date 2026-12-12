@@ -4833,6 +4833,7 @@ esac
                 session: source,
                 quality,
                 confirmed: true,
+                evidence_hashes: None,
             }])
             .unwrap();
         wizard.finish_extraction().unwrap();

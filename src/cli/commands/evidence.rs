@@ -164,7 +164,7 @@ impl EvidenceHydrator {
                 .sessions
                 .get_mut(&reference.session_id)
                 .expect("resolved source");
-            if let Some(expected) = &reference.source_hash {
+            let session = if let Some(expected) = &reference.source_hash {
                 let view = cached
                     .filtered
                     .get_or_insert_with(|| crate::cass::provenance::evidence_view(&cached.source));
@@ -176,8 +176,12 @@ impl EvidenceHydrator {
                         reference.session_id, reference.message_range.0, reference.message_range.1
                     )));
                 }
-            }
-            let session = &cached.source;
+                // A verified range can contain rows that the build excluded.
+                // Never substitute their unchecked live text into that range.
+                &*view
+            } else {
+                &cached.source
+            };
             let selected = session.expand_messages(
                 reference.message_range.0 as usize,
                 reference.message_range.1 as usize,
@@ -684,6 +688,62 @@ mod tests {
             evidence: vec![make_evidence_ref("sess-001", 0.85)],
             updated_at: "2025-06-15T10:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn verified_expansion_never_reintroduces_a_filtered_turn() {
+        use crate::cass::{Session, SessionMessage, provenance};
+
+        let messages = ["before", "verify the build", "password policy A", "after"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, content)| SessionMessage {
+                index,
+                role: "assistant".into(),
+                content: content.into(),
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+            })
+            .collect();
+        let mut session = Session {
+            id: "source".into(),
+            path: "/sessions/source.jsonl".into(),
+            messages,
+            metadata: Default::default(),
+            content_hash: String::new(),
+        };
+        let mut citation = make_evidence_ref(&session.id, 0.9);
+        citation.message_range = (1, 2);
+        citation.source_hash = Some(
+            provenance::range_hash(&provenance::evidence_view(&session), citation.message_range)
+                .unwrap(),
+        );
+        // The sensitive row is absent from both digests, even though its
+        // non-secret text has changed. It must also be absent from rendering.
+        session.messages[2].content = "password policy B".into();
+        let directory = tempfile::tempdir().unwrap();
+        let mut hydrator = EvidenceHydrator::new(crate::cass::CassClient::with_binary(
+            directory.path().join("cass-unavailable"),
+        ));
+        hydrator.sessions.insert(
+            session.id.clone(),
+            HydratedSession {
+                source: session,
+                filtered: None,
+            },
+        );
+        citation.excerpt = None;
+        hydrator
+            .hydrate(std::slice::from_mut(&mut citation), 0)
+            .unwrap();
+        assert_eq!(citation.excerpt.as_deref(), Some("verify the build"));
+        hydrator
+            .hydrate(std::slice::from_mut(&mut citation), 1)
+            .unwrap();
+        assert_eq!(
+            citation.excerpt.as_deref(),
+            Some("before\nverify the build\nafter")
+        );
     }
 
     #[test]

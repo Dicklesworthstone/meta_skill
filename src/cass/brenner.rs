@@ -151,6 +151,10 @@ pub struct SelectedSession {
     pub quality: SessionQuality,
     /// Whether user has confirmed selection
     pub confirmed: bool,
+    /// Present when the wizard view differs from the default verification
+    /// policy. A missing entry means the canonical filter excluded this turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_hashes: Option<BTreeMap<usize, String>>,
 }
 
 // =============================================================================
@@ -205,7 +209,10 @@ impl SelectedSession {
 
     pub(crate) fn evidence_for(&self, msg: &SessionMessage) -> MoveEvidence {
         MoveEvidence {
-            source_hash: super::provenance::message_hash(std::slice::from_ref(msg)),
+            source_hash: match &self.evidence_hashes {
+                Some(hashes) => hashes.get(&msg.index).cloned(),
+                None => super::provenance::message_hash(std::slice::from_ref(msg)),
+            },
             session_id: self.session.id.clone(),
             message_indices: vec![msg.index],
             excerpt: guided_message_excerpt(msg),
@@ -1257,6 +1264,7 @@ impl BrennerWizard {
                     session,
                     quality,
                     confirmed: true,
+                    evidence_hashes: None,
                 });
             }
         }
@@ -1307,6 +1315,18 @@ impl BrennerWizard {
         }
 
         for selected in &mut sessions {
+            // Compute these once before any optional transformation. An
+            // opt-out changes the wizard preview, never the replay policy.
+            selected.evidence_hashes = (!self.redact || !self.filter_injections).then(|| {
+                super::provenance::evidence_view(&selected.session)
+                    .messages
+                    .iter()
+                    .filter_map(|message| {
+                        super::provenance::message_hash(std::slice::from_ref(message))
+                            .map(|digest| (message.index, digest))
+                    })
+                    .collect()
+            });
             selected.session =
                 super::mining::without_tainted_messages(&selected.session, !self.filter_injections);
             if self.redact {
@@ -2701,6 +2721,62 @@ mod tests {
     }
 
     #[test]
+    fn guided_opt_outs_keep_the_verification_view_across_checkpoints() {
+        use crate::cass::provenance::{evidence_view, range_hash};
+        let session = crate::cass::client::session_from_export(
+            "source.jsonl",
+            br#"[
+                {"role":"assistant","content":"password policy A"},
+                {"role":"assistant","content":"Review AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"}
+            ]"#,
+        )
+        .unwrap();
+        let canonical = evidence_view(&session);
+        let expected = range_hash(&canonical, (1, 1)).unwrap();
+        assert_ne!(Some(&expected), range_hash(&session, (1, 1)).as_ref());
+        assert_eq!(range_hash(&canonical, (0, 0)), None);
+        for (redact, filter) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut wizard = BrennerWizard::new(
+                "review",
+                BrennerConfig {
+                    min_quality: 0.0,
+                    ..BrennerConfig::default()
+                },
+            )
+            .with_safety_options(redact, filter);
+            wizard.set_session_results(vec![
+                serde_json::from_value(serde_json::json!({
+                    "session_id":session.id, "path":session.path,
+                }))
+                .unwrap(),
+            ]);
+            wizard.toggle_session(0);
+            wizard
+                .load_selected_sessions(&QualityScorer::with_defaults(), |_| Ok(session.clone()))
+                .unwrap();
+            let encoded = serde_json::to_vec(wizard.state()).unwrap();
+            let WizardState::MoveExtraction { sessions, .. } =
+                serde_json::from_slice(&encoded).unwrap()
+            else {
+                panic!("expected move extraction")
+            };
+            let selected = &sessions[0];
+            let sensitive = selected.evidence_for(&selected.session.messages[0]);
+            assert_eq!(sensitive.excerpt.is_empty(), filter);
+            assert_eq!(sensitive.source_hash, None);
+            let visible = selected.evidence_for(&selected.session.messages[1]);
+            assert_eq!(visible.excerpt.contains("[REDACTED]"), redact);
+            assert_eq!(
+                RuleSource::from_move(&visible)
+                    .unwrap()
+                    .source_hash
+                    .as_ref(),
+                Some(&expected)
+            );
+        }
+    }
+
+    #[test]
     fn test_wizard_creation() {
         let wizard = BrennerWizard::new("test query", BrennerConfig::default());
         assert!(matches!(
@@ -2845,6 +2921,7 @@ mod tests {
                 session,
                 quality,
                 confirmed: true,
+                evidence_hashes: None,
             }])
             .unwrap();
         wizard.add_move(CognitiveMove {

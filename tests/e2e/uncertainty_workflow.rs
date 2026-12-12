@@ -674,6 +674,7 @@ fn guided_completion_keeps_deferred_candidates_after_checkpoint_removal() -> Res
         quality: QualityScorer::with_defaults().score(&source),
         session: source,
         confirmed: true,
+        evidence_hashes: None,
     }])?;
     for (id, description) in [
         (
