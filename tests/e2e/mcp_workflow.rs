@@ -210,6 +210,73 @@ echo '{"decision":"allow","reason":"test"}'
     }
 
     #[test]
+    fn reconcile_links_a_native_mcp_load_to_an_observed_test() -> Result<()> {
+        let fixture = setup_mcp_fixture("mcp_reconcile")?;
+        let cass = fixture.root.join("cass");
+        fs::write(
+            &cass,
+            r#"#!/bin/sh
+case "$1" in
+    --version) echo 'cass 0.9.0' ;;
+    search) echo '{"hits":[{"source_path":"/sessions/ms-reconcile.jsonl"}],"_meta":{"next_cursor":null}}' ;;
+    export) test "$2" = /sessions/ms-reconcile.jsonl && cat transcript.json ;;
+    *) exit 3 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+        let mut client = McpClient::spawn_with_env(
+            &fixture,
+            false,
+            &[("MS_CASS_PATH", cass.to_str().unwrap())],
+        )?;
+        assert!(client.initialize()?.is_success());
+        let args = json!({"skill":"rust-testing","session_id":"ms-reconcile"});
+        let loaded = client.call_tool("load", args.clone())?;
+        assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+        let receipt: Value = serde_json::from_str(loaded.tool_text().unwrap())?;
+        let usage = receipt["usage_id"].as_str().unwrap();
+        let transcript = fixture.root.join("transcript.json");
+        fs::write(&transcript, b"[]")?;
+        let apply = json!({"usage_id":usage,"apply":true});
+        let unknown = client.call_tool("reconcile", apply.clone())?;
+        let report: Value = serde_json::from_str(unknown.tool_text().unwrap())?;
+        assert_eq!(report["status"], "inconclusive");
+        assert_eq!(report["recorded"], false);
+        fs::write(
+            &transcript,
+            serde_json::to_vec(&json!([
+                {"role":"assistant","tool_calls":[{"name":"mcp__ms__load","id":"l","arguments":args}]},
+                {"role":"tool","tool_call_id":"l","content":loaded.raw},
+                {"role":"assistant","tool_calls":[{"name":"Bash","id":"t","arguments":{"command":"cargo test"}}]},
+                {"role":"tool","tool_call_id":"t","content":"Process exited with code 0\nOutput:\nprivate detail"}
+            ]))?,
+        )?;
+        for invalid in [
+            json!({"usage_id":usage,"apply":"true"}),
+            json!({"usage_id":usage,"success":true}),
+            json!({"usage_id":usage,"cass_path":"elsewhere"}),
+        ] {
+            assert!(client.call_tool("reconcile", invalid)?.tool_is_error());
+        }
+        for (args, recorded, replayed) in [
+            (json!({"usage_id":usage}), false, false),
+            (apply.clone(), true, false),
+            (apply, true, true),
+        ] {
+            let result = client.call_tool("reconcile", args)?;
+            assert!(!result.tool_is_error(), "{}", result.raw);
+            assert!(!result.raw.contains("private detail"));
+            let report: Value = serde_json::from_str(result.tool_text().unwrap())?;
+            assert_eq!(report["skill_id"], "rust-testing");
+            assert_eq!(report["success"], true, "{report}");
+            assert_eq!(report["recorded"], recorded);
+            assert_eq!(report["replayed"], replayed);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn coverage_matches_cli_without_exporting_transcripts() -> Result<()> {
         let mut fixture = E2EFixture::new("mcp_coverage");
         let mut client = server(&mut fixture)?;

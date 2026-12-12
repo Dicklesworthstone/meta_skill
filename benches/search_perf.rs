@@ -317,6 +317,7 @@ fn suggest_benchmarks(c: &mut Criterion) {
     group.bench_function("select_weights_full_context", |b| {
         let mut bandit = SignalBandit::new();
         let context = SuggestionContext {
+            project_key: Some("a".repeat(64)),
             tech_stack: Some("rust".to_string()),
             time_of_day: Some(TimeOfDay::Morning),
             project_size: Some(ProjectSize::Large),
@@ -356,6 +357,7 @@ fn suggest_benchmarks(c: &mut Criterion) {
     for observations in &[10, 100, 500, 1000] {
         let mut bandit = SignalBandit::new();
         let context = SuggestionContext {
+            project_key: Some("b".repeat(64)),
             tech_stack: Some("python".to_string()),
             time_of_day: Some(TimeOfDay::Afternoon),
             project_size: Some(ProjectSize::Medium),

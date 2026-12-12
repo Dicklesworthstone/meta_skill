@@ -1,6 +1,9 @@
 //! ms feedback - Record and inspect skill feedback.
 
 mod effectiveness;
+mod reconcile;
+
+pub(super) use reconcile::reconcile;
 
 use clap::{Args, Subcommand};
 
@@ -23,6 +26,8 @@ pub enum FeedbackCommand {
     List(FeedbackListArgs),
     /// Inspect tracked outcomes, project breakdowns, ratings, and recent usage receipts
     Effectiveness(effectiveness::EffectivenessArgs),
+    /// Preview the outcome of one tracked load using subsequent CASS test results
+    Reconcile(reconcile::ReconcileArgs),
 }
 
 #[derive(Args, Debug)]
@@ -75,6 +80,7 @@ pub fn run(ctx: &AppContext, args: &FeedbackArgs) -> Result<()> {
         FeedbackCommand::Add(add) => run_add(ctx, add),
         FeedbackCommand::List(list) => run_list(ctx, list),
         FeedbackCommand::Effectiveness(report) => effectiveness::run(ctx, report),
+        FeedbackCommand::Reconcile(args) => reconcile::run(ctx, args),
     }
 }
 

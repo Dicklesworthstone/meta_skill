@@ -1072,6 +1072,19 @@ fn define_tools() -> Vec<Tool> {
             }),
         },
         Tool {
+            name: "reconcile".to_string(),
+            description: "Preview test outcomes linked to an exact tracked load in its CASS session. Returns check locations without transcript text. Set apply only to record a conclusive observation. Retries are idempotent.".to_string(),
+            input_schema: serde_json::json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "usage_id":{"type":"string","minLength":1,"description":"Exact receipt returned by load with a CASS session ID"},
+                    "apply":{"type":"boolean","default":false,"description":"Record a conclusive observation as the skill outcome"}
+                },
+                "required":["usage_id"]
+            }),
+        },
+        Tool {
             name: "outcome".to_string(),
             description: "Record whether a loaded skill or a completely disclosed rule succeeded. Rule outcomes require the exact usage_id returned by load and provide separate evidence for rule calibration; identical retries are idempotent.".to_string(),
             input_schema: serde_json::json!({
@@ -2029,6 +2042,7 @@ fn handle_tools_call(
         "suggest" => handle_tool_suggest(ctx, &arguments),
         "feedback" => handle_tool_feedback(ctx, &arguments),
         "outcome" => handle_tool_outcome(ctx, &arguments),
+        "reconcile" => handle_tool_reconcile(ctx, &arguments),
         "calibrate" => handle_tool_calibrate(ctx, &arguments),
         "index" => handle_tool_index(ctx, &arguments),
         "validate" => handle_tool_validate(ctx, &arguments),
@@ -3177,6 +3191,21 @@ struct OutcomeToolArgs {
     usage_id: Option<String>,
     rule_id: Option<String>,
     followed: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReconcileToolArgs {
+    usage_id: String,
+    #[serde(default)]
+    apply: bool,
+}
+
+fn handle_tool_reconcile(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: ReconcileToolArgs = serde_json::from_value(args.clone())
+        .map_err(|err| MsError::ValidationFailed(format!("Invalid reconcile parameters: {err}")))?;
+    let report = super::feedback::reconcile(ctx, &args.usage_id, args.apply)?;
+    Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
 fn handle_tool_outcome(ctx: &AppContext, args: &Value) -> Result<ToolResult> {

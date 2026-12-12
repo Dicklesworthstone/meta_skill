@@ -1715,7 +1715,7 @@ pub struct ToolResult {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InvocationOutcome {
+pub(crate) enum InvocationOutcome {
     Running(Option<u64>),
     Failed,
     Succeeded,
@@ -1737,7 +1737,7 @@ fn process_id(value: &serde_json::Value) -> Option<u64> {
 
 /// Codex records process status in a short envelope, before the command's
 /// stdout. Never search stdout for status lines (it can contain copied logs).
-fn process_status(content: &str) -> Option<InvocationOutcome> {
+pub(crate) fn process_status(content: &str) -> Option<InvocationOutcome> {
     if content.starts_with('{') {
         let envelope: serde_json::Value = serde_json::from_str(content).ok()?;
         envelope.get("output")?.as_str()?;
@@ -1806,7 +1806,7 @@ impl ToolResult {
     /// A missing result, arbitrary tool text, or "0 failed" is not a
     /// confirmed failure. Conversely, absence of is_error alone does not
     /// establish that an asynchronous command finished successfully.
-    pub(super) fn observed_outcome(&self) -> Option<InvocationOutcome> {
+    pub(crate) fn observed_outcome(&self) -> Option<InvocationOutcome> {
         if self.is_error {
             return Some(InvocationOutcome::Failed);
         }
@@ -1899,7 +1899,7 @@ impl<'a> ShellProcesses<'a> {
 /// results can arrive out of order. An anonymous result only implicates
 /// anonymous calls on its own turn or the immediately preceding call batch.
 #[derive(Default)]
-pub(super) struct ExcludedCalls<'a> {
+pub(crate) struct ExcludedCalls<'a> {
     ids: HashSet<&'a str>,
     anonymous_turns: HashSet<usize>,
     pub(super) calls: HashMap<&'a str, Option<(usize, &'a ToolCall)>>,
@@ -1908,7 +1908,7 @@ pub(super) struct ExcludedCalls<'a> {
 }
 
 impl<'a> ExcludedCalls<'a> {
-    pub(super) fn from_messages(messages: &'a [SessionMessage]) -> Self {
+    pub(crate) fn from_messages(messages: &'a [SessionMessage]) -> Self {
         let mut excluded = Self::default();
         let mut pending = HashSet::new();
         let mut processes = ShellProcesses::default();
@@ -2007,7 +2007,7 @@ impl<'a> ExcludedCalls<'a> {
     }
 
     /// Resolve a result for analysis without changing the original evidence.
-    pub(super) fn source_id<'b>(
+    pub(crate) fn source_id<'b>(
         &'b self,
         pos: usize,
         ordinal: usize,
@@ -2021,7 +2021,7 @@ impl<'a> ExcludedCalls<'a> {
 
     /// Test output in an early chunk only counts if the owning command
     /// finished. Unmatched polls and ambiguous launch IDs cannot prove it.
-    pub(super) fn confirms_test_result(
+    pub(crate) fn confirms_test_result(
         &self,
         pos: usize,
         ordinal: usize,

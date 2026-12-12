@@ -11,6 +11,8 @@ mod dedup_workflow;
 mod doctor_workflow;
 mod evidence_source_workflow;
 mod experiment_workflow;
+#[cfg(unix)]
+mod feedback_workflow;
 mod fixture;
 mod fresh_install;
 mod graph_workflow;

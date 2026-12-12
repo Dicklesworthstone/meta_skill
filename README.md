@@ -687,6 +687,25 @@ ms --robot outcome rust-error-handling --success --session agent-a --usage <UUID
 ms --robot feedback add rust-error-handling --positive --session agent-a --usage <UUID>
 ```
 
+When the session ID identifies an indexed CASS transcript, you can review
+test results for that load before recording an outcome.
+
+```bash
+ms --robot load rust-error-handling --session "$CASS_SESSION_ID"
+# After running tests and indexing the session, use the receipt from load.
+ms feedback reconcile --usage "$USAGE_ID"
+ms feedback reconcile --usage "$USAGE_ID" --apply
+```
+
+The MCP `reconcile` tool accepts the same `usage_id` and optional `apply` flag.
+The preview locates the structured load result and checks linked test runs
+before the next request or load. It reports runners and message positions
+without exposing output. Pending checks or ambiguous evidence can yield
+`inconclusive`, which records nothing even with `--apply`. A green test run is
+only a signal about the task. Review it before applying it to recommendations
+or experiment results. Repeating the same outcome is safe. A conflicting
+outcome leaves the previous judgment intact.
+
 Composed loads expose `usage_receipts`, one per canonical source actually included
 in the output, including loaded prerequisites. Both load commands accept the
 session selector:
