@@ -29,7 +29,7 @@ pub struct TestArgs {
     #[arg(long)]
     pub exclude_tags: Option<String>,
 
-    /// Override default timeout (e.g., 30s, 2m)
+    /// Shared setup/main timeout (e.g., 30s, 2m); cleanup gets up to 5s separately
     #[arg(long)]
     pub timeout: Option<String>,
 
@@ -45,7 +45,7 @@ pub fn run(ctx: &AppContext, args: &TestArgs) -> Result<()> {
         test_name: args.test.clone(),
         include_tags: parse_tags(args.tags.as_deref()),
         exclude_tags: parse_tags(args.exclude_tags.as_deref()),
-        timeout_override: args.timeout.as_deref().and_then(parse_duration),
+        timeout_override: args.timeout.as_deref().map(parse_duration).transpose()?,
     };
 
     let runner = SkillTestRunner::new(ctx, options);
@@ -123,17 +123,65 @@ fn parse_tags(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-fn parse_duration(raw: &str) -> Option<std::time::Duration> {
+fn parse_duration(raw: &str) -> Result<std::time::Duration> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    let invalid = || {
+        MsError::ValidationFailed(format!(
+            "invalid --timeout {raw:?}; use a positive whole number followed by ms, s, or m (for example 250ms, 30s, or 2m)"
+        ))
+    };
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let (value, suffix) = trimmed.split_at(split);
+    let value: u64 = value.parse().map_err(|_| invalid())?;
+    let duration = match suffix {
+        "ms" => std::time::Duration::from_millis(value),
+        "s" | "" => std::time::Duration::from_secs(value),
+        "m" => std::time::Duration::from_secs(value.checked_mul(60).ok_or_else(invalid)?),
+        _ => return Err(invalid()),
+    };
+    if duration.is_zero() || std::time::Instant::now().checked_add(duration).is_none() {
+        return Err(invalid());
     }
-    let (value, suffix) = trimmed.chars().partition::<String, _>(char::is_ascii_digit);
-    let value: u64 = value.parse().ok()?;
-    match suffix.as_str() {
-        "ms" => Some(std::time::Duration::from_millis(value)),
-        "s" | "" => Some(std::time::Duration::from_secs(value)),
-        "m" => Some(std::time::Duration::from_secs(value * 60)),
-        _ => None,
+    Ok(duration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn timeout_accepts_only_positive_durations_with_a_supported_suffix() {
+        for (raw, expected) in [
+            ("250ms", Duration::from_millis(250)),
+            ("30s", Duration::from_secs(30)),
+            ("2m", Duration::from_secs(120)),
+            ("7", Duration::from_secs(7)),
+            (" 20s ", Duration::from_secs(20)),
+        ] {
+            assert_eq!(parse_duration(raw).unwrap(), expected);
+        }
+        for raw in [
+            "",
+            "ms",
+            "0",
+            "0ms",
+            "0s",
+            "0m",
+            "-1s",
+            "+1s",
+            "1.5s",
+            "1s2",
+            "1m2",
+            "1 2s",
+            "1h",
+            "later",
+            "18446744073709551616s",
+            "18446744073709551615m",
+        ] {
+            assert!(parse_duration(raw).is_err(), "accepted {raw:?}");
+        }
     }
 }

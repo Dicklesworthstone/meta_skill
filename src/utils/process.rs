@@ -1,6 +1,6 @@
 //! Subprocess output capture with a deadline covering the process and its pipes.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,12 +17,30 @@ pub(crate) fn output_until(
     deadline: Instant,
     max_output_bytes: usize,
 ) -> Result<Output> {
+    output_with_input_until(command, None, deadline, max_output_bytes)
+}
+
+/// Capture a command and optionally send its input under the same deadline.
+///
+/// Input is written while both output streams are drained. Writing before
+/// starting the readers can deadlock when a child produces output before
+/// consuming its input. A child that never reads stdin must also time out.
+pub(crate) fn output_with_input_until(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    deadline: Instant,
+    max_output_bytes: usize,
+) -> Result<Output> {
     let timed_out = || MsError::Timeout("command deadline exceeded".to_string());
     if Instant::now() >= deadline {
         return Err(timed_out());
     }
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
@@ -46,6 +64,25 @@ pub(crate) fn output_until(
     std::thread::spawn(move || {
         let _ = stderr_tx.send(capture_bounded(stderr, max_output_bytes));
     });
+    let stdin_rx = input.map(|input| {
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let result = stdin.write_all(&input).or_else(|error| {
+                // A command may intentionally consume only a prefix. Its
+                // actual exit status and output still determine its result.
+                if error.kind() == std::io::ErrorKind::BrokenPipe {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            });
+            // Deliver EOF before reporting completion to the waiting thread.
+            drop(stdin);
+            let _ = tx.send(result);
+        });
+        rx
+    });
 
     loop {
         if Instant::now() >= deadline {
@@ -57,6 +94,11 @@ pub(crate) fn output_until(
                 // A background descendant can keep either pipe open after its
                 // shell exits. Reading output must obey the same deadline.
                 let capture = || -> Result<Output> {
+                    if let Some(stdin_rx) = &stdin_rx {
+                        stdin_rx
+                            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                            .map_err(|_| timed_out())??;
+                    }
                     let stdout = stdout_rx
                         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                         .map_err(|_| timed_out())??;
@@ -156,5 +198,57 @@ mod tests {
             output_until(&mut command, start + Duration::from_millis(80), 1024).unwrap_err();
         assert!(matches!(error, MsError::Timeout(_)), "{error}");
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn input_and_both_output_streams_are_drained_concurrently() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "dd if=/dev/zero bs=65536 count=16 2>/dev/null; dd if=/dev/zero bs=65536 count=16 1>&2 2>/dev/null; cat",
+        ]);
+        let input = vec![b'x'; 1024 * 1024];
+        let output = output_with_input_until(
+            &mut command,
+            Some(input.clone()),
+            Instant::now() + Duration::from_secs(5),
+            3 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 2 * 1024 * 1024);
+        assert_eq!(&output.stdout[1024 * 1024..], input);
+        assert_eq!(output.stderr, vec![0; 1024 * 1024]);
+    }
+
+    #[test]
+    fn unread_input_cannot_outlive_the_command_deadline() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 5"]);
+        let start = Instant::now();
+        let error = output_with_input_until(
+            &mut command,
+            Some(vec![b'x'; 1024 * 1024]),
+            start + Duration::from_millis(80),
+            1024,
+        )
+        .unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_child_may_successfully_consume_only_an_input_prefix() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "dd bs=1 count=1 2>/dev/null"]);
+        let output = output_with_input_until(
+            &mut command,
+            Some(vec![b'x'; 1024 * 1024]),
+            Instant::now() + Duration::from_secs(5),
+            1024,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"x");
     }
 }

@@ -620,3 +620,72 @@ fn unsupported_test_suites_are_rejected_before_setup_runs() -> Result<()> {
     assert_eq!(database.count_skill_usage("validated-search")?, 0);
     Ok(())
 }
+
+#[test]
+fn skill_test_deadlines_stop_nested_work_and_preserve_bounded_cleanup() -> Result<()> {
+    let mut fixture = E2EFixture::new("skill_test_deadline");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    write_source(&fixture, &source("deadline-test", "DEADLINE_CANARY"))?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index deadline fixture");
+    let directory = fixture
+        .ms_root
+        .join("archive/skills/by-id/deadline-test/tests");
+    fs::create_dir_all(&directory)?;
+    let path = directory.join("deadline.yaml");
+    let too_late = fixture.root.join("after-deadline.txt");
+    let cleaned = fixture.root.join("cleanup-after-deadline.txt");
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&json!({
+            "name": "shared-deadline",
+            "timeout": "5s",
+            "steps": [nested(json!([
+                { "sleep": { "duration": "5s" } },
+                { "write_file": { "path": too_late, "content": "must not run" } }
+            ]))],
+            "cleanup": [
+                { "write_file": { "path": cleaned, "content": "cleanup ran" } }
+            ]
+        }))?,
+    )?;
+    let output = fixture.run_ms(&["--robot", "test", "deadline-test", "--timeout", "250ms"]);
+    assert!(
+        !output.success,
+        "a timed-out test must fail: {}",
+        output.stdout
+    );
+    let document = output.json();
+    assert_eq!(document["status"], "partial");
+    assert_eq!(document["reports"][0]["passed"], 0);
+    assert_eq!(document["reports"][0]["failed"], 1);
+    let result = &document["reports"][0]["results"][0];
+    assert_eq!(result["status"], "timeout", "{result}");
+    assert!(result["duration_ms"].as_u64().unwrap() < 3000, "{result}");
+    assert!(!too_late.exists());
+    assert_eq!(fs::read_to_string(&cleaned)?, "cleanup ran");
+
+    let invalid_setup = fixture.root.join("invalid-timeout-setup.txt");
+    fs::write(
+        &path,
+        serde_json::to_vec_pretty(&json!({
+            "name": "must-validate-timeout",
+            "setup": [
+                { "write_file": { "path": invalid_setup, "content": "must not run" } }
+            ],
+            "steps": [{ "set": { "name": "ok", "value": "yes" } }]
+        }))?,
+    )?;
+    for value in ["0", "1s2", "later", "18446744073709551615m"] {
+        let output = fixture.run_ms(&["--robot", "test", "deadline-test", "--timeout", value]);
+        assert!(!output.success, "invalid timeout {value:?} passed");
+        let diagnostic = format!("{}\n{}", output.stdout, output.stderr);
+        assert!(diagnostic.contains("invalid --timeout"), "{diagnostic}");
+        assert!(
+            !invalid_setup.exists(),
+            "invalid timeout {value:?} ran setup"
+        );
+    }
+    Ok(())
+}

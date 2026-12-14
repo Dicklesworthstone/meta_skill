@@ -31,7 +31,8 @@ pub struct TestOptions {
     /// Skip tests with these tags.
     pub exclude_tags: Vec<String>,
 
-    /// Override default test timeout.
+    /// Override the shared setup/main timeout. Cleanup has a separate grace
+    /// period capped at this duration or five seconds, whichever is shorter.
     pub timeout_override: Option<Duration>,
 }
 
@@ -211,6 +212,137 @@ mod tests {
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("\"skill_id\":\"my-skill\""));
         assert!(json.contains("\"passed\":1"));
+    }
+
+    fn context(root: &std::path::Path) -> AppContext {
+        use std::sync::Arc;
+
+        let mut config = crate::config::Config::default();
+        // These tests use built-in steps and must not depend on the machine's
+        // configured DCG executable or change any process-wide environment.
+        config.safety.dcg_bin = root.join("missing-dcg");
+        AppContext {
+            ms_root: root.to_path_buf(),
+            config_path: root.join("config.toml"),
+            config,
+            db: Arc::new(crate::storage::Database::open(root.join("ms.db")).unwrap()),
+            git: Arc::new(crate::storage::GitArchive::open(root.join("archive")).unwrap()),
+            search: Arc::new(crate::search::SearchIndex::open_in_memory().unwrap()),
+            cache: Arc::new(crate::search::CacheLayer::new()),
+            robot_mode: true,
+            output_format: crate::cli::output::OutputFormat::Json,
+            verbosity: 0,
+            search_readonly_preferred: false,
+        }
+    }
+
+    #[test]
+    fn final_sleep_times_out_and_cleanup_still_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let cleanup = directory.path().join("cleanup.txt");
+        let test: TestDefinition = serde_yaml::from_str(&format!(
+            "name: final sleep\ntimeout: 80ms\nsteps:\n  - sleep: {{duration: 5s}}\ncleanup:\n  - write_file:\n      path: {}\n      content: cleaned up\n",
+            serde_json::to_string(&cleanup).unwrap(),
+        ))
+        .unwrap();
+        let start = Instant::now();
+        let report = SkillTestRunner::new(&ctx, TestOptions::default())
+            .run_test("test-skill", &test)
+            .unwrap();
+        assert_eq!(report.status, TestStatus::Timeout, "{report:?}");
+        assert_eq!(std::fs::read_to_string(cleanup).unwrap(), "cleaned up");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn setup_nested_steps_obey_the_override_and_skip_main_after_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let after_setup = directory.path().join("after-setup.txt");
+        let main = directory.path().join("main.txt");
+        let cleanup = directory.path().join("cleanup.txt");
+        let test: TestDefinition = serde_yaml::from_str(&format!(
+            "name: setup deadline\ntimeout: 5s\nsetup:\n  - if:\n      condition: {{}}\n      then:\n        - sleep: {{duration: 5s}}\n        - write_file:\n            path: {}\n            content: too late\nsteps:\n  - write_file:\n      path: {}\n      content: must not run\ncleanup:\n  - write_file:\n      path: {}\n      content: cleaned up\n",
+            serde_json::to_string(&after_setup).unwrap(),
+            serde_json::to_string(&main).unwrap(),
+            serde_json::to_string(&cleanup).unwrap(),
+        ))
+        .unwrap();
+        let options = TestOptions {
+            timeout_override: Some(Duration::from_millis(80)),
+            ..TestOptions::default()
+        };
+        let start = Instant::now();
+        let report = SkillTestRunner::new(&ctx, options)
+            .run_test("test-skill", &test)
+            .unwrap();
+        assert_eq!(report.status, TestStatus::Timeout, "{report:?}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.starts_with("Setup failed:"))
+        );
+        assert!(!after_setup.exists());
+        assert!(!main.exists());
+        assert_eq!(std::fs::read_to_string(cleanup).unwrap(), "cleaned up");
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn cleanup_has_one_bounded_grace_period_and_cannot_turn_failure_into_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let late = directory.path().join("late-cleanup.txt");
+        let test: TestDefinition = serde_yaml::from_str(&format!(
+            "name: cleanup deadline\ntimeout: 80ms\nsteps:\n  - set: {{name: started, value: yes}}\ncleanup:\n  - sleep: {{duration: 5s}}\n  - write_file:\n      path: {}\n      content: must not run\n",
+            serde_json::to_string(&late).unwrap(),
+        ))
+        .unwrap();
+        let start = Instant::now();
+        let report = SkillTestRunner::new(&ctx, TestOptions::default())
+            .run_test("test-skill", &test)
+            .unwrap();
+        assert_eq!(report.status, TestStatus::Timeout, "{report:?}");
+        assert!(
+            report
+                .failures
+                .iter()
+                .any(|failure| failure.starts_with("Cleanup failed:"))
+        );
+        assert!(!late.exists());
+        assert!(start.elapsed() < Duration::from_secs(3));
+
+        let test: TestDefinition = serde_yaml::from_str(
+            "name: failed cleanup\nsteps:\n  - set: {name: started, value: yes}\ncleanup:\n  - assert: {stdout_contains: never printed}\n",
+        )
+        .unwrap();
+        let report = SkillTestRunner::new(&ctx, TestOptions::default())
+            .run_test("test-skill", &test)
+            .unwrap();
+        assert_eq!(report.status, TestStatus::Failed, "{report:?}");
+        assert!(report.failures[0].starts_with("Cleanup failed:"));
+    }
+
+    #[test]
+    fn invalid_test_timeouts_are_rejected_without_running_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let ctx = context(directory.path());
+        let test: TestDefinition = serde_yaml::from_str(
+            "name: invalid timeout\nsteps:\n  - set: {name: started, value: yes}\n",
+        )
+        .unwrap();
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            let options = TestOptions {
+                timeout_override: Some(timeout),
+                ..TestOptions::default()
+            };
+            let error = SkillTestRunner::new(&ctx, options)
+                .run_test("test-skill", &test)
+                .unwrap_err();
+            assert!(matches!(error, MsError::ValidationFailed(_)), "{error}");
+        }
     }
 }
 
@@ -436,6 +568,14 @@ impl<'a> SkillTestRunner<'a> {
             .timeout_override
             .or(test.timeout)
             .unwrap_or(Duration::from_secs(60));
+        if timeout.is_zero() {
+            return Err(MsError::ValidationFailed(
+                "test timeout must be greater than zero".into(),
+            ));
+        }
+        let deadline = start.checked_add(timeout).ok_or_else(|| {
+            MsError::ValidationFailed("test timeout exceeds the supported clock range".into())
+        })?;
 
         if self.options.verbose {
             eprintln!("[TEST] Running: {}", test.name);
@@ -443,16 +583,39 @@ impl<'a> SkillTestRunner<'a> {
 
         // `run:` steps go to a shell. The gate fails closed, so with no dcg a step is refused
         // and the test fails with the reason.
+        let gate = match crate::security::SafetyGate::from_context_until(self.ctx, Some(deadline)) {
+            Ok(gate) => gate,
+            Err(error) => {
+                // No test work has started, so no cleanup is needed. Keep a
+                // timed-out probe in the report instead of aborting the suite.
+                return Ok(TestResult {
+                    name: test.name.clone(),
+                    status: if matches!(error, MsError::Timeout(_)) {
+                        TestStatus::Timeout
+                    } else {
+                        TestStatus::Failed
+                    },
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    failures: vec![format!("Safety initialization failed: {error}")],
+                });
+            }
+        };
         let mut executor = StepExecutor::new(self.ctx, self.options.verbose)
             .with_skill_id(skill_id.to_string())
-            .with_safety(crate::security::SafetyGate::from_context(self.ctx));
+            .with_safety(gate)
+            .with_deadline(deadline);
         let mut failures = Vec::new();
+        let mut timed_out = false;
 
         // Run setup steps
         if let Some(ref setup) = test.setup {
             for step in setup {
                 if let Err(e) = executor.execute(step) {
+                    timed_out |= matches!(e, MsError::Timeout(_));
                     failures.push(format!("Setup failed: {e}"));
+                    if timed_out {
+                        break;
+                    }
                 }
             }
         }
@@ -460,27 +623,32 @@ impl<'a> SkillTestRunner<'a> {
         // Run test steps (if setup succeeded)
         if failures.is_empty() {
             for step in &test.steps {
-                // Check timeout
-                if start.elapsed() > timeout {
-                    failures.push("Test timed out".to_string());
-                    break;
-                }
-
                 if let Err(e) = executor.execute(step) {
+                    timed_out |= matches!(e, MsError::Timeout(_));
                     failures.push(e.to_string());
-                    if self.options.fail_fast {
+                    if timed_out || self.options.fail_fast {
                         break;
                     }
                 }
             }
         }
 
-        // Always run cleanup
+        // Cleanup still runs after a setup/main failure or timeout, but cannot
+        // keep the test alive indefinitely. All cleanup steps share one grace
+        // period; they do not each receive a fresh command timeout.
         if let Some(ref cleanup) = test.cleanup {
+            let cleanup_budget = timeout.min(Duration::from_secs(5));
+            executor.set_deadline(Instant::now() + cleanup_budget);
             for step in cleanup {
                 if let Err(e) = executor.execute(step) {
+                    let cleanup_timed_out = matches!(e, MsError::Timeout(_));
+                    timed_out |= cleanup_timed_out;
                     if self.options.verbose {
                         eprintln!("[CLEANUP] Warning: {e}");
+                    }
+                    failures.push(format!("Cleanup failed: {e}"));
+                    if cleanup_timed_out {
+                        break;
                     }
                 }
             }
@@ -497,8 +665,6 @@ impl<'a> SkillTestRunner<'a> {
                 tctx.last_exit_code
             );
         }
-        let timed_out = duration > timeout && failures.iter().any(|f| f.contains("timed out"));
-
         let status = if timed_out {
             TestStatus::Timeout
         } else if failures.is_empty() {

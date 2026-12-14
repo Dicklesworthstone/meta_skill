@@ -3,9 +3,8 @@
 //! Handles execution of individual test steps defined in test YAML files.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::app::AppContext;
@@ -29,6 +28,7 @@ pub struct StepExecutor<'a> {
     verbose: bool,
     safety: Option<SafetyGate>,
     skill_id: Option<String>,
+    deadline: Option<Instant>,
 }
 
 impl<'a> StepExecutor<'a> {
@@ -41,6 +41,7 @@ impl<'a> StepExecutor<'a> {
             verbose,
             safety: None,
             skill_id: None,
+            deadline: None,
         }
     }
 
@@ -61,8 +62,21 @@ impl<'a> StepExecutor<'a> {
         self
     }
 
+    /// Share one deadline across setup, main steps, and nested conditionals.
+    #[must_use]
+    pub const fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
+    }
+
+    /// The runner gives cleanup a separate, bounded grace period.
+    pub(super) const fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
     /// Execute a single test step
     pub fn execute(&mut self, step: &TestStep) -> Result<()> {
+        check_deadline(self.deadline)?;
         match step {
             TestStep::LoadSkill { load_skill } => self.load_skill(load_skill),
             TestStep::Search { search } => self.search(search),
@@ -77,8 +91,17 @@ impl<'a> StepExecutor<'a> {
                 }
                 Ok(())
             }
-            _ => execute_step(step, &mut self.test_ctx, self.verbose, self.safety.as_ref()),
-        }
+            _ => execute_step_until(
+                step,
+                &mut self.test_ctx,
+                self.verbose,
+                self.safety.as_ref(),
+                self.deadline,
+            ),
+        }?;
+        // Local registry and filesystem operations are synchronous. A final
+        // step that finishes after the budget must never become a passing test.
+        check_deadline(self.deadline)
     }
 
     fn load_skill(&mut self, step: &LoadSkillStep) -> Result<()> {
@@ -252,6 +275,25 @@ pub fn execute_step(
     verbose: bool,
     safety: Option<&SafetyGate>,
 ) -> Result<()> {
+    execute_step_until(step, ctx, verbose, safety, None)
+}
+
+fn check_deadline(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Err(MsError::Timeout("test step deadline exceeded".into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn execute_step_until(
+    step: &TestStep,
+    ctx: &mut TestContext,
+    verbose: bool,
+    safety: Option<&SafetyGate>,
+    deadline: Option<Instant>,
+) -> Result<()> {
+    check_deadline(deadline)?;
     match step {
         TestStep::LoadSkill { .. } => {
             ctx.clear_load();
@@ -266,16 +308,17 @@ pub fn execute_step(
                 "search requires an application context; use StepExecutor".into(),
             ))
         }
-        TestStep::Run { run } => execute_run(run, ctx, verbose, safety),
+        TestStep::Run { run } => execute_run(run, ctx, verbose, safety, deadline),
         TestStep::Assert { assert } => execute_assert(assert, ctx, verbose),
         TestStep::WriteFile { write_file } => execute_write_file(write_file, ctx, verbose),
         TestStep::Mkdir { mkdir } => execute_mkdir(mkdir, ctx, verbose),
         TestStep::Remove { remove } => execute_remove(remove, ctx, verbose),
         TestStep::Copy { copy } => execute_copy(copy, ctx, verbose),
-        TestStep::Sleep { sleep } => execute_sleep(sleep, ctx, verbose),
+        TestStep::Sleep { sleep } => execute_sleep(sleep, verbose, deadline),
         TestStep::Set { set } => execute_set(set, ctx, verbose),
-        TestStep::If { if_step } => execute_if(if_step, ctx, verbose, safety),
-    }
+        TestStep::If { if_step } => execute_if(if_step, ctx, verbose, safety, deadline),
+    }?;
+    check_deadline(deadline)
 }
 
 fn test_load_args(step: &LoadSkillStep, skill_id: &str) -> Result<LoadArgs> {
@@ -390,7 +433,24 @@ fn execute_run(
     ctx: &mut TestContext,
     verbose: bool,
     safety: Option<&SafetyGate>,
+    deadline: Option<Instant>,
 ) -> Result<()> {
+    // A failed spawn, safety check, or timeout cannot leave an earlier command's
+    // output or success code available to subsequent assertions.
+    ctx.last_stdout.clear();
+    ctx.last_stderr.clear();
+    ctx.last_exit_code = None;
+    let timeout = step.timeout.unwrap_or(Duration::from_secs(30));
+    if timeout.is_zero() {
+        return Err(MsError::ValidationFailed(
+            "run.timeout must be greater than zero".into(),
+        ));
+    }
+    let command_deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+        MsError::ValidationFailed("run.timeout exceeds the supported clock range".into())
+    })?;
+    let deadline = deadline.map_or(command_deadline, |test| test.min(command_deadline));
+    check_deadline(Some(deadline))?;
     let cmd = ctx.expand(&step.cmd);
     let cwd = step.cwd.as_ref().map(|c| ctx.expand(c));
     let stdin = step.stdin.as_ref().map(|s| ctx.expand(s));
@@ -404,7 +464,7 @@ fn execute_run(
 
     // Enforce safety gate before execution
     if let Some(gate) = safety {
-        gate.enforce(&cmd, None)?;
+        gate.enforce_until(&cmd, None, Some(deadline))?;
     }
 
     let shell = if cfg!(windows) { "cmd" } else { "sh" };
@@ -421,86 +481,20 @@ fn execute_run(
         command.env(key, ctx.expand(value));
     }
 
-    let timeout = step.timeout.unwrap_or(Duration::from_secs(30));
-
-    if stdin.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-
-    let mut child = command
-        .spawn()
-        .map_err(|err| MsError::Config(format!("failed to execute command '{cmd}': {err}")))?;
-
-    if let Some(input) = stdin {
-        if let Some(mut child_stdin) = child.stdin.take() {
-            child_stdin.write_all(input.as_bytes()).map_err(|err| {
-                MsError::Config(format!("failed to write stdin for '{cmd}': {err}"))
-            })?;
-        }
-    }
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| MsError::Config(format!("failed to capture stdout for '{cmd}'")))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| MsError::Config(format!("failed to capture stderr for '{cmd}'")))?;
-
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut reader = stdout;
-        reader.read_to_end(&mut buf).map(|_| buf)
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut reader = stderr;
-        reader.read_to_end(&mut buf).map(|_| buf)
-    });
-
-    let start = Instant::now();
-    let mut timed_out = false;
-    let exit_status;
-
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    timed_out = true;
-                    let _ = child.kill();
-                    exit_status = Some(child.wait().map_err(|err| {
-                        MsError::Config(format!("failed to wait for '{cmd}': {err}"))
-                    })?);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                return Err(MsError::Config(format!(
-                    "failed to wait for command '{cmd}': {err}"
-                )));
-            }
-        }
-    }
-
-    let stdout_bytes = stdout_handle
-        .join()
-        .map_err(|_| MsError::Config(format!("stdout capture panicked for '{cmd}'")))?
-        .map_err(|err| MsError::Config(format!("read stdout for '{cmd}': {err}")))?;
-    let stderr_bytes = stderr_handle
-        .join()
-        .map_err(|_| MsError::Config(format!("stderr capture panicked for '{cmd}'")))?
-        .map_err(|err| MsError::Config(format!("read stderr for '{cmd}': {err}")))?;
-
-    ctx.last_stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
-    ctx.last_stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
-    ctx.last_exit_code = exit_status.and_then(|status| status.code());
+    let output = crate::utils::process::output_with_input_until(
+        &mut command,
+        stdin.map(String::into_bytes),
+        deadline,
+        usize::MAX,
+    )
+    .map_err(|error| match error {
+        MsError::Timeout(_) => MsError::Timeout(format!("command timed out: {cmd}")),
+        other => other,
+    })?;
+    check_deadline(Some(deadline))?;
+    ctx.last_stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    ctx.last_stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    ctx.last_exit_code = output.status.code();
 
     if verbose {
         if !ctx.last_stdout.is_empty() {
@@ -510,12 +504,6 @@ fn execute_run(
             println!("[STEP]   stderr: {}", ctx.last_stderr.trim());
         }
         println!("[STEP]   exit: {:?}", ctx.last_exit_code);
-    }
-
-    if timed_out {
-        return Err(MsError::ValidationFailed(format!(
-            "command timed out after {timeout:?}: {cmd}"
-        )));
     }
 
     Ok(())
@@ -788,13 +776,17 @@ fn execute_copy(step: &CopyStep, ctx: &mut TestContext, verbose: bool) -> Result
     Ok(())
 }
 
-fn execute_sleep(step: &SleepStep, _ctx: &mut TestContext, verbose: bool) -> Result<()> {
+fn execute_sleep(step: &SleepStep, verbose: bool, deadline: Option<Instant>) -> Result<()> {
     if verbose {
         println!("[STEP] sleep: {:?}", step.duration);
     }
 
-    std::thread::sleep(step.duration);
-    Ok(())
+    let duration = deadline.map_or(step.duration, |deadline| {
+        step.duration
+            .min(deadline.saturating_duration_since(Instant::now()))
+    });
+    std::thread::sleep(duration);
+    check_deadline(deadline)
 }
 
 fn execute_set(step: &SetStep, ctx: &mut TestContext, verbose: bool) -> Result<()> {
@@ -813,13 +805,14 @@ fn execute_if(
     ctx: &mut TestContext,
     verbose: bool,
     safety: Option<&SafetyGate>,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     if verbose {
         println!("[STEP] if condition");
     }
 
     for s in selected_steps(step) {
-        execute_step(s, ctx, verbose, safety)?;
+        execute_step_until(s, ctx, verbose, safety, deadline)?;
     }
 
     Ok(())
@@ -898,7 +891,7 @@ mod tests {
             stdin: None,
             timeout: None,
         };
-        execute_run(&step, &mut ctx, false, None).unwrap();
+        execute_run(&step, &mut ctx, false, None, None).unwrap();
         assert!(ctx.last_stdout.contains("hello"));
         assert_eq!(ctx.last_exit_code, Some(0));
     }
@@ -1161,7 +1154,7 @@ mod tests {
             stdin: None,
             timeout: None,
         };
-        execute_run(&step, &mut ctx, false, None).unwrap();
+        execute_run(&step, &mut ctx, false, None, None).unwrap();
         assert_ne!(ctx.last_exit_code, Some(0));
     }
 
@@ -1184,8 +1177,123 @@ mod tests {
             stdin: None,
             timeout: None,
         };
-        execute_run(&step, &mut ctx, false, None).unwrap();
+        execute_run(&step, &mut ctx, false, None, None).unwrap();
         assert!(ctx.last_stdout.contains("test_value_42"));
+    }
+
+    #[test]
+    fn nested_steps_share_one_deadline_and_stop_after_a_timed_out_sleep() {
+        let mut ctx = TestContext::default();
+        let step = TestStep::If {
+            if_step: IfStep {
+                condition: Condition::default(),
+                then_steps: vec![
+                    TestStep::Sleep {
+                        sleep: SleepStep {
+                            duration: Duration::from_millis(10),
+                        },
+                    },
+                    TestStep::If {
+                        if_step: IfStep {
+                            condition: Condition::default(),
+                            then_steps: vec![
+                                TestStep::Sleep {
+                                    sleep: SleepStep {
+                                        duration: Duration::from_secs(5),
+                                    },
+                                },
+                                TestStep::Set {
+                                    set: SetStep {
+                                        name: "after_timeout".into(),
+                                        value: "must not run".into(),
+                                    },
+                                },
+                            ],
+                            else_steps: None,
+                        },
+                    },
+                ],
+                else_steps: None,
+            },
+        };
+        let start = Instant::now();
+        let error = execute_step_until(
+            &step,
+            &mut ctx,
+            false,
+            None,
+            Some(start + Duration::from_millis(80)),
+        )
+        .unwrap_err();
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(!ctx.variables.contains_key("after_timeout"));
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_uses_the_earlier_deadline_and_never_reuses_previous_output() {
+        for step_budget in [Duration::from_millis(80), Duration::from_secs(5)] {
+            let mut ctx = TestContext {
+                last_stdout: "earlier success".into(),
+                last_stderr: "earlier diagnostics".into(),
+                last_exit_code: Some(0),
+                ..Default::default()
+            };
+            let step = RunStep {
+                cmd: "sleep 5 & wait".into(),
+                cwd: None,
+                env: HashMap::new(),
+                stdin: None,
+                timeout: Some(step_budget),
+            };
+            let test_budget = if step_budget < Duration::from_secs(1) {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_millis(80)
+            };
+            let start = Instant::now();
+            let error =
+                execute_run(&step, &mut ctx, false, None, Some(start + test_budget)).unwrap_err();
+            assert!(matches!(error, MsError::Timeout(_)), "{error}");
+            assert!(ctx.last_stdout.is_empty());
+            assert!(ctx.last_stderr.is_empty());
+            assert!(ctx.last_exit_code.is_none());
+            assert!(start.elapsed() < Duration::from_secs(3));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_input_and_nonzero_exit_remain_available_to_assertions() {
+        let mut ctx = TestContext::default();
+        let step = RunStep {
+            cmd: "cat; printf diagnostic >&2; exit 7".into(),
+            cwd: None,
+            env: HashMap::new(),
+            stdin: Some("provided input".into()),
+            timeout: None,
+        };
+        execute_run(&step, &mut ctx, false, None, None).unwrap();
+        assert_eq!(ctx.last_stdout, "provided input");
+        assert_eq!(ctx.last_stderr, "diagnostic");
+        assert_eq!(ctx.last_exit_code, Some(7));
+    }
+
+    #[test]
+    fn invalid_command_timeouts_are_errors_before_execution() {
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            let mut ctx = TestContext::default();
+            let step = RunStep {
+                cmd: "must never start".into(),
+                cwd: None,
+                env: HashMap::new(),
+                stdin: None,
+                timeout: Some(timeout),
+            };
+            let error = execute_run(&step, &mut ctx, false, None, None).unwrap_err();
+            assert!(matches!(error, MsError::ValidationFailed(_)), "{error}");
+        }
     }
 
     #[test]
