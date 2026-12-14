@@ -865,7 +865,8 @@ fn json_equivalent(left: &JsonValue, right: &JsonValue) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockType, PREAMBLE_SECTION_ID, SpecLens, compile_markdown, frontmatter_error, parse_markdown,
+        BlockType, PREAMBLE_SECTION_ID, SpecLens, compile_markdown, frontmatter_error,
+        parse_markdown,
     };
 
     #[test]
@@ -1189,7 +1190,9 @@ Follow the selected recipe.
         );
         assert_eq!(parsed.metadata.license.as_deref(), Some("MIT, Apache-2.0"));
         assert_eq!(parsed.metadata.platforms, vec!["linux", "macos"]);
-        SpecLens.verify_roundtrip(&parsed).expect("canonical roundtrip");
+        SpecLens
+            .verify_roundtrip(&parsed)
+            .expect("canonical roundtrip");
         let compiled = compile_markdown(&parsed);
         let reopened = parse_markdown(&compiled).expect("reopen compiled skill");
         assert_eq!(
@@ -1306,6 +1309,7 @@ extends: base-skill
 replace_rules: true
 includes:
   - skill: helper-skill
+    id_namespace: legacy-helper
     into: rules
     prefix: "[Helper] "
 ---
@@ -1350,6 +1354,10 @@ let x = 42;
         assert!(!parsed.replace_examples);
         assert_eq!(parsed.includes.len(), 1);
         assert_eq!(parsed.includes[0].skill, "helper-skill");
+        assert_eq!(
+            parsed.includes[0].id_namespace.as_deref(),
+            Some("legacy-helper")
+        );
 
         let by_id = |id: &str| {
             parsed
@@ -1374,5 +1382,9 @@ let x = 42;
         assert!(reparsed.replace_rules);
         assert_eq!(reparsed.includes.len(), 1);
         assert_eq!(reparsed.includes[0].skill, "helper-skill");
+        assert_eq!(
+            reparsed.includes[0].id_namespace.as_deref(),
+            Some("legacy-helper")
+        );
     }
 }

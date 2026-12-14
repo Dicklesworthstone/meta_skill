@@ -193,6 +193,7 @@ mod tests {
     fn include(skill: &str) -> SkillInclude {
         SkillInclude {
             skill: skill.into(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,

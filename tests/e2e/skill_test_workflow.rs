@@ -89,6 +89,7 @@ fn nested_skill_tests_load_canonical_composition_aliases_and_companions() -> Res
     child.metadata.requires = vec!["test-prerequisite".into()];
     child.includes.push(SkillInclude {
         skill: "test-included".into(),
+        id_namespace: None,
         into: IncludeTarget::Rules,
         prefix: None,
         sections: None,

@@ -933,6 +933,7 @@ mod tests {
     fn include_sections(skill: &str, section: &str) -> crate::core::skill::SkillInclude {
         crate::core::skill::SkillInclude {
             skill: skill.into(),
+            id_namespace: None,
             into: crate::core::skill::IncludeTarget::Rules,
             prefix: None,
             sections: Some(vec![section.into()]),

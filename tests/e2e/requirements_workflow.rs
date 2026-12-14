@@ -149,6 +149,7 @@ fn unresolved_include_blocks_its_own_and_downstream_requirements() -> Result<()>
     provider.metadata.provides = vec!["complete-procedure".into()];
     provider.includes.push(SkillInclude {
         skill: "absent-source".into(),
+        id_namespace: None,
         prefix: None,
         sections: None,
         into: IncludeTarget::Rules,

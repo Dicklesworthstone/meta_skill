@@ -1036,6 +1036,7 @@ mod tests {
         secondary.spec.metadata.platforms = vec!["linux".into()];
         secondary.spec.includes.push(SkillInclude {
             skill: "extra-checks".into(),
+            id_namespace: None,
             into: IncludeTarget::Checklist,
             prefix: Some("Check: ".into()),
             sections: None,

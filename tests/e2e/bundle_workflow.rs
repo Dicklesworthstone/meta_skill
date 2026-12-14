@@ -407,6 +407,9 @@ fn task_kits_survive_selective_distribution_updates_and_local_overrides() -> Res
     let mut consumer = E2EFixture::new("task_kit_consumer");
     let initialized = consumer.init();
     consumer.assert_success(&initialized, "initialize independent task-kit consumer");
+    write_portable_bundle_spec(&consumer, &portable_bundle_spec("shipping-kit"))?;
+    let indexed = consumer.run_ms(&["--robot", "index"]);
+    consumer.assert_success(&indexed, "index an ordinary skill sharing the task-kit ID");
     let install = [
         "--robot",
         "bundle",
@@ -468,6 +471,37 @@ fn task_kits_survive_selective_distribution_updates_and_local_overrides() -> Res
         assert!(content.contains("portable task-source procedure"));
         assert!(!content.contains("portable task-conditional procedure"));
         assert!(!content.contains("portable task-unrelated procedure"));
+    }
+    for (kind, expected, excluded) in [
+        (
+            "skill",
+            "portable shipping-kit procedure",
+            "portable task-source procedure",
+        ),
+        (
+            "meta-skill",
+            "portable task-source procedure",
+            "portable shipping-kit procedure",
+        ),
+    ] {
+        let loaded = consumer.run_ms(&[
+            "--robot",
+            "load",
+            "shipping-kit",
+            "--kind",
+            kind,
+            "--pack",
+            "10000",
+            "--no-track",
+        ]);
+        consumer.assert_success(
+            &loaded,
+            "disambiguate an installed kit from an ordinary skill",
+        );
+        let json = loaded.json();
+        let content = json["data"]["content"].as_str().unwrap();
+        assert!(content.contains(expected), "wrong {kind} root: {content}");
+        assert!(!content.contains(excluded), "mixed {kind} root: {content}");
     }
     let listed = consumer.run_ms(&["--robot", "meta", "list"]);
     consumer.assert_success(&listed, "list installed-only task kits");
@@ -766,6 +800,208 @@ fn invalid_task_kit_references_fail_before_installation_or_export_writes() -> Re
 }
 
 #[test]
+fn bundled_include_aliases_preserve_selected_slice_ids_and_original_pins() -> Result<()> {
+    use ms::bundler::BundlePackage;
+    use ms::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
+    use ms::core::{BlockType, SkillBlock};
+
+    let mut producer = E2EFixture::new("include_identity_producer");
+    let initialized = producer.init();
+    producer.assert_success(&initialized, "initialize include-alias producer");
+    let mut included = portable_bundle_spec("canonical-rules");
+    included.sections[0].blocks = vec![
+        SkillBlock {
+            id: "shared-rule".into(),
+            block_type: BlockType::Rule,
+            content: "IMPORTED_BASE_GUIDANCE".into(),
+        },
+        SkillBlock {
+            id: "guarded-step".into(),
+            block_type: BlockType::Rule,
+            content: "::: requires shared-rule :::\n::: if file:enabled.flag :::\nIMPORTED_GUARDED_STEP\n::: endif :::".into(),
+        },
+    ];
+    write_portable_bundle_spec(&producer, &included)?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index canonical included source");
+    let aliased = producer.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "legacy-rules",
+        "--target",
+        "canonical-rules",
+    ]);
+    producer.assert_success(&aliased, "register include alias");
+    let mut root = portable_bundle_spec("composed-source");
+    root.sections[0].blocks = vec![
+        SkillBlock {
+            id: "shared-rule".into(),
+            block_type: BlockType::Rule,
+            content: "UNSELECTED_ROOT_BASE".into(),
+        },
+        SkillBlock {
+            id: "guarded-step".into(),
+            block_type: BlockType::Rule,
+            content: "UNSELECTED_ROOT_STEP".into(),
+        },
+    ];
+    root.includes.push(SkillInclude {
+        skill: "legacy-rules".into(),
+        id_namespace: None,
+        into: IncludeTarget::Rules,
+        prefix: Some("Included: ".into()),
+        sections: None,
+        position: IncludePosition::Append,
+    });
+    write_portable_bundle_spec(&producer, &root)?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index composed source with colliding block IDs");
+    let created = producer.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        "include-kit",
+        "--from",
+        "composed-source:shared-rule--from-legacy-rules,guarded-step--from-legacy-rules",
+    ]);
+    producer.assert_success(
+        &created,
+        "pin the authored include projection's slice identities",
+    );
+    let definition_path = producer.ms_root.join("meta-skills/include-kit.toml");
+    let authored = std::fs::read(&definition_path)?;
+    let source = producer.root.join("include-kit.msb");
+    let exported = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "include-bundle",
+        "--meta-skills",
+        "include-kit",
+        "--output",
+        source.to_str().unwrap(),
+    ]);
+    producer.assert_success(
+        &exported,
+        "export alias-derived slice identities without refreshing pins",
+    );
+    assert_eq!(std::fs::read(&definition_path)?, authored);
+    let bundle_bytes = std::fs::read(&source)?;
+    let package = BundlePackage::from_bytes(&bundle_bytes)?;
+    let kit = package.manifest.meta_skills[0].parse()?;
+    for id in [
+        "shared-rule--from-legacy-rules",
+        "guarded-step--from-legacy-rules",
+    ] {
+        assert!(kit.slices[0].slice_ids.iter().any(|slice| slice == id));
+    }
+
+    let mut consumer = E2EFixture::new("include_identity_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize consumer without producer aliases");
+    let installed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        source.to_str().unwrap(),
+        "--meta-skills",
+        "include-kit",
+    ]);
+    consumer.assert_success(
+        &installed,
+        "install canonical sources with preserved include identities",
+    );
+    let stored: ms::core::SkillSpec = serde_json::from_slice(&std::fs::read(
+        consumer
+            .ms_root
+            .join("archive/skills/by-id/composed-source/skill.spec.json"),
+    )?)?;
+    assert_eq!(stored.includes[0].skill, "canonical-rules");
+    assert_eq!(
+        stored.includes[0].id_namespace.as_deref(),
+        Some("legacy-rules")
+    );
+    let inactive = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "include-kit",
+        "--pack",
+        "10000",
+        "--no-track",
+    ]);
+    consumer.assert_success(&inactive, "preserve inactive imported conditions");
+    let json = inactive.json();
+    let content = json["data"]["content"].as_str().unwrap();
+    assert!(content.contains("IMPORTED_BASE_GUIDANCE"));
+    assert!(!content.contains("IMPORTED_GUARDED_STEP"));
+    assert!(!content.contains("UNSELECTED_ROOT"));
+    std::fs::write(consumer.root.join("enabled.flag"), "enabled")?;
+    let active = consumer.run_ms(&[
+        "--robot",
+        "meta",
+        "load",
+        "include-kit",
+        "--budget",
+        "10000",
+        "--no-track",
+    ]);
+    consumer.assert_success(
+        &active,
+        "load the selected imported step and its remapped prerequisite",
+    );
+    let json = active.json();
+    let content = json["content"].as_str().unwrap();
+    assert!(content.contains("Included: IMPORTED_BASE_GUIDANCE"));
+    assert!(content.contains("Included: IMPORTED_GUARDED_STEP"));
+    assert!(!content.contains("UNSELECTED_ROOT"));
+
+    let relay = consumer.root.join("relayed-kit.msb");
+    let relayed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "relayed-bundle",
+        "--meta-skills",
+        "include-kit",
+        "--output",
+        relay.to_str().unwrap(),
+    ]);
+    consumer.assert_success(
+        &relayed,
+        "re-export the kit without replacing its preserved namespace",
+    );
+    let relayed = BundlePackage::from_bytes(&std::fs::read(relay)?)?;
+    assert_eq!(relayed.manifest.meta_skills, package.manifest.meta_skills);
+
+    included.sections[0].blocks[0].content = "CHANGED_IMPORTED_BASE_WITH_SAME_ID".into();
+    write_portable_bundle_spec(&producer, &included)?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(
+        &indexed,
+        "publish source content drift after authoring the kit",
+    );
+    let rejected = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "include-bundle",
+        "--meta-skills",
+        "include-kit",
+        "--output",
+        source.to_str().unwrap(),
+    ]);
+    assert!(
+        !rejected.success,
+        "transport must not silently refresh a changed pinned source"
+    );
+    producer.assert_output_contains(&rejected, "content drift");
+    assert_eq!(std::fs::read(source)?, bundle_bytes);
+    assert_eq!(std::fs::read(definition_path)?, authored);
+    Ok(())
+}
+
+#[test]
 fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()> {
     use ms::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
 
@@ -806,6 +1042,7 @@ fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()
     root.extends = Some("legacy-base".into());
     root.includes.push(SkillInclude {
         skill: "legacy-rules".into(),
+        id_namespace: None,
         into: IncludeTarget::Rules,
         prefix: None,
         sections: None,

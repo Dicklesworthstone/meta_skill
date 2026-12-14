@@ -1525,14 +1525,24 @@ fn dependency_capabilities_share_a_viable_plan_for_inspection_load_and_receipts(
     let mut fixture = setup_dependency_content_fixture("viable_capability_plan")?;
     for (id, requires, provides, payload) in [
         ("consumer", "testing-capability", "", "CONSUMER_PAYLOAD"),
-        ("a-cyclic", "consumer", "testing-capability", "CYCLIC_PAYLOAD"),
+        (
+            "a-cyclic",
+            "consumer",
+            "testing-capability",
+            "CYCLIC_PAYLOAD",
+        ),
         (
             "b-missing",
             "missing-test-capability",
             "testing-capability",
             "MISSING_PAYLOAD",
         ),
-        ("z-usable", "foundation", "testing-capability", "USABLE_PAYLOAD"),
+        (
+            "z-usable",
+            "foundation",
+            "testing-capability",
+            "USABLE_PAYLOAD",
+        ),
     ] {
         fixture.create_skill(
             id,
@@ -1707,7 +1717,11 @@ fn manual_load_selects_an_inherited_capability_provider() -> Result<()> {
     let content = dependencies[1]["content"].as_str().unwrap();
     assert!(content.contains("SPECIALIZED_PAYLOAD"));
     assert!(content.contains("PROCEDURE_PAYLOAD"));
-    assert!(!dependencies.iter().any(|dep| dep["skill_id"] == "procedure"));
+    assert!(
+        !dependencies
+            .iter()
+            .any(|dep| dep["skill_id"] == "procedure")
+    );
     Ok(())
 }
 
@@ -2111,6 +2125,7 @@ mod meta_source_resolution {
         child.extends = Some(parent.metadata.id.clone());
         child.includes.push(SkillInclude {
             skill: included.metadata.id.clone(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: Some("[Included] ".into()),
             sections: None,

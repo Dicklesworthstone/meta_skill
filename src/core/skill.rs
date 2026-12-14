@@ -92,6 +92,12 @@ pub struct SkillInclude {
     /// ID of the skill to include content from.
     pub skill: String,
 
+    /// Stable source spelling used to disambiguate included block IDs.
+    /// Defaults to `skill`; portable exports preserve this when resolving an
+    /// alias so saved slice selections and prerequisites keep their identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_namespace: Option<String>,
+
     /// Target section/block type to merge included content into.
     pub into: IncludeTarget,
 

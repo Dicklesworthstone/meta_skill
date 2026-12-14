@@ -925,8 +925,8 @@ fn resolve_includes<R: SkillRepository + ?Sized>(
             include,
         ));
 
-        // Attribution follows the actual source; user-authored prefixes and
-        // collision suffixes still use the include's original spelling.
+        // Attribution follows the actual source. The optional ID namespace
+        // preserves collision suffixes when transport canonicalizes an alias.
         resolved.included_from.push(included_skill.canonical_id);
 
         // Collect warnings from included skill resolution
@@ -1028,7 +1028,7 @@ fn apply_include(
     let replacements = collision_replacements(
         source.sections.iter().flat_map(|section| &section.blocks),
         &occupied,
-        &include.skill,
+        include.id_namespace.as_deref().unwrap_or(&include.skill),
     );
     for block in &mut source_blocks {
         let original_id = block.id.clone();
@@ -1585,6 +1585,7 @@ mod tests {
                 include_rules("retired-source", Some("Legacy label: ")),
                 SkillInclude {
                     skill: "current-source".into(),
+                    id_namespace: None,
                     into: IncludeTarget::Examples,
                     sections: None,
                     prefix: None,
@@ -2157,6 +2158,7 @@ mod tests {
     fn include_rules(skill: &str, prefix: Option<&str>) -> SkillInclude {
         SkillInclude {
             skill: skill.into(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: prefix.map(str::to_string),
             sections: None,
@@ -2172,6 +2174,61 @@ mod tests {
             .unwrap()
             .body
             .unwrap()
+    }
+
+    #[test]
+    fn include_namespace_preserves_aliased_ids_conditions_and_prerequisites() {
+        let source = make_skill_with_rules(
+            "canonical-source",
+            "Source",
+            vec![
+                "INCLUDED_BASE",
+                "::: requires rule-1 :::\n::: if file:enabled.flag :::\nINCLUDED_STEP\n::: endif :::",
+            ],
+        );
+        let mut authored_repo = ReferenceRepository::default();
+        authored_repo.add(source.clone());
+        authored_repo.redirect(
+            "legacy-source",
+            "canonical-source",
+            &["legacy-source", "canonical-source"],
+        );
+        let mut target = make_skill_with_rules("target", "Target", vec!["ROOT_BASE", "ROOT_STEP"]);
+        target
+            .includes
+            .push(include_rules("legacy-source", Some("Included: ")));
+        let authored = resolve_full(&target, &authored_repo).unwrap();
+        let legacy = serde_json::to_value(&target.includes[0]).unwrap();
+        assert!(legacy.get("id_namespace").is_none());
+        let decoded: SkillInclude = serde_json::from_value(legacy).unwrap();
+        assert!(decoded.id_namespace.is_none());
+
+        target.includes[0].skill = "canonical-source".into();
+        target.includes[0].id_namespace = Some("legacy-source".into());
+        let encoded = serde_json::to_vec(&target).unwrap();
+        let transported: SkillSpec = serde_json::from_slice(&encoded).unwrap();
+        let mut recipient = TestRepository::new();
+        recipient.add(source);
+        assert!(recipient.get("legacy-source").unwrap().is_none());
+        let portable = resolve_full(&transported, &recipient).unwrap();
+        assert_eq!(
+            serde_json::to_value(&authored.spec).unwrap(),
+            serde_json::to_value(&portable.spec).unwrap(),
+            "transport must preserve the complete effective source, not just visible text"
+        );
+        let slices = crate::core::slicing::SkillSlicer::slice(&portable.spec).slices;
+        let step = slices
+            .iter()
+            .find(|slice| slice.id == "rule-2--from-legacy-source")
+            .unwrap();
+        assert_eq!(step.requires, ["rule-1--from-legacy-source"]);
+        assert!(step.condition.is_some());
+        assert!(step.content.contains("Included: INCLUDED_STEP"));
+        assert!(
+            slices
+                .iter()
+                .any(|slice| slice.id == "rule-1--from-legacy-source")
+        );
     }
 
     #[test]
@@ -2420,6 +2477,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main Skill");
         main_skill.includes.push(SkillInclude {
             skill: "error-handling".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2464,6 +2522,7 @@ mod tests {
         let mut main_skill = make_skill_with_rules("main", "Main", vec!["Main rule"]);
         main_skill.includes.push(SkillInclude {
             skill: "error-handling".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2494,6 +2553,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main");
         main_skill.includes.push(SkillInclude {
             skill: "error-handling".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: Some("[Error] ".to_string()),
             sections: None,
@@ -2526,6 +2586,7 @@ mod tests {
         let mut skill = SkillSpec::new("main", "Main");
         skill.includes.push(SkillInclude {
             skill: "source".into(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: Some("[Included] ".into()),
             sections: None,
@@ -2562,6 +2623,7 @@ mod tests {
         let mut skill = SkillSpec::new("main", "Main");
         skill.includes.push(SkillInclude {
             skill: "source".into(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: Some("[Included] ".into()),
             sections: None,
@@ -2593,6 +2655,7 @@ mod tests {
         let mut skill = SkillSpec::new("main", "Main");
         skill.includes.push(SkillInclude {
             skill: "source".into(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: Some("::: if file:other.flag :::\n".into()),
             sections: None,
@@ -2633,6 +2696,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main");
         main_skill.includes.push(SkillInclude {
             skill: "error-handling".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2640,6 +2704,7 @@ mod tests {
         });
         main_skill.includes.push(SkillInclude {
             skill: "testing".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2669,6 +2734,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main");
         main_skill.includes.push(SkillInclude {
             skill: "error-handling".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2690,6 +2756,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main");
         main_skill.includes.push(SkillInclude {
             skill: "nonexistent".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2721,6 +2788,7 @@ mod tests {
         let mut child = make_skill_with_parent("child", "Child", "parent");
         child.includes.push(SkillInclude {
             skill: "errors".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2749,6 +2817,7 @@ mod tests {
         let mut skill_a = SkillSpec::new("a", "A");
         skill_a.includes.push(SkillInclude {
             skill: "b".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2758,6 +2827,7 @@ mod tests {
         let mut skill_b = SkillSpec::new("b", "B");
         skill_b.includes.push(SkillInclude {
             skill: "a".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2792,6 +2862,7 @@ mod tests {
         for i in 1..=5 {
             main_skill.includes.push(SkillInclude {
                 skill: format!("skill-{}", i),
+                id_namespace: None,
                 into: IncludeTarget::Rules,
                 prefix: None,
                 sections: None,
@@ -2819,6 +2890,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main");
         main_skill.includes.push(SkillInclude {
             skill: "errors".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2861,6 +2933,7 @@ mod tests {
         let mut main_skill = SkillSpec::new("main", "Main");
         main_skill.includes.push(SkillInclude {
             skill: "source".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,
@@ -2868,6 +2941,7 @@ mod tests {
         });
         main_skill.includes.push(SkillInclude {
             skill: "source".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Pitfalls,
             prefix: None,
             sections: None,
@@ -2902,6 +2976,7 @@ mod tests {
         let mut with_includes = SkillSpec::new("with-includes", "With Includes");
         with_includes.includes.push(SkillInclude {
             skill: "other".to_string(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,

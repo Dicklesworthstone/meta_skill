@@ -640,13 +640,26 @@ fn canonicalize_bundle_skill_references(
     let references = spec
         .extends
         .iter_mut()
-        .chain(spec.includes.iter_mut().map(|include| &mut include.skill))
         .chain(spec.metadata.requires.iter_mut());
     for name in references {
         if !crate::core::requirements::is_environment_requirement(name)
             && let Some(reference) = repository.resolve_reference(name.trim())?
         {
             *name = reference.canonical_id;
+        }
+    }
+    for include in &mut spec.includes {
+        if !crate::core::requirements::is_environment_requirement(&include.skill)
+            && let Some(reference) = repository.resolve_reference(include.skill.trim())?
+            && include.skill != reference.canonical_id
+        {
+            // Include collisions use the authored source spelling, which can
+            // differ from the portable lookup ID. Preserve an older namespace
+            // on re-export instead of renaming already saved slice identities.
+            if include.id_namespace.is_none() {
+                include.id_namespace = Some(include.skill.clone());
+            }
+            include.skill = reference.canonical_id;
         }
     }
     Ok(())
@@ -5746,6 +5759,7 @@ mod tests {
         usable.extends = Some("base".into());
         usable.includes.push(SkillInclude {
             skill: "rules".into(),
+            id_namespace: None,
             into: IncludeTarget::Rules,
             prefix: None,
             sections: None,

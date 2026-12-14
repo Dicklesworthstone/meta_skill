@@ -383,6 +383,7 @@ fn test_version_restore_preflights_uncached_alias_dependents() -> Result<()> {
     );
     child.includes.push(SkillInclude {
         skill: "parent-shortcut".into(),
+        id_namespace: None,
         into: IncludeTarget::Rules,
         prefix: None,
         sections: Some(vec!["rules".into()]),
@@ -523,6 +524,7 @@ fn test_version_restore_preserves_retired_id_resolution_during_preflight() -> Re
     );
     child.includes.push(SkillInclude {
         skill: "retired".into(),
+        id_namespace: None,
         into: IncludeTarget::Rules,
         prefix: None,
         sections: Some(vec!["rules".into()]),
@@ -585,6 +587,7 @@ fn test_version_restore_requires_historical_include_sections_to_still_exist() ->
     let mut old = source("selector", "1.0.0", "SELECTORGUIDANCE followup.");
     old.includes.push(SkillInclude {
         skill: "included".into(),
+        id_namespace: None,
         into: IncludeTarget::Rules,
         prefix: None,
         sections: Some(vec!["legacy-rules".into()]),

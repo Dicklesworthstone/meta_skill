@@ -1218,6 +1218,7 @@ mod tests {
         let mut composite = SkillSpec::new("composite", "Composite");
         composite.includes.push(crate::core::skill::SkillInclude {
             skill: "optional".to_string(),
+            id_namespace: None,
             into: crate::core::skill::IncludeTarget::Rules,
             prefix: None,
             sections: None,

@@ -1153,6 +1153,7 @@ mod tests {
                 .unwrap();
             let include = SkillInclude {
                 skill: "include-choice".into(),
+                id_namespace: None,
                 into: IncludeTarget::Context,
                 prefix: None,
                 sections: None,

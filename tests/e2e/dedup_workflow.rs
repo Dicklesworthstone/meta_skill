@@ -516,6 +516,7 @@ fn merged_sources_remain_canonical_through_inheritance_includes_and_prerequisite
     let mut included = source("included-procedure", "INCLUDED_PROCEDURE_TASK");
     included.includes.push(SkillInclude {
         skill: "procedure-shortcut".into(),
+        id_namespace: None,
         into: IncludeTarget::Rules,
         prefix: None,
         sections: None,
