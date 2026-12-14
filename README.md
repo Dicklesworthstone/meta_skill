@@ -636,7 +636,7 @@ run `ms meta pin <id> --policy compatible` or `--policy major` to capture one.
 
 ### Context-Aware Auto-Loading
 
-Automatically load relevant skills based on your current project context:
+Automatically load relevant skills and task kits based on your current project context:
 
 ```bash
 ms load --auto                       # Auto-detect and load relevant skills
@@ -644,6 +644,18 @@ ms load --auto --threshold 0.5       # Only load skills scoring above 0.5
 ms load --auto --dry-run             # Preview what would be loaded
 ms load --auto --confirm             # Prompt before loading each skill
 ```
+
+Task kits participate in the same contextual ranking as ordinary skills. Their
+sources must satisfy the current project conditions, package versions, pins,
+and automatic-loading eligibility. `--pack` applies one token budget across
+all selected roots; an inactive or oversized kit leaves room for later candidates.
+Dry runs preview the sources that actually fit the remaining budget and record
+no usage. Tracked loads attribute usage to the emitted source skills.
+
+Robot output identifies roots with `kind: "skill"` or `kind: "meta_skill"`, so a
+task kit and an ordinary skill can share an ID without becoming interchangeable.
+Task-kit results include the source IDs and usage receipts; skipped roots retain
+their type in `skipped_roots`.
 
 Auto-loading analyzes your project to determine relevant skills:
 
@@ -1219,6 +1231,14 @@ skills stay untouched on both sides, and their queued changes remain paused unti
 they are included again. These filters work with filesystem, Git, and JFP Cloud
 remotes; RU operates on whole repositories and rejects skill filters.
 
+Git sync prepares each upload from the freshly fetched upstream branch. Cached
+or interrupted upload proposals cannot be mistaken for remote content, and their
+old commits are not included in a later upload. A rejected or interrupted push
+leaves the outgoing sync baseline unchanged. Retry `ms sync` after resolving the
+transport problem; it fetches current upstream changes and applies the current
+selection and local content again. Pulls already published locally remain
+available, with their common baseline and search refresh recorded for recovery.
+
 Set `sync_skills = false` under `[sync]` in `sync.toml` to pause skill sync before
 contacting a remote. Cloud cursors, revisions, and offline queues belong to a
 remote name and URL; use a new remote name when switching cloud destinations.
@@ -1455,6 +1475,15 @@ An unretrieved target reports the query and returned IDs. Test searches and load
 do not record usage. Test documents require nonempty `steps`; unsupported
 `type`/`tests` suite documents, misspelled assertions, and multi-action step maps
 fail validation instead of becoming passing tests.
+
+The test's `timeout` (or `ms test --timeout 30s`) is one shared deadline for
+safety initialization, setup, and all main steps, including nested conditionals,
+sleeps, and command input/output. A command's own `timeout` can shorten that
+deadline. Cleanup is still attempted after failure or timeout, with a separate
+shared grace period of at most five seconds (or the test timeout, if shorter).
+Cleanup failures are reported. Invalid, zero, or overflowing CLI timeouts are
+rejected. Local registry and filesystem operations are checked before and after
+execution; an individual blocking local operation is not preempted.
 
 Merge proposals include a canonical snapshot and an editable Markdown draft.
 Review the reported `draft_path`, then use the proposal's source IDs and target to

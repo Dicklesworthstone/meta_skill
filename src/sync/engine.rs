@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use git2::{Cred, RemoteCallbacks, Repository, build::CheckoutBuilder};
+use git2::{Cred, RemoteCallbacks, Repository};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -1902,6 +1902,10 @@ impl SyncEngine {
             None
         };
         let mut needs_git_push = false;
+        // A Git working copy is a proposal until the upstream accepts its
+        // branch update. queue_search_refresh can save state during this loop;
+        // it must never persist a base that has not been pushed successfully.
+        let mut git_state_updates = HashMap::new();
 
         let (local_map, local_errors) = self.snapshot_archive(self.git.as_ref(), &filter)?;
         let (remote_map, remote_errors) = self.snapshot_archive(remote_git, &filter)?;
@@ -2103,6 +2107,11 @@ impl SyncEngine {
                 }
             }
 
+            if options.dry_run {
+                continue;
+            }
+            let changes_remote = effective_remote_hash.as_deref()
+                != remote_snap.map(|snapshot| snapshot.hash.as_str());
             let existing = self.state.skill_states.get(&id);
             let mut remote_hashes = existing
                 .map(|entry| entry.remote_hashes.clone())
@@ -2129,14 +2138,14 @@ impl SyncEngine {
                 remote_modified.remove(&remote.name);
             }
 
-            if effective_local_hash.is_none() && remote_hashes.is_empty() {
-                self.state.skill_states.remove(&id);
+            let state_entry = if effective_local_hash.is_none() && remote_hashes.is_empty() {
+                None
             } else {
                 let canonical_id = local.map_or_else(
                     || remote_snap.map_or_else(|| id.clone(), |s| s.id.clone()),
                     |s| s.id.clone(),
                 );
-                let state_entry = SkillSyncState {
+                Some(SkillSyncState {
                     skill_id: canonical_id,
                     local_hash: effective_local_hash,
                     remote_hashes,
@@ -2144,8 +2153,16 @@ impl SyncEngine {
                     remote_modified,
                     status: final_status,
                     last_modified_by: existing.and_then(|entry| entry.last_modified_by.clone()),
-                };
+                })
+            };
+            if remote.remote_type == RemoteType::Git && changes_remote {
+                git_state_updates.insert(id, state_entry);
+            } else if let Some(state_entry) = state_entry {
+                // Completed pulls and observations of equal packages already
+                // have a real upstream base, even if another upload fails.
                 self.state.skill_states.insert(id, state_entry);
+            } else {
+                self.state.skill_states.remove(&id);
             }
         }
 
@@ -2160,6 +2177,16 @@ impl SyncEngine {
             }
         }
 
+        if !options.dry_run {
+            for (id, state_entry) in git_state_updates {
+                if let Some(state_entry) = state_entry {
+                    self.state.skill_states.insert(id, state_entry);
+                } else {
+                    self.state.skill_states.remove(&id);
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -2169,8 +2196,11 @@ impl SyncEngine {
         options: &SyncOptions,
         report: &mut SyncReport,
     ) -> Result<()> {
-        let remote_git = open_git_remote(remote, &self.ms_root)?;
-        self.sync_with_archive(remote, options, report, &remote_git)
+        let (remote_git, staging) = open_git_remote(remote, &self.ms_root)?;
+        let result = self.sync_with_archive(remote, options, report, &remote_git);
+        drop(remote_git);
+        drop(staging);
+        result
     }
 
     fn write_local_package(
@@ -2334,6 +2364,16 @@ impl SyncEngine {
                             }
                         }
                         report.pushed.push(id.to_string());
+                    } else if remote_snap.is_some() {
+                        // The remote version is safe in the local fork. Honor
+                        // the original local deletion before acknowledging it.
+                        if !options.dry_run {
+                            remote_git.delete_skill(id)?;
+                            if remote_is_git {
+                                *needs_git_push = true;
+                            }
+                        }
+                        report.pushed.push(format!("{id} (deleted)"));
                     }
                     Ok(SkillSyncStatus::Synced)
                 } else {
@@ -2474,7 +2514,23 @@ fn hash_skill_spec(spec: &SkillSpec) -> Result<String> {
     super::jfp::hash_spec_json(&serde_json::to_value(spec)?)
 }
 
-fn open_git_remote(remote: &RemoteConfig, ms_root: &Path) -> Result<GitArchive> {
+/// A cache is an object source, never evidence that a push reached upstream.
+/// Build every proposal from the fetched branch in its own checkout. Keeping
+/// the directory alive until publication also keeps the archive handle valid.
+fn open_git_remote(
+    remote: &RemoteConfig,
+    ms_root: &Path,
+) -> Result<(GitArchive, tempfile::TempDir)> {
+    let (checkout, staging) = prepare_git_checkout(remote, ms_root)?;
+    let archive_root = resolve_archive_root(&checkout)?;
+    let archive = GitArchive::open(archive_root)?;
+    Ok((archive, staging))
+}
+
+fn prepare_git_checkout(
+    remote: &RemoteConfig,
+    ms_root: &Path,
+) -> Result<(PathBuf, tempfile::TempDir)> {
     validate_remote_name(&remote.name)?;
     let cache_root = ms_root.join("sync").join("remotes").join(&remote.name);
     let auth = resolve_auth(remote)?;
@@ -2488,10 +2544,42 @@ fn open_git_remote(remote: &RemoteConfig, ms_root: &Path) -> Result<GitArchive> 
 
     let repo = Repository::open(&cache_root).map_err(MsError::Git)?;
     ensure_origin_url(&repo, &remote.url)?;
-    sync_git_repo(&repo, &remote.url, remote.branch.as_deref(), &auth)?;
+    let (branch, target) = fetch_git_snapshot(&repo, &remote.url, remote.branch.as_deref(), &auth)?;
 
-    let archive_root = resolve_archive_root(&cache_root)?;
-    GitArchive::open(archive_root)
+    // Older versions may have left unpublished commits on the cache's HEAD.
+    // Preserve them, but never read or push them as the remote's current state.
+    // A temporary ref lets libgit2 clone the fetched snapshot locally (sharing
+    // its object store) without resetting or overwriting the cache worktree.
+    let staging = tempfile::Builder::new()
+        .prefix("git-sync-")
+        .tempdir_in(ms_root.join("sync"))?;
+    let checkout = staging.path().join("checkout");
+    let source = cache_root
+        .to_str()
+        .ok_or_else(|| MsError::Config("Git sync cache path is not valid UTF-8".to_string()))?;
+    let snapshot_branch = staging
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| MsError::Config("invalid Git sync staging directory name".to_string()))?;
+    // Never overwrite a branch, even if a remote deliberately uses our prefix.
+    let mut snapshot_ref = repo.reference(
+        &format!("refs/heads/{snapshot_branch}"),
+        target,
+        false,
+        "record fetched ms sync snapshot",
+    )?;
+    let cloned = git2::build::RepoBuilder::new()
+        .branch(snapshot_branch)
+        .clone(source, &checkout);
+    snapshot_ref.delete()?;
+    let staged_repo = cloned?;
+    let local_ref = format!("refs/heads/{branch}");
+    staged_repo.reference(&local_ref, target, true, "prepare ms sync proposal")?;
+    staged_repo.set_head(&local_ref)?;
+    ensure_origin_url(&staged_repo, &remote.url)?;
+
+    Ok((checkout, staging))
 }
 
 fn clone_remote(remote: &RemoteConfig, path: &Path, auth: &ResolvedAuth) -> Result<()> {
@@ -2508,12 +2596,12 @@ fn clone_remote(remote: &RemoteConfig, path: &Path, auth: &ResolvedAuth) -> Resu
     Ok(())
 }
 
-fn sync_git_repo(
+fn fetch_git_snapshot(
     repo: &Repository,
     remote_url: &str,
     branch_override: Option<&str>,
     auth: &ResolvedAuth,
-) -> Result<()> {
+) -> Result<(String, git2::Oid)> {
     let callbacks = build_callbacks(auth)?;
     let mut remote = repo
         .find_remote("origin")
@@ -2522,6 +2610,7 @@ fn sync_git_repo(
 
     let mut fetch = git2::FetchOptions::new();
     fetch.remote_callbacks(callbacks);
+    fetch.prune(git2::FetchPrune::On);
 
     remote
         .fetch(
@@ -2542,33 +2631,7 @@ fn sync_git_repo(
         )));
     };
 
-    let analysis = repo.merge_analysis(&[&repo
-        .reference_to_annotated_commit(&remote_ref)
-        .map_err(MsError::Git)?])?;
-    if analysis.0.is_up_to_date() {
-        return Ok(());
-    }
-    if !analysis.0.is_fast_forward() {
-        return Err(MsError::Config(format!(
-            "non-fast-forward update required for branch {branch}"
-        )));
-    }
-
-    let local_ref = format!("refs/heads/{branch}");
-    let mut reference = match repo.find_reference(&local_ref) {
-        Ok(r) => r,
-        Err(_) => repo
-            .reference(&local_ref, target, true, "init branch")
-            .map_err(MsError::Git)?,
-    };
-
-    reference
-        .set_target(target, "fast-forward")
-        .map_err(MsError::Git)?;
-    repo.set_head(&local_ref).map_err(MsError::Git)?;
-    repo.checkout_head(Some(CheckoutBuilder::new().force()))
-        .map_err(MsError::Git)?;
-    Ok(())
+    Ok((branch, target))
 }
 
 fn push_git_repo(
@@ -2577,14 +2640,31 @@ fn push_git_repo(
     branch_override: Option<&str>,
     auth: &ResolvedAuth,
 ) -> Result<()> {
-    let callbacks = build_callbacks(auth)?;
+    let mut callbacks = build_callbacks(auth)?;
     let mut remote = repo
         .find_remote("origin")
         .or_else(|_| repo.remote_anonymous(remote_url))
         .map_err(MsError::Git)?;
 
     let branch = resolve_branch_name(repo, branch_override)?;
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let expected_ref = format!("refs/heads/{branch}");
+    let refspec = format!("{expected_ref}:{expected_ref}");
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acknowledged = accepted.clone();
+    callbacks.push_update_reference(move |reference, rejection| {
+        if reference != expected_ref {
+            return Err(git2::Error::from_str(
+                "Git remote acknowledged an unexpected branch",
+            ));
+        }
+        if let Some(reason) = rejection {
+            return Err(git2::Error::from_str(&format!(
+                "Git remote rejected {reference}: {reason}"
+            )));
+        }
+        acknowledged.store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    });
 
     let mut push_options = git2::PushOptions::new();
     push_options.remote_callbacks(callbacks);
@@ -2592,6 +2672,11 @@ fn push_git_repo(
     remote
         .push(&[refspec], Some(&mut push_options))
         .map_err(MsError::Git)?;
+    if !accepted.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(MsError::Config(format!(
+            "Git remote did not acknowledge branch {branch}; sync state was not advanced"
+        )));
+    }
     Ok(())
 }
 
@@ -2883,6 +2968,145 @@ mod tests {
     use std::fs;
     use tempfile::{TempDir, tempdir};
 
+    fn git_transport_fixture() -> (TempDir, RemoteConfig, Repository) {
+        let dir = tempdir().unwrap();
+        let upstream = Repository::init_bare(dir.path().join("upstream.git")).unwrap();
+        upstream.set_head("refs/heads/main").unwrap();
+        git_transport_commit(&upstream, "baseline.txt", b"base");
+        let remote =
+            RemoteConfig::new("shared", RemoteType::Git, upstream.path().to_string_lossy());
+        (dir, remote, upstream)
+    }
+
+    fn git_transport_commit(repo: &Repository, name: &str, bytes: &[u8]) -> git2::Oid {
+        let parent = repo.head().ok().map(|head| head.peel_to_commit().unwrap());
+        let tree = parent.as_ref().map(|commit| commit.tree().unwrap());
+        let mut builder = repo.treebuilder(tree.as_ref()).unwrap();
+        let blob = repo.blob(bytes).unwrap();
+        builder.insert(name, blob, 0o100_644).unwrap();
+        let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+        let signature = git2::Signature::now("sync-test", "sync-test@example.invalid").unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "update transport fixture",
+            &tree,
+            &parent.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn git_checkout_uses_upstream_and_preserves_unpublished_cache_history() {
+        let (dir, remote, upstream) = git_transport_fixture();
+        let root = dir.path().join("local");
+        let (_first, _first_directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let cache = Repository::open(root.join("sync/remotes/shared")).unwrap();
+        let unpublished = git_transport_commit(&cache, "private.txt", b"never uploaded");
+        fs::write(cache.workdir().unwrap().join("local-note.txt"), "keep me").unwrap();
+        let advanced = git_transport_commit(&upstream, "team.txt", b"team update");
+
+        let (checkout, _directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let proposal = Repository::open(checkout).unwrap();
+        assert_eq!(proposal.head().unwrap().target(), Some(advanced));
+        assert_eq!(proposal.head().unwrap().shorthand().unwrap(), "main");
+        assert_eq!(cache.head().unwrap().target(), Some(unpublished));
+        assert_eq!(
+            fs::read_to_string(cache.workdir().unwrap().join("local-note.txt")).unwrap(),
+            "keep me"
+        );
+        let tree = proposal.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("team.txt")).is_ok());
+        assert!(tree.get_path(Path::new("private.txt")).is_err());
+
+        let published = git_transport_commit(&proposal, "selected.txt", b"selected content");
+        push_git_repo(&proposal, &remote.url, None, &ResolvedAuth::Default).unwrap();
+        assert_eq!(upstream.head().unwrap().target(), Some(published));
+        let mut history = upstream.revwalk().unwrap();
+        history.push_head().unwrap();
+        for oid in history {
+            let commit = upstream.find_commit(oid.unwrap()).unwrap();
+            assert!(
+                commit
+                    .tree()
+                    .unwrap()
+                    .get_path(Path::new("private.txt"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn git_push_failure_retries_from_current_upstream_without_old_proposal() {
+        let (dir, remote, upstream) = git_transport_fixture();
+        let root = dir.path().join("local");
+        let (checkout, _directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let proposal = Repository::open(checkout).unwrap();
+        git_transport_commit(&proposal, "abandoned.txt", b"stale local proposal");
+        let advanced = git_transport_commit(&upstream, "concurrent.txt", b"remote changes");
+        assert!(push_git_repo(&proposal, &remote.url, None, &ResolvedAuth::Default).is_err());
+        assert_eq!(upstream.head().unwrap().target(), Some(advanced));
+
+        let (retry_path, _retry_directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let retry = Repository::open(retry_path).unwrap();
+        assert_eq!(retry.head().unwrap().target(), Some(advanced));
+        let published = git_transport_commit(&retry, "latest.txt", b"current selected content");
+        push_git_repo(&retry, &remote.url, None, &ResolvedAuth::Default).unwrap();
+        assert_eq!(upstream.head().unwrap().target(), Some(published));
+        let tree = upstream.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("concurrent.txt")).is_ok());
+        assert!(tree.get_path(Path::new("latest.txt")).is_ok());
+        assert!(tree.get_path(Path::new("abandoned.txt")).is_err());
+    }
+
+    #[test]
+    fn git_checkout_does_not_replace_a_similarly_named_cache_branch() {
+        let (dir, mut remote, upstream) = git_transport_fixture();
+        let baseline = upstream.head().unwrap().target().unwrap();
+        let name = "ms-upstream-snapshot";
+        upstream
+            .reference(
+                &format!("refs/heads/{name}"),
+                baseline,
+                false,
+                "named branch",
+            )
+            .unwrap();
+        remote.branch = Some(name.into());
+        let root = dir.path().join("local");
+        let (_first, _first_directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let cache = Repository::open(root.join("sync/remotes/shared")).unwrap();
+        let unpublished = git_transport_commit(&cache, "keep.txt", b"unpublished history");
+
+        let (checkout, _directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let proposal = Repository::open(checkout).unwrap();
+        assert_eq!(proposal.head().unwrap().target(), Some(baseline));
+        assert_eq!(proposal.head().unwrap().shorthand().unwrap(), name);
+        assert_eq!(cache.head().unwrap().target(), Some(unpublished));
+    }
+
+    #[test]
+    fn git_checkout_rejects_a_deleted_upstream_branch() {
+        let (dir, mut remote, upstream) = git_transport_fixture();
+        remote.branch = Some("main".into());
+        let root = dir.path().join("local");
+        let (_checkout, _directory) = prepare_git_checkout(&remote, &root).unwrap();
+        let target = upstream.head().unwrap().target().unwrap();
+        upstream
+            .reference("refs/heads/other", target, false, "move default")
+            .unwrap();
+        upstream.set_head("refs/heads/other").unwrap();
+        upstream
+            .find_reference("refs/heads/main")
+            .unwrap()
+            .delete()
+            .unwrap();
+
+        let error = prepare_git_checkout(&remote, &root).unwrap_err();
+        assert!(error.to_string().contains("remote branch not found: main"));
+    }
+
     fn package_fixture() -> (TempDir, SyncEngine, GitArchive, RemoteConfig) {
         let dir = tempdir().unwrap();
         let root = dir.path().join("local");
@@ -3028,6 +3252,159 @@ mod tests {
                 assert!(tree.get_path(&Path::new("skills/by-id").join(id)).is_err());
             }
         }
+    }
+
+    #[test]
+    fn failed_git_push_keeps_common_base_and_preserves_completed_pulls() {
+        let (dir, mut engine, remote_git, mut remote) = package_fixture();
+        remote_git.repo().set_head("refs/heads/main").unwrap();
+        let original = test_package(dir.path(), "git-retry");
+        original.write_archive(&remote_git).unwrap();
+        let upstream_path = dir.path().join("upstream.git");
+        let upstream = git2::build::RepoBuilder::new()
+            .bare(true)
+            .clone(remote_git.root().to_str().unwrap(), &upstream_path)
+            .unwrap();
+        remote.remote_type = RemoteType::Git;
+        remote.url = upstream_path.to_string_lossy().into_owned();
+        engine
+            .sync_git(&remote, &SyncOptions::default(), &mut SyncReport::default())
+            .unwrap();
+        engine.state.save(&engine.ms_root).unwrap();
+        let base = engine.state.skill_states["portable"].remote_hashes["shared"].clone();
+
+        let mut local = original.clone();
+        local.spec.metadata.description = "first local edit".into();
+        local.write_archive(&engine.git).unwrap();
+        let mut incoming = original.clone();
+        incoming.spec.metadata.id = "incoming".into();
+        incoming.write_archive(&remote_git).unwrap();
+        push_git_repo(remote_git.repo(), &remote.url, None, &ResolvedAuth::Default).unwrap();
+        let (proposal, _proposal_directory) = open_git_remote(&remote, &engine.ms_root).unwrap();
+
+        // A second upstream change races the proposal's non-fast-forward push.
+        let mut concurrent = original.clone();
+        concurrent.spec.metadata.id = "concurrent".into();
+        concurrent.write_archive(&remote_git).unwrap();
+        push_git_repo(remote_git.repo(), &remote.url, None, &ResolvedAuth::Default).unwrap();
+        let remote_head = upstream.head().unwrap().target();
+        let mut failed = SyncReport::default();
+        assert!(
+            engine
+                .sync_with_archive(&remote, &SyncOptions::default(), &mut failed, &proposal)
+                .is_err()
+        );
+        assert_eq!(upstream.head().unwrap().target(), remote_head);
+        assert_eq!(
+            engine.state.skill_states["portable"].remote_hashes["shared"],
+            base
+        );
+        assert!(engine.git.skill_exists("incoming"));
+        assert!(
+            engine
+                .state
+                .pending_search_updates
+                .contains(&"incoming".to_string())
+        );
+        // This is the state the outer sync_remote persists on a partial error.
+        engine.state.save(&engine.ms_root).unwrap();
+        let saved = SyncState::load(&engine.ms_root).unwrap();
+        assert_eq!(saved.skill_states["portable"].remote_hashes["shared"], base);
+        assert_eq!(
+            saved.skill_states["incoming"].remote_hashes["shared"],
+            incoming.hash().unwrap()
+        );
+
+        local.spec.metadata.description = "latest local edit".into();
+        local.write_archive(&engine.git).unwrap();
+        incoming.spec.metadata.description = "edited after the completed pull".into();
+        incoming.write_archive(&engine.git).unwrap();
+        let mut retried = SyncReport::default();
+        engine
+            .sync_git(&remote, &SyncOptions::default(), &mut retried)
+            .unwrap();
+        retried.pushed.sort();
+        assert_eq!(retried.pushed, ["incoming", "portable"]);
+        assert!(retried.pulled.contains(&"concurrent".to_string()));
+        assert!(retried.conflicts.is_empty());
+        assert_eq!(
+            engine
+                .git
+                .read_skill("portable")
+                .unwrap()
+                .metadata
+                .description,
+            "latest local edit"
+        );
+        let (observed, _observed_directory) = open_git_remote(&remote, &engine.ms_root).unwrap();
+        assert_eq!(
+            observed
+                .read_skill("portable")
+                .unwrap()
+                .metadata
+                .description,
+            "latest local edit"
+        );
+        assert!(observed.skill_exists("incoming") && observed.skill_exists("concurrent"));
+        assert_eq!(
+            observed
+                .read_skill("incoming")
+                .unwrap()
+                .metadata
+                .description,
+            "edited after the completed pull"
+        );
+    }
+
+    #[test]
+    fn keep_both_preserves_remote_modifications_before_acknowledging_local_deletion() {
+        let (dir, mut engine, remote_git, remote) = package_fixture();
+        let mut package = test_package(dir.path(), "delete-modify");
+        package.write_archive(&engine.git).unwrap();
+        sync_packages(&mut engine, &remote_git, &remote, &SyncOptions::default());
+        engine.git.delete_skill("portable").unwrap();
+        package.spec.metadata.description = "remote changes to preserve".into();
+        package.write_archive(&remote_git).unwrap();
+        engine.config.sync.default_conflict_strategy = ConflictStrategy::KeepBoth;
+
+        let before = serde_json::to_value(&engine.state).unwrap();
+        let preview = sync_packages(
+            &mut engine,
+            &remote_git,
+            &remote,
+            &SyncOptions {
+                force: true,
+                dry_run: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(preview.pushed, ["portable (deleted)"]);
+        assert_eq!(serde_json::to_value(&engine.state).unwrap(), before);
+        assert!(remote_git.skill_exists("portable"));
+
+        let report = sync_packages(
+            &mut engine,
+            &remote_git,
+            &remote,
+            &SyncOptions {
+                force: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(report.pushed, ["portable (deleted)"]);
+        assert_eq!(report.forked.len(), 1);
+        assert!(!remote_git.skill_exists("portable"));
+        assert!(!engine.git.skill_exists("portable"));
+        assert!(!engine.state.skill_states.contains_key("portable"));
+        assert_eq!(
+            engine
+                .git
+                .read_skill(&report.forked[0])
+                .unwrap()
+                .metadata
+                .description,
+            "remote changes to preserve"
+        );
     }
 
     #[test]
