@@ -5,10 +5,10 @@
 //! redirects carrying a configured API credential.
 
 use std::io::Read;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::blocking::Client;
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, HeaderValue, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -32,7 +32,10 @@ pub struct ModelRefinementConfig {
     pub model: Option<String>,
     /// Name of an environment variable, never the credential itself.
     pub api_key_env: Option<String>,
+    /// Total time for one completion, including retries and provider backoff.
     pub timeout_secs: u64,
+    /// Additional attempts after an explicit transient HTTP failure (0..5).
+    pub max_retries: u32,
     pub max_output_tokens: u32,
 }
 
@@ -43,6 +46,7 @@ impl Default for ModelRefinementConfig {
             model: None,
             api_key_env: None,
             timeout_secs: 60,
+            max_retries: 2,
             max_output_tokens: 2048,
         }
     }
@@ -98,6 +102,7 @@ pub struct ModelRefiner {
     authorization: Option<HeaderValue>,
     max_output_tokens: u32,
     timeout: Duration,
+    max_retries: u32,
 }
 
 impl ModelRefiner {
@@ -167,9 +172,10 @@ impl ModelRefiner {
         }
         if !(1..=600).contains(&config.timeout_secs)
             || !(1..=65_536).contains(&config.max_output_tokens)
+            || config.max_retries > 5
         {
             return Err(configuration(
-                "cass.refinement.timeout_secs must be 1..600 and max_output_tokens must be 1..65536",
+                "cass.refinement.timeout_secs must be 1..600, max_retries must be 0..5, and max_output_tokens must be 1..65536",
             ));
         }
         let authorization = api_key
@@ -185,6 +191,8 @@ impl ModelRefiner {
             .transpose()?;
         let client = Client::builder()
             .timeout(Duration::from_secs(config.timeout_secs))
+            // Account for every attempt here, including protocol-level NACKs.
+            .retry(reqwest::retry::never())
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("meta_skill/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -196,6 +204,7 @@ impl ModelRefiner {
             authorization,
             max_output_tokens: config.max_output_tokens,
             timeout: Duration::from_secs(config.timeout_secs),
+            max_retries: config.max_retries,
         })
     }
 
@@ -248,40 +257,71 @@ impl ModelRefiner {
                 "bounded candidate exceeds the request size limit".into(),
             ));
         }
-        let timeout = if let Some(deadline) = deadline {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or(ModelRefinementError::Timeout)?;
-            self.timeout.min(remaining)
-        } else {
-            self.timeout
-        };
-        let mut request = self
-            .client
-            .post(self.endpoint.clone())
-            .timeout(timeout)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body);
-        if let Some(authorization) = &self.authorization {
-            request = request.header(AUTHORIZATION, authorization.clone());
-        }
-        let response = request.send().map_err(|error| {
-            if error.is_timeout() {
-                ModelRefinementError::Timeout
-            } else {
-                ModelRefinementError::Request(
-                    "connection or TLS failure; verify the configured endpoint".into(),
-                )
+        // The provider timeout is a budget for the whole completion, not a
+        // fresh allowance per attempt. Automatic extraction and review also
+        // share the build's earlier deadline.
+        let request_deadline = Instant::now() + self.timeout;
+        let deadline = deadline.map_or(request_deadline, |limit| limit.min(request_deadline));
+        let mut retries = 0;
+        let response = loop {
+            let mut request = self
+                .client
+                .post(self.endpoint.clone())
+                .timeout(remaining_budget(deadline)?)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.clone());
+            if let Some(authorization) = &self.authorization {
+                request = request.header(AUTHORIZATION, authorization.clone());
             }
-        })?;
-        if !response.status().is_success() {
-            // A provider error body can echo the prompt or API key. Never retain it.
-            return Err(ModelRefinementError::Request(format!(
-                "HTTP {}; verify the model, endpoint, credentials, and provider availability",
-                response.status().as_u16()
-            )));
-        }
+            // A dropped connection or a partial response does not prove the
+            // provider rejected this POST. Leave that attempt resumable rather
+            // than silently generating (and charging for) another completion.
+            let response = request.send().map_err(|error| {
+                if error.is_timeout() {
+                    ModelRefinementError::Timeout
+                } else {
+                    ModelRefinementError::Request(
+                        "connection or TLS failure; verify the configured endpoint".into(),
+                    )
+                }
+            })?;
+            let status = response.status().as_u16();
+            if response.status().is_success() {
+                break response;
+            }
+            if !matches!(status, 408 | 429 | 500 | 502 | 503 | 504) || retries >= self.max_retries {
+                // A provider error body can echo the prompt or API key. Never retain it.
+                return Err(ModelRefinementError::Request(format!(
+                    "HTTP {status} after {} attempt(s); verify the model, endpoint, credentials, and provider availability",
+                    retries + 1
+                )));
+            }
+            let provider_delay = response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| retry_after(value, SystemTime::now()));
+            // Release the failed response before waiting. Never read its body.
+            drop(response);
+            let backoff = Duration::from_millis(500 * u64::from(1_u32 << retries));
+            let delay = provider_delay
+                .map_or(backoff, |delay| delay.max(backoff))
+                .saturating_add(Duration::from_secs_f64(rand::random::<f64>() * 0.25));
+            if delay >= remaining_budget(deadline)? {
+                // Do not shorten Retry-After to squeeze an early request into
+                // the budget, or sleep when no further attempt can be made.
+                return Err(ModelRefinementError::Timeout);
+            }
+            retries += 1;
+            tracing::warn!(
+                status,
+                retry = retries,
+                max_retries = self.max_retries,
+                delay_ms = delay.as_millis(),
+                "model provider temporarily unavailable; retrying within completion budget"
+            );
+            std::thread::sleep(delay);
+        };
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES)
@@ -293,9 +333,7 @@ impl ModelRefiner {
             .take(MAX_RESPONSE_BYTES + 1)
             .read_to_end(&mut body)
             .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::TimedOut
-                    || deadline.is_some_and(|limit| Instant::now() >= limit)
-                {
+                if error.kind() == std::io::ErrorKind::TimedOut || Instant::now() >= deadline {
                     ModelRefinementError::Timeout
                 } else {
                     response_error("could not read the complete response")
@@ -304,11 +342,31 @@ impl ModelRefiner {
         if body.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(response_error("response exceeds the size limit"));
         }
-        if deadline.is_some_and(|limit| Instant::now() >= limit) {
-            return Err(ModelRefinementError::Timeout);
-        }
+        remaining_budget(deadline)?;
         Ok(body)
     }
+}
+
+fn remaining_budget(deadline: Instant) -> ModelResult<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(ModelRefinementError::Timeout)
+}
+
+/// Retry-After accepts delay-seconds or an HTTP date. An overflowing numeric
+/// hint is still a request to wait; treating it as absent would retry early.
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        date.signed_duration_since(chrono::DateTime::<chrono::Utc>::from(now))
+            .to_std()
+            .unwrap_or_default(),
+    )
 }
 
 fn configuration(message: &str) -> ModelRefinementError {
@@ -490,39 +548,67 @@ mod tests {
         status: &str,
         body: Vec<u8>,
         extra_header: &str,
-    ) -> (ModelRefinementConfig, thread::JoinHandle<serde_json::Value>) {
+    ) -> (
+        ModelRefinementConfig,
+        thread::JoinHandle<Vec<serde_json::Value>>,
+    ) {
+        serve_sequence(vec![(status.into(), body, extra_header.into())])
+    }
+
+    fn serve_sequence(
+        responses: Vec<(String, Vec<u8>, String)>,
+    ) -> (
+        ModelRefinementConfig,
+        thread::JoinHandle<Vec<serde_json::Value>>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let status = status.to_string();
-        let extra_header = extra_header.to_string();
         let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut stream = BufReader::new(stream);
-            let mut line = String::new();
-            stream.read_line(&mut line).unwrap();
-            assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
-            let mut length = 0;
-            loop {
-                line.clear();
+            let mut requests = Vec::new();
+            for (status, body, extra_header) in responses {
+                // Bound failures so an unexpected missing retry fails the test
+                // instead of leaving a server thread blocked in accept forever.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "expected model request");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept model request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
                 stream.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
+                assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert!(stream.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
                 }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse::<usize>().unwrap();
-                }
+                let mut request = vec![0; length];
+                stream.read_exact(&mut request).unwrap();
+                write!(stream.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n", body.len()).unwrap();
+                let _ = stream.get_mut().write_all(&body);
+                requests.push(serde_json::from_slice(&request).unwrap());
             }
-            let mut request = vec![0; length];
-            stream.read_exact(&mut request).unwrap();
-            write!(stream.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra_header}Connection: close\r\n\r\n", body.len()).unwrap();
-            let _ = stream.get_mut().write_all(&body);
-            serde_json::from_slice(&request).unwrap()
+            requests
         });
         (
             ModelRefinementConfig {
@@ -548,7 +634,7 @@ mod tests {
             critique.suggested_refinements,
             ["State the workspace precondition"]
         );
-        let request = server.join().unwrap();
+        let request = server.join().unwrap().remove(0);
         assert_eq!(request["model"], "local-reviewer");
         assert_eq!(request["stream"], false);
         assert_eq!(request["response_format"]["type"], "json_object");
@@ -575,6 +661,209 @@ mod tests {
         assert!(error.contains("401"));
         assert!(!error.contains("private prompt"));
         assert!(!error.contains("test-key"));
+    }
+
+    #[test]
+    fn transient_failures_retry_the_identical_redacted_request() {
+        let (config, server) = serve_sequence(vec![
+            (
+                "429 Too Many Requests".into(),
+                b"private rate limit body".to_vec(),
+                "Retry-After: 0\r\n".into(),
+            ),
+            (
+                "503 Service Unavailable".into(),
+                b"private service body".to_vec(),
+                String::new(),
+            ),
+            ("200 OK".into(), completion(critique_json()), String::new()),
+        ]);
+        let mut input = candidate();
+        input.examples[0].content = "Do not publish AKIAIOSFODNN7EXAMPLE".into();
+        let result = ModelRefiner::from_config(&config)
+            .unwrap()
+            .review(&input)
+            .unwrap();
+        assert_eq!(result.summary, "Scope should mention Rust");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.windows(2).all(|pair| pair[0] == pair[1]));
+        assert!(!requests[0].to_string().contains("AKIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn transient_retries_stop_at_the_configured_limit() {
+        let (mut config, server) = serve_sequence(vec![
+            (
+                "502 Bad Gateway".into(),
+                b"first private body".to_vec(),
+                String::new(),
+            ),
+            (
+                "503 Service Unavailable".into(),
+                b"second private body".to_vec(),
+                String::new(),
+            ),
+        ]);
+        config.max_retries = 1;
+        let error = ModelRefiner::from_config(&config)
+            .unwrap()
+            .review(&candidate())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 503 after 2 attempt(s)"), "{error}");
+        assert!(!error.contains("private"));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn positive_retry_after_is_observed_before_resending() {
+        let (config, server) = serve_sequence(vec![
+            (
+                "429 Too Many Requests".into(),
+                vec![],
+                "Retry-After: 1\r\n".into(),
+            ),
+            ("200 OK".into(), completion(critique_json()), String::new()),
+        ]);
+        let client = ModelRefiner::from_config(&config).unwrap();
+        let start = Instant::now();
+        client.review(&candidate()).unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn successful_headers_with_a_truncated_body_are_not_retried() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = ModelRefinementConfig {
+            endpoint: Some(format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            )),
+            model: Some("local-reviewer".into()),
+            ..Default::default()
+        };
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert!(stream.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            // The service may have completed and charged for the request, but
+            // its promised response was cut short. A retry would be ambiguous.
+            stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n{\"choices\": [").unwrap();
+            drop(stream);
+            listener
+        });
+        let error = ModelRefiner::from_config(&config)
+            .unwrap()
+            .review(&candidate())
+            .unwrap_err();
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(error, ModelRefinementError::Response(_)),
+            "{error}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn retries_can_be_disabled_for_rate_limited_requests() {
+        let (mut config, server) = serve("429 Too Many Requests", vec![], "Retry-After: 3600\r\n");
+        config.max_retries = 0;
+        let error = ModelRefiner::from_config(&config)
+            .unwrap()
+            .review(&candidate())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("HTTP 429 after 1 attempt(s)"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_is_never_shortened_to_fit_the_completion_or_build_budget() {
+        for build_deadline in [None, Some(Instant::now() + Duration::from_secs(5))] {
+            let (mut config, server) =
+                serve("429 Too Many Requests", vec![], "Retry-After: 3600\r\n");
+            config.timeout_secs = 1;
+            let client = ModelRefiner::from_config(&config).unwrap();
+            assert!(matches!(
+                client.review_until(&candidate(), build_deadline),
+                Err(ModelRefinementError::Timeout)
+            ));
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn build_deadline_prevents_backoff_when_provider_timeout_is_longer() {
+        let (config, server) = serve("503 Service Unavailable", vec![], "Retry-After: 60\r\n");
+        let client = ModelRefiner::from_config(&config).unwrap();
+        assert!(matches!(
+            client.review_until(&candidate(), Some(Instant::now() + Duration::from_secs(5))),
+            Err(ModelRefinementError::Timeout)
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_dates_and_unrepresentable_delays() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_445_412_480);
+        assert_eq!(retry_after(" 12 ", now), Some(Duration::from_secs(12)));
+        assert_eq!(retry_after("0", now), Some(Duration::ZERO));
+        assert_eq!(
+            retry_after("Wed, 21 Oct 2015 07:28:10 GMT", now),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            retry_after("Wed, 21 Oct 2015 07:28:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_after("Wed, 21 Oct 2015 07:27:59 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            retry_after("9999999999999999999999999999", now),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        for invalid in ["", "tomorrow", "-1", "+2", "1.5"] {
+            assert_eq!(retry_after(invalid, now), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn retry_configuration_defaults_and_bounds_are_explicit() {
+        let legacy: ModelRefinementConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.max_retries, 2);
+        let invalid = ModelRefinementConfig {
+            endpoint: Some("http://127.0.0.1:1/v1/chat/completions".into()),
+            model: Some("reviewer".into()),
+            max_retries: 6,
+            ..legacy
+        };
+        assert!(matches!(
+            ModelRefiner::from_config(&invalid),
+            Err(ModelRefinementError::Configuration(_))
+        ));
     }
 
     #[test]

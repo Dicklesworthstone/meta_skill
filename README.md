@@ -280,6 +280,7 @@ endpoint = "https://api.openai.com/v1/chat/completions"
 model = "YOUR_MODEL_ID"
 api_key_env = "OPENAI_API_KEY"
 timeout_secs = 60
+max_retries = 2
 max_output_tokens = 2048
 ```
 
@@ -291,6 +292,14 @@ ms --config ./ms-user.toml build --guided --from-cass "authentication" --llm-cri
 ```
 
 Project configuration cannot choose the model endpoint or credential variable. HTTPS is required except for loopback HTTP providers; omit `api_key_env` for a local provider that needs no credential. The client bounds and redacts the observations before sending them, validates the returned critique, and retains model advice separately from CASS evidence. The default `heuristic` mode requires no model provider.
+
+Model extraction and review retry explicit temporary HTTP failures (408, 429, 500,
+502, 503, and 504) with exponential backoff and jitter. `max_retries` controls
+additional attempts (default 2, allowed 0–5; 0 disables retries). The client honors
+`Retry-After` seconds or dates. All attempts and waits share `timeout_secs` and the
+remaining build duration; a delay that cannot fit returns immediately so the build
+can be resumed later. Authentication errors, malformed completions, redirects,
+and ambiguous connection or response-read failures are not retried automatically.
 
 Automatic model builds freeze the complete proposed skill before review, including CM rules and pitfalls, then record a decision for every guidance block. Only accepted blocks can enter the published package; model suggestions never silently rewrite the reviewed content. Guidance flagged for overgeneralization, missing reviewable evidence, or exceeding the complete-rule input limit remains in the uncertainty queue. External CM provenance stays separate from observed CASS evidence, and the build's quality gates apply to the accepted patterns.
 

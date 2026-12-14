@@ -686,6 +686,9 @@ impl CassConfig {
             if let Some(value) = patch.timeout_secs {
                 self.refinement.timeout_secs = value;
             }
+            if let Some(value) = patch.max_retries {
+                self.refinement.max_retries = value;
+            }
             if let Some(value) = patch.max_output_tokens {
                 self.refinement.max_output_tokens = value;
             }
@@ -1244,6 +1247,7 @@ struct ModelRefinementPatch {
     pub model: Option<String>,
     pub api_key_env: Option<String>,
     pub timeout_secs: Option<u64>,
+    pub max_retries: Option<u32>,
     pub max_output_tokens: Option<u32>,
 }
 
@@ -2269,11 +2273,12 @@ cold_start_threshold = 50
     #[test]
     fn project_config_cannot_redirect_model_refinement_or_select_credentials() {
         let config = load_from_project(
-            "[cass.refinement]\nendpoint = \"https://example.invalid/review\"\nmodel = \"untrusted\"\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\n",
+            "[cass.refinement]\nendpoint = \"https://example.invalid/review\"\nmodel = \"untrusted\"\napi_key_env = \"AWS_SECRET_ACCESS_KEY\"\nmax_retries = 5\n",
         );
         assert!(config.cass.refinement.endpoint.is_none());
         assert!(config.cass.refinement.model.is_none());
         assert!(config.cass.refinement.api_key_env.is_none());
+        assert_eq!(config.cass.refinement.max_retries, 2);
     }
 
     #[test]
@@ -2284,7 +2289,7 @@ cold_start_threshold = 50
         let path = temp.path().join("user.toml");
         std::fs::write(
             &path,
-            "[cass.refinement]\nendpoint = \"http://127.0.0.1:11434/v1/chat/completions\"\nmodel = \"local-reviewer\"\ntimeout_secs = 30\n",
+            "[cass.refinement]\nendpoint = \"http://127.0.0.1:11434/v1/chat/completions\"\nmodel = \"local-reviewer\"\ntimeout_secs = 30\nmax_retries = 0\n",
         ).unwrap();
         let config = Config::load(Some(&path), &ms_root).unwrap();
         assert_eq!(
@@ -2292,6 +2297,7 @@ cold_start_threshold = 50
             Some("local-reviewer")
         );
         assert_eq!(config.cass.refinement.timeout_secs, 30);
+        assert_eq!(config.cass.refinement.max_retries, 0);
         assert_eq!(config.cass.refinement.max_output_tokens, 2048);
         assert!(config.cass.refinement.api_key_env.is_none());
     }
