@@ -32,6 +32,8 @@ use crate::cli::output::OutputFormat;
 use crate::cm::CmClient;
 use crate::core::recovery::{Checkpoint, atomic_write};
 
+#[path = "build_batch.rs"]
+pub(super) mod batch;
 #[path = "build_checkpoint.rs"]
 mod checkpoint;
 #[path = "build_mcp.rs"]
@@ -422,16 +424,20 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
             })?;
             current_num.clear();
 
-            match c {
-                'h' => total_secs += num * 3600,
-                'm' => total_secs += num * 60,
-                's' => total_secs += num,
+            let multiplier = match c {
+                'h' => 3600,
+                'm' => 60,
+                's' => 1,
                 _ => {
                     return Err(MsError::Config(format!(
                         "Invalid duration unit '{c}'. Use h, m, or s."
                     )));
                 }
-            }
+            };
+            total_secs = num
+                .checked_mul(multiplier)
+                .and_then(|seconds| total_secs.checked_add(seconds))
+                .ok_or_else(|| MsError::Config("Duration is too large".into()))?;
         }
     }
 
@@ -441,14 +447,23 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
             .parse()
             .map_err(|_| MsError::Config(format!("Invalid number in duration: {current_num}")))?;
         // If no unit specified, assume minutes for backwards compatibility
-        total_secs += num * 60;
+        total_secs = num
+            .checked_mul(60)
+            .and_then(|seconds| total_secs.checked_add(seconds))
+            .ok_or_else(|| MsError::Config("Duration is too large".into()))?;
     }
 
     if total_secs == 0 {
         return Err(MsError::Config("Duration must be greater than zero".into()));
     }
 
-    Ok(Duration::from_secs(total_secs))
+    let duration = Duration::from_secs(total_secs);
+    if Instant::now().checked_add(duration).is_none() {
+        return Err(MsError::Config(
+            "Duration exceeds the supported clock range".into(),
+        ));
+    }
+    Ok(duration)
 }
 
 #[derive(Args, Debug, Clone, Serialize, Deserialize)]
@@ -465,8 +480,17 @@ pub struct BuildArgs {
     #[arg(long)]
     pub from_cass: Option<String>,
 
+    /// Build one skill per topic in a saved queue (repeatable or comma-separated).
+    /// --duration is shared by the entire invocation; resume continues the queue.
+    #[arg(long, value_delimiter = ',', requires = "auto", conflicts_with_all = [
+        "from_cass", "source_paths", "pattern_id", "name", "output_spec", "with_cm",
+        "bead_id", "guided", "tui", "redaction_report", "resolve_uncertainties",
+    ])]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
+
     /// Use this CASS executable for an automatic build and subsequent resumes
-    #[arg(long, value_name = "EXECUTABLE", requires_all = ["auto", "from_cass"],
+    #[arg(long, value_name = "EXECUTABLE", requires = "auto",
         conflicts_with_all = ["resolve_uncertainties", "redaction_report", "guided", "tui"])]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cass_path: Option<PathBuf>,
@@ -528,7 +552,7 @@ pub struct BuildArgs {
 
     /// Resume saved inputs/options; only duration and checkpoint interval may change
     #[arg(long, conflicts_with_all = [
-        "from_cass", "cass_path", "source_paths", "pattern_id", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
+        "from_cass", "topics", "cass_path", "source_paths", "pattern_id", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
         "with_cm", "min_session_quality", "redaction_report", "no_redact",
         "no_antipatterns", "no_injection_filter", "generalize", "llm_critique", "llm_extract",
         "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
@@ -570,13 +594,13 @@ pub struct BuildArgs {
 
     /// Extract additional source-backed patterns with the configured model, then
     /// review every publication rule. Sends filtered, redacted transcript text.
-    #[arg(long, requires_all = ["auto", "from_cass"], conflicts_with_all = [
+    #[arg(long, requires = "auto", conflicts_with_all = [
         "guided", "tui", "pattern_id", "redaction_report", "resolve_uncertainties",
     ])]
     #[serde(default)]
     pub llm_extract: bool,
 
-    /// Output directory for generated skill
+    /// Output directory for a skill, or parent directory for a --topics batch
     #[arg(long, short)]
     pub output: Option<PathBuf>,
 
@@ -1493,7 +1517,7 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
     }
     if args.llm_extract
         && (!args.auto
-            || args.from_cass.as_deref().is_none_or(str::is_empty)
+            || (args.from_cass.as_deref().is_none_or(str::is_empty) && args.topics.is_empty())
             || args.guided
             || args.tui
             || args.pattern_id.is_some()
@@ -1501,7 +1525,7 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
             || args.resolve_uncertainties)
     {
         return Err(MsError::Config(
-            "--llm-extract requires --auto --from-cass and cannot be combined with a selected pattern or another build mode".into(),
+            "--llm-extract requires --auto with --from-cass or --topics and cannot be combined with a selected pattern or another build mode".into(),
         ));
     }
 
@@ -1532,6 +1556,10 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
     // Explicit model mode must fail before mining when configuration or its
     // selected credential is unavailable. Heuristic builds never read that key.
     let _ = configured_model_refiner(args, &ctx.config.cass)?;
+
+    if !args.topics.is_empty() {
+        return batch::run(ctx, args);
+    }
 
     // Warn about risky flags
     if (args.no_redact || args.no_injection_filter)
@@ -3410,7 +3438,11 @@ fn run_auto_session_inner(
     if let Some(tracker) = tracker {
         tracker.on_success(&format!("Auto build: {query}"))?;
     }
-    Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+    // The parent must durably record this result before releasing the child's
+    // completion checkpoint. A crash in between must never re-mine this topic.
+    if saved.batch_parent.is_none() {
+        Checkpoint::remove(&ctx.ms_root, &session.session_id)?;
+    }
     output_auto_complete(ctx, session, saved)
 }
 
@@ -3877,7 +3909,7 @@ fn assemble_auto_build(
     // Keep explicit names authoritative. For incremental discovery the same
     // session ID survives timeouts, offline replay and model review, but a
     // later batch of changed sources receives its own registry identity.
-    let default_id = if args.scans_changed_sessions() {
+    let default_id = if args.scans_changed_sessions() || saved.batch_parent.is_some() {
         saved.session_id.as_str()
     } else {
         query
@@ -4540,6 +4572,14 @@ fn run_resume(ctx: &AppContext, args: &BuildArgs, session_id: &str) -> Result<()
     if checkpoint.operation_type == "wizard" {
         return run_guided_resume(ctx, args, checkpoint);
     }
+    if checkpoint.operation_type == "build_batch" {
+        if args.guided || args.tui {
+            return Err(MsError::Config(
+                "This checkpoint is a topic queue; resume without --guided or --tui".into(),
+            ));
+        }
+        return batch::resume(ctx, args, checkpoint);
+    }
     if checkpoint.operation_type != "build" {
         return Err(MsError::ValidationFailed(format!(
             "Cannot resume {} checkpoint {session_id} with the autonomous builder",
@@ -4569,6 +4609,11 @@ fn resume_auto(
 ) -> Result<serde_json::Value> {
     let mut saved = AutoBuildCheckpoint::restore(&checkpoint)?;
     let session_id = &saved.session_id;
+    if let Some(parent) = &saved.batch_parent {
+        return Err(MsError::Config(format!(
+            "Build {session_id} belongs to topic queue {parent}; resume it with ms build --resume {parent}"
+        )));
+    }
     if mcp {
         mcp_build::validate_scope(ctx, &saved)?;
     }
@@ -5417,6 +5462,21 @@ esac
     }
 
     #[test]
+    fn test_parse_duration_rejects_overflow_and_unrepresentable_deadlines() {
+        for duration in [
+            "18446744073709551615h",
+            "18446744073709551615m",
+            "18446744073709551615s1s",
+            "18446744073709551615s",
+            "18446744073709551616s",
+            "18446744073709551615",
+        ] {
+            assert!(parse_duration(duration).is_err(), "accepted {duration}");
+        }
+        assert_eq!(parse_duration("2h30m").unwrap(), Duration::from_secs(9000));
+    }
+
+    #[test]
     fn test_parse_duration_missing_number_fails() {
         // Unit without a preceding number
         let result = parse_duration("h");
@@ -5984,6 +6044,7 @@ esac
     fn test_build_transformer_validates_generalize_method() {
         let mut args = BuildArgs {
             command: None,
+            topics: Vec::new(),
             cass_path: None,
             source_paths: Vec::new(),
             pattern_id: None,

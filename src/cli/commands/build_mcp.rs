@@ -82,6 +82,7 @@ impl Request {
         }
         Ok(BuildArgs {
             command: None,
+            topics: Vec::new(),
             from_cass: Some(query),
             cass_path: None,
             source_paths: sources,

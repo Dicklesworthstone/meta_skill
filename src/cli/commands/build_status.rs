@@ -18,11 +18,11 @@ use crate::core::recovery::Checkpoint;
 use crate::error::{MsError, Result};
 
 const MAX_CHECKPOINT_BYTES: u64 = 128 * 1024 * 1024;
-const SNAPSHOT_NOTE: &str = "Saved checkpoints only; process activity is not tracked. Resume revalidates the snapshot and current publication conditions. Completed builds normally remove their checkpoint.";
+const SNAPSHOT_NOTE: &str = "Saved checkpoints only; process activity is not tracked. Resume revalidates the snapshot and current publication conditions. Completed single-topic builds normally remove their checkpoint; batch summaries retain their topic outcomes.";
 
 #[derive(Subcommand, Debug, Clone, Serialize, Deserialize)]
 pub enum BuildCommand {
-    /// List saved autonomous and guided builds, including damaged checkpoints
+    /// List saved autonomous, multi-topic and guided builds, including damaged checkpoints
     List(BuildListArgs),
     /// Inspect saved inputs, progress and resumability without running the build
     Status(BuildStatusArgs),
@@ -75,6 +75,24 @@ struct BuildSummary {
     resume: Option<ResumeAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp_build_arguments: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_parent: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    topics: Vec<BatchTopicSummary>,
+    diagnostic: Option<String>,
+}
+
+/// Inspection deliberately exposes progress and publication identity without
+/// replaying a child or serializing its cached inputs and provider responses.
+#[derive(Debug, Serialize)]
+struct BatchTopicSummary {
+    topic: String,
+    session_id: String,
+    state: &'static str,
+    output_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skill_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic: Option<String>,
 }
 
@@ -105,6 +123,8 @@ impl BuildSummary {
             resume_supported: false,
             resume: None,
             mcp_build_arguments: None,
+            batch_parent: None,
+            topics: Vec::new(),
             diagnostic: Some(public_text(&error.to_string())),
         }
     }
@@ -194,6 +214,8 @@ fn summarize(root: &Path, id: &str) -> Result<BuildSummary> {
         resume_supported: true,
         resume: None,
         mcp_build_arguments: None,
+        batch_parent: None,
+        topics: Vec::new(),
         diagnostic: None,
     };
     match envelope.operation_type.as_str() {
@@ -263,6 +285,66 @@ fn summarize(root: &Path, id: &str) -> Result<BuildSummary> {
             } else if saved.prepared.is_some() {
                 summary.state = "publication_pending";
             }
+            if let Some(parent) = &saved.batch_parent {
+                // The parent owns advancement to the next topic and records
+                // the result before retiring its child's checkpoint.
+                summary.batch_parent = Some(public_text(parent));
+                summary.resume_supported = true;
+                summary.mcp_build_arguments = None;
+            }
+        }
+        "build_batch" => {
+            let saved = super::batch::BatchCheckpoint::restore(&envelope)?;
+            summary.mode = Some("batch");
+            summary.output_dir = Some(public_text(&saved.output_dir.to_string_lossy()));
+            summary.elapsed_ms = Some(saved.elapsed_ms);
+            summary.counts = saved.summary_counts();
+            let settled = saved.jobs.iter().filter(|job| job.result.is_some()).count();
+            summary.progress = Some(settled as f64 / saved.jobs.len().max(1) as f64);
+            summary.resume_supported = !saved.is_complete();
+            summary.state = if saved.is_complete() {
+                if saved.jobs.iter().all(|job| {
+                    job.result
+                        .as_ref()
+                        .and_then(|result| result["status"].as_str())
+                        == Some("complete")
+                }) {
+                    "complete"
+                } else {
+                    "complete_with_failures"
+                }
+            } else {
+                "resumable"
+            };
+            summary.diagnostic = saved.pause_reason.as_deref().map(public_text);
+            summary.topics = saved
+                .jobs
+                .iter()
+                .map(|job| {
+                    let result = job.result.as_ref();
+                    let state = match result {
+                        None => "pending",
+                        Some(value) if value["status"] == "complete" => "complete",
+                        Some(_) => "failed",
+                    };
+                    BatchTopicSummary {
+                        topic: public_text(&job.topic),
+                        session_id: public_text(&job.child_id),
+                        state,
+                        output_dir: public_text(&job.output_dir.to_string_lossy()),
+                        skill_id: result
+                            .and_then(|value| value["skill_id"].as_str())
+                            .map(public_text),
+                        diagnostic: result
+                            .and_then(|value| {
+                                value["error"]
+                                    .as_str()
+                                    .or_else(|| value["message"].as_str())
+                            })
+                            .map(public_text),
+                    }
+                })
+                .collect();
         }
         "wizard" => {
             let saved = PersistedWizard::load(&envelope)?;
@@ -330,14 +412,18 @@ fn summarize(root: &Path, id: &str) -> Result<BuildSummary> {
         }
         _ => {
             return Err(invalid(
-                "This checkpoint is not an autonomous or guided build",
+                "This checkpoint is not an autonomous, multi-topic or guided build",
             ));
         }
     }
     if summary.resume_supported {
         summary.resume = Some(ResumeAction {
             program: "ms",
-            args: vec!["build".into(), "--resume".into(), id.into()],
+            args: vec![
+                "build".into(),
+                "--resume".into(),
+                summary.batch_parent.as_deref().unwrap_or(id).into(),
+            ],
             env: BTreeMap::from([(
                 "MS_ROOT",
                 super::checkpoint::absolute_path(root)?
@@ -437,6 +523,9 @@ pub fn run_inspection(root: &Path, format: OutputFormat, command: &BuildCommand)
         if let Some(topic) = build.topic {
             println!("  Topic: {topic}");
         }
+        if let Some(parent) = build.batch_parent {
+            println!("  Batch: {parent}");
+        }
         if let Some(phase) = build.phase {
             println!("  Phase: {phase}");
         }
@@ -449,11 +538,23 @@ pub fn run_inspection(root: &Path, format: OutputFormat, command: &BuildCommand)
         for (name, count) in build.counts {
             println!("  {name}: {count}");
         }
+        for topic in build.topics {
+            println!(
+                "  Topic: {} [{}] ({})",
+                topic.topic, topic.state, topic.session_id
+            );
+            if let Some(skill) = topic.skill_id {
+                println!("    Indexed skill: {skill}");
+            }
+            if let Some(diagnostic) = topic.diagnostic {
+                println!("    {diagnostic}");
+            }
+        }
         if let Some(diagnostic) = build.diagnostic {
             println!("  {diagnostic}");
         }
-        if build.resume_supported {
-            println!("  Resume: ms build --resume {}", build.session_id);
+        if let Some(action) = build.resume {
+            println!("  Resume: ms {}", action.args.join(" "));
         }
     }
     if let Some(offset) = report.next_offset {

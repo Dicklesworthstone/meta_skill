@@ -600,6 +600,217 @@ fn test_auto_model_review_covers_all_guidance_and_resumes_after_provider_failure
     Ok(())
 }
 
+#[cfg(unix)]
+mod multi_topic_builds {
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn setup(name: &str) -> Result<(E2EFixture, PathBuf, PathBuf)> {
+        let mut fixture = E2EFixture::new(name);
+        let initialized = fixture.init();
+        fixture.assert_success(&initialized, "init");
+        let session = serde_json::json!([
+            {"role":"user","content":"Validate the workspace before continuing."},
+            {"role":"assistant","content":"Run workspace checks before proceeding.","tool_calls":[
+                {"id":"workspace","name":"Bash","arguments":{"command":"cargo test --workspace"}}
+            ]},
+            {"role":"tool","content":"All workspace tests passed."}
+        ]);
+        let cass = stand_in_cass(&fixture, &session)?;
+        fs::write(
+            &cass,
+            r#"#!/bin/sh
+task_root=$(dirname "$0")
+case "$1" in
+  --version) echo 'cass 0.6.0' ;;
+  search)
+    printf '%s\n' "$2" >> "$task_root/topic-searches.log"
+    if [ "$2" = blocked ] && [ ! -f "$task_root/unblock" ]; then
+      echo 'temporary catalog failure for blocked topic' >&2
+      exit 7
+    fi
+    if [ "$2" = empty ]; then
+      echo '{"hits":[]}'
+    else
+      echo '{"hits":[{"source_path":"/sessions/one.jsonl"}]}'
+    fi ;;
+  export) cat "$task_root/export.json" ;;
+  *) exit 64 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&cass, fs::Permissions::from_mode(0o755))?;
+        let dcg = stand_in_dcg(&fixture)?;
+        Ok((fixture, cass, dcg))
+    }
+
+    const OPTIONS: &[&str] = &[
+        "--robot",
+        "build",
+        "--auto",
+        "--sessions",
+        "1",
+        "--min-sessions",
+        "1",
+        "--min-patterns",
+        "1",
+        "--min-session-quality",
+        "0",
+        "--min-confidence",
+        "0",
+        "--no-antipatterns",
+        "--duration",
+        "2m",
+    ];
+
+    #[test]
+    fn colliding_topic_slugs_publish_distinct_registered_skills() -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("multi_topic_publication")?;
+        let environment = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ];
+        let mut args = OPTIONS.to_vec();
+        args.extend(["--topics", "rust testing,rust-testing"]);
+        let completed = fixture.run_ms_with_env(&args, &environment);
+        fixture.assert_success(&completed, "publish both topics independently");
+        let report = completed.json();
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["completed"], 2);
+        assert_eq!(report["failed"], 0);
+        assert_eq!(report["pending"], 0);
+        let jobs = report["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0]["topic"], "rust testing");
+        assert_eq!(jobs[1]["topic"], "rust-testing");
+        let mut identities = HashSet::new();
+        let mut directories = HashSet::new();
+        for job in jobs {
+            assert_eq!(job["state"], "complete");
+            assert_eq!(job["result"]["published"], true);
+            assert_eq!(job["result"]["indexed"], true);
+            assert!(identities.insert(job["result"]["skill_id"].as_str().unwrap()));
+            let output = PathBuf::from(job["output_dir"].as_str().unwrap());
+            assert!(directories.insert(output.clone()));
+            let _ = assert_registered_build(&mut fixture, &output, "workspace")?;
+        }
+        let id = report["session_id"].as_str().unwrap();
+        let path = fixture
+            .ms_root
+            .join("checkpoints")
+            .join(format!("{id}.json"));
+        let checkpoint = fs::read(&path)?;
+        let searches = fs::read(fixture.root.join("topic-searches.log"))?;
+        let inspected = fixture.run_ms(&["--robot", "build", "status", id]);
+        fixture.assert_success(&inspected, "inspect completed batch");
+        let status = inspected.json();
+        let saved = &status["builds"][0];
+        assert_eq!(saved["mode"], "batch");
+        assert_eq!(saved["state"], "complete");
+        assert_eq!(saved["progress"], 1.0);
+        assert_eq!(saved["resume_supported"], false);
+        assert_eq!(saved["topics"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            saved["topics"][0]["skill_id"],
+            jobs[0]["result"]["skill_id"]
+        );
+        assert!(saved["topics"][0].get("result").is_none());
+        assert_eq!(fs::read(&path)?, checkpoint);
+        assert_eq!(fs::read(fixture.root.join("topic-searches.log"))?, searches);
+        Ok(())
+    }
+
+    #[test]
+    fn batch_resume_skips_published_topics_and_advances_past_empty_topics() -> Result<()> {
+        let (mut fixture, cass, dcg) = setup("multi_topic_resume")?;
+        let environment = [
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ];
+        let mut args = OPTIONS.to_vec();
+        args.extend(["--topics", "first,blocked,empty,last"]);
+        let paused = fixture.run_ms_with_env(&args, &environment);
+        let paused = paused.json();
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(paused["completed"], 1);
+        assert_eq!(paused["pending"], 3);
+        let id = paused["session_id"].as_str().unwrap();
+        let first_result = paused["jobs"][0]["result"].clone();
+        let first_path = PathBuf::from(paused["jobs"][0]["output_dir"].as_str().unwrap());
+        let first_markdown = fs::read(first_path.join("SKILL.md"))?;
+        let before = fs::read_to_string(fixture.root.join("topic-searches.log"))?;
+        let initial_first_searches = before.lines().filter(|query| *query == "first").count();
+        assert!(initial_first_searches > 0);
+        assert!(!before.lines().any(|query| query == "last"));
+
+        let inspected = fixture.run_ms(&["--robot", "build", "status", id]);
+        fixture.assert_success(&inspected, "inspect paused topic queue");
+        let inspected = inspected.json();
+        let batch = &inspected["builds"][0];
+        assert_eq!(batch["mode"], "batch");
+        assert_eq!(batch["resume_supported"], true);
+        assert_eq!(batch["topics"][0]["state"], "complete");
+        assert_eq!(batch["topics"][1]["state"], "pending");
+        assert_eq!(
+            batch["resume"]["args"],
+            serde_json::json!(["build", "--resume", id])
+        );
+        let pending_id = paused["jobs"][1]["session_id"].as_str().unwrap();
+        let child = fixture.run_ms(&["--robot", "build", "status", pending_id]);
+        fixture.assert_success(&child, "inspect child ownership");
+        assert_eq!(child.json()["builds"][0]["batch_parent"], id);
+        assert_eq!(
+            child.json()["builds"][0]["resume"]["args"],
+            batch["resume"]["args"]
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("topic-searches.log"))?,
+            before
+        );
+
+        fs::write(fixture.root.join("unblock"), b"resume")?;
+        let resumed = fixture.run_ms_with_env(
+            &["--robot", "build", "--resume", id, "--duration", "2m"],
+            &environment,
+        );
+        let report = resumed.json();
+        assert_eq!(report["session_id"], id);
+        assert_eq!(report["status"], "partial");
+        assert_eq!(report["completed"], 3);
+        assert_eq!(report["failed"], 1);
+        assert_eq!(report["pending"], 0);
+        assert_eq!(report["jobs"][0]["result"], first_result);
+        assert_eq!(report["jobs"][1]["session_id"], pending_id);
+        assert_eq!(report["jobs"][2]["result"]["status"], "no_sessions");
+        assert_eq!(report["jobs"][3]["state"], "complete");
+        assert_eq!(fs::read(first_path.join("SKILL.md"))?, first_markdown);
+        let after = fs::read_to_string(fixture.root.join("topic-searches.log"))?;
+        assert_eq!(
+            after.lines().filter(|query| *query == "first").count(),
+            initial_first_searches
+        );
+        let final_path = PathBuf::from(report["jobs"][3]["output_dir"].as_str().unwrap());
+        let _ = assert_registered_build(&mut fixture, &final_path, "workspace")?;
+
+        let replayed = fixture.run_ms_with_env(&["--robot", "build", "--resume", id], &environment);
+        assert_eq!(replayed.json()["status"], "partial");
+        assert_eq!(replayed.json()["jobs"], report["jobs"]);
+        assert_eq!(
+            fs::read_to_string(fixture.root.join("topic-searches.log"))?,
+            after
+        );
+        let status = fixture.run_ms(&["--robot", "build", "status", id]);
+        fixture.assert_success(&status, "inspect settled queue with one rejected topic");
+        assert_eq!(
+            status.json()["builds"][0]["state"],
+            "complete_with_failures"
+        );
+        assert_eq!(status.json()["builds"][0]["resume_supported"], false);
+        Ok(())
+    }
+}
+
 /// A stand-in cass that serves one exported session.
 #[cfg(unix)]
 fn stand_in_cass(fixture: &E2EFixture, session: &serde_json::Value) -> Result<PathBuf> {

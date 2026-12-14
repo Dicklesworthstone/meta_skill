@@ -258,7 +258,40 @@ CLI inspection works without initializing stores, reading build configuration,
 or contacting CASS, so a broken database does not prevent checkpoint discovery.
 Reports exclude cached source text and generated publication payloads. They
 describe saved state; process activity is not tracked, and completed builds
-normally remove their checkpoint. Resume revalidates publication conditions.
+normally remove their checkpoint. Multi-topic batches retain their per-topic
+outcomes for inspection. Resume revalidates publication conditions.
+
+#### Build a library across topics
+
+Queue several focused skills in one autonomous run:
+
+```bash
+ms --robot build --auto \
+  --topics "rust error handling,async cancellation,release validation" \
+  --sessions 10 --duration 30m
+
+# Inspect the whole queue and resume its unfinished work
+ms --robot build status BATCH_ID
+ms --robot build --resume BATCH_ID --duration 30m
+```
+
+`--topics` accepts comma-separated values or repeated flags. The saved queue
+assigns each topic its own stable build ID, skill identity, and output directory
+before processing begins. Each topic uses the existing source selection,
+quality gates, evidence capture, model review when configured, and publication
+pipeline; completed skills are immediately indexed and loadable.
+
+The duration is one budget for the whole invocation. A timeout or operational
+failure preserves the current child build and the remaining queue. Resume gives
+the queue a fresh budget while retaining its saved options and completed work.
+Topics without enough usable evidence are recorded as failed and the queue
+continues to later topics. Robot output reports `completed`, `failed`, `pending`,
+and each job's publication result; a finished queue with rejected topics has
+status `partial`. Completed topics are never rebuilt by resuming the same batch.
+
+`build status` shows per-topic progress and published skill IDs without exposing
+cached transcripts or invoking CASS. A child checkpoint points back to its
+parent batch for resumption, so queue advancement remains coordinated.
 
 #### Recurring builds from changed sessions
 

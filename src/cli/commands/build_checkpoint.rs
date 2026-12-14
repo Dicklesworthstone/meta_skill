@@ -81,6 +81,9 @@ pub(super) struct AutoBuildCheckpoint {
     /// for remote replay. Older and CLI-authored checkpoints are CLI-only.
     #[serde(default)]
     pub mcp: bool,
+    /// A topic queue owns this child's checkpoint until its result is durable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_parent: Option<String>,
     pub algorithm_version: String,
     /// New builds use exact source paths throughout extraction and evidence.
     /// Missing on older snapshots: replay must keep their recorded identities.
@@ -210,6 +213,7 @@ impl AutoBuildCheckpoint {
         Ok(Self {
             schema_version: SCHEMA_VERSION,
             mcp: false,
+            batch_parent: None,
             algorithm_version: ALGORITHM_VERSION.to_string(),
             source_path_ids: true,
             session_id,
@@ -476,6 +480,7 @@ impl AutoBuildCheckpoint {
         }
         if !self.options.auto
             || self.options.command.is_some()
+            || !self.options.topics.is_empty()
             || self.options.guided
             || self.options.tui
             || self.options.resume.is_some()
@@ -485,6 +490,12 @@ impl AutoBuildCheckpoint {
             return Err(invalid(
                 "checkpoint contains incompatible autonomous build options",
             ));
+        }
+        if let Some(parent) = &self.batch_parent {
+            Checkpoint::sanitize_operation_id(parent)?;
+            if self.mcp || parent == &self.session_id || self.options.name.is_some() {
+                return Err(invalid("checkpoint has incompatible topic queue ownership"));
+            }
         }
         if self
             .options
@@ -765,6 +776,7 @@ mod tests {
         let output = std::env::temp_dir().join("ms-checkpoint-options-test");
         let options = BuildArgs {
             command: None,
+            topics: Vec::new(),
             cass_path: None,
             source_paths: Vec::new(),
             pattern_id: None,
