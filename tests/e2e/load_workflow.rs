@@ -1521,6 +1521,106 @@ fn test_dependency_content_surfaces_missing_and_cycle_diagnostics() -> Result<()
 }
 
 #[test]
+fn dependency_capabilities_share_a_viable_plan_for_inspection_load_and_receipts() -> Result<()> {
+    let mut fixture = setup_dependency_content_fixture("viable_capability_plan")?;
+    for (id, requires, provides, payload) in [
+        ("consumer", "testing-capability", "", "CONSUMER_PAYLOAD"),
+        ("a-cyclic", "consumer", "testing-capability", "CYCLIC_PAYLOAD"),
+        (
+            "b-missing",
+            "missing-test-capability",
+            "testing-capability",
+            "MISSING_PAYLOAD",
+        ),
+        ("z-usable", "foundation", "testing-capability", "USABLE_PAYLOAD"),
+    ] {
+        fixture.create_skill(
+            id,
+            &format!(
+                "---\nid: {id}\nname: {id}\ndescription: Dependency selection instructions\n\
+                 requires: [{requires}]\nprovides: [{provides}]\n---\n\n\
+                 # {id}\n\n## Rules\n\n{payload}: perform and verify this step.\n"
+            ),
+        )?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index alternative capability providers");
+    let output = fixture.run_ms(&["--robot", "requirements", "consumer"]);
+    fixture.assert_success(&output, "a viable capability satisfies requirements");
+    assert_eq!(output.json()["satisfied"], true);
+
+    let output = fixture.run_ms(&["--robot", "deps", "consumer", "--graph"]);
+    fixture.assert_success(&output, "plan only viable providers");
+    let inspection = output.json();
+    assert_eq!(inspection["data"]["resolved"], true);
+    assert_eq!(
+        inspection["data"]["load_order"],
+        serde_json::json!(["foundation", "z-usable", "consumer"])
+    );
+    assert_eq!(
+        inspection["data"]["graph"]["nodes"],
+        serde_json::json!(["consumer", "foundation", "z-usable"])
+    );
+
+    let output = fixture.run_ms(&["--robot", "load", "consumer", "--full", "--deps", "full"]);
+    fixture.assert_success(&output, "disclose the inspected provider plan");
+    let loaded = output.json();
+    assert_eq!(
+        loaded["data"]["dependencies_loaded"],
+        serde_json::json!(["foundation", "z-usable"])
+    );
+    let dependencies = loaded["data"]["dependencies"].as_array().unwrap();
+    assert_eq!(dependencies.len(), 2);
+    assert!(
+        dependencies[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("USABLE_PAYLOAD")
+    );
+    assert!(!output.stdout.contains("CYCLIC_PAYLOAD"));
+    assert!(!output.stdout.contains("MISSING_PAYLOAD"));
+    assert!(loaded["data"]["usage_id"].is_string());
+    assert!(dependencies.iter().all(|dep| dep["usage_id"].is_string()));
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "consumer",
+        "--pack",
+        "1000",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "pack the same viable dependency closure");
+    let packed = output.json();
+    assert_eq!(
+        packed["data"]["dependencies_loaded"],
+        loaded["data"]["dependencies_loaded"]
+    );
+    assert!(packed["data"]["token_count"].as_u64().unwrap() <= 1000);
+
+    let connection = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+    for (id, expected) in [
+        ("consumer", 1),
+        ("foundation", 1),
+        ("z-usable", 1),
+        ("a-cyclic", 0),
+        ("b-missing", 0),
+    ] {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM skill_usage WHERE skill_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, expected, "only emitted skills receive usage: {id}");
+    }
+    Ok(())
+}
+
+#[test]
 fn test_dependency_content_preserves_inherited_requirements_transitively() -> Result<()> {
     let mut fixture = setup_dependency_content_fixture("dependency_content_inheritance")?;
     fixture.create_skill(
@@ -1577,11 +1677,11 @@ fn test_dependency_content_preserves_inherited_requirements_transitively() -> Re
 }
 
 #[test]
-fn manual_load_finds_inherited_capability_providers() -> Result<()> {
+fn manual_load_selects_an_inherited_capability_provider() -> Result<()> {
     let mut fixture = setup_dependency_content_fixture("effective_provider_catalog")?;
     fixture.create_skill(
-        "specialized",
-        "---\nid: specialized\nname: Specialized\ndescription: Derived procedure\nextends: procedure\n---\n\n# Specialized\n\n## Additional steps\n\nSPECIALIZED_PAYLOAD\n",
+        "a-specialized",
+        "---\nid: a-specialized\nname: Specialized\ndescription: Derived procedure\nextends: procedure\n---\n\n# Specialized\n\n## Additional steps\n\nSPECIALIZED_PAYLOAD\n",
     )?;
     fixture.create_skill(
         "consumer",
@@ -1597,27 +1697,17 @@ fn manual_load_finds_inherited_capability_providers() -> Result<()> {
         "full",
         "--no-track",
     ]);
-    fixture.assert_success(&output, "load all providers of an inherited capability");
+    fixture.assert_success(&output, "load one provider of an inherited capability");
     let result = output.json();
     let dependencies = result["data"]["dependencies"].as_array().unwrap();
-    assert_eq!(dependencies.len(), 3);
-    // Both providers inherit or declare the same foundation prerequisite.
+    assert_eq!(dependencies.len(), 2);
+    // Equal-depth providers use their canonical IDs as a deterministic tie-break.
     assert_eq!(dependencies[0]["skill_id"], "foundation");
-    let specialized = dependencies
-        .iter()
-        .find(|dep| dep["skill_id"] == "specialized")
-        .unwrap();
-    assert!(
-        specialized["content"]
-            .as_str()
-            .unwrap()
-            .contains("SPECIALIZED_PAYLOAD")
-    );
-    assert!(
-        dependencies
-            .iter()
-            .any(|dep| dep["skill_id"] == "procedure")
-    );
+    assert_eq!(dependencies[1]["skill_id"], "a-specialized");
+    let content = dependencies[1]["content"].as_str().unwrap();
+    assert!(content.contains("SPECIALIZED_PAYLOAD"));
+    assert!(content.contains("PROCEDURE_PAYLOAD"));
+    assert!(!dependencies.iter().any(|dep| dep["skill_id"] == "procedure"));
     Ok(())
 }
 

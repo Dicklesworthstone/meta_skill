@@ -2614,6 +2614,8 @@ pub(super) struct DependencyIndexes {
     /// Includes excluded records so their names remain skill/capability references.
     known: HashSet<String>,
     references: DependencyReferences,
+    /// Source-resolution failures must not become executable provider leaves.
+    unavailable: HashMap<String, String>,
 }
 
 impl DependencyIndexes {
@@ -2664,6 +2666,7 @@ impl DependencyIndexes {
             available,
             known,
             references,
+            unavailable: HashMap::new(),
         }
     }
 }
@@ -2705,6 +2708,7 @@ fn build_manual_dependency_indexes(
     // its effective metadata, instead of planning with a retired record and
     // discovering the replacement only when rendering the child load.
     let repo = DbSkillRepository::with_archive(&ctx.db, &ctx.git);
+    let mut unavailable = HashMap::new();
     let metadata = skills
         .iter()
         .filter(|skill| references.canonical.get(&skill.id) == Some(&skill.id))
@@ -2717,10 +2721,17 @@ fn build_manual_dependency_indexes(
                     Ok(resolve_full(&spec, &repo)?.spec.metadata)
                 })
             };
-            metadata.unwrap_or_else(|_| skill_record_to_metadata(skill))
+            metadata.unwrap_or_else(|error| {
+                unavailable.insert(skill.id.clone(), error.to_string());
+                // Retain advertisements for diagnostics and exact-name ownership,
+                // but never select this fallback metadata as a usable provider.
+                skill_record_to_metadata(skill)
+            })
         })
         .collect();
-    Ok(DependencyIndexes::new(metadata, known, references))
+    let mut indexes = DependencyIndexes::new(metadata, known, references);
+    indexes.unavailable = unavailable;
+    Ok(indexes)
 }
 
 fn effective_dependency_metadata(
@@ -2776,10 +2787,10 @@ pub(super) fn build_load_dependency_graph(
 ) -> Result<(DependencyGraph, Vec<String>)> {
     let mut graph = DependencyGraph::new();
     let mut queue = VecDeque::new();
-    let mut warnings = Vec::new();
     let mut root = metadata.clone();
     root.id = root_id.to_string();
-    add_dependency_node(&mut graph, &root, &mut queue, indexes, &mut warnings)?;
+    // A broken reference explicitly required by the root is always an error.
+    add_dependency_node(&mut graph, &root, &mut queue, indexes)?;
 
     let mut seen = HashSet::new();
     while let Some(requirement) = queue.pop_front() {
@@ -2787,24 +2798,73 @@ pub(super) fn build_load_dependency_graph(
             continue;
         }
         if let Some(skill) = indexes.skills.get(&requirement) {
-            add_dependency_node(&mut graph, skill, &mut queue, indexes, &mut warnings)?;
+            add_dependency_candidate(&mut graph, skill, &mut queue, indexes);
         } else if indexes.references.is_exact(&requirement) {
-            return Err(MsError::ValidationFailed(format!(
-                "required skill '{requirement}' is unavailable for dependency loading"
-            )));
+            graph.add_unavailable_skill(
+                requirement.clone(),
+                vec![requirement.clone()],
+                format!("required skill '{requirement}' is unavailable for dependency loading"),
+            );
         } else if let Some(providers) = indexes.providers.get(&requirement) {
-            // Preserve ordinary loads' existing all-provider capability policy.
             for provider in providers {
                 if let Some(skill) = indexes.skills.get(provider) {
-                    add_dependency_node(&mut graph, skill, &mut queue, indexes, &mut warnings)?;
+                    add_dependency_candidate(&mut graph, skill, &mut queue, indexes);
                 }
             }
         }
     }
     graph.build_edges();
+    // The core planner is shared by loading, inspection, bundle expansion, and
+    // pruning. Keep its selected graph so diagnostics describe the same choices
+    // that will be disclosed and charged against the caller's token budget.
+    let selected = DependencyResolver::new(&graph).select_graph(root_id);
+    let graph = selected.unwrap_or(graph);
+    let mut warnings = indexes.references.warnings_for(&root);
+    for node in graph.nodes() {
+        if node.skill_id != root_id
+            && let Some(skill) = indexes.skills.get(&node.skill_id)
+        {
+            warnings.extend(indexes.references.warnings_for(skill));
+        }
+    }
     warnings.sort();
     warnings.dedup();
     Ok((graph, warnings))
+}
+
+/// A malformed alternative must not prevent selection of a viable provider.
+/// Retain its identity and advertisements so a required failure still explains
+/// why it could not supply the dependency instead of silently dropping it.
+fn add_dependency_candidate(
+    graph: &mut DependencyGraph,
+    skill: &SkillMetadata,
+    queue: &mut VecDeque<String>,
+    indexes: &DependencyIndexes,
+) {
+    if graph.get_node(&skill.id).is_some() {
+        return;
+    }
+    let failure = if let Some(reason) = indexes.unavailable.get(&skill.id) {
+        Some(reason.clone())
+    } else {
+        add_dependency_node(graph, skill, queue, indexes)
+            .err()
+            .map(|error| error.to_string())
+    };
+    if let Some(reason) = failure {
+        let mut provides: Vec<_> = skill
+            .provides
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .filter(|name| !indexes.references.is_exact(name) || *name == skill.id)
+            .map(str::to_string)
+            .collect();
+        if !provides.contains(&skill.id) {
+            provides.push(skill.id.clone());
+        }
+        graph.add_unavailable_skill(skill.id.clone(), provides, reason);
+    }
 }
 
 fn add_dependency_node(
@@ -2812,12 +2872,10 @@ fn add_dependency_node(
     skill: &SkillMetadata,
     queue: &mut VecDeque<String>,
     indexes: &DependencyIndexes,
-    warnings: &mut Vec<String>,
 ) -> Result<()> {
     if graph.get_node(&skill.id).is_some() {
         return Ok(());
     }
-    warnings.extend(indexes.references.warnings_for(skill));
     let normalized = indexes.references.normalize_metadata(skill)?;
     let mut provides = normalized.provides;
     if !provides.contains(&skill.id) {
@@ -2832,7 +2890,19 @@ fn add_dependency_node(
                 || crate::core::skill::resolve_tool(requirement).is_none()
         })
         .collect();
-    queue.extend(requires.iter().cloned());
+    // Locally supplied capabilities do not require inspecting unrelated
+    // providers. Exact references, including an explicit self-ID, retain their
+    // ownership and cycle semantics.
+    queue.extend(
+        requires
+            .iter()
+            .filter(|requirement| {
+                *requirement == &skill.id
+                    || indexes.references.is_exact(requirement)
+                    || !provides.contains(requirement)
+            })
+            .cloned(),
+    );
     graph.add_skill(skill.id.clone(), requires, provides);
     Ok(())
 }
@@ -3112,6 +3182,128 @@ mod tests {
                 .insert((*alias).into(), (*canonical).into());
         }
         references
+    }
+
+    #[test]
+    fn ordinary_capability_plans_exclude_cyclic_and_invalid_alternatives() {
+        let root = dependency_metadata("consumer", &["testing-capability"], &[]);
+        let cyclic = dependency_metadata(
+            "a-cyclic",
+            &["consumer", "unused-alias"],
+            &["testing-capability"],
+        );
+        let invalid = dependency_metadata("b-invalid", &["broken"], &["testing-capability"]);
+        let usable = dependency_metadata("z-usable", &["foundation"], &["testing-capability"]);
+        let foundation = dependency_metadata("foundation", &[], &[]);
+        let mut references = reference_index(
+            &["consumer", "a-cyclic", "b-invalid", "z-usable", "foundation"],
+            &[("unused-alias", "foundation")],
+        );
+        references
+            .unavailable
+            .insert("broken".into(), "cyclic skill alias chain".into());
+        references
+            .warnings
+            .insert("unused-alias".into(), vec!["unselected alias warning".into()]);
+        let indexes = DependencyIndexes::new(
+            vec![root.clone(), cyclic, invalid, usable, foundation],
+            HashSet::new(),
+            references,
+        );
+
+        let (graph, warnings) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(graph.get_node("a-cyclic").is_none());
+        assert!(graph.get_node("b-invalid").is_none());
+        assert_eq!(graph.direct_dependencies("consumer"), ["z-usable"]);
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        let ids: Vec<_> = plan.ordered.iter().map(|item| item.skill_id.as_str()).collect();
+        assert_eq!(ids, ["foundation", "z-usable", "consumer"]);
+    }
+
+    #[test]
+    fn ordinary_capability_selection_rejects_invalid_canonical_sources() {
+        let root = dependency_metadata("consumer", &["testing-capability"], &[]);
+        let invalid = dependency_metadata("a-invalid", &[], &["testing-capability"]);
+        let usable = dependency_metadata("z-usable", &[], &["testing-capability"]);
+        let mut indexes = DependencyIndexes::new(
+            vec![root.clone(), invalid, usable],
+            HashSet::new(),
+            reference_index(&["consumer", "a-invalid", "z-usable"], &[]),
+        );
+        indexes
+            .unavailable
+            .insert("a-invalid".into(), "cannot resolve canonical parent".into());
+
+        let (graph, _) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        assert_eq!(plan.ordered[0].skill_id, "z-usable");
+        assert!(graph.get_node("a-invalid").is_none());
+
+        let exact_root = dependency_metadata("consumer", &["a-invalid"], &[]);
+        let (graph, _) =
+            build_load_dependency_graph("consumer", &exact_root, &indexes).unwrap();
+        let error = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("cannot resolve canonical parent"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn proposed_root_metadata_is_not_replaced_by_an_invalid_catalog_snapshot() {
+        let root = dependency_metadata("consumer", &["testing-capability"], &[]);
+        let cyclic = dependency_metadata("cyclic", &["consumer"], &["testing-capability"]);
+        let usable = dependency_metadata("usable", &[], &["testing-capability"]);
+        let mut indexes = DependencyIndexes::new(
+            vec![root.clone(), cyclic, usable],
+            HashSet::new(),
+            reference_index(&["consumer", "cyclic", "usable"], &[]),
+        );
+        indexes
+            .unavailable
+            .insert("consumer".into(), "old invalid root metadata".into());
+        let (graph, _) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+        let plan = DependencyResolver::new(&graph)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        assert_eq!(plan.ordered[0].skill_id, "usable");
+    }
+
+    #[test]
+    fn ordinary_local_capabilities_never_inspect_irrelevant_providers() {
+        let root = dependency_metadata(
+            "consumer",
+            &["testing-capability"],
+            &["testing-capability"],
+        );
+        let invalid = dependency_metadata("invalid", &["broken"], &["testing-capability"]);
+        let mut references = reference_index(&["consumer", "invalid"], &[]);
+        references
+            .unavailable
+            .insert("broken".into(), "invalid external alias".into());
+        let indexes =
+            DependencyIndexes::new(vec![root.clone(), invalid], HashSet::new(), references);
+        let (graph, warnings) = build_load_dependency_graph("consumer", &root, &indexes).unwrap();
+
+        assert_eq!(graph.nodes().count(), 1);
+        assert!(graph.edges().is_empty());
+        assert!(warnings.is_empty());
+        let plan = DependencyResolver::new(&graph)
+            .with_max_depth(0)
+            .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        assert_eq!(plan.ordered.len(), 1);
     }
 
     #[test]

@@ -69,6 +69,9 @@ pub struct DependencyGraph {
     edges: Vec<DependencyEdge>,
     /// Index: capability -> skills that provide it
     capability_providers: HashMap<String, Vec<String>>,
+    /// Invalid candidates remain visible for diagnostics, but cannot satisfy a
+    /// capability when another provider has a viable prerequisite closure.
+    unavailable: HashMap<String, String>,
 }
 
 impl DependencyGraph {
@@ -98,7 +101,19 @@ impl DependencyGraph {
         );
     }
 
-    /// Build edges based on requires/provides relationships
+    /// Retain an invalid candidate without treating it as an executable leaf.
+    pub(crate) fn add_unavailable_skill(
+        &mut self,
+        skill_id: String,
+        provides: Vec<String>,
+        reason: String,
+    ) {
+        self.add_skill(skill_id.clone(), Vec::new(), provides);
+        self.unavailable.insert(skill_id, reason);
+    }
+
+    /// Build candidate edges, preserving exact IDs and local capabilities.
+    /// Resolution selects one viable provider for each external capability.
     pub fn build_edges(&mut self) {
         self.edges.clear();
 
@@ -112,21 +127,26 @@ impl DependencyGraph {
             requires.dedup();
 
             for required_cap in &requires {
-                if let Some(providers) = self.capability_providers.get(required_cap) {
+                if self.nodes.contains_key(required_cap) {
+                    // An exact skill reference cannot be supplied by an unrelated
+                    // capability, including one advertised by the requiring skill.
+                    self.edges.push(DependencyEdge {
+                        from: node.skill_id.clone(),
+                        to: required_cap.clone(),
+                        capability: required_cap.clone(),
+                    });
+                } else if !node.provides.contains(required_cap)
+                    && let Some(providers) = self.capability_providers.get(required_cap)
+                {
                     let mut sorted_providers = providers.clone();
-                    sorted_providers.sort(); // Deterministic provider order
+                    sorted_providers.sort();
                     sorted_providers.dedup();
-
                     for provider in sorted_providers {
-                        // Providing a capability can satisfy it locally. Requiring
-                        // one's own exact skill ID is an explicit dependency cycle.
-                        if provider != node.skill_id || required_cap == &node.skill_id {
-                            self.edges.push(DependencyEdge {
-                                from: node.skill_id.clone(),
-                                to: provider,
-                                capability: required_cap.clone(),
-                            });
-                        }
+                        self.edges.push(DependencyEdge {
+                            from: node.skill_id.clone(),
+                            to: provider,
+                            capability: required_cap.clone(),
+                        });
                     }
                 }
             }
@@ -245,6 +265,106 @@ impl<'a> DependencyResolver<'a> {
         self
     }
 
+    /// Select an acyclic witness for the requested root, if one exists.
+    ///
+    /// A provider becomes viable only after all of its external prerequisites
+    /// have viable providers. Publish each round together, then choose the
+    /// shallowest provider with an ID tie-break. Choices therefore do not depend
+    /// on catalog insertion order, and a cyclic alternative cannot poison a
+    /// capability supplied by a usable skill. The fixed point terminates even
+    /// when every remaining candidate belongs to a cycle or has a missing input.
+    ///
+    /// The returned graph contains selected edges only. Rebuilding its candidate
+    /// edges would discard the provider choices that make the plan executable.
+    pub(crate) fn select_graph(&self, root: &str) -> Option<DependencyGraph> {
+        let mut pending: Vec<_> = self
+            .graph
+            .nodes()
+            .filter(|node| !self.graph.unavailable.contains_key(&node.skill_id))
+            .collect();
+        pending.sort_by(|a, b| a.skill_id.cmp(&b.skill_id));
+        let mut choices: HashMap<String, (usize, Vec<DependencyEdge>)> = HashMap::new();
+
+        while !pending.is_empty() {
+            let mut ready = Vec::new();
+            for node in &pending {
+                let mut requirements: Vec<_> = node.requires.iter().collect();
+                requirements.sort_unstable();
+                requirements.dedup();
+                let mut edges = Vec::new();
+                let mut depth = 0;
+                let mut viable = true;
+
+                for capability in requirements {
+                    let exact = self.graph.nodes.contains_key(capability);
+                    if !exact && node.provides.contains(capability) {
+                        continue;
+                    }
+                    let provider = if exact {
+                        choices
+                            .get(capability)
+                            .map(|(depth, _)| (capability.as_str(), *depth))
+                    } else {
+                        self.graph
+                            .find_providers(capability)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|provider| {
+                                choices
+                                    .get(provider)
+                                    .map(|(depth, _)| (provider.as_str(), *depth))
+                            })
+                            .min_by(|(left_id, left_depth), (right_id, right_depth)| {
+                                left_depth
+                                    .cmp(right_depth)
+                                    .then_with(|| left_id.cmp(right_id))
+                            })
+                    };
+                    let Some((provider, provider_depth)) = provider else {
+                        viable = false;
+                        break;
+                    };
+                    depth = depth.max(provider_depth + 1);
+                    edges.push(DependencyEdge {
+                        from: node.skill_id.clone(),
+                        to: provider.to_string(),
+                        capability: capability.clone(),
+                    });
+                }
+                if viable {
+                    ready.push((node.skill_id.clone(), depth, edges));
+                }
+            }
+            if ready.is_empty() {
+                break;
+            }
+            for (id, depth, edges) in ready {
+                choices.insert(id, (depth, edges));
+            }
+            pending.retain(|node| !choices.contains_key(&node.skill_id));
+        }
+
+        if !choices.contains_key(root) {
+            return None;
+        }
+        let mut selected = DependencyGraph::new();
+        let mut reachable = vec![root.to_string()];
+        while let Some(id) = reachable.pop() {
+            if selected.get_node(&id).is_some() {
+                continue;
+            }
+            let node = self.graph.get_node(&id)?;
+            let (_, edges) = choices.get(&id)?;
+            selected.add_skill(id, node.requires.clone(), node.provides.clone());
+            reachable.extend(edges.iter().map(|edge| edge.to.clone()));
+            selected.edges.extend(edges.iter().cloned());
+        }
+        selected.edges.sort_by(|a, b| {
+            (&a.from, &a.capability, &a.to).cmp(&(&b.from, &b.capability, &b.to))
+        });
+        Some(selected)
+    }
+
     /// Resolve dependencies for a root skill
     pub fn resolve(
         &self,
@@ -264,15 +384,36 @@ impl<'a> DependencyResolver<'a> {
             });
         }
 
-        // Step 1: Expand dependency closure (BFS)
-        let (closure, missing) = self.expand_closure(root_skill_id)?;
+        // Use the same provider choices for closure, diagnostics, and ordering.
+        // If no acyclic witness exists, retain the candidate graph so callers
+        // still receive its missing requirements and cycle witnesses.
+        let selected = self.select_graph(root_skill_id);
+        let resolver = DependencyResolver {
+            graph: selected.as_ref().unwrap_or(self.graph),
+            max_depth: self.max_depth,
+        };
+        let (closure, missing) = resolver.expand_closure(root_skill_id)?;
+        let mut unavailable: Vec<_> = closure
+            .iter()
+            .filter_map(|id| {
+                resolver
+                    .graph
+                    .unavailable
+                    .get(id)
+                    .map(|reason| format!("{id}: {reason}"))
+            })
+            .collect();
+        if !unavailable.is_empty() {
+            unavailable.sort();
+            return Err(MsError::ValidationFailed(format!(
+                "no usable dependency plan for '{root_skill_id}': {}",
+                unavailable.join("; ")
+            )));
+        }
 
-        // Step 2: Detect cycles using Tarjan's algorithm
-        let cycles = self.detect_cycles(&closure);
-
-        // Step 3: Topological sort (if no cycles)
+        let cycles = resolver.detect_cycles(&closure);
         let topo_order = if cycles.is_empty() {
-            self.topological_sort(&closure, root_skill_id)?
+            resolver.topological_sort(&closure, root_skill_id)?
         } else {
             // If there are cycles, we can't do a clean topo sort
             // Return partial ordering with cycle members at the end
@@ -305,17 +446,32 @@ impl<'a> DependencyResolver<'a> {
             };
             let mut requirements: Vec<_> = node.requires.iter().collect();
             requirements.sort_unstable();
+            requirements.dedup();
 
             for capability in requirements {
-                let Some(providers) = self.graph.find_providers(capability) else {
+                if !self.graph.nodes.contains_key(capability)
+                    && node.provides.contains(capability)
+                {
+                    continue;
+                }
+                // Follow the selected edges, not every catalog advertisement:
+                // another chosen skill may provide this capability as well.
+                let mut providers: Vec<_> = self
+                    .graph
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.from == skill_id && &edge.capability == capability)
+                    .map(|edge| &edge.to)
+                    .collect();
+                if providers.is_empty() {
                     missing.push(MissingCapability {
                         required_by: skill_id.clone(),
                         capability: capability.clone(),
                     });
                     continue;
-                };
-                let mut providers: Vec<_> = providers.iter().collect();
+                }
                 providers.sort_unstable();
+                providers.dedup();
                 for provider in providers {
                     if closure.contains(provider) {
                         continue;
@@ -502,6 +658,197 @@ impl<'a> DependencyResolver<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capabilities_select_a_viable_provider_and_discard_failed_alternatives() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill("root".into(), vec!["testing".into()], vec![]);
+        graph.add_skill(
+            "a-cyclic".into(),
+            vec!["root".into()],
+            vec!["testing".into()],
+        );
+        graph.add_skill(
+            "b-missing".into(),
+            vec!["absent".into()],
+            vec!["testing".into()],
+        );
+        graph.add_skill(
+            "z-usable".into(),
+            vec!["foundation".into()],
+            vec!["testing".into()],
+        );
+        graph.add_skill("foundation".into(), vec![], vec![]);
+        graph.build_edges();
+
+        let plan = DependencyResolver::new(&graph)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Full)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        let ids: Vec<_> = plan.ordered.iter().map(|item| item.skill_id.as_str()).collect();
+        assert_eq!(ids, ["foundation", "z-usable", "root"]);
+    }
+
+    #[test]
+    fn local_capabilities_do_not_require_external_providers_or_depth() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill(
+            "root".into(),
+            vec!["testing".into()],
+            vec!["testing".into()],
+        );
+        graph.add_skill(
+            "cyclic".into(),
+            vec!["root".into()],
+            vec!["testing".into()],
+        );
+        graph.add_unavailable_skill(
+            "invalid".into(),
+            vec!["testing".into()],
+            "unreadable canonical source".into(),
+        );
+        graph.build_edges();
+
+        assert!(graph.direct_dependencies("root").is_empty());
+        let plan = DependencyResolver::new(&graph)
+            .with_max_depth(0)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        assert_eq!(plan.ordered.len(), 1);
+        assert_eq!(plan.ordered[0].skill_id, "root");
+    }
+
+    #[test]
+    fn exact_skill_requirements_cannot_be_replaced_by_capabilities() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill(
+            "root".into(),
+            vec!["owned".into()],
+            vec!["owned".into()],
+        );
+        graph.add_skill("owned".into(), vec!["missing".into()], vec![]);
+        graph.add_skill("alternative".into(), vec![], vec!["owned".into()]);
+        graph.build_edges();
+
+        assert_eq!(graph.direct_dependencies("root"), ["owned"]);
+        let plan = DependencyResolver::new(&graph)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap();
+        assert!(plan.has_issues());
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].required_by, "owned");
+        assert_eq!(plan.missing[0].capability, "missing");
+        assert!(!plan.ordered.iter().any(|item| item.skill_id == "alternative"));
+    }
+
+    #[test]
+    fn unavailable_candidates_only_fail_when_no_viable_plan_exists() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill("root".into(), vec!["testing".into()], vec![]);
+        graph.add_unavailable_skill(
+            "invalid".into(),
+            vec!["testing".into()],
+            "invalid parent source".into(),
+        );
+        graph.build_edges();
+        let error = DependencyResolver::new(&graph)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid parent source"), "{error}");
+
+        graph.add_skill("usable".into(), vec![], vec!["testing".into()]);
+        graph.build_edges();
+        let plan = DependencyResolver::new(&graph)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        assert_eq!(plan.ordered.len(), 2);
+        assert_eq!(plan.ordered[0].skill_id, "usable");
+    }
+
+    #[test]
+    fn selected_edges_remain_acyclic_when_other_selected_skills_provide_the_same_capability() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill("root".into(), vec!["outer".into()], vec![]);
+        graph.add_skill("outer".into(), vec!["inner".into()], vec!["testing".into()]);
+        graph.add_skill("inner".into(), vec!["testing".into()], vec![]);
+        graph.add_skill("usable".into(), vec![], vec!["testing".into()]);
+        graph.build_edges();
+
+        let selected = DependencyResolver::new(&graph).select_graph("root").unwrap();
+        assert_eq!(selected.direct_dependencies("inner"), ["usable"]);
+        assert!(selected.get_node("outer").is_some());
+        let plan = DependencyResolver::new(&selected)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap();
+        assert!(plan.is_ok(), "{plan:?}");
+        let ids: Vec<_> = plan.ordered.iter().map(|item| item.skill_id.as_str()).collect();
+        assert_eq!(ids, ["usable", "inner", "outer", "root"]);
+    }
+
+    #[test]
+    fn provider_selection_prefers_shallow_closures_with_stable_id_ties() {
+        let make_graph = |reverse| {
+            let mut entries = vec![
+                ("root", vec!["testing"], vec![]),
+                ("a-deep", vec!["foundation"], vec!["testing"]),
+                ("foundation", vec![], vec![]),
+                ("z-shallow", vec![], vec!["testing"]),
+                ("y-shallow", vec![], vec!["testing"]),
+            ];
+            if reverse {
+                entries.reverse();
+            }
+            let mut graph = DependencyGraph::new();
+            for (id, requires, provides) in entries {
+                graph.add_skill(
+                    id.into(),
+                    requires.into_iter().map(str::to_string).collect(),
+                    provides.into_iter().map(str::to_string).collect(),
+                );
+            }
+            graph.build_edges();
+            graph
+        };
+        let mut orders = Vec::new();
+        for reverse in [false, true] {
+            let graph = make_graph(reverse);
+            let plan = DependencyResolver::new(&graph)
+                .with_max_depth(1)
+                .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+                .unwrap();
+            assert!(plan.is_ok(), "{plan:?}");
+            orders.push(
+                plan.ordered
+                    .into_iter()
+                    .map(|item| item.skill_id)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(orders[0], ["y-shallow", "root"]);
+        assert_eq!(orders[0], orders[1]);
+    }
+
+    #[test]
+    fn failed_alternatives_preserve_missing_and_cycle_diagnostics() {
+        let mut graph = DependencyGraph::new();
+        graph.add_skill("root".into(), vec!["testing".into()], vec![]);
+        graph.add_skill("cyclic".into(), vec!["root".into()], vec!["testing".into()]);
+        graph.add_skill("broken".into(), vec!["missing".into()], vec!["testing".into()]);
+        graph.build_edges();
+
+        let plan = DependencyResolver::new(&graph)
+            .resolve("root", DisclosureLevel::Full, DependencyLoadMode::Auto)
+            .unwrap();
+        assert!(plan.has_issues());
+        assert_eq!(plan.missing.len(), 1);
+        assert_eq!(plan.missing[0].required_by, "broken");
+        assert_eq!(plan.missing[0].capability, "missing");
+        assert_eq!(plan.cycles.len(), 1);
+        assert!(plan.cycles[0].contains(&"root".to_string()));
+        assert!(plan.cycles[0].contains(&"cyclic".to_string()));
+    }
 
     #[test]
     fn self_reference_is_a_cycle_but_local_capabilities_are_satisfied() {

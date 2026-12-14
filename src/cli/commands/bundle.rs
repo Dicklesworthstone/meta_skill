@@ -587,7 +587,7 @@ struct BundleSkillSelection {
 }
 
 /// Export a portable closure using the same canonical references, effective
-/// metadata and all-provider policy as ordinary loads. SQLite-only aliases must
+/// metadata and viable-provider policy as ordinary loads. SQLite-only aliases must
 /// become canonical references in the package: the recipient does not have the
 /// author's alias table.
 fn indexed_bundle_selection(
