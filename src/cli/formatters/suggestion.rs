@@ -526,9 +526,17 @@ impl SuggestionOutput {
         out
     }
 
-    /// Format as plain TSV (bd-olwb spec: `SCORE<TAB>SKILL_NAME`).
-    ///
-    /// No headers, just data rows for easy parsing.
+    /// Receipt and provenance fields without a second copy of the instruction body.
+    fn loaded_metadata(loaded: &LoadedSuggestionSkill) -> serde_json::Value {
+        let mut metadata = serde_json::json!(loaded);
+        if let Some(fields) = metadata.as_object_mut() {
+            fields.remove("content");
+        }
+        metadata
+    }
+
+    /// Recommendations use `SCORE<TAB>SKILL_NAME`; explicit loads deliver their
+    /// Markdown and source receipts, just as an explicit swarm plan delivers content.
     fn format_plain(&self) -> String {
         if let Some(plan) = &self.swarm_plan {
             return plan
@@ -555,7 +563,21 @@ impl SuggestionOutput {
             lines.push(format!("{:.2}\t{}", s.confidence, s.name));
         }
 
-        lines.join("\n")
+        let mut output = lines.join("\n");
+        for loaded in &self.loaded_skills {
+            if !output.is_empty() {
+                output.push_str("\n\n");
+            }
+            output.push_str(&format!(
+                "# {} ({}, {} tokens)\nLoad metadata: {}\n\n{}",
+                loaded.name,
+                loaded.kind.as_str(),
+                loaded.token_count,
+                Self::loaded_metadata(loaded),
+                loaded.content.as_deref().unwrap_or(""),
+            ));
+        }
+        output
     }
 
     fn format_tsv(&self) -> String {
@@ -569,6 +591,36 @@ impl SuggestionOutput {
                     agent.token_estimate,
                     serde_json::to_string(&agent.slice_ids).unwrap_or_default(),
                     serde_json::to_string(&agent.content).unwrap_or_default(),
+                ));
+            }
+            return output;
+        }
+        if !self.loaded_skills.is_empty() {
+            // Keep every record on one physical line, including arbitrary tabs,
+            // CRLFs and quotation marks in names, instructions and provenance.
+            // The loaded record retains the complete JSON load payload split
+            // into its content and metadata, with no fabricated kit receipt.
+            let mut output =
+                String::from("record_type\tkind\tskill_id_json\tcontent_json\tmetadata_json\n");
+            for suggestion in self
+                .suggestions
+                .iter()
+                .chain(self.discovery_suggestions.iter())
+            {
+                output.push_str(&format!(
+                    "suggestion\t{}\t{}\tnull\t{}\n",
+                    suggestion.kind.as_str(),
+                    serde_json::json!(suggestion.skill_id),
+                    serde_json::json!(Self::to_suggestion_json(suggestion)),
+                ));
+            }
+            for loaded in &self.loaded_skills {
+                output.push_str(&format!(
+                    "loaded_skill\t{}\t{}\t{}\t{}\n",
+                    loaded.kind.as_str(),
+                    serde_json::json!(loaded.skill_id),
+                    serde_json::json!(loaded.content),
+                    Self::loaded_metadata(loaded),
                 ));
             }
             return output;
@@ -609,6 +661,11 @@ impl SuggestionOutput {
             .filter_map(|s| serde_json::to_string(&Self::to_suggestion_json(s)).ok())
             .collect();
 
+        for loaded in &self.loaded_skills {
+            all.push(
+                serde_json::json!({"type": "loaded_skill", "loaded_skill": loaded}).to_string(),
+            );
+        }
         if let Some(plan) = &self.swarm_plan {
             all.push(serde_json::json!({"type": "swarm_plan", "swarm_plan": plan}).to_string());
         }

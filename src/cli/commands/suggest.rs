@@ -2444,4 +2444,124 @@ mod tests {
         assert!(human_str.contains("Loaded One"));
         assert!(human_str.contains("Rule: Always verify."));
     }
+
+    #[test]
+    fn test_suggest_loaded_formats_preserve_mixed_content_and_receipts() {
+        let exposure = crate::suggestions::rules::RuleExposure {
+            rule_id: "verify".into(),
+            content_hash: "rule-v1:delivered".into(),
+        };
+        let ordinary = LoadedSuggestionSkill {
+            kind: SuggestionKind::Skill,
+            skill_id: "shared-root".into(),
+            source_skill_ids: Vec::new(),
+            usage_receipts: Vec::new(),
+            source_rule_exposures: Default::default(),
+            name: "Ordinary\t\"instructions\"\nwith a second line".into(),
+            token_count: 42,
+            dependencies_loaded: vec!["prerequisite".into()],
+            usage_id: Some("ordinary-receipt".into()),
+            session_id: Some("delivery-agent".into()),
+            rule_exposures: vec![exposure.clone()],
+            content: Some(
+                "## Ordinary\n\n```sh\nprintf 'a\\tb\\n'\n```\r\nVerify\tall \"results\".\n".into(),
+            ),
+        };
+        let mut kit = ordinary.clone();
+        kit.kind = SuggestionKind::MetaSkill;
+        kit.name = "Curated task kit".into();
+        kit.content = Some("## Curated guidance\n\nKeep each\tsource receipt intact.\n".into());
+        kit.source_skill_ids = vec!["kit-source".into()];
+        kit.usage_receipts = vec![super::super::load::MetaSourceUsageReceipt {
+            skill_id: "kit-source".into(),
+            usage_id: "source-receipt".into(),
+            session_id: Some("delivery-agent".into()),
+        }];
+        kit.source_rule_exposures = [("kit-source".into(), vec![exposure])].into();
+        kit.dependencies_loaded.clear();
+        kit.usage_id = None;
+        kit.rule_exposures.clear();
+        let expected = [serde_json::json!(ordinary), serde_json::json!(kit)];
+        let mut output = SuggestionOutput::new().with_loaded_skills(vec![ordinary, kit]);
+        let mut suggestion = make_suggestion_item("shared-root", 0.9, false);
+        suggestion.skill_id = "shared-root".into();
+        suggestion.reason = Some("Reason with\ttabs\nand \"quotes\"".into());
+        output.add_suggestion(suggestion.clone());
+        suggestion.kind = SuggestionKind::MetaSkill;
+        output.add_suggestion(suggestion);
+        output.add_suggestion(make_suggestion_item("shown-but-not-loaded", 0.4, true));
+
+        let jsonl = output.format(OutputFormat::Jsonl);
+        let records: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 5);
+        assert!(
+            records
+                .iter()
+                .any(|record| record["skill_id"] == "skill-shown-but-not-loaded")
+        );
+        let delivered: Vec<_> = records
+            .iter()
+            .filter(|record| record["type"] == "loaded_skill")
+            .map(|record| &record["loaded_skill"])
+            .collect();
+        assert_eq!(delivered, expected.iter().collect::<Vec<_>>());
+
+        let tsv = output.format(OutputFormat::Tsv);
+        let rows: Vec<Vec<_>> = tsv.lines().map(|line| line.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows[0],
+            [
+                "record_type",
+                "kind",
+                "skill_id_json",
+                "content_json",
+                "metadata_json"
+            ]
+        );
+        assert!(rows.iter().all(|row| row.len() == 5));
+        let delivered: Vec<_> = rows
+            .iter()
+            .skip(1)
+            .filter(|row| row[0] == "loaded_skill")
+            .map(|row| {
+                let mut record: serde_json::Value = serde_json::from_str(row[4]).unwrap();
+                assert_eq!(record["kind"], row[1]);
+                assert_eq!(
+                    record["skill_id"],
+                    serde_json::from_str::<serde_json::Value>(row[2]).unwrap()
+                );
+                assert!(record.get("content").is_none());
+                record["content"] = serde_json::from_str(row[3]).unwrap();
+                record
+            })
+            .collect();
+        assert_eq!(delivered, expected);
+
+        let plain = output.format(OutputFormat::Plain);
+        assert!(!plain.contains('\u{1b}'));
+        assert!(
+            plain
+                .lines()
+                .any(|line| line == "0.40\tshown-but-not-loaded")
+        );
+        let metadata: Vec<serde_json::Value> = plain
+            .lines()
+            .filter_map(|line| line.strip_prefix("Load metadata: "))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(metadata.len(), expected.len());
+        for (actual, expected) in metadata.iter().zip(&expected) {
+            assert_eq!(
+                plain.matches(expected["content"].as_str().unwrap()).count(),
+                1
+            );
+            let mut without_body = expected.clone();
+            without_body.as_object_mut().unwrap().remove("content");
+            assert_eq!(actual, &without_body);
+        }
+    }
 }

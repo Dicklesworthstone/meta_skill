@@ -589,6 +589,108 @@ fn task_kit_suggestions_keep_same_id_skills_distinct_in_cooldowns_and_loading() 
     let db = Database::open(fixture.ms_root.join("ms.db"))?;
     assert_eq!(db.count_skill_usage("shared-root")?, 1);
     assert_eq!(db.count_skill_usage("kit-source")?, 1);
+    drop(db);
+
+    for format in ["plain", "tsv", "jsonl"] {
+        let loaded = fixture.run_ms(&[
+            "--format",
+            format,
+            "suggest",
+            "--query",
+            "shared-root",
+            "--ignore-cooldowns",
+            "--no-bandit",
+            "--load",
+            "--top",
+            "2",
+            "--limit",
+            "2",
+            "--pack",
+            "2000",
+            "--budget",
+            "4000",
+            "--session",
+            "format-agent",
+        ]);
+        fixture.assert_success(&loaded, "deliver content with every automatic load format");
+        let roots: Vec<serde_json::Value> = match format {
+            "plain" => {
+                for marker in ["ORDINARY_ID_GUIDANCE", "CURATED_KIT_GUIDANCE"] {
+                    assert_eq!(
+                        loaded.stdout.matches(marker).count(),
+                        1,
+                        "{}",
+                        loaded.stdout
+                    );
+                }
+                loaded
+                    .stdout
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("Load metadata: "))
+                    .map(|line| serde_json::from_str(line).unwrap())
+                    .collect()
+            }
+            "tsv" => loaded
+                .stdout
+                .lines()
+                .skip(1)
+                .map(|line| line.split('\t').collect::<Vec<_>>())
+                .filter(|row| row[0] == "loaded_skill")
+                .map(|row| {
+                    assert_eq!(row.len(), 5);
+                    let mut root: serde_json::Value = serde_json::from_str(row[4]).unwrap();
+                    root["content"] = serde_json::from_str(row[3]).unwrap();
+                    root
+                })
+                .collect(),
+            "jsonl" => loaded
+                .stdout
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .filter(|record| record["type"] == "loaded_skill")
+                .map(|record| record["loaded_skill"].clone())
+                .collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(roots.len(), 2, "{format}: {}", loaded.stdout);
+        for (kind, source, marker) in [
+            ("skill", "shared-root", "ORDINARY_ID_GUIDANCE"),
+            ("meta_skill", "kit-source", "CURATED_KIT_GUIDANCE"),
+        ] {
+            let root = roots.iter().find(|root| root["kind"] == kind).unwrap();
+            assert_eq!(root["skill_id"], "shared-root");
+            assert_eq!(root["session_id"], "format-agent");
+            if format != "plain" {
+                assert!(root["content"].as_str().unwrap().contains(marker), "{root}");
+            }
+            let receipt = if kind == "meta_skill" {
+                assert!(root.get("usage_id").is_none(), "no synthetic kit receipt");
+                assert_eq!(root["source_skill_ids"], serde_json::json!([source]));
+                let receipts = root["usage_receipts"].as_array().unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[0]["skill_id"], source);
+                assert_eq!(receipts[0]["session_id"], "format-agent");
+                receipts[0]["usage_id"].as_str().unwrap()
+            } else {
+                root["usage_id"].as_str().unwrap()
+            };
+            let outcome = fixture.run_ms(&[
+                "--robot",
+                "outcome",
+                source,
+                "--usage",
+                receipt,
+                "--session",
+                "format-agent",
+                "--success",
+            ]);
+            fixture.assert_success(&outcome, "returned receipt belongs to the delivered source");
+            assert_eq!(outcome.json()["usage_id"], receipt);
+        }
+    }
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("shared-root")?, 4);
+    assert_eq!(db.count_skill_usage("kit-source")?, 4);
     Ok(())
 }
 
