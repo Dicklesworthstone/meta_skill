@@ -128,7 +128,11 @@ impl BundlePackage {
 
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         let manifest_toml = self.manifest.to_toml_string()?;
-        check_transport_size("manifest size", manifest_toml.len() as u64, MAX_MANIFEST_SIZE)?;
+        check_transport_size(
+            "manifest size",
+            manifest_toml.len() as u64,
+            MAX_MANIFEST_SIZE,
+        )?;
         check_transport_size("blob count", self.blobs.len() as u64, MAX_BLOB_COUNT)?;
         let mut blobs: Vec<_> = self.blobs.iter().collect();
         blobs.sort_by(|a, b| a.hash.cmp(&b.hash));
@@ -506,7 +510,7 @@ fn read_slice<'a>(input: &'a [u8], cursor: &mut usize, len: usize) -> Result<&'a
 mod tests {
     use super::*;
     use crate::bundler::BlobStore;
-    use crate::bundler::manifest::{BundleDependency, BundleInfo, BundledSkill};
+    use crate::bundler::manifest::{BundleDependency, BundleInfo, BundledMetaSkill, BundledSkill};
     use tempfile::tempdir;
 
     fn in_memory_manifest() -> BundleManifest {
@@ -529,10 +533,79 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![],
             checksum: None,
             signatures: vec![],
         }
+    }
+
+    fn portable_task_kit() -> BundledMetaSkill {
+        BundledMetaSkill {
+            id: "team-standards".into(),
+            definition: "# Team-authored composition\n[meta_skill]\nid = 'team-standards'\nname = 'Team standards'\ndescription = 'Portable working guidance'\n\n[[slices]]\nskill_id = 'memory-skill'\nrequired = true\n".into(),
+        }
+    }
+
+    #[test]
+    fn task_kit_only_package_roundtrips_without_source_blobs() {
+        let mut manifest = in_memory_manifest();
+        manifest.skills.clear();
+        manifest.meta_skills.push(portable_task_kit());
+        let package = BundlePackage::build_from_files(manifest, &HashMap::new()).unwrap();
+        package.verify().unwrap();
+        assert!(package.blobs.is_empty());
+        let parsed = BundlePackage::from_bytes(&package.to_bytes().unwrap()).unwrap();
+        parsed.verify().unwrap();
+        assert_eq!(parsed.manifest, package.manifest);
+        assert_eq!(parsed.manifest.meta_skills[0], portable_task_kit());
+        assert_eq!(
+            parsed.manifest.meta_skills[0].parse().unwrap().slices[0].skill_id,
+            "memory-skill"
+        );
+    }
+
+    #[test]
+    fn task_kit_definitions_are_bound_to_bundle_integrity_and_signatures() {
+        use crate::bundler::manifest::{Ed25519Signer, Ed25519Verifier};
+
+        let mut manifest = in_memory_manifest();
+        manifest.meta_skills.push(portable_task_kit());
+        let mut package = BundlePackage::build_from_files(
+            manifest,
+            &HashMap::from([(
+                "memory-skill".into(),
+                vec![(PathBuf::from("SKILL.md"), b"# Original source\n".to_vec())],
+            )]),
+        )
+        .unwrap();
+        let signer = Ed25519Signer::from_seed(&[17; 32]).unwrap();
+        package.manifest.signatures.push(signer.sign(
+            package.manifest.checksum.as_deref().unwrap().as_bytes(),
+            "team-maintainer",
+        ));
+        let verifier = Ed25519Verifier::from_keys([(
+            signer.key_id().to_string(),
+            signer.public_key().to_vec(),
+        )]);
+        let mut parsed = BundlePackage::from_bytes(&package.to_bytes().unwrap()).unwrap();
+        parsed.verify().unwrap();
+        parsed.verify_signatures(&verifier).unwrap();
+
+        parsed.manifest.meta_skills[0].definition = parsed.manifest.meta_skills[0]
+            .definition
+            .replace("memory-skill", "unrelated-source");
+        assert!(
+            parsed
+                .verify()
+                .unwrap_err()
+                .to_string()
+                .contains("checksum")
+        );
+        // Recomputing an unsigned checksum cannot authenticate a changed kit.
+        parsed.manifest.checksum = Some(bundle_checksum(&parsed.manifest, &parsed.blobs).unwrap());
+        parsed.verify().unwrap();
+        assert!(parsed.verify_signatures(&verifier).is_err());
     }
 
     #[test]
@@ -573,10 +646,28 @@ mod tests {
             blobs: Vec::new(),
         };
         package.manifest.bundle.description = Some("x".repeat(MAX_MANIFEST_SIZE));
-        assert!(package.to_bytes().unwrap_err().to_string().contains("manifest size"));
+        assert!(
+            package
+                .to_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("manifest size")
+        );
         package.manifest.bundle.description = None;
-        package.blobs = vec![BundleBlob { hash: String::new(), bytes: Vec::new() }; MAX_BLOB_COUNT + 1];
-        assert!(package.to_bytes().unwrap_err().to_string().contains("blob count"));
+        package.blobs = vec![
+            BundleBlob {
+                hash: String::new(),
+                bytes: Vec::new()
+            };
+            MAX_BLOB_COUNT + 1
+        ];
+        assert!(
+            package
+                .to_bytes()
+                .unwrap_err()
+                .to_string()
+                .contains("blob count")
+        );
     }
 
     #[test]
@@ -635,6 +726,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![BundleDependency {
                 id: "dep".to_string(),
                 version: "^1.0".to_string(),
@@ -678,6 +770,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![BundleDependency {
                 id: "dep".to_string(),
                 version: "^1.0".to_string(),
@@ -723,6 +816,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![],
             checksum: None,
             signatures: vec![],
@@ -763,6 +857,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![],
             checksum: None,
             signatures: vec![],

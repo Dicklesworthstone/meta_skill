@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::bundler::manifest::BundleDependency;
+use crate::bundler::manifest::{BundleDependency, BundledMetaSkill};
 use crate::error::{MsError, Result};
 
 /// Information about an installed bundle.
@@ -17,6 +17,10 @@ pub struct InstalledBundle {
     pub source: InstallSource,
     pub installed_at: DateTime<Utc>,
     pub skills: Vec<String>,
+    /// Selected definitions become visible with the same durable publication
+    /// as their source skills; local TOML overrides remain independently owned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta_skills: Vec<BundledMetaSkill>,
     /// Installed skills no longer supplied by the current upstream release.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retained_skills: Vec<String>,
@@ -319,14 +323,17 @@ impl BundleRegistry {
     pub fn open(root: &Path) -> Result<Self> {
         let bundles_dir = root.join("bundles");
         std::fs::create_dir_all(&bundles_dir)?;
+        Self::load(root)
+    }
 
-        let path = bundles_dir.join(Self::REGISTRY_FILE);
-        let bundles = if path.exists() {
-            let content = std::fs::read_to_string(&path)?;
-            serde_json::from_str(&content)
-                .map_err(|e| MsError::ValidationFailed(format!("invalid bundle registry: {e}")))?
-        } else {
-            HashMap::new()
+    /// Read installed bundle state without creating directories or files.
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join("bundles").join(Self::REGISTRY_FILE);
+        let bundles = match std::fs::read_to_string(&path) {
+            Ok(content) => serde_json::from_str(&content)
+                .map_err(|e| MsError::ValidationFailed(format!("invalid bundle registry: {e}")))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(error) => return Err(error.into()),
         };
 
         Ok(Self { path, bundles })
@@ -453,6 +460,66 @@ mod tests {
         .unwrap();
         assert!(installed.dependencies.is_empty());
         assert!(installed.dependency_base.is_none());
+        assert!(installed.meta_skills.is_empty());
+        assert!(
+            serde_json::to_value(installed)
+                .unwrap()
+                .get("meta_skills")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_only_registry_loading_preserves_missing_and_corrupt_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing-archive");
+        assert_eq!(BundleRegistry::load(&missing).unwrap().list().count(), 0);
+        assert!(!missing.exists());
+
+        let root = directory.path().join("archive");
+        std::fs::create_dir_all(root.join("bundles")).unwrap();
+        let path = root.join("bundles/installed_bundles.json");
+        std::fs::write(&path, "{invalid registry").unwrap();
+        assert!(BundleRegistry::load(&root).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{invalid registry");
+    }
+
+    #[test]
+    fn task_kits_follow_registry_publication_and_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let definition = "[meta_skill]\nid = 'team-standards'\nname = 'Team standards'\ndescription = 'Shared team guidance'\n\n[[slices]]\nskill_id = 'team-rules'\nrequired = true\n";
+        let mut installed: InstalledBundle = serde_json::from_value(serde_json::json!({
+            "id": "team-bundle",
+            "version": "1.0.0",
+            "source": { "type": "file", "path": "/team.msb" },
+            "installed_at": "2026-01-01T00:00:00Z",
+            "skills": ["team-rules"],
+            "checksum": null,
+            "meta_skills": [{"id": "team-standards", "definition": definition}]
+        }))
+        .unwrap();
+        let mut registry = BundleRegistry::open(directory.path()).unwrap();
+        registry.register(installed.clone()).unwrap();
+        let published = BundleRegistry::load(directory.path()).unwrap();
+        let kit = &published.get("team-bundle").unwrap().meta_skills[0];
+        assert_eq!(kit.definition, definition);
+        assert_eq!(kit.parse().unwrap().slices[0].skill_id, "team-rules");
+
+        installed.version = "2.0.0".into();
+        installed.meta_skills[0].definition =
+            definition.replace("Team standards", "Updated standards");
+        registry.register(installed.clone()).unwrap();
+        let updated = BundleRegistry::load(directory.path()).unwrap();
+        assert_eq!(
+            updated.get("team-bundle").unwrap().meta_skills,
+            installed.meta_skills
+        );
+        registry.unregister("team-bundle").unwrap();
+        assert!(
+            !BundleRegistry::load(directory.path())
+                .unwrap()
+                .is_installed("team-bundle")
+        );
     }
 
     #[test]

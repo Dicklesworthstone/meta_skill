@@ -260,6 +260,511 @@ fn write_portable_bundle_spec(fixture: &E2EFixture, spec: &ms::core::SkillSpec) 
     Ok(())
 }
 
+fn export_task_kit_bundle(
+    producer: &mut E2EFixture,
+    path: &std::path::Path,
+    version: &str,
+    kits: &[&str],
+) {
+    let mut args = vec![
+        "--robot",
+        "bundle",
+        "create",
+        "team-kits",
+        "--bundle-version",
+        version,
+        "--output",
+        path.to_str().unwrap(),
+    ];
+    for kit in kits {
+        args.extend(["--meta-skills", kit]);
+    }
+    let exported = producer.run_ms(&args);
+    producer.assert_success(
+        &exported,
+        "export task kits and their complete source closure",
+    );
+}
+
+fn task_kit_bundle_producer(scenario: &str) -> Result<(E2EFixture, std::path::PathBuf)> {
+    use ms::meta_skills::{MetaSkillDoc, SliceCondition};
+
+    let mut producer = E2EFixture::new(scenario);
+    let initialized = producer.init();
+    producer.assert_success(&initialized, "initialize task-kit producer");
+    for id in [
+        "task-source",
+        "task-base",
+        "task-conditional",
+        "task-unrelated",
+    ] {
+        let mut spec = portable_bundle_spec(id);
+        if id == "task-source" {
+            spec.metadata.requires = vec!["task-base".into()];
+        }
+        write_portable_bundle_spec(&producer, &spec)?;
+    }
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "index task-kit sources and prerequisite");
+    let aliased = producer.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "legacy-task-source",
+        "--target",
+        "task-source",
+    ]);
+    producer.assert_success(&aliased, "register producer-local source alias");
+    let created = producer.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        "shipping-kit",
+        "--from",
+        "legacy-task-source:task-source-instruction",
+        "--from",
+        "task-conditional:task-conditional-instruction",
+    ]);
+    producer.assert_success(&created, "capture task-kit selections and content pins");
+    let path = producer.ms_root.join("meta-skills/shipping-kit.toml");
+    let mut doc: MetaSkillDoc = toml::from_str(&std::fs::read_to_string(&path)?).unwrap();
+    doc.slices[0].skill_id = "legacy-task-source".into();
+    doc.slices[0].required = true;
+    doc.slices[1].required = false;
+    doc.slices[1].conditions.push(SliceCondition::FileExists {
+        value: "enable-conditional.flag".into(),
+    });
+    std::fs::write(path, toml::to_string_pretty(&doc).unwrap())?;
+    let created = producer.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        "unused-kit",
+        "--from",
+        "task-unrelated:task-unrelated-instruction",
+    ]);
+    producer.assert_success(
+        &created,
+        "create an unrelated kit for selective installation",
+    );
+    let bundle = producer.root.join("team-kits.msb");
+    export_task_kit_bundle(
+        &mut producer,
+        &bundle,
+        "1.0.0",
+        &["shipping-kit", "unused-kit"],
+    );
+    Ok((producer, bundle))
+}
+
+#[test]
+fn task_kits_survive_selective_distribution_updates_and_local_overrides() -> Result<()> {
+    use ms::bundler::{BundlePackage, BundleRegistry};
+    use ms::meta_skills::{MetaSkillDoc, PinStrategy};
+
+    let (mut producer, source) = task_kit_bundle_producer("task_kit_producer")?;
+    let package = BundlePackage::from_bytes(&std::fs::read(&source)?)?;
+    let portable = package
+        .manifest
+        .meta_skills
+        .iter()
+        .find(|kit| kit.id == "shipping-kit")
+        .unwrap()
+        .parse()?;
+    assert_eq!(portable.slices[0].skill_id, "task-source");
+    assert_eq!(portable.slices[1].conditions.len(), 1);
+    let PinStrategy::Locked { sources, .. } = &portable.pin_strategy else {
+        panic!("export lost the author's source pins");
+    };
+    for id in ["task-source", "task-base", "task-conditional"] {
+        assert!(sources.contains_key(id), "missing transported pin for {id}");
+    }
+    assert!(!sources.contains_key("legacy-task-source"));
+
+    let mut ordinary = E2EFixture::new("task_kit_ordinary_selector");
+    let initialized = ordinary.init();
+    ordinary.assert_success(&initialized, "initialize ordinary-skill-only consumer");
+    let selected = ordinary.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        source.to_str().unwrap(),
+        "--skills",
+        "task-source",
+    ]);
+    ordinary.assert_success(
+        &selected,
+        "ordinary selectors do not install task-kit definitions",
+    );
+    let registry = BundleRegistry::load(&ordinary.ms_root.join("archive"))?;
+    let record = registry.get("team-kits").unwrap();
+    assert!(record.meta_skills.is_empty());
+    assert!(record.selected_skills_only);
+    assert_eq!(record.skills.len(), 2);
+    let missing = ordinary.run_ms(&["--robot", "meta", "show", "shipping-kit"]);
+    assert!(!missing.success);
+
+    let mut consumer = E2EFixture::new("task_kit_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize independent task-kit consumer");
+    let install = [
+        "--robot",
+        "bundle",
+        "install",
+        source.to_str().unwrap(),
+        "--meta-skills",
+        "shipping-kit",
+    ];
+    let installed = consumer.run_ms(&install);
+    consumer.assert_success(
+        &installed,
+        "select a kit without any ordinary skill selectors",
+    );
+    let archive = consumer.ms_root.join("archive");
+    let registry_path = archive.join("bundles/installed_bundles.json");
+    let registry = BundleRegistry::load(&archive)?;
+    let record = registry.get("team-kits").unwrap();
+    let mut skills = record.skills.clone();
+    skills.sort();
+    assert_eq!(skills, ["task-base", "task-conditional", "task-source"]);
+    assert!(record.selected_skills_only);
+    assert_eq!(record.meta_skills.len(), 1);
+    assert_eq!(record.meta_skills[0].id, "shipping-kit");
+    assert!(!archive.join("skills/by-id/task-unrelated").exists());
+    assert!(
+        !consumer
+            .ms_root
+            .join("meta-skills/shipping-kit.toml")
+            .exists()
+    );
+
+    for args in [
+        vec![
+            "--robot",
+            "load",
+            "shipping-kit",
+            "--pack",
+            "10000",
+            "--no-track",
+        ],
+        vec![
+            "--robot",
+            "meta",
+            "load",
+            "shipping-kit",
+            "--budget",
+            "10000",
+            "--no-track",
+        ],
+    ] {
+        let loaded = consumer.run_ms(&args);
+        consumer.assert_success(
+            &loaded,
+            "load a transported pinned kit by either entry point",
+        );
+        let json = loaded.json();
+        let data = json.get("data").unwrap_or(&json);
+        let content = data["content"].as_str().unwrap();
+        assert!(content.contains("portable task-source procedure"));
+        assert!(!content.contains("portable task-conditional procedure"));
+        assert!(!content.contains("portable task-unrelated procedure"));
+    }
+    let listed = consumer.run_ms(&["--robot", "meta", "list"]);
+    consumer.assert_success(&listed, "list installed-only task kits");
+    assert_eq!(listed.json().as_array().unwrap().len(), 1);
+    assert_eq!(listed.json()[0]["id"], "shipping-kit");
+    let found = consumer.run_ms(&["--robot", "meta", "search", "shipping-kit"]);
+    consumer.assert_success(&found, "search installed task kits");
+    assert_eq!(found.json()[0]["id"], "shipping-kit");
+    let original_registry = std::fs::read(&registry_path)?;
+    let refused = consumer.run_ms(&["--robot", "meta", "pin", "shipping-kit", "--refresh"]);
+    assert!(!refused.success);
+    consumer.assert_output_contains(&refused, "local override");
+    assert_eq!(std::fs::read(&registry_path)?, original_registry);
+
+    let mut changed = portable_bundle_spec("task-source");
+    changed.metadata.version = "2.0.0".into();
+    changed.metadata.requires = vec!["task-base".into()];
+    changed.sections[0].blocks[0].content = "UPDATED_SHIPPING_GUIDANCE".into();
+    write_portable_bundle_spec(&producer, &changed)?;
+    write_portable_bundle_spec(&producer, &portable_bundle_spec("task-new"))?;
+    write_portable_bundle_spec(&producer, &portable_bundle_spec("task-new-unrelated"))?;
+    let indexed = producer.run_ms(&["--robot", "index"]);
+    producer.assert_success(&indexed, "publish updated source and new release sources");
+    let edited = producer.run_ms(&[
+        "--robot",
+        "meta",
+        "edit",
+        "shipping-kit",
+        "--add",
+        "task-new:task-new-instruction",
+        "--refresh-pins",
+    ]);
+    producer.assert_success(
+        &edited,
+        "accept updated source pins and add a source to the kit",
+    );
+    let created = producer.run_ms(&[
+        "--robot",
+        "meta",
+        "create",
+        "new-unused-kit",
+        "--from",
+        "task-new-unrelated:task-new-unrelated-instruction",
+    ]);
+    producer.assert_success(&created, "add a new unrelated kit to the upstream release");
+    let replacement = producer.root.join("team-kits-v2.msb");
+    export_task_kit_bundle(
+        &mut producer,
+        &replacement,
+        "2.0.0",
+        &["shipping-kit", "unused-kit", "new-unused-kit"],
+    );
+    std::fs::copy(replacement, &source)?;
+    let preview = consumer.run_ms(&["--robot", "bundle", "update", "--all", "--dry-run"]);
+    consumer.assert_success(&preview, "preview updated selected kit and its new source");
+    assert_eq!(std::fs::read(&registry_path)?, original_registry);
+    assert!(!archive.join("skills/by-id/task-new").exists());
+    let updated = consumer.run_ms(&["--robot", "bundle", "update", "--all"]);
+    consumer.assert_success(&updated, "publish updated selected kit with its sources");
+    let registry = BundleRegistry::load(&archive)?;
+    let record = registry.get("team-kits").unwrap();
+    assert_eq!(record.version, "2.0.0");
+    assert_eq!(record.meta_skills.len(), 1);
+    assert!(
+        record.meta_skills[0]
+            .parse()?
+            .slices
+            .iter()
+            .any(|slice| slice.skill_id == "task-new")
+    );
+    let transported_definition = record.meta_skills[0].definition.clone();
+    assert!(
+        archive
+            .join("skills/by-id/task-new/skill.spec.json")
+            .is_file()
+    );
+    for id in ["task-unrelated", "task-new-unrelated"] {
+        assert!(!archive.join("skills/by-id").join(id).exists());
+    }
+    let loaded = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "shipping-kit",
+        "--pack",
+        "10000",
+        "--no-track",
+    ]);
+    consumer.assert_success(
+        &loaded,
+        "reload updated installed kit and its accepted content pins",
+    );
+    let json = loaded.json();
+    let content = json["data"]["content"].as_str().unwrap();
+    assert!(content.contains("UPDATED_SHIPPING_GUIDANCE"));
+    assert!(content.contains("portable task-new procedure"));
+
+    let removed = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "remove",
+        "team-kits",
+        "--remove-skills",
+        "--force",
+    ]);
+    consumer.assert_success(
+        &removed,
+        "remove bundle-owned definitions and selected source closure",
+    );
+    assert!(BundleRegistry::load(&archive)?.get("team-kits").is_none());
+    for id in ["task-source", "task-base", "task-conditional", "task-new"] {
+        assert!(!archive.join("skills/by-id").join(id).exists());
+    }
+    let missing = consumer.run_ms(&["--robot", "meta", "show", "shipping-kit"]);
+    assert!(
+        !missing.success,
+        "removed installed kit remained discoverable"
+    );
+
+    let reinstalled = consumer.run_ms(&install);
+    consumer.assert_success(&reinstalled, "reinstall the selected updated kit");
+    let registry_before_override = std::fs::read(&registry_path)?;
+    let mut local: MetaSkillDoc = toml::from_str(&transported_definition).unwrap();
+    local.meta_skill.name = "Local shipping override".into();
+    let directory = consumer.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&directory)?;
+    let local_path = directory.join("shipping-kit.toml");
+    let local_definition = toml::to_string_pretty(&local).unwrap();
+    std::fs::write(&local_path, &local_definition)?;
+    let shown = consumer.run_ms(&["--robot", "meta", "show", "shipping-kit"]);
+    consumer.assert_success(&shown, "prefer the consumer's authored override");
+    assert_eq!(shown.json()["name"], "Local shipping override");
+    let verified = consumer.run_ms(&["--robot", "meta", "pin", "shipping-kit"]);
+    consumer.assert_success(&verified, "verify pins through the editable local override");
+    assert_eq!(std::fs::read(&registry_path)?, registry_before_override);
+    let unregistered = consumer.run_ms(&["--robot", "bundle", "remove", "team-kits", "--force"]);
+    consumer.assert_success(
+        &unregistered,
+        "unregister bundled definitions while retaining local files",
+    );
+    assert_eq!(std::fs::read_to_string(&local_path)?, local_definition);
+    let loaded = consumer.run_ms(&["--robot", "load", "shipping-kit", "--no-track"]);
+    consumer.assert_success(
+        &loaded,
+        "keep the authored override usable with retained sources",
+    );
+    Ok(())
+}
+
+fn assert_no_task_kit_publication(
+    consumer: &E2EFixture,
+    expected_head: Option<git2::Oid>,
+    expected_registry: &Option<Vec<u8>>,
+) -> Result<()> {
+    let archive = consumer.ms_root.join("archive");
+    let repository = git2::Repository::open(&archive)?;
+    assert_eq!(
+        repository.head().ok().and_then(|head| head.target()),
+        expected_head
+    );
+    assert_eq!(
+        &std::fs::read(archive.join("bundles/installed_bundles.json")).ok(),
+        expected_registry,
+    );
+    assert_eq!(
+        ms::bundler::BundleRegistry::load(&archive)?.list().count(),
+        0
+    );
+    for id in [
+        "task-source",
+        "task-base",
+        "task-conditional",
+        "task-unrelated",
+    ] {
+        assert!(!archive.join("skills/by-id").join(id).exists());
+    }
+    let db = rusqlite::Connection::open(consumer.ms_root.join("ms.db"))?;
+    let count: i64 = db.query_row(
+        "SELECT COUNT(*) FROM skills WHERE id IN ('task-source', 'task-base', 'task-conditional', 'task-unrelated')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(
+        count, 0,
+        "failed preflight published indexed task-kit sources"
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_task_kit_references_fail_before_installation_or_export_writes() -> Result<()> {
+    use ms::bundler::BundlePackage;
+    use ms::meta_skills::{MetaSkillDoc, PinStrategy};
+
+    let (mut producer, source) = task_kit_bundle_producer("invalid_task_kit_producer")?;
+    let original = std::fs::read(&source)?;
+    let package = BundlePackage::from_bytes(&original)?;
+    let mut consumer = E2EFixture::new("invalid_task_kit_consumer");
+    let initialized = consumer.init();
+    consumer.assert_success(&initialized, "initialize isolated preflight consumer");
+    let archive = consumer.ms_root.join("archive");
+    let repository = git2::Repository::open(&archive)?;
+    let head = repository.head().ok().and_then(|head| head.target());
+    let registry = std::fs::read(archive.join("bundles/installed_bundles.json")).ok();
+    let unknown = consumer.run_ms(&[
+        "--robot",
+        "bundle",
+        "install",
+        source.to_str().unwrap(),
+        "--meta-skills",
+        "shipping-kit",
+        "--meta-skills",
+        "unknown-kit",
+    ]);
+    assert!(!unknown.success);
+    consumer.assert_output_contains(&unknown, "unknown-kit");
+    assert_no_task_kit_publication(&consumer, head, &registry)?;
+
+    for (case, diagnostic) in [
+        ("missing-source", "missing-task-source"),
+        ("missing-slice", "missing-task-slice"),
+        ("pin-drift", "content drift"),
+        ("malformed", "shipping-kit"),
+    ] {
+        let mut damaged = package.clone();
+        let kit = damaged
+            .manifest
+            .meta_skills
+            .iter_mut()
+            .find(|kit| kit.id == "shipping-kit")
+            .unwrap();
+        let mut doc: MetaSkillDoc = toml::from_str(&kit.definition).unwrap();
+        match case {
+            "missing-source" => {
+                doc.slices[0].skill_id = "missing-task-source".into();
+                doc.meta_skill.pin_strategy = PinStrategy::LocalInstalled;
+            }
+            "missing-slice" => {
+                doc.slices[0].slice_ids.push("missing-task-slice".into());
+                doc.meta_skill.pin_strategy = PinStrategy::LocalInstalled;
+            }
+            "pin-drift" => {
+                let PinStrategy::Locked { sources, .. } = &mut doc.meta_skill.pin_strategy else {
+                    panic!("expected exported content pins");
+                };
+                sources.get_mut("task-source").unwrap().content_hash =
+                    format!("sha256:{}", "0".repeat(64));
+            }
+            "malformed" => {}
+            _ => unreachable!(),
+        }
+        kit.definition = if case == "malformed" {
+            "[meta_skill]\nname = [".into()
+        } else {
+            toml::to_string_pretty(&doc).unwrap()
+        };
+        // Re-encode a syntactically valid transport to exercise semantic
+        // preflight, independently of the checksum corruption checks.
+        damaged.manifest.checksum = None;
+        let path = producer.root.join(format!("invalid-kit-{case}.msb"));
+        std::fs::write(&path, damaged.to_bytes()?)?;
+        let rejected = consumer.run_ms(&[
+            "--robot",
+            "bundle",
+            "install",
+            path.to_str().unwrap(),
+            "--meta-skills",
+            "shipping-kit",
+        ]);
+        assert!(!rejected.success, "accepted invalid task-kit case: {case}");
+        consumer.assert_output_contains(&rejected, diagnostic);
+        assert_no_task_kit_publication(&consumer, head, &registry)?;
+    }
+
+    let path = producer.ms_root.join("meta-skills/shipping-kit.toml");
+    let mut doc: MetaSkillDoc = toml::from_str(&std::fs::read_to_string(&path)?).unwrap();
+    doc.slices[0].slice_ids.push("missing-task-slice".into());
+    std::fs::write(path, toml::to_string_pretty(&doc).unwrap())?;
+    let rejected = producer.run_ms(&[
+        "--robot",
+        "bundle",
+        "create",
+        "team-kits",
+        "--meta-skills",
+        "shipping-kit",
+        "--output",
+        source.to_str().unwrap(),
+    ]);
+    assert!(!rejected.success);
+    producer.assert_output_contains(&rejected, "missing-task-slice");
+    assert_eq!(
+        std::fs::read(source)?,
+        original,
+        "failed export replaced the prior bundle"
+    );
+    Ok(())
+}
+
 #[test]
 fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()> {
     use ms::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
@@ -1294,6 +1799,7 @@ fn write_dependency_bundle_at(
             hash: None,
             optional: false,
         }],
+        meta_skills: Vec::new(),
         dependencies,
         checksum: None,
         signatures: Vec::new(),
@@ -1871,6 +2377,7 @@ fn write_selective_dependency_bundle(
                 optional: false,
             })
             .collect(),
+        meta_skills: Vec::new(),
         dependencies,
         checksum: None,
         signatures: Vec::new(),

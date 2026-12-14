@@ -17,8 +17,8 @@ pub use local_safety::{
     hash_directory, hash_file,
 };
 pub use manifest::{
-    BundleDependency, BundleInfo, BundleManifest, BundleSignature, BundledSkill, Ed25519Signer,
-    Ed25519Verifier, SignatureVerifier,
+    BundleDependency, BundleInfo, BundleManifest, BundleSignature, BundledMetaSkill, BundledSkill,
+    Ed25519Signer, Ed25519Verifier, SignatureVerifier,
 };
 pub use package::{Bundle, BundleBlob, BundlePackage, missing_blobs};
 pub use registry::{BundleRegistry, InstallSource, InstalledBundle, ParsedSource};

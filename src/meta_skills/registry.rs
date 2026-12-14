@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use walkdir::WalkDir;
@@ -26,8 +26,63 @@ pub(crate) struct MetaSkillDiscovery {
 }
 
 impl MetaSkillDiscovery {
-    pub(crate) fn from_paths(paths: &[PathBuf]) -> Self {
+    /// Installed definitions form the base layer; authored files may override
+    /// them without changing the bundle's signed or locally recorded content.
+    pub(crate) fn from_installation(bundle_root: &Path, paths: &[PathBuf]) -> Self {
         let mut discovery = Self::default();
+        if let Err(error) = discovery.load_installed_bundles(bundle_root) {
+            discovery.warnings.push(format!(
+                "cannot discover installed task kits in {}: {error}",
+                bundle_root.display()
+            ));
+        }
+        discovery.load_paths(paths);
+        discovery
+    }
+
+    fn load_installed_bundles(&mut self, bundle_root: &Path) -> Result<()> {
+        let installed = crate::bundler::registry::BundleRegistry::load(bundle_root)?;
+        let mut definitions = BTreeMap::<_, Vec<_>>::new();
+        for bundle in installed.list() {
+            for definition in &bundle.meta_skills {
+                definitions
+                    .entry(definition.id.clone())
+                    .or_default()
+                    .push((bundle.id.as_str(), definition));
+            }
+        }
+        for (id, mut sources) in definitions {
+            sources.sort_by(|left, right| left.0.cmp(right.0));
+            let loaded = if sources.len() != 1 {
+                let owners = sources
+                    .iter()
+                    .map(|(owner, _)| *owner)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(MsError::InvalidSkill(format!(
+                    "task kit '{id}' has multiple installed definitions in bundles: {owners}; create an authored TOML override to select the intended definition"
+                )))
+            } else {
+                let (owner, definition) = sources[0];
+                definition
+                    .parse()
+                    .and_then(|meta| self.registry.insert(meta))
+                    .map_err(|error| {
+                        MsError::InvalidSkill(format!(
+                            "cannot load task kit '{id}' from bundle '{owner}': {error}"
+                        ))
+                    })
+            };
+            if let Err(error) = loaded {
+                let diagnostic = error.to_string();
+                self.unavailable.insert(id, diagnostic.clone());
+                self.warnings.push(diagnostic);
+            }
+        }
+        Ok(())
+    }
+
+    fn load_paths(&mut self, paths: &[PathBuf]) {
         for path in paths {
             if matches!(path.try_exists(), Ok(false)) {
                 continue;
@@ -36,8 +91,7 @@ impl MetaSkillDiscovery {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(error) => {
-                        discovery
-                            .warnings
+                        self.warnings
                             .push(format!("task-kit discovery failed: {error}"));
                         continue;
                     }
@@ -51,8 +105,8 @@ impl MetaSkillDiscovery {
                     Ok(content) if !content.contains("[meta_skill]") => continue,
                     Ok(content) => MetaSkillParser::parse_str(content, path).and_then(|meta| {
                         let id = meta.id.clone();
-                        discovery.registry.insert(meta)?;
-                        discovery.unavailable.remove(&id);
+                        self.registry.insert_file(meta, path)?;
+                        self.unavailable.remove(&id);
                         Ok(())
                     }),
                     Err(error) => Err(MsError::InvalidSkill(format!(
@@ -78,15 +132,14 @@ impl MetaSkillDiscovery {
                                 .map(str::to_string)
                         })
                     {
-                        discovery.unavailable.insert(id, diagnostic.clone());
+                        self.unavailable.insert(id, diagnostic.clone());
                     }
-                    discovery.warnings.push(diagnostic);
+                    self.warnings.push(diagnostic);
                 }
             }
         }
-        discovery.warnings.sort();
-        discovery.warnings.dedup();
-        discovery
+        self.warnings.sort();
+        self.warnings.dedup();
     }
 
     pub(crate) fn get(&self, id: &str) -> Result<Option<&MetaSkill>> {
@@ -113,6 +166,26 @@ impl MetaSkillRegistry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Strict discovery for authoring and inspection commands. Local files
+    /// override installed definitions before unresolved bundle errors are
+    /// reported, so users can recover an ambiguous or damaged installed kit.
+    pub(crate) fn from_installation(bundle_root: &Path, paths: &[PathBuf]) -> Result<Self> {
+        let mut discovery = MetaSkillDiscovery::default();
+        discovery.load_installed_bundles(bundle_root)?;
+        discovery.registry.load_from_paths(paths)?;
+        let mut failures: Vec<_> = discovery
+            .unavailable
+            .iter()
+            .filter(|(id, _)| !discovery.registry.source_files.contains_key(*id))
+            .map(|(_, error)| error.as_str())
+            .collect();
+        failures.sort();
+        if !failures.is_empty() {
+            return Err(MsError::InvalidSkill(failures.join("; ")));
+        }
+        Ok(discovery.registry)
     }
 
     pub fn insert(&mut self, meta_skill: MetaSkill) -> Result<()> {
@@ -199,6 +272,7 @@ impl MetaSkillRegistry {
             results.retain(|ms| ms.metadata.tech_stacks.iter().any(|s| s == stack));
         }
 
+        results.sort_by(|left, right| left.id.cmp(&right.id));
         results
     }
 
@@ -213,6 +287,7 @@ impl MetaSkillRegistry {
             if path.is_dir() {
                 for entry in WalkDir::new(path)
                     .follow_links(true)
+                    .sort_by_file_name()
                     .into_iter()
                     .filter_map(std::result::Result::ok)
                 {
@@ -231,13 +306,18 @@ impl MetaSkillRegistry {
         let Some(meta) = parse_if_meta_skill(path)? else {
             return Ok(false);
         };
+        self.insert_file(meta, path)?;
+        Ok(true)
+    }
+
+    fn insert_file(&mut self, meta: MetaSkill, path: &Path) -> Result<()> {
         let id = meta.id.clone();
         self.insert(meta)?;
         self.source_files
             .entry(id)
             .or_default()
             .push(path.to_path_buf());
-        Ok(true)
+        Ok(())
     }
 
     /// Resolve one physical file for an edit, even when discovery roots overlap.
@@ -245,7 +325,15 @@ impl MetaSkillRegistry {
         let paths = self
             .source_files
             .get(id)
-            .ok_or_else(|| MsError::NotFound(format!("meta-skill: {id}")))?;
+            .ok_or_else(|| {
+                if self.meta_skills.contains_key(id) {
+                    MsError::ValidationFailed(format!(
+                        "task kit '{id}' is installed from a bundle and has no editable TOML file; create a local override in .ms/meta-skills/{id}.toml, then pass that file to ms meta edit or ms meta pin"
+                    ))
+                } else {
+                    MsError::NotFound(format!("meta-skill: {id}"))
+                }
+            })?;
         let mut paths = paths
             .iter()
             .map(std::fs::canonicalize)
@@ -313,6 +401,7 @@ fn parse_if_meta_skill(path: &Path) -> Result<Option<MetaSkill>> {
 mod tests {
     use super::super::types::{MetaSkillMetadata, MetaSkillSliceRef, PinStrategy};
     use super::*;
+    use crate::bundler::{BundleRegistry, BundledMetaSkill, InstalledBundle};
 
     // =========================================
     // Test Helpers
@@ -354,6 +443,28 @@ mod tests {
         meta
     }
 
+    fn bundled_kit(id: &str, name: &str) -> BundledMetaSkill {
+        BundledMetaSkill {
+            id: id.into(),
+            definition: format!(
+                "[meta_skill]\nid = {id:?}\nname = {name:?}\ndescription = \"Portable task kit\"\n\n[meta_skill.pin_strategy]\nexact_version = \"1.2.3\"\n\n[[slices]]\nskill_id = \"source\"\nslice_ids = [\"rule\"]\nrequired = true\n"
+            ),
+        }
+    }
+
+    fn installed_bundle(id: &str, kits: Vec<BundledMetaSkill>) -> InstalledBundle {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "version": "1.0.0",
+            "source": { "type": "file", "path": format!("/{id}.msb") },
+            "installed_at": "2026-01-01T00:00:00Z",
+            "skills": ["source"],
+            "meta_skills": kits,
+            "checksum": null
+        }))
+        .unwrap()
+    }
+
     // =========================================
     // Registry Construction Tests
     // =========================================
@@ -370,6 +481,265 @@ mod tests {
     fn registry_default_is_empty() {
         let registry = MetaSkillRegistry::default();
         assert!(registry.all().is_empty());
+    }
+
+    #[test]
+    fn installed_task_kits_are_discovered_without_authoring_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive");
+        let authored = directory.path().join("state/meta-skills");
+        let paths = [authored.clone()];
+        assert!(
+            MetaSkillDiscovery::from_installation(&archive, &paths)
+                .all()
+                .is_empty()
+        );
+        assert_eq!(
+            MetaSkillRegistry::from_installation(&archive, &paths)
+                .unwrap()
+                .stats()
+                .total,
+            0
+        );
+        assert!(!archive.exists());
+
+        let mut installed = BundleRegistry::open(&archive).unwrap();
+        installed
+            .register(installed_bundle(
+                "team",
+                vec![
+                    bundled_kit("zeta", "Last kit"),
+                    bundled_kit("alpha", "First kit"),
+                ],
+            ))
+            .unwrap();
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        let original = std::fs::read(&registry_path).unwrap();
+        let discovery = MetaSkillDiscovery::from_installation(&archive, &paths);
+        let ids: Vec<_> = discovery
+            .all()
+            .into_iter()
+            .map(|kit| kit.id.as_str())
+            .collect();
+        assert_eq!(ids, ["alpha", "zeta"]);
+        assert!(discovery.warnings.is_empty());
+        let alpha = discovery.get("alpha").unwrap().unwrap();
+        assert_eq!(
+            alpha.pin_strategy,
+            PinStrategy::ExactVersion("1.2.3".into())
+        );
+        assert_eq!(alpha.slices[0].slice_ids, ["rule"]);
+        assert!(alpha.slices[0].required);
+
+        let strict = MetaSkillRegistry::from_installation(&archive, &paths).unwrap();
+        assert_eq!(strict.stats().total, 2);
+        let search_ids: Vec<_> = strict
+            .search(&MetaSkillQuery::default())
+            .into_iter()
+            .map(|kit| kit.id.as_str())
+            .collect();
+        assert_eq!(search_ids, ["alpha", "zeta"]);
+        let edit_error = strict.definition_path("alpha").unwrap_err().to_string();
+        assert!(
+            edit_error.contains("local override") && edit_error.contains("ms meta pin"),
+            "{edit_error}"
+        );
+        assert_eq!(std::fs::read(&registry_path).unwrap(), original);
+        assert!(!authored.exists());
+    }
+
+    #[test]
+    fn authored_files_override_bundled_kits_and_rejected_overrides_stay_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive");
+        let authored = directory.path().join("state/meta-skills");
+        std::fs::create_dir_all(&authored).unwrap();
+        let mut installed = BundleRegistry::open(&archive).unwrap();
+        installed
+            .register(installed_bundle(
+                "team",
+                vec![
+                    bundled_kit("shared", "Installed"),
+                    bundled_kit("healthy", "Healthy"),
+                ],
+            ))
+            .unwrap();
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        let original = std::fs::read(&registry_path).unwrap();
+        let path = authored.join("local.toml");
+        std::fs::write(&path, bundled_kit("shared", "Authored override").definition).unwrap();
+        let paths = [authored];
+
+        let discovery = MetaSkillDiscovery::from_installation(&archive, &paths);
+        assert_eq!(
+            discovery.get("shared").unwrap().unwrap().name,
+            "Authored override"
+        );
+        let strict = MetaSkillRegistry::from_installation(&archive, &paths).unwrap();
+        assert_eq!(strict.get("shared").unwrap().name, "Authored override");
+        assert_eq!(
+            strict.definition_path("shared").unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert_eq!(strict.stats().total, 2);
+
+        std::fs::write(
+            &path,
+            "[meta_skill]\nid = 'shared'\nname = 'Rejected'\ndescription = 'Missing slices'\n",
+        )
+        .unwrap();
+        let rejected = MetaSkillDiscovery::from_installation(&archive, &paths);
+        assert!(rejected.get("shared").is_err());
+        assert!(rejected.get("healthy").unwrap().is_some());
+        assert!(MetaSkillRegistry::from_installation(&archive, &paths).is_err());
+        assert_eq!(std::fs::read(&registry_path).unwrap(), original);
+    }
+
+    #[test]
+    fn installed_definition_errors_are_isolated_deterministic_and_repairable() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive");
+        let mut installed = BundleRegistry::open(&archive).unwrap();
+        let broken = BundledMetaSkill {
+            id: "broken".into(),
+            definition: "[meta_skill]\nname = [".into(),
+        };
+        let mismatched = BundledMetaSkill {
+            id: "mismatched".into(),
+            definition: bundled_kit("unexpected", "Mismatched").definition,
+        };
+        installed
+            .register(installed_bundle(
+                "z-bundle",
+                vec![
+                    bundled_kit("duplicate", "Second owner"),
+                    broken,
+                    mismatched,
+                    bundled_kit("healthy", "Healthy"),
+                ],
+            ))
+            .unwrap();
+        installed
+            .register(installed_bundle(
+                "a-bundle",
+                vec![bundled_kit("duplicate", "First owner")],
+            ))
+            .unwrap();
+
+        let discovery = MetaSkillDiscovery::from_installation(&archive, &[]);
+        assert_eq!(discovery.all().len(), 1);
+        assert!(discovery.get("healthy").unwrap().is_some());
+        assert!(discovery.get("unexpected").unwrap().is_none());
+        let duplicate_error = discovery.get("duplicate").unwrap_err().to_string();
+        assert!(
+            duplicate_error.contains("a-bundle, z-bundle"),
+            "{duplicate_error}"
+        );
+        assert!(
+            discovery
+                .get("broken")
+                .unwrap_err()
+                .to_string()
+                .contains("z-bundle")
+        );
+        assert!(
+            discovery
+                .get("mismatched")
+                .unwrap_err()
+                .to_string()
+                .contains("different id")
+        );
+        assert_eq!(
+            discovery.warnings,
+            MetaSkillDiscovery::from_installation(&archive, &[]).warnings
+        );
+        assert!(MetaSkillRegistry::from_installation(&archive, &[]).is_err());
+
+        let authored = directory.path().join("authored");
+        std::fs::create_dir_all(&authored).unwrap();
+        for id in ["broken", "duplicate", "mismatched"] {
+            std::fs::write(
+                authored.join(format!("{id}.toml")),
+                bundled_kit(id, "Local recovery").definition,
+            )
+            .unwrap();
+        }
+        let paths = [authored];
+        let repaired = MetaSkillDiscovery::from_installation(&archive, &paths);
+        assert_eq!(repaired.all().len(), 4);
+        assert!(repaired.unavailable.is_empty());
+        let strict = MetaSkillRegistry::from_installation(&archive, &paths).unwrap();
+        assert_eq!(strict.stats().total, 4);
+        assert_eq!(strict.get("duplicate").unwrap().name, "Local recovery");
+    }
+
+    #[test]
+    fn installed_task_kit_discovery_reloads_updates_and_removal() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive");
+        let mut installed = BundleRegistry::open(&archive).unwrap();
+        installed
+            .register(installed_bundle(
+                "team",
+                vec![bundled_kit("task", "Original")],
+            ))
+            .unwrap();
+        let original = MetaSkillDiscovery::from_installation(&archive, &[]);
+        assert_eq!(original.get("task").unwrap().unwrap().name, "Original");
+
+        installed
+            .register(installed_bundle(
+                "team",
+                vec![bundled_kit("task", "Updated")],
+            ))
+            .unwrap();
+        let updated = MetaSkillDiscovery::from_installation(&archive, &[]);
+        assert_eq!(updated.get("task").unwrap().unwrap().name, "Updated");
+        installed.unregister("team").unwrap();
+        let removed = MetaSkillDiscovery::from_installation(&archive, &[]);
+        assert!(removed.get("task").unwrap().is_none());
+        assert!(removed.all().is_empty());
+        assert_eq!(
+            MetaSkillRegistry::from_installation(&archive, &[])
+                .unwrap()
+                .stats()
+                .total,
+            0
+        );
+    }
+
+    #[test]
+    fn corrupted_bundle_registry_preserves_authored_discovery_and_disk_contents() {
+        let directory = tempfile::tempdir().unwrap();
+        let archive = directory.path().join("archive");
+        std::fs::create_dir_all(archive.join("bundles")).unwrap();
+        let registry_path = archive.join("bundles/installed_bundles.json");
+        std::fs::write(&registry_path, "{corrupt registry").unwrap();
+        let authored = directory.path().join("authored");
+        std::fs::create_dir_all(&authored).unwrap();
+        std::fs::write(
+            authored.join("local.toml"),
+            bundled_kit("local", "Local").definition,
+        )
+        .unwrap();
+        let paths = [authored];
+
+        let discovery = MetaSkillDiscovery::from_installation(&archive, &paths);
+        assert!(discovery.get("local").unwrap().is_some());
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("invalid bundle registry"))
+        );
+        let error = MetaSkillRegistry::from_installation(&archive, &paths)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("invalid bundle registry"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&registry_path).unwrap(),
+            "{corrupt registry"
+        );
     }
 
     #[test]
@@ -415,7 +785,10 @@ mod tests {
         )
         .unwrap();
 
-        let discovery = MetaSkillDiscovery::from_paths(&[first, second]);
+        let discovery = MetaSkillDiscovery::from_installation(
+            &directory.path().join("archive"),
+            &[first, second],
+        );
         let ids: Vec<_> = discovery
             .all()
             .into_iter()

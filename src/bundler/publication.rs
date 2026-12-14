@@ -621,6 +621,7 @@ mod tests {
                     optional: false,
                 })
                 .collect(),
+            meta_skills: Vec::new(),
             dependencies: Vec::new(),
             checksum: None,
             signatures: Vec::new(),
@@ -643,6 +644,7 @@ mod tests {
             },
             installed_at: chrono::Utc::now(),
             skills: names.iter().map(|name| (*name).to_string()).collect(),
+            meta_skills: Vec::new(),
             retained_skills: Vec::new(),
             selected_skills_only: false,
             skill_paths: HashMap::new(),

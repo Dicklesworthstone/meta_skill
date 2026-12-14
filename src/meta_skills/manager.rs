@@ -186,6 +186,32 @@ struct SourcePins {
     locked: Option<(PinPolicy, BTreeMap<String, SourceSnapshot>)>,
 }
 
+impl SourcePins {
+    fn from_strategy(strategy: &PinStrategy, mut canonicalize: impl FnMut(&str) -> String) -> Self {
+        let mut pins = Self::default();
+        match strategy {
+            PinStrategy::ExactVersion(version) => pins.exact = Some(version.clone()),
+            PinStrategy::PerSkill(versions) => {
+                for (reference, version) in versions {
+                    pins.versions
+                        .entry(canonicalize(reference))
+                        .or_default()
+                        .push(version.clone());
+                }
+            }
+            PinStrategy::Locked { policy, sources } => {
+                // Snapshots belong to their authored canonical identities.
+                // An alias retarget must never transfer a content baseline.
+                pins.locked = Some((*policy, sources.clone()));
+            }
+            PinStrategy::LatestCompatible
+            | PinStrategy::FloatingMajor
+            | PinStrategy::LocalInstalled => {}
+        }
+        pins
+    }
+}
+
 struct PrerequisiteContext<'a, 'b> {
     package_versions: &'a [PackageVersion],
     specs: &'a HashMap<String, SkillSpec>,
@@ -727,34 +753,14 @@ impl<'a> MetaSkillManager<'a> {
     }
 
     fn canonical_pins(&self, pins: &PinStrategy) -> SourcePins {
-        let mut canonical = SourcePins::default();
-        match pins {
-            PinStrategy::ExactVersion(version) => canonical.exact = Some(version.clone()),
-            PinStrategy::PerSkill(versions) => {
-                for (reference, version) in versions {
-                    // Unused or inactive references must not fail a load just
-                    // because their pin names an unavailable alias.
-                    let id = resolve_skill_reference(&self.ctx.db, reference)
-                        .ok()
-                        .flatten()
-                        .map_or_else(|| reference.clone(), |resolved| resolved.skill.id);
-                    canonical
-                        .versions
-                        .entry(id)
-                        .or_default()
-                        .push(version.clone());
-                }
-            }
-            PinStrategy::Locked { policy, sources } => {
-                // Snapshot keys are the canonical identities at authoring time.
-                // Retargeting an alias or a retired ID must not transfer its pin.
-                canonical.locked = Some((*policy, sources.clone()));
-            }
-            PinStrategy::LatestCompatible
-            | PinStrategy::FloatingMajor
-            | PinStrategy::LocalInstalled => {}
-        }
-        canonical
+        SourcePins::from_strategy(pins, |reference| {
+            // Unused or inactive references must not fail a load just
+            // because their pin names an unavailable alias.
+            resolve_skill_reference(&self.ctx.db, reference)
+                .ok()
+                .flatten()
+                .map_or_else(|| reference.to_string(), |resolved| resolved.skill.id)
+        })
     }
 
     pub(crate) fn unanchored_pin_warning(meta: &MetaSkill) -> Option<String> {
@@ -1212,6 +1218,24 @@ impl<'a> MetaSkillManager<'a> {
         Ok(())
     }
 
+    /// Resolve every authored source and its chosen prerequisites for portable
+    /// distribution, including references inactive in the exporting project.
+    /// Return the effective composed, overlaid specs only after enforcing the
+    /// existing pins; exporting must never silently capture a fresh baseline.
+    pub(crate) fn export_sources(
+        &self,
+        meta: &MetaSkill,
+        working_dir: &Path,
+    ) -> Result<BTreeMap<String, SkillSpec>> {
+        meta.validate()?;
+        let pins = self.canonical_pins(&meta.pin_strategy);
+        let sources = self.pin_sources(meta, working_dir, &pins)?;
+        for source in sources.values() {
+            Self::check_source_version(source, &pins).map_err(MsError::ValidationFailed)?;
+        }
+        Ok(sources)
+    }
+
     fn pin_sources(
         &self,
         meta: &MetaSkill,
@@ -1283,7 +1307,7 @@ impl<'a> MetaSkillManager<'a> {
             .collect())
     }
 
-    fn snapshot_source(spec: &SkillSpec) -> Result<SourceSnapshot> {
+    pub(crate) fn snapshot_source(spec: &SkillSpec) -> Result<SourceSnapshot> {
         // Explicit sorting also covers a transitively enabled preserve_order
         // feature. Declaration order of sections and blocks stays meaningful.
         let mut value = serde_json::to_value(spec)?;
@@ -1379,6 +1403,13 @@ impl<'a> MetaSkillManager<'a> {
         warnings.extend(overlay_report.warnings.iter().map(ToString::to_string));
         crate::core::validation::validate_conditional_blocks(&spec)?;
         Ok(spec)
+    }
+
+    /// Apply the same pin policies to a prospective source whose references and
+    /// per-skill pin keys have already been normalized to canonical identities.
+    pub(crate) fn validate_source_pin(spec: &SkillSpec, strategy: &PinStrategy) -> Result<()> {
+        let pins = SourcePins::from_strategy(strategy, str::to_string);
+        Self::check_source_version(spec, &pins).map_err(MsError::ValidationFailed)
     }
 
     fn check_source_version(
@@ -3703,13 +3734,100 @@ mod tests {
     fn meta_canonical_source_pins_preserve_conflicts() {
         let mut spec = prerequisite_spec("canonical", &[], &[]);
         spec.metadata.version = "2.0.0".into();
-        let pins = SourcePins {
-            exact: None,
-            versions: HashMap::from([("canonical".into(), vec!["1.0.0".into(), "2.0.0".into()])]),
-            ..Default::default()
-        };
+        let pins = SourcePins::from_strategy(
+            &PinStrategy::PerSkill(HashMap::from([
+                ("legacy".into(), "1.0.0".into()),
+                ("canonical".into(), "2.0.0".into()),
+            ])),
+            |_| "canonical".to_string(),
+        );
         let error = MetaSkillManager::check_source_version(&spec, &pins).unwrap_err();
         assert!(error.contains("conflicting version pins"), "{error}");
+    }
+
+    #[test]
+    fn prospective_sources_enforce_exact_and_per_skill_versions() {
+        let mut source = prerequisite_spec("canonical", &[], &[]);
+        source.metadata.version = "1.2.3".into();
+        assert!(
+            MetaSkillManager::validate_source_pin(
+                &source,
+                &PinStrategy::ExactVersion("1.2.3".into()),
+            )
+            .is_ok()
+        );
+        for strategy in [
+            PinStrategy::ExactVersion("1.2.4".into()),
+            PinStrategy::PerSkill(HashMap::from([("canonical".into(), "1.2.4".into())])),
+        ] {
+            let error = MetaSkillManager::validate_source_pin(&source, &strategy).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("version mismatch for 'canonical'")
+            );
+        }
+        assert!(
+            MetaSkillManager::validate_source_pin(
+                &source,
+                &PinStrategy::PerSkill(HashMap::from([
+                    ("canonical".into(), "1.2.3".into()),
+                    ("unselected".into(), String::new()),
+                ])),
+            )
+            .is_ok()
+        );
+        let error = MetaSkillManager::validate_source_pin(
+            &source,
+            &PinStrategy::ExactVersion(String::new()),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("empty version pin"));
+        for strategy in [
+            PinStrategy::LocalInstalled,
+            PinStrategy::LatestCompatible,
+            PinStrategy::FloatingMajor,
+        ] {
+            assert!(MetaSkillManager::validate_source_pin(&source, &strategy).is_ok());
+        }
+    }
+
+    #[test]
+    fn prospective_sources_preserve_locked_content_versions_and_identity() {
+        let mut source = prerequisite_spec("canonical", &[], &[]);
+        source.metadata.version = "1.2.3".into();
+        let snapshot = MetaSkillManager::snapshot_source(&source).unwrap();
+        let content_pin = PinStrategy::Locked {
+            policy: PinPolicy::Content,
+            sources: BTreeMap::from([("canonical".into(), snapshot.clone())]),
+        };
+        assert!(MetaSkillManager::validate_source_pin(&source, &content_pin).is_ok());
+
+        let mut changed = source.clone();
+        changed.sections[0].blocks[0].content = "Changed effective guidance".into();
+        let error = MetaSkillManager::validate_source_pin(&changed, &content_pin).unwrap_err();
+        assert!(error.to_string().contains("content drift for 'canonical'"));
+
+        let compatible_pin = PinStrategy::Locked {
+            policy: PinPolicy::Compatible,
+            sources: BTreeMap::from([("canonical".into(), snapshot)]),
+        };
+        assert!(MetaSkillManager::validate_source_pin(&changed, &compatible_pin).is_err());
+        changed.metadata.version = "1.2.4".into();
+        assert!(MetaSkillManager::validate_source_pin(&changed, &compatible_pin).is_ok());
+        changed.metadata.version = "2.0.0".into();
+        let error = MetaSkillManager::validate_source_pin(&changed, &compatible_pin).unwrap_err();
+        assert!(error.to_string().contains("version drift"));
+
+        let pins = SourcePins::from_strategy(&content_pin, |_| "replacement".into());
+        source.metadata.id = "replacement".into();
+        assert!(
+            MetaSkillManager::check_source_version(&source, &pins)
+                .unwrap_err()
+                .contains("no saved pin")
+        );
+        let error = MetaSkillManager::validate_source_pin(&source, &content_pin).unwrap_err();
+        assert!(error.to_string().contains("no saved pin"));
     }
 
     fn locked_source(spec: &SkillSpec, policy: PinPolicy) -> SourcePins {

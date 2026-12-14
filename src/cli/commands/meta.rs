@@ -247,8 +247,7 @@ fn run_create(ctx: &AppContext, args: &CreateArgs) -> Result<()> {
         ));
     }
     let _lock = crate::storage::GlobalLock::acquire(&ctx.ms_root)?;
-    let mut registry = MetaSkillRegistry::new();
-    registry.load_from_paths(&get_meta_skill_paths(ctx))?;
+    let registry = load_registry(ctx)?;
     if registry.get(&args.id).is_some()
         || crate::core::resolution::resolve_skill_reference(&ctx.db, &args.id)?.is_some()
     {
@@ -381,12 +380,11 @@ fn emit_meta_output<T: serde::Serialize>(
 }
 
 fn run_list(ctx: &AppContext, args: &ListArgs) -> Result<()> {
-    let mut registry = MetaSkillRegistry::new();
+    let registry = load_registry(ctx)?;
     let is_robot = args.json || ctx.output_format != OutputFormat::Human;
 
-    // Load meta-skills from configured paths
     let meta_skill_paths = get_meta_skill_paths(ctx);
-    let count = registry.load_from_paths(&meta_skill_paths)?;
+    let count = registry.stats().total;
 
     if count == 0 {
         if is_robot {
@@ -451,9 +449,7 @@ fn run_list(ctx: &AppContext, args: &ListArgs) -> Result<()> {
 }
 
 fn run_show(ctx: &AppContext, args: &ShowArgs) -> Result<()> {
-    let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths(ctx);
-    registry.load_from_paths(&meta_skill_paths)?;
+    let registry = load_registry(ctx)?;
 
     let meta_skill = registry
         .get(&args.id)
@@ -515,9 +511,7 @@ fn run_show(ctx: &AppContext, args: &ShowArgs) -> Result<()> {
 
 fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
-    let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths(ctx);
-    registry.load_from_paths(&meta_skill_paths)?;
+    let registry = load_registry(ctx)?;
 
     let meta_skill = registry
         .get(&args.id)
@@ -627,9 +621,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 }
 
 fn run_search(ctx: &AppContext, args: &SearchArgs) -> Result<()> {
-    let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths(ctx);
-    registry.load_from_paths(&meta_skill_paths)?;
+    let registry = load_registry(ctx)?;
 
     let query = MetaSkillQuery {
         text: Some(args.query.clone()),
@@ -1165,10 +1157,9 @@ fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
         }
     }
 
-    // 2. Validate TOML meta-skills in MetaSkillRegistry
-    let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths(ctx);
-    let loaded_count = registry.load_from_paths(&meta_skill_paths)?;
+    // 2. Validate installed and authored TOML meta-skills.
+    let registry = load_registry(ctx)?;
+    let loaded_count = registry.stats().total;
     let mut validated_toml = Vec::new();
     let mut warnings = Vec::new();
     let manager = MetaSkillManager::new(ctx);
@@ -1289,31 +1280,13 @@ fn run_validate(ctx: &AppContext, args: &ValidateArgs) -> Result<()> {
     }
 }
 
+pub(super) fn load_registry(ctx: &AppContext) -> Result<MetaSkillRegistry> {
+    MetaSkillRegistry::from_installation(ctx.git.root(), &get_meta_skill_paths(ctx))
+}
+
 fn get_meta_skill_paths(ctx: &AppContext) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-
-    // Active ms_root meta-skills directory
-    let root_meta = ctx.ms_root.join("meta-skills");
-    if root_meta.exists() {
-        paths.push(root_meta);
-    }
-
-    // Project meta-skills directory
     let working_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let project_meta = working_dir.join(".ms").join("meta-skills");
-    if project_meta.exists() && !paths.contains(&project_meta) {
-        paths.push(project_meta);
-    }
-
-    // Global meta-skills directory
-    if let Some(home) = dirs::home_dir() {
-        let global_meta = home.join(".ms").join("meta-skills");
-        if global_meta.exists() && !paths.contains(&global_meta) {
-            paths.push(global_meta);
-        }
-    }
-
-    paths
+    super::load::get_meta_skill_paths(&ctx.ms_root, &working_dir)
 }
 
 fn detect_tech_stacks(working_dir: &std::path::Path) -> Vec<String> {

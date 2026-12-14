@@ -10,6 +10,9 @@ pub struct BundleManifest {
     pub bundle: BundleInfo,
     #[serde(default)]
     pub skills: Vec<BundledSkill>,
+    /// Authored task-kit definitions, authenticated by the manifest checksum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub meta_skills: Vec<BundledMetaSkill>,
     #[serde(default)]
     pub dependencies: Vec<BundleDependency>,
     #[serde(default)]
@@ -47,6 +50,33 @@ pub struct BundledSkill {
     pub hash: Option<String>,
     #[serde(default)]
     pub optional: bool,
+}
+
+/// A portable task kit. Keep its authored TOML intact for lossless transport.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BundledMetaSkill {
+    pub id: String,
+    pub definition: String,
+}
+
+impl BundledMetaSkill {
+    pub fn parse(&self) -> Result<crate::meta_skills::MetaSkill> {
+        validate_required("meta_skills.id", &self.id)?;
+        let meta = crate::meta_skills::MetaSkillParser::parse_str(
+            &self.definition,
+            std::path::Path::new("bundle task-kit definition"),
+        )
+        .map_err(|error| {
+            MsError::ValidationFailed(format!("invalid bundled task kit '{}': {error}", self.id))
+        })?;
+        if meta.id != self.id {
+            return Err(MsError::ValidationFailed(format!(
+                "bundled task kit '{}' declares a different id: {}",
+                self.id, meta.id
+            )));
+        }
+        Ok(meta)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,9 +132,9 @@ impl BundleManifest {
             validate_semver_req("bundle.ms_version", ms_version)?;
         }
 
-        if self.skills.is_empty() {
+        if self.skills.is_empty() && self.meta_skills.is_empty() {
             return Err(MsError::ValidationFailed(
-                "skills must include at least one entry".to_string(),
+                "bundle must include at least one skill or task kit".to_string(),
             ));
         }
 
@@ -159,6 +189,17 @@ impl BundleManifest {
                     )));
                 }
             }
+        }
+
+        let mut seen_meta_ids = HashSet::new();
+        for meta in &self.meta_skills {
+            if !seen_meta_ids.insert(&meta.id) {
+                return Err(MsError::ValidationFailed(format!(
+                    "duplicate task-kit id: {}",
+                    meta.id
+                )));
+            }
+            meta.parse()?;
         }
 
         let mut seen_deps = HashSet::new();
@@ -642,6 +683,92 @@ checksum = "sha256:abc123"
         let yaml = manifest.to_yaml_string().unwrap();
         let reparsed = BundleManifest::from_yaml_str(&yaml).unwrap();
         assert_eq!(manifest, reparsed);
+    }
+
+    fn bundled_task_kit() -> BundledMetaSkill {
+        BundledMetaSkill {
+            id: "error-handling".into(),
+            definition: "# Preserve author notes\n[meta_skill]\nid = 'error-handling'\nname = 'Error handling task kit'\ndescription = 'Combine failure and async guidance'\npin_strategy = 'local_installed'\n\n[[slices]]\nskill_id = 'async-patterns'\nslice_ids = ['rule:cancel']\nrequired = true\n\n[[slices.conditions]]\ntype = 'file_exists'\nvalue = 'Cargo.toml'\n".into(),
+        }
+    }
+
+    #[test]
+    fn task_kit_manifests_roundtrip_and_keep_skill_namespaces_separate() {
+        let mut manifest = BundleManifest::from_toml_str(SAMPLE_TOML).unwrap();
+        assert!(manifest.meta_skills.is_empty());
+        assert!(!manifest.to_toml_string().unwrap().contains("meta_skills"));
+        let kit = bundled_task_kit();
+        manifest.meta_skills.push(kit.clone());
+        // An ordinary skill and a task kit can share an ID; callers select kind.
+        manifest.validate().unwrap();
+        let parsed = BundleManifest::from_toml_str(&manifest.to_toml_string().unwrap()).unwrap();
+        assert_eq!(parsed, manifest);
+        assert_eq!(parsed.meta_skills[0].definition, kit.definition);
+        assert_eq!(
+            parsed.meta_skills[0].parse().unwrap().slices[0]
+                .conditions
+                .len(),
+            1
+        );
+        let yaml = BundleManifest::from_yaml_str(&manifest.to_yaml_string().unwrap()).unwrap();
+        assert_eq!(yaml, manifest);
+
+        manifest.skills.clear();
+        manifest.validate().unwrap();
+        manifest.meta_skills.clear();
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn task_kit_validation_rejects_malformed_mismatched_and_duplicate_definitions() {
+        let kit = bundled_task_kit();
+        let mut malformed = kit.clone();
+        malformed.definition = "[meta_skill]\nname = [".into();
+        assert!(
+            malformed
+                .parse()
+                .unwrap_err()
+                .to_string()
+                .contains("error-handling")
+        );
+        let mut mismatched = kit.clone();
+        mismatched.id = "different-kit".into();
+        assert!(
+            mismatched
+                .parse()
+                .unwrap_err()
+                .to_string()
+                .contains("different id")
+        );
+        let mut empty = kit.clone();
+        empty.definition =
+            "[meta_skill]\nid = 'error-handling'\nname = 'Empty'\ndescription = 'No sources'\n"
+                .into();
+        assert!(
+            empty
+                .parse()
+                .unwrap_err()
+                .to_string()
+                .contains("at least one slice")
+        );
+        empty.id = " ".into();
+        assert!(
+            empty
+                .parse()
+                .unwrap_err()
+                .to_string()
+                .contains("meta_skills.id")
+        );
+
+        let mut manifest = BundleManifest::from_toml_str(SAMPLE_TOML).unwrap();
+        manifest.meta_skills = vec![kit.clone(), kit];
+        assert!(
+            manifest
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate task-kit id")
+        );
     }
 
     #[test]

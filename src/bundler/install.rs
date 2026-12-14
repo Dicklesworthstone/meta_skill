@@ -73,6 +73,13 @@ pub fn install_with_options<V: SignatureVerifier>(
     options: &InstallOptions<'_, V>,
 ) -> Result<InstallReport> {
     package.verify()?;
+    // This API only deploys files. Task kits also require canonical source
+    // publication and registry ownership, coordinated by the CLI transaction.
+    if !package.manifest.meta_skills.is_empty() {
+        return Err(MsError::ValidationFailed(
+            "task-kit bundles require coordinated `ms bundle install`; file-only installation cannot publish their definitions".into(),
+        ));
+    }
 
     // Signature verification (enforced by default)
     let signature_verified = if package.manifest.signatures.is_empty() {
@@ -409,6 +416,69 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn file_only_install_rejects_task_kits_before_writing() {
+        let mut manifest = BundleManifest::from_toml_str(
+            r#"
+[bundle]
+id = "task-kit-package"
+name = "Task kit package"
+version = "1.0.0"
+
+[[skills]]
+name = "source"
+path = "skills/by-id/source"
+"#,
+        )
+        .unwrap();
+        manifest
+            .meta_skills
+            .push(crate::bundler::manifest::BundledMetaSkill {
+                id: "team-standards".to_string(),
+                definition: r#"
+[meta_skill]
+id = "team-standards"
+name = "Team standards"
+description = "Portable team standards"
+
+[[slices]]
+skill_id = "source"
+required = true
+"#
+                .to_string(),
+            });
+        let files = HashMap::from([(
+            "source".to_string(),
+            vec![(PathBuf::from("SKILL.md"), b"source content".to_vec())],
+        )]);
+        let package = BundlePackage::build_from_files(manifest, &files).unwrap();
+        let options =
+            InstallOptions::<crate::bundler::manifest::NoopSignatureVerifier>::allow_unsigned();
+
+        for existing in [false, true] {
+            let dir = tempdir().unwrap();
+            let archive_root = dir.path().join("archive");
+            if existing {
+                std::fs::create_dir(&archive_root).unwrap();
+                std::fs::write(archive_root.join("existing.txt"), b"preserved").unwrap();
+            }
+            for selected in [Vec::new(), vec!["source".to_string()]] {
+                let error =
+                    install_with_options(&package, &archive_root, &selected, &options).unwrap_err();
+                assert!(error.to_string().contains("ms bundle install"));
+                if existing {
+                    assert_eq!(
+                        std::fs::read(archive_root.join("existing.txt")).unwrap(),
+                        b"preserved"
+                    );
+                    assert_eq!(std::fs::read_dir(&archive_root).unwrap().count(), 1);
+                } else {
+                    assert!(!archive_root.exists());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn install_unpacks_skill_files() {
         let dir = tempdir().unwrap();
         let skill_dir = dir.path().join("skills/by-id/demo");
@@ -447,6 +517,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![],
             checksum: None,
             signatures: vec![],
@@ -599,6 +670,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![],
             checksum: None,
             // Bundle has signatures - would normally require verification
@@ -654,6 +726,7 @@ mod tests {
                 hash: None,
                 optional: false,
             }],
+            meta_skills: vec![],
             dependencies: vec![],
             checksum: None,
             signatures: vec![BundleSignature {

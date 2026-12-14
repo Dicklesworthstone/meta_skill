@@ -12,7 +12,7 @@ use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
 use crate::error::{MsError, Result};
 use crate::meta_skills::types::{PinPolicy, PinStrategy};
-use crate::meta_skills::{MetaSkill, MetaSkillManager, MetaSkillParser, MetaSkillRegistry};
+use crate::meta_skills::{MetaSkill, MetaSkillManager, MetaSkillParser};
 
 #[derive(Args, Debug)]
 pub struct EditArgs {
@@ -167,8 +167,7 @@ fn open_definition(
     let path = if by_path {
         requested.canonicalize()?
     } else {
-        let mut registry = MetaSkillRegistry::new();
-        registry.load_from_paths(&super::get_meta_skill_paths(ctx))?;
+        let registry = super::load_registry(ctx)?;
         registry.definition_path(target)?
     };
     let directory = path

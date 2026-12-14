@@ -1889,7 +1889,10 @@ pub(crate) fn try_load_meta_skill_in_dir(
 }
 
 pub(super) fn discover_meta_skills(ctx: &AppContext, working_dir: &Path) -> MetaSkillDiscovery {
-    MetaSkillDiscovery::from_paths(&get_meta_skill_paths(&ctx.ms_root, working_dir))
+    MetaSkillDiscovery::from_installation(
+        ctx.git.root(),
+        &get_meta_skill_paths(&ctx.ms_root, working_dir),
+    )
 }
 
 /// Materialize an already-discovered kit through the same path for individual
@@ -2021,7 +2024,7 @@ pub(super) fn record_meta_usage_in_session(
 }
 
 /// Get meta-skill directories
-fn get_meta_skill_paths(ms_root: &Path, working_dir: &Path) -> Vec<PathBuf> {
+pub(super) fn get_meta_skill_paths(ms_root: &Path, working_dir: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
     // Active ms_root meta-skills directory

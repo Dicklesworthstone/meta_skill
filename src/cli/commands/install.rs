@@ -15,6 +15,10 @@ pub struct InstallArgs {
     #[arg(long)]
     pub skills: Vec<String>,
 
+    /// Task kits to install with their required source skills
+    #[arg(long)]
+    pub meta_skills: Vec<String>,
+
     /// Target skill layer (system, global, project, local)
     #[arg(long, default_value = "project")]
     pub layer: String,
@@ -44,6 +48,7 @@ pub fn run(ctx: &AppContext, args: &InstallArgs) -> Result<()> {
     let install = BundleInstallArgs {
         source: args.source.clone(),
         skills: args.skills.clone(),
+        meta_skills: args.meta_skills.clone(),
         layer: args.layer.clone(),
         token: args.token.clone(),
         tag: args.tag.clone(),
