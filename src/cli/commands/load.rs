@@ -1242,6 +1242,89 @@ impl PackSkillsResult {
     }
 }
 
+#[derive(Default)]
+struct PackMetaSkillDiscovery {
+    registry: MetaSkillRegistry,
+    unavailable: HashMap<String, String>,
+    warnings: Vec<String>,
+}
+
+impl PackMetaSkillDiscovery {
+    /// A broken definition must not hide later valid kits or prevent an
+    /// unrelated ordinary skill from being packed. Keep the registry's parser
+    /// and root precedence, but isolate failures to individual files.
+    fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut discovery = Self::default();
+        for path in paths {
+            if matches!(path.try_exists(), Ok(false)) {
+                continue;
+            }
+            for entry in walkdir::WalkDir::new(path)
+                .follow_links(true)
+                .sort_by_file_name()
+            {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        discovery
+                            .warnings
+                            .push(format!("task-kit discovery failed: {error}"));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if !path.is_file()
+                    || path.extension().and_then(|extension| extension.to_str()) != Some("toml")
+                {
+                    continue;
+                }
+                let content = std::fs::read_to_string(path);
+                let loaded = match &content {
+                    Ok(content) if !content.contains("[meta_skill]") => continue,
+                    Ok(content) => crate::meta_skills::MetaSkillParser::parse_str(content, path)
+                        .and_then(|meta| {
+                            let id = meta.id.clone();
+                            discovery.registry.insert(meta)?;
+                            discovery.unavailable.remove(&id);
+                            Ok(())
+                        }),
+                    Err(error) => Err(MsError::InvalidSkill(format!(
+                        "read meta-skill {}: {error}",
+                        path.display()
+                    ))),
+                };
+                if let Err(error) = loaded {
+                    let diagnostic = format!(
+                        "cannot load task-kit definition {}: {error}",
+                        path.display()
+                    );
+                    // A syntactically valid header can identify a rejected
+                    // kit even if its slices or metadata fail validation.
+                    // Never infer an ID from the filename: filenames need not
+                    // match IDs and must not shadow unrelated indexed skills.
+                    if let Some(id) = content
+                        .ok()
+                        .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
+                        .and_then(|doc| {
+                            doc.get("meta_skill")?
+                                .get("id")?
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                        })
+                    {
+                        discovery.unavailable.insert(id, diagnostic.clone());
+                    }
+                    discovery.warnings.push(diagnostic);
+                }
+            }
+        }
+        discovery.warnings.sort();
+        discovery.warnings.dedup();
+        discovery
+    }
+}
+
 /// Plan explicit skills and task kits in caller order under one budget. The
 /// shared load engines keep conditions, pins, contracts, composition, and
 /// prerequisite views identical to individual loads. This operation never
@@ -1264,8 +1347,8 @@ pub(super) fn pack_skills_in_dir(
     // Reject an invalid shared contract before beginning any root planning.
     resolve_contract(ctx, args)?;
     let indexes = build_dependency_indexes(ctx, false)?;
-    let mut meta_skills = MetaSkillRegistry::new();
-    meta_skills.load_from_paths(&get_meta_skill_paths(&ctx.ms_root, working_dir))?;
+    let meta_skills =
+        PackMetaSkillDiscovery::from_paths(&get_meta_skill_paths(&ctx.ms_root, working_dir));
     let mut batch = AutoLoadBatch::default();
     let mut first_requests = HashMap::<(PackedRootKind, String), usize>::new();
     let mut result = PackSkillsResult {
@@ -1286,15 +1369,22 @@ pub(super) fn pack_skills_in_dir(
             duplicate_of: None,
             budget_available: remaining,
             token_estimate: 0,
-            warnings: Vec::new(),
+            warnings: meta_skills.warnings.clone(),
             error: None,
         };
         // Match the single-load lookup order: an exact task-kit ID takes
         // precedence, while an alias may still resolve to an ordinary skill
         // with the same ID. Keep those two identities distinct for deduplication.
-        let meta = meta_skills.get(requested);
+        let unavailable_meta = meta_skills.unavailable.get(requested);
+        let meta = if unavailable_meta.is_none() {
+            meta_skills.registry.get(requested)
+        } else {
+            None
+        };
         let (kind, canonical_id) = if let Some(meta) = meta {
             (PackedRootKind::MetaSkill, meta.id.clone())
+        } else if unavailable_meta.is_some() {
+            (PackedRootKind::MetaSkill, requested.clone())
         } else {
             let reference = match resolve_skill(ctx, requested) {
                 Ok(reference) => reference,
@@ -1304,7 +1394,7 @@ pub(super) fn pack_skills_in_dir(
                     continue;
                 }
             };
-            request.warnings = reference.warnings;
+            request.warnings.extend(reference.warnings);
             (PackedRootKind::Skill, reference.skill.id)
         };
         request.skill_id = Some(canonical_id.clone());
@@ -1320,6 +1410,13 @@ pub(super) fn pack_skills_in_dir(
             continue;
         }
         first_requests.insert(identity, result.requests.len());
+        if meta.is_none()
+            && let Some(error) = unavailable_meta
+        {
+            request.error = Some(error.clone());
+            result.requests.push(request);
+            continue;
+        }
         if remaining == 0 {
             request.status = PackRequestStatus::Skipped;
             request.error = Some("the shared token budget is exhausted".into());

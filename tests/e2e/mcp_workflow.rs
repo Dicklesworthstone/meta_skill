@@ -3279,6 +3279,153 @@ fn test_mcp_pack_mixes_task_kits_and_skills_without_false_dependency_credit() ->
 }
 
 #[test]
+fn test_mcp_pack_keeps_valid_roots_when_other_task_kit_definitions_are_broken() -> Result<()> {
+    use ms::meta_skills::PinStrategy;
+
+    let fixture = setup_mcp_multi_pack_fixture("mcp_pack_broken_kit_discovery")?;
+    write_mcp_pack_kit(
+        &fixture,
+        "working-kit",
+        "pack-shared",
+        PinStrategy::LocalInstalled,
+        Vec::new(),
+    )?;
+    let directory = fixture.ms_root.join("meta-skills");
+    std::fs::write(
+        directory.join("a-invalid-definition.toml"),
+        r#"[meta_skill]
+id = "pack-second"
+name = "Rejected task kit"
+description = "This kit has no instruction slices"
+"#,
+    )?;
+    std::fs::write(
+        directory.join("b-invalid-syntax.toml"),
+        "[meta_skill]\nid = \"broken-syntax-kit\"\nname = [\n",
+    )?;
+    // A failed read cannot supply a reliable kit ID. In particular, its
+    // filename must not shadow the ordinary skill with the same spelling.
+    std::fs::write(directory.join("pack-first.toml"), [0xff, 0xfe])?;
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "pack",
+        json!({"skill_ids": ["pack-first", "working-kit"], "budget_tokens": 4000}),
+    )?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let healthy: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(healthy["status"], "ok");
+    assert_eq!(healthy["skills"][0]["skill_id"], "pack-first");
+    assert_eq!(healthy["skills"][0]["type"], "skill");
+    assert_eq!(healthy["skills"][1]["skill_id"], "working-kit");
+    assert_eq!(healthy["skills"][1]["type"], "meta_skill");
+    let warnings = healthy["requests"][0]["warnings"].to_string();
+    for path in [
+        "a-invalid-definition.toml",
+        "b-invalid-syntax.toml",
+        "pack-first.toml",
+    ] {
+        assert!(warnings.contains(path), "{warnings}");
+    }
+
+    let response = client.call_tool(
+        "pack",
+        json!({
+            "skill_ids": [
+                "pack-second", "pack-second", "broken-syntax-kit", "pack-first", "working-kit"
+            ],
+            "budget_tokens": 4000
+        }),
+    )?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    let partial: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(partial["status"], "partial");
+    // A rejected definition with a readable ID remains a kit failure, even
+    // when an indexed ordinary skill owns the same ID.
+    assert_eq!(partial["requests"][0]["kind"], "meta_skill");
+    assert_eq!(partial["requests"][0]["status"], "error");
+    let rejection = partial["requests"][0]["error"].as_str().unwrap();
+    assert!(
+        rejection.contains("a-invalid-definition.toml"),
+        "{rejection}"
+    );
+    assert!(rejection.contains("at least one slice"), "{rejection}");
+    assert_eq!(partial["requests"][1]["status"], "duplicate");
+    assert_eq!(partial["requests"][1]["duplicate_of"], 0);
+    assert_eq!(partial["requests"][1]["packed_index"], Value::Null);
+    assert_eq!(
+        partial["requests"][1]["error"],
+        partial["requests"][0]["error"]
+    );
+    assert_eq!(partial["requests"][2]["status"], "error");
+    assert!(
+        partial["requests"][2]["warnings"]
+            .to_string()
+            .contains("b-invalid-syntax.toml")
+    );
+    for request in partial["requests"].as_array().unwrap().iter().take(3) {
+        assert_eq!(request["token_estimate"], 0);
+        assert_eq!(request["budget_available"], 4000);
+    }
+    assert_eq!(partial["skills"], healthy["skills"]);
+    assert_eq!(partial["dependencies"], healthy["dependencies"]);
+    assert_eq!(partial["token_estimate"], healthy["token_estimate"]);
+
+    // Preserve root precedence for both successful and rejected definitions:
+    // a project rejection cannot silently reveal an older kit, and a valid
+    // project override can repair an earlier invalid definition.
+    let project = fixture.root.join("kit-overrides");
+    let project_kits = project.join(".ms/meta-skills");
+    std::fs::create_dir_all(&project_kits)?;
+    std::fs::write(
+        project_kits.join("working-kit.toml"),
+        r#"[meta_skill]
+id = "working-kit"
+name = "Rejected project override"
+description = "The newer definition must report its missing slices"
+"#,
+    )?;
+    let mut repaired: ms::meta_skills::MetaSkillDoc = toml::from_str(&std::fs::read_to_string(
+        directory.join("working-kit.toml"),
+    )?)
+    .expect("parse the valid task-kit fixture");
+    repaired.meta_skill.id = "pack-second".into();
+    repaired.meta_skill.name = "Repaired project task kit".into();
+    std::fs::write(
+        project_kits.join("pack-second.toml"),
+        toml::to_string_pretty(&repaired).expect("serialize the repaired project task kit"),
+    )?;
+    let response = client.call_tool(
+        "pack",
+        json!({
+            "skill_ids": ["working-kit", "pack-second"],
+            "budget_tokens": 4000,
+            "cwd": project
+        }),
+    )?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    let overridden: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(overridden["status"], "partial");
+    assert_eq!(overridden["requests"][0]["status"], "error");
+    assert_eq!(overridden["requests"][0]["token_estimate"], 0);
+    assert!(
+        overridden["requests"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("kit-overrides")
+    );
+    assert_eq!(overridden["requests"][1]["status"], "packed");
+    assert_eq!(overridden["requests"][1]["budget_available"], 4000);
+    assert_eq!(overridden["skills"].as_array().unwrap().len(), 1);
+    assert_eq!(overridden["skills"][0]["type"], "meta_skill");
+    assert_eq!(overridden["skills"][0]["skill_id"], "pack-second");
+    assert_eq!(overridden["skills"][0]["name"], "Repaired project task kit");
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_pack_isolates_unavailable_task_kits_and_preserves_the_shared_budget() -> Result<()> {
     use ms::meta_skills::{PinStrategy, SliceCondition};
 
