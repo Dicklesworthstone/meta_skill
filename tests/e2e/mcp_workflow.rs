@@ -2894,10 +2894,34 @@ fn test_mcp_load_discovers_meta_skills_in_each_request_project() -> Result<()> {
             content.len().div_ceil(4) as u64
         );
         assert!(payload["token_estimate"].as_u64().unwrap() <= 2000);
+
+        let packed = client.call_tool(
+            "pack",
+            json!({"skill_ids": ["project-kit"], "cwd": project, "budget_tokens": 2000}),
+        )?;
+        assert!(!packed.tool_is_error(), "{}", packed.raw);
+        let packed: Value = serde_json::from_str(packed.tool_text().unwrap())?;
+        let kit = &packed["skills"][0];
+        for key in [
+            "type",
+            "name",
+            "content",
+            "source_skill_ids",
+            "token_estimate",
+        ] {
+            assert_eq!(kit[key], payload[key], "{directory}: {key}");
+        }
+        // The kit's own document already contains its prerequisite slices.
+        assert_eq!(packed["dependencies"], json!([]));
     }
 
     // Project-local definitions must not leak into later requests without cwd.
     let response = client.call_tool("load", json!({"skill": "project-kit"}))?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    let response = client.call_tool(
+        "pack",
+        json!({"skill_ids": ["project-kit"], "budget_tokens": 2000}),
+    )?;
     assert!(response.tool_is_error(), "{}", response.raw);
     client.kill();
     Ok(())
@@ -3094,6 +3118,361 @@ fn setup_mcp_multi_pack_fixture(scenario: &str) -> Result<E2EFixture> {
     ]);
     fixture.assert_success(&alias, "create explicit pack alias");
     Ok(fixture)
+}
+
+fn write_mcp_pack_kit(
+    fixture: &E2EFixture,
+    id: &str,
+    source: &str,
+    pin_strategy: ms::meta_skills::PinStrategy,
+    conditions: Vec<ms::meta_skills::SliceCondition>,
+) -> Result<()> {
+    use ms::meta_skills::{MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillSliceRef};
+
+    let definition = MetaSkillDoc {
+        meta_skill: MetaSkillHeader {
+            id: id.into(),
+            name: format!("{id} task kit"),
+            description: "Explicitly selected task-kit guidance".into(),
+            pin_strategy,
+            metadata: Default::default(),
+            min_context_tokens: 0,
+            recommended_context_tokens: 2000,
+        },
+        slices: vec![MetaSkillSliceRef {
+            skill_id: source.into(),
+            slice_ids: Vec::new(),
+            level: Some(MetaDisclosureLevel::Deep),
+            priority: 10,
+            required: true,
+            conditions,
+        }],
+    };
+    let directory = fixture.ms_root.join("meta-skills");
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(
+        directory.join(format!("{id}.toml")),
+        toml::to_string_pretty(&definition).expect("serialize task-kit fixture"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn test_mcp_pack_mixes_task_kits_and_skills_without_false_dependency_credit() -> Result<()> {
+    use ms::meta_skills::PinStrategy;
+
+    let fixture = setup_mcp_multi_pack_fixture("mcp_pack_mixed_task_kits")?;
+    // A kit and an ordinary skill may have the same ID. Exact lookup selects
+    // the kit, while the existing alias still selects the indexed skill.
+    write_mcp_pack_kit(
+        &fixture,
+        "pack-first",
+        "pack-shared",
+        PinStrategy::LocalInstalled,
+        Vec::new(),
+    )?;
+    let state_paths = [
+        "suggestion_tracking.json",
+        "cooldowns.json",
+        "contextual_bandit.json",
+        "bandit.json",
+        "pending-feedback.json",
+    ];
+    let before: Vec<_> = state_paths
+        .iter()
+        .map(|path| std::fs::read(fixture.ms_root.join(path)).ok())
+        .collect();
+    let cache_count = || {
+        let db = rusqlite::Connection::open_with_flags(
+            fixture.ms_root.join("ms.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open fixture database");
+        db.query_row("SELECT COUNT(*) FROM resolved_skill_cache", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .expect("count cached resolutions")
+    };
+    let cached_before = cache_count();
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let mut individual = Vec::new();
+    for skill in ["pack-first", "pack-alias"] {
+        let response = client.call_tool(
+            "load",
+            json!({"skill": skill, "pack": 4000, "deps": "full", "no_track": true}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        individual.push(serde_json::from_str::<Value>(
+            response.tool_text().unwrap(),
+        )?);
+    }
+    let budget: u64 = individual
+        .iter()
+        .map(|root| root["token_estimate"].as_u64().unwrap())
+        .sum();
+    let arguments = json!({
+        "skill_ids": ["pack-first", "pack-alias", "pack-first", "pack-alias"],
+        "budget_tokens": budget, "deps": "full"
+    });
+    let response = client.call_tool("pack", arguments.clone())?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let packed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(packed["status"], "ok");
+    assert_eq!(packed["skills"].as_array().unwrap().len(), 2);
+    assert_eq!(packed["skills"][0]["type"], "meta_skill");
+    assert_eq!(packed["skills"][1]["type"], "skill");
+    for (index, loaded) in individual.iter().enumerate() {
+        assert_eq!(packed["skills"][index]["skill_id"], loaded["skill_id"]);
+        assert_eq!(packed["skills"][index]["name"], loaded["name"]);
+        assert_eq!(packed["skills"][index]["content"], loaded["content"]);
+    }
+    assert_eq!(
+        packed["skills"][0]["source_skill_ids"],
+        json!(["pack-shared"])
+    );
+    assert_eq!(
+        packed["skills"][0]["token_estimate"],
+        individual[0]["token_estimate"]
+    );
+    assert_eq!(
+        packed["skills"][1]["token_estimate"],
+        individual[1]["root_token_estimate"]
+    );
+    // A partial kit is not evidence that an ordinary prerequisite view has
+    // already been loaded. The later ordinary root receives and pays for it.
+    assert_eq!(packed["dependencies"], individual[1]["dependencies"]);
+    assert_eq!(packed["dependencies"].as_array().unwrap().len(), 1);
+    assert_eq!(packed["dependencies"][0]["skill_id"], "pack-shared");
+    assert_eq!(packed["requests"][0]["kind"], "meta_skill");
+    assert_eq!(packed["requests"][1]["kind"], "skill");
+    for index in 2..4 {
+        assert_eq!(packed["requests"][index]["status"], "duplicate");
+        assert_eq!(packed["requests"][index]["duplicate_of"], index - 2);
+        assert_eq!(packed["requests"][index]["packed_index"], index - 2);
+        assert_eq!(packed["requests"][index]["token_estimate"], 0);
+    }
+    assert_eq!(packed["token_estimate"], budget);
+    assert_eq!(packed["remaining_tokens"], 0);
+    let repeated = client.call_tool("pack", arguments)?;
+    assert!(!repeated.tool_is_error(), "{}", repeated.raw);
+    assert_eq!(
+        serde_json::from_str::<Value>(repeated.tool_text().unwrap())?,
+        packed
+    );
+    client.kill();
+
+    for (path, before) in state_paths.iter().zip(before) {
+        assert_eq!(
+            std::fs::read(fixture.ms_root.join(path)).ok(),
+            before,
+            "{path}"
+        );
+    }
+    assert_eq!(cache_count(), cached_before);
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    for id in ["pack-first", "pack-shared"] {
+        assert_eq!(db.count_skill_usage(id)?, 0);
+        assert_eq!(db.count_skill_feedback(id)?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn test_mcp_pack_isolates_unavailable_task_kits_and_preserves_the_shared_budget() -> Result<()> {
+    use ms::meta_skills::{PinStrategy, SliceCondition};
+
+    let fixture = setup_mcp_multi_pack_fixture("mcp_pack_kit_failures")?;
+    for (id, pin, conditions) in [
+        ("good-kit", PinStrategy::LocalInstalled, Vec::new()),
+        (
+            "wrong-version-kit",
+            PinStrategy::ExactVersion("999.0.0".into()),
+            Vec::new(),
+        ),
+        (
+            "inactive-kit",
+            PinStrategy::LocalInstalled,
+            vec![SliceCondition::FileExists {
+                value: "not-present.flag".into(),
+            }],
+        ),
+    ] {
+        write_mcp_pack_kit(&fixture, id, "pack-shared", pin, conditions)?;
+    }
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let response = client.call_tool(
+        "pack",
+        json!({
+            "skill_ids": ["wrong-version-kit", "wrong-version-kit", "inactive-kit", "pack-second", "good-kit"],
+            "budget_tokens": 4000, "deps": "full"
+        }),
+    )?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    let partial: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(partial["status"], "partial");
+    assert_eq!(partial["requests"][0]["status"], "error");
+    assert!(
+        partial["requests"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("999.0.0")
+    );
+    assert_eq!(partial["requests"][1]["status"], "duplicate");
+    assert_eq!(partial["requests"][1]["packed_index"], Value::Null);
+    assert_eq!(
+        partial["requests"][1]["error"],
+        partial["requests"][0]["error"]
+    );
+    assert_eq!(partial["requests"][2]["status"], "skipped");
+    assert!(
+        partial["requests"][2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no task-kit instruction slices")
+    );
+    for request in partial["requests"].as_array().unwrap().iter().take(3) {
+        assert_eq!(request["token_estimate"], 0);
+        assert_eq!(request["budget_available"], 4000);
+    }
+    assert_eq!(partial["requests"][3]["status"], "packed");
+    assert_eq!(partial["requests"][3]["budget_available"], 4000);
+    assert_eq!(partial["requests"][4]["status"], "packed");
+    assert_eq!(partial["skills"][0]["skill_id"], "pack-second");
+    assert_eq!(partial["skills"][1]["skill_id"], "good-kit");
+
+    let single = client.call_tool(
+        "pack",
+        json!({"skill_ids": ["good-kit"], "budget_tokens": 2000}),
+    )?;
+    assert!(!single.tool_is_error(), "{}", single.raw);
+    let single: Value = serde_json::from_str(single.tool_text().unwrap())?;
+    let budget = single["token_estimate"].as_u64().unwrap();
+    let exhausted = client.call_tool(
+        "pack",
+        json!({"skill_ids": ["good-kit", "pack-second", "good-kit"], "budget_tokens": budget}),
+    )?;
+    assert!(exhausted.tool_is_error(), "{}", exhausted.raw);
+    let exhausted: Value = serde_json::from_str(exhausted.tool_text().unwrap())?;
+    assert_eq!(exhausted["requests"][1]["status"], "skipped");
+    assert_eq!(exhausted["requests"][1]["budget_available"], 0);
+    assert_eq!(exhausted["requests"][2]["status"], "duplicate");
+    assert_eq!(exhausted["requests"][2]["packed_index"], 0);
+    assert_eq!(exhausted["token_estimate"], budget);
+    assert_eq!(exhausted["skills"], single["skills"]);
+
+    let too_small = client.call_tool(
+        "pack",
+        json!({"skill_ids": ["good-kit"], "budget_tokens": 1}),
+    )?;
+    assert!(too_small.tool_is_error(), "{}", too_small.raw);
+    let too_small: Value = serde_json::from_str(too_small.tool_text().unwrap())?;
+    assert_eq!(too_small["status"], "unavailable");
+    assert_eq!(too_small["token_estimate"], 0);
+    assert_eq!(too_small["skills"], json!([]));
+    assert_eq!(too_small["dependencies"], json!([]));
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_pack_honors_task_kit_contracts_and_request_local_package_versions() -> Result<()> {
+    use ms::meta_skills::PinStrategy;
+
+    let fixture = setup_mcp_scoped_source_fixture("mcp_pack_kit_contracts")?;
+    write_mcp_pack_kit(
+        &fixture,
+        "version-kit",
+        "scoped-source",
+        PinStrategy::LocalInstalled,
+        Vec::new(),
+    )?;
+    let project = fixture.root.join("alpha");
+    let manifest = project.join("package.json");
+    let legacy_manifest = r#"{"dependencies":{"next":"^15.0.0"}}"#;
+    std::fs::write(&manifest, legacy_manifest)?;
+    std::fs::write(
+        fixture.ms_root.join("contracts.json"),
+        serde_json::to_vec_pretty(&json!([{
+            "id": "modern-guidance",
+            "description": "Require the modern source instruction",
+            "required_groups": [],
+            "mandatory_slices": ["scoped-source:modern-guidance"],
+            "max_per_group": 5,
+            "group_weights": null,
+            "tag_weights": null
+        }]))?,
+    )?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let base = json!({
+        "skill_ids": ["version-kit"], "budget_tokens": 2000,
+        "cwd": project, "deps": "full", "max_per_group": 5
+    });
+    for overridden in [false, true, false] {
+        let mut arguments = base.clone();
+        if overridden {
+            arguments["package_versions"] = json!(["next=16.1.0"]);
+            arguments["contract_id"] = json!("modern-guidance");
+        }
+        let response = client.call_tool("pack", arguments)?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let packed: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        let content = packed["skills"][0]["content"].as_str().unwrap();
+        for marker in ["ROOT", "DEPENDENCY"] {
+            assert!(
+                content.contains(&format!("{marker}_ALPHA_GUIDANCE")),
+                "{content}"
+            );
+            assert_eq!(
+                content.contains(&format!("{marker}_MODERN_NEXT")),
+                overridden,
+                "{content}"
+            );
+            assert_eq!(
+                content.contains(&format!("{marker}_LEGACY_NEXT")),
+                !overridden,
+                "{content}"
+            );
+            assert!(!content.contains(&format!("{marker}_SERVER_GUIDANCE")));
+            assert!(!content.contains(&format!("{marker}_BETA_GUIDANCE")));
+        }
+        assert_eq!(packed["token_estimate"], content.len().div_ceil(4));
+        assert_eq!(packed["dependencies"], json!([]));
+    }
+    let mut inactive_contract = base.clone();
+    inactive_contract["contract_id"] = json!("modern-guidance");
+    let response = client.call_tool("pack", inactive_contract)?;
+    assert!(response.tool_is_error(), "{}", response.raw);
+    let rejected: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(rejected["status"], "unavailable");
+    assert_eq!(rejected["token_estimate"], 0);
+    assert!(
+        rejected["requests"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing or inactive")
+    );
+
+    let mut without_dependencies = base;
+    without_dependencies["deps"] = json!("off");
+    let response = client.call_tool("pack", without_dependencies)?;
+    assert!(!response.tool_is_error(), "{}", response.raw);
+    let root_only: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(
+        root_only["skills"][0]["source_skill_ids"],
+        json!(["scoped-source"])
+    );
+    assert!(
+        !root_only["skills"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("DEPENDENCY_")
+    );
+    client.kill();
+    assert_eq!(std::fs::read_to_string(manifest)?, legacy_manifest);
+    Ok(())
 }
 
 #[test]

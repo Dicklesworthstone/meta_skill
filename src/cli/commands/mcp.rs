@@ -565,7 +565,7 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "pack".to_string(),
-            description: "Pack explicit indexed skills in caller order under one total token budget, including shared prerequisite content. Resolves and deduplicates aliases, reports every request's outcome, and never records usage or feedback. Partial results retain their content with isError=true.".to_string(),
+            description: "Pack indexed skills and meta-skill task kits in caller order under one total token budget. Resolves aliases and project-local kits, deduplicates repeated roots, reports every request's outcome, and never records usage or feedback. Kits include prerequisite slices in their content; ordinary skills share separately returned prerequisite views. Partial results retain their content with isError=true.".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -574,7 +574,7 @@ fn define_tools() -> Vec<Tool> {
                         "type": "array",
                         "minItems": 1,
                         "items": {"type": "string", "minLength": 1},
-                        "description": "Indexed skill IDs or aliases, highest priority first. Canonical duplicates are charged once. Meta-skills use the load tool."
+                        "description": "Indexed skill IDs, aliases, or meta-skill task-kit IDs, highest priority first. Repeated canonical roots are charged once. Exact kit IDs take precedence, as with load."
                     },
                     "package_versions": {
                         "type": "array",
@@ -617,7 +617,7 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "enum": ["auto", "full", "off"],
                         "default": "auto",
-                        "description": "Prerequisite disclosure; shared prerequisite views are returned once and counted once"
+                        "description": "Prerequisite disclosure. Ordinary skill roots share prerequisite views; each task kit embeds its own prerequisite slices and is budgeted as a complete document."
                     },
                     "for_ntm": {
                         "type": "boolean",
@@ -2586,8 +2586,9 @@ fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let skills: Vec<_> = packed
         .packed
         .iter()
-        .map(|root| {
-            serde_json::json!({
+        .map(|root| match root {
+            super::load::PackedRoot::Skill(root) => serde_json::json!({
+                "type": "skill",
                 "skill_id": root.skill_id,
                 "name": root.name,
                 "frontmatter": root.disclosed.frontmatter,
@@ -2602,13 +2603,29 @@ fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
                 "references": root.disclosed.references,
                 "assets": root.disclosed.assets,
                 "warnings": root.warnings,
-            })
+            }),
+            super::load::PackedRoot::MetaSkill(meta) => serde_json::json!({
+                "type": "meta_skill",
+                "skill_id": meta.meta_skill_id,
+                "name": meta.meta_skill_name,
+                "content": meta.packed_content,
+                "token_estimate": meta.tokens_used,
+                "slices_included": meta.slices_loaded,
+                "slices_skipped": meta.slices_skipped,
+                "source_skill_ids": meta.source_skill_ids,
+                "rule_exposures": meta.rule_exposures,
+                "warnings": meta.warnings,
+            }),
         })
         .collect();
     let dependencies: Vec<_> = packed
         .packed
         .iter()
-        .flat_map(super::load::LoadResult::dependency_payloads)
+        .filter_map(|root| match root {
+            super::load::PackedRoot::Skill(skill) => Some(skill),
+            super::load::PackedRoot::MetaSkill(_) => None,
+        })
+        .flat_map(|skill| skill.dependency_payloads())
         .collect();
     ToolResult::diagnostic(
         &serde_json::json!({

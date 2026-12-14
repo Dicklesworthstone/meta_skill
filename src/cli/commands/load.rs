@@ -32,7 +32,7 @@ use crate::core::resolution::{
 use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::meta_skills::{
-    ConditionContext, MetaSkillLoadResult, MetaSkillManager, MetaSkillRegistry,
+    ConditionContext, MetaSkill, MetaSkillLoadResult, MetaSkillManager, MetaSkillRegistry,
 };
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::{
@@ -1184,6 +1184,7 @@ pub(crate) fn load_skill_in_dir(
 pub(super) struct PackRequestResult {
     pub requested: String,
     pub skill_id: Option<String>,
+    pub kind: Option<PackedRootKind>,
     pub status: PackRequestStatus,
     pub packed_index: Option<usize>,
     pub duplicate_of: Option<usize>,
@@ -1203,9 +1204,32 @@ pub(super) enum PackRequestStatus {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum PackedRootKind {
+    Skill,
+    MetaSkill,
+}
+
+/// Ordinary skills expose prerequisites separately; a task kit carries its
+/// selected sources and their prerequisite slices in one rendered document.
+pub(super) enum PackedRoot {
+    Skill(Box<LoadResult>),
+    MetaSkill(Box<MetaSkillLoadResultWrapper>),
+}
+
+impl PackedRoot {
+    fn total_token_count(&self) -> usize {
+        match self {
+            Self::Skill(skill) => skill.total_token_count(),
+            Self::MetaSkill(meta) => meta.tokens_used,
+        }
+    }
+}
+
 pub(super) struct PackSkillsResult {
     pub requests: Vec<PackRequestResult>,
-    pub packed: Vec<LoadResult>,
+    pub packed: Vec<PackedRoot>,
     pub budget_tokens: usize,
     pub total_tokens: usize,
 }
@@ -1218,10 +1242,11 @@ impl PackSkillsResult {
     }
 }
 
-/// Plan explicit roots in caller order under one budget. The shared load engine
-/// keeps conditions, contracts, composition, and prerequisite views identical to
-/// individual loads. This operation never records usage, trials, feedback, or
-/// persistent resolution-cache entries, even if a caller passes tracked args.
+/// Plan explicit skills and task kits in caller order under one budget. The
+/// shared load engines keep conditions, pins, contracts, composition, and
+/// prerequisite views identical to individual loads. This operation never
+/// records usage, trials, feedback, or persistent resolution-cache entries,
+/// even if a caller passes tracked args.
 pub(super) fn pack_skills_in_dir(
     ctx: &AppContext,
     args: &LoadArgs,
@@ -1239,8 +1264,10 @@ pub(super) fn pack_skills_in_dir(
     // Reject an invalid shared contract before beginning any root planning.
     resolve_contract(ctx, args)?;
     let indexes = build_dependency_indexes(ctx, false)?;
+    let mut meta_skills = MetaSkillRegistry::new();
+    meta_skills.load_from_paths(&get_meta_skill_paths(&ctx.ms_root, working_dir))?;
     let mut batch = AutoLoadBatch::default();
-    let mut first_requests = HashMap::<String, usize>::new();
+    let mut first_requests = HashMap::<(PackedRootKind, String), usize>::new();
     let mut result = PackSkillsResult {
         requests: Vec::with_capacity(skill_refs.len()),
         packed: Vec::new(),
@@ -1253,6 +1280,7 @@ pub(super) fn pack_skills_in_dir(
         let mut request = PackRequestResult {
             requested: requested.clone(),
             skill_id: None,
+            kind: None,
             status: PackRequestStatus::Error,
             packed_index: None,
             duplicate_of: None,
@@ -1261,18 +1289,28 @@ pub(super) fn pack_skills_in_dir(
             warnings: Vec::new(),
             error: None,
         };
-        let reference = match resolve_skill(ctx, requested) {
-            Ok(reference) => reference,
-            Err(error) => {
-                request.error = Some(error.to_string());
-                result.requests.push(request);
-                continue;
-            }
+        // Match the single-load lookup order: an exact task-kit ID takes
+        // precedence, while an alias may still resolve to an ordinary skill
+        // with the same ID. Keep those two identities distinct for deduplication.
+        let meta = meta_skills.get(requested);
+        let (kind, canonical_id) = if let Some(meta) = meta {
+            (PackedRootKind::MetaSkill, meta.id.clone())
+        } else {
+            let reference = match resolve_skill(ctx, requested) {
+                Ok(reference) => reference,
+                Err(error) => {
+                    request.error = Some(error.to_string());
+                    result.requests.push(request);
+                    continue;
+                }
+            };
+            request.warnings = reference.warnings;
+            (PackedRootKind::Skill, reference.skill.id)
         };
-        let canonical_id = reference.skill.id;
         request.skill_id = Some(canonical_id.clone());
-        request.warnings = reference.warnings;
-        if let Some(&first_index) = first_requests.get(&canonical_id) {
+        request.kind = Some(kind);
+        let identity = (kind, canonical_id);
+        if let Some(&first_index) = first_requests.get(&identity) {
             let first = &result.requests[first_index];
             request.status = PackRequestStatus::Duplicate;
             request.duplicate_of = Some(first_index);
@@ -1281,7 +1319,7 @@ pub(super) fn pack_skills_in_dir(
             result.requests.push(request);
             continue;
         }
-        first_requests.insert(canonical_id, result.requests.len());
+        first_requests.insert(identity, result.requests.len());
         if remaining == 0 {
             request.status = PackRequestStatus::Skipped;
             request.error = Some("the shared token budget is exhausted".into());
@@ -1300,22 +1338,42 @@ pub(super) fn pack_skills_in_dir(
         root_args.complete = false;
         root_args.experiment_id = None;
         root_args.variant_id = None;
-        match load_skill_with_batch(
-            ctx,
-            &root_args,
-            requested,
-            working_dir,
-            Some(&indexes),
-            Some(&batch),
-            None,
-        ) {
+        let loaded = if let Some(meta) = meta {
+            load_meta_skill_in_dir(ctx, &root_args, meta, working_dir)
+                .map(|meta| PackedRoot::MetaSkill(Box::new(meta)))
+        } else {
+            load_skill_with_batch(
+                ctx,
+                &root_args,
+                requested,
+                working_dir,
+                Some(&indexes),
+                Some(&batch),
+                None,
+            )
+            .map(|skill| PackedRoot::Skill(Box::new(skill)))
+        };
+        match loaded {
+            Ok(PackedRoot::MetaSkill(meta)) if meta.slices_loaded == 0 => {
+                request.status = PackRequestStatus::Skipped;
+                request.warnings.extend(meta.warnings);
+                request.error = Some(
+                    "no task-kit instruction slices are applicable and fit the remaining budget"
+                        .into(),
+                );
+            }
             Ok(loaded) => {
                 request.status = PackRequestStatus::Packed;
                 request.packed_index = Some(result.packed.len());
                 request.token_estimate = loaded.total_token_count();
                 result.total_tokens += request.token_estimate;
                 // Only disclosures that actually fit can satisfy later roots.
-                batch.accept(&loaded);
+                // Task kits may select only part of a source, so they must not
+                // masquerade as complete ordinary prerequisite views. Their
+                // embedded prerequisites are charged as part of the kit itself.
+                if let PackedRoot::Skill(skill) = &loaded {
+                    batch.accept(skill);
+                }
                 result.packed.push(loaded);
             }
             Err(error) => request.error = Some(error.to_string()),
@@ -1789,7 +1847,6 @@ pub(crate) fn try_load_meta_skill_in_dir(
     skill_ref: &str,
     working_dir: &Path,
 ) -> Result<Option<MetaSkillLoadResultWrapper>> {
-    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     let mut registry = MetaSkillRegistry::new();
     let meta_skill_paths = get_meta_skill_paths(&ctx.ms_root, working_dir);
 
@@ -1800,10 +1857,22 @@ pub(crate) fn try_load_meta_skill_in_dir(
 
     // Try to find meta-skill by ID
     let meta_skill = match registry.get(skill_ref) {
-        Some(ms) => ms.clone(),
+        Some(ms) => ms,
         None => return Ok(None),
     };
 
+    load_meta_skill_in_dir(ctx, args, meta_skill, working_dir).map(Some)
+}
+
+/// Materialize an already-discovered kit through the same path for individual
+/// loads and shared-budget previews. The caller controls tracking via `args`.
+fn load_meta_skill_in_dir(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    meta_skill: &MetaSkill,
+    working_dir: &Path,
+) -> Result<MetaSkillLoadResultWrapper> {
+    let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     let contract = resolve_contract(ctx, args)?;
 
     // Found a meta-skill, load it
@@ -1825,7 +1894,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
     };
 
     let result =
-        manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;
+        manager.load_with_dependencies(meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = meta_source_skill_ids(&result);
     let (usage_receipts, tracking_warnings) = if !args.no_track && !args.dry_run {
         record_meta_usage_in_session(ctx, &result, working_dir, !args.auto, session_id.as_deref())
@@ -1835,9 +1904,9 @@ pub(crate) fn try_load_meta_skill_in_dir(
     let mut warnings = result.warnings;
     warnings.extend(tracking_warnings);
 
-    Ok(Some(MetaSkillLoadResultWrapper {
+    Ok(MetaSkillLoadResultWrapper {
         meta_skill_id: result.meta_skill_id,
-        meta_skill_name: meta_skill.name,
+        meta_skill_name: meta_skill.name.clone(),
         tokens_used: result.tokens_used,
         slices_loaded: result.slices.len(),
         slices_skipped: result.skipped.len(),
@@ -1846,7 +1915,7 @@ pub(crate) fn try_load_meta_skill_in_dir(
         warnings,
         usage_receipts,
         rule_exposures: result.rule_exposures,
-    }))
+    })
 }
 
 /// Attribute a composed load to the distinct sources that survived packing.
@@ -3196,15 +3265,22 @@ mod tests {
         let usable = dependency_metadata("z-usable", &["foundation"], &["testing-capability"]);
         let foundation = dependency_metadata("foundation", &[], &[]);
         let mut references = reference_index(
-            &["consumer", "a-cyclic", "b-invalid", "z-usable", "foundation"],
+            &[
+                "consumer",
+                "a-cyclic",
+                "b-invalid",
+                "z-usable",
+                "foundation",
+            ],
             &[("unused-alias", "foundation")],
         );
         references
             .unavailable
             .insert("broken".into(), "cyclic skill alias chain".into());
-        references
-            .warnings
-            .insert("unused-alias".into(), vec!["unselected alias warning".into()]);
+        references.warnings.insert(
+            "unused-alias".into(),
+            vec!["unselected alias warning".into()],
+        );
         let indexes = DependencyIndexes::new(
             vec![root.clone(), cyclic, invalid, usable, foundation],
             HashSet::new(),
@@ -3220,7 +3296,11 @@ mod tests {
             .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
             .unwrap();
         assert!(plan.is_ok(), "{plan:?}");
-        let ids: Vec<_> = plan.ordered.iter().map(|item| item.skill_id.as_str()).collect();
+        let ids: Vec<_> = plan
+            .ordered
+            .iter()
+            .map(|item| item.skill_id.as_str())
+            .collect();
         assert_eq!(ids, ["foundation", "z-usable", "consumer"]);
     }
 
@@ -3247,13 +3327,14 @@ mod tests {
         assert!(graph.get_node("a-invalid").is_none());
 
         let exact_root = dependency_metadata("consumer", &["a-invalid"], &[]);
-        let (graph, _) =
-            build_load_dependency_graph("consumer", &exact_root, &indexes).unwrap();
+        let (graph, _) = build_load_dependency_graph("consumer", &exact_root, &indexes).unwrap();
         let error = DependencyResolver::new(&graph)
             .resolve("consumer", DepDisclosure::Full, DependencyLoadMode::Full)
             .unwrap_err();
         assert!(
-            error.to_string().contains("cannot resolve canonical parent"),
+            error
+                .to_string()
+                .contains("cannot resolve canonical parent"),
             "{error}"
         );
     }
@@ -3281,11 +3362,8 @@ mod tests {
 
     #[test]
     fn ordinary_local_capabilities_never_inspect_irrelevant_providers() {
-        let root = dependency_metadata(
-            "consumer",
-            &["testing-capability"],
-            &["testing-capability"],
-        );
+        let root =
+            dependency_metadata("consumer", &["testing-capability"], &["testing-capability"]);
         let invalid = dependency_metadata("invalid", &["broken"], &["testing-capability"]);
         let mut references = reference_index(&["consumer", "invalid"], &[]);
         references
