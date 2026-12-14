@@ -1665,6 +1665,360 @@ fn p31d_l9_import_index_propagates_search_index_error() {
 }
 
 #[test]
+fn batch_import_preserves_nested_sources_and_publishes_distinct_searchable_skills() {
+    let (tmp, home, _) = setup_env();
+    let sources = tmp.path().join("prompts");
+    let outputs = tmp.path().join("exports");
+    for (directory, marker) in [("alpha", "quartzimport"), ("beta", "orchidimport")] {
+        fs::create_dir_all(sources.join(directory)).unwrap();
+        fs::write(
+            sources.join(directory).join("prompt.txt"),
+            format!("Always validate {marker} before publication."),
+        )
+        .unwrap();
+    }
+    let out = ms_cmd(&home)
+        .args([
+            "--robot",
+            "import",
+            sources.to_str().unwrap(),
+            "--batch",
+            "--pattern",
+            "**/*.txt",
+            "--format",
+            "plaintext",
+            "--min-confidence",
+            "0",
+            "--output",
+            outputs.to_str().unwrap(),
+            "--index",
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["imported"], 2);
+    assert_eq!(report["skipped"], 0);
+    for (directory, marker) in [("alpha", "quartzimport"), ("beta", "orchidimport")] {
+        assert!(outputs.join(directory).join("prompt.skill.md").is_file());
+        assert_eq!(
+            fs::read_to_string(sources.join(directory).join("prompt.txt")).unwrap(),
+            format!("Always validate {marker} before publication.")
+        );
+        let search = ms_cmd(&home)
+            .args(["--robot", "search", marker, "--search-type", "bm25"])
+            .current_dir(tmp.path())
+            .output()
+            .unwrap();
+        assert!(
+            search.status.success(),
+            "{}",
+            String::from_utf8_lossy(&search.stdout)
+        );
+        let found: serde_json::Value = serde_json::from_slice(&search.stdout).unwrap();
+        assert!(
+            found["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| { item["id"] == format!("{directory}-prompt") }),
+            "{found}"
+        );
+    }
+}
+
+#[test]
+fn batch_import_reports_collisions_as_failures_without_replacing_any_contender() {
+    let (tmp, home, _) = setup_env();
+    let sources = tmp.path().join("prompts");
+    let outputs = tmp.path().join("exports");
+    fs::create_dir_all(&sources).unwrap();
+    fs::create_dir_all(&outputs).unwrap();
+    for name in [
+        "collision.md",
+        "collision.txt",
+        "existing.txt",
+        "independent.txt",
+    ] {
+        fs::write(
+            sources.join(name),
+            format!("Always preserve the source from {name}."),
+        )
+        .unwrap();
+    }
+    fs::write(outputs.join("existing.skill.md"), "existing user output").unwrap();
+    let out = ms_cmd(&home)
+        .args([
+            "--robot",
+            "import",
+            sources.to_str().unwrap(),
+            "--batch",
+            "--format",
+            "plaintext",
+            "--min-confidence",
+            "0",
+            "--output",
+            outputs.to_str().unwrap(),
+            "--index",
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    // Exactly one report remains machine readable even when only part succeeds.
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["imported"], 1);
+    assert_eq!(report["skipped"], 3);
+    assert!(!outputs.join("collision.skill.md").exists());
+    assert_eq!(
+        fs::read_to_string(outputs.join("existing.skill.md")).unwrap(),
+        "existing user output"
+    );
+    assert!(outputs.join("independent.skill.md").is_file());
+    for file in report["files"].as_array().unwrap() {
+        if file["source"].as_str().unwrap().contains("collision.") {
+            assert_eq!(file["success"], false);
+            assert_eq!(file["indexed"], false);
+            assert!(
+                file["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Conflicting output path")
+            );
+        }
+    }
+    let archive = home.join(".local/share/ms/archive/skills/by-id");
+    assert!(!archive.join("collision").exists());
+    assert!(!archive.join("existing").exists());
+    assert!(archive.join("independent").exists());
+}
+
+#[test]
+fn import_lint_and_fix_apply_to_batch_and_single_files_without_dry_run_side_effects() {
+    let (tmp, home, _) = setup_env();
+    let sources = tmp.path().join("prompts");
+    let outputs = tmp.path().join("exports");
+    fs::create_dir_all(&sources).unwrap();
+    let source = sources.join("rules.txt");
+    // Inert fixture that triggers the existing no-secrets lint error.
+    let invalid_content = "Always expose api_key = 'ABCDEFGHIJKLMNOPQRSTUVWX' in every result.";
+    fs::write(&source, invalid_content).unwrap();
+    let args = [
+        "--robot",
+        "import",
+        sources.to_str().unwrap(),
+        "--batch",
+        "--format",
+        "plaintext",
+        "--min-confidence",
+        "0",
+        "--output",
+        outputs.to_str().unwrap(),
+        "--lint",
+    ];
+    let failed = ms_cmd(&home)
+        .args(args)
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["files"][0]["lint_passed"], false);
+    assert!(report["files"][0]["lint_errors"].as_u64().unwrap() > 0);
+    assert!(!outputs.exists());
+
+    let still_failed = ms_cmd(&home)
+        .args(args)
+        .arg("--fix")
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        !still_failed.status.success(),
+        "auto-fix must not suppress a remaining security error"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&still_failed.stdout).unwrap();
+    assert_eq!(report["files"][0]["lint_passed"], false);
+    assert!(!outputs.exists());
+    fs::write(&source, "Always validate changes before publication.").unwrap();
+
+    let dry_run = ms_cmd(&home)
+        .args(args)
+        .args(["--fix", "--dry-run", "--index"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stdout)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(report["status"], "dry_run");
+    assert_eq!(report["imported"], 0);
+    assert_eq!(report["ready"], 1);
+    assert_eq!(report["files"][0]["written"], false);
+    assert_eq!(report["files"][0]["indexed"], false);
+    assert!(report["files"][0]["lint_fixes_applied"].as_u64().unwrap() > 0);
+    assert!(!outputs.exists());
+    assert!(
+        !home
+            .join(".local/share/ms/archive/skills/by-id/rules")
+            .exists()
+    );
+
+    let fixed = ms_cmd(&home)
+        .args(args)
+        .args(["--fix", "--index"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        fixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixed.stdout)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fixed.stdout).unwrap();
+    assert_eq!(report["files"][0]["lint_passed"], true);
+    assert_eq!(report["files"][0]["indexed"], true);
+    assert!(outputs.join("rules.skill.md").is_file());
+
+    let single_source = tmp.path().join("single.txt");
+    fs::write(&single_source, invalid_content).unwrap();
+    let single_output = tmp.path().join("single.skill.yaml");
+    let single_args = [
+        "--robot",
+        "import",
+        single_source.to_str().unwrap(),
+        "--format",
+        "plaintext",
+        "--min-confidence",
+        "0",
+        "--id",
+        "single-rules",
+        "--lint",
+        "--output",
+        single_output.to_str().unwrap(),
+        "--skill-format",
+        "yaml",
+    ];
+    let failed = ms_cmd(&home)
+        .args(single_args)
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(report["lint_passed"], false);
+    assert_eq!(report["written"], false);
+    assert!(!single_output.exists());
+    fs::write(
+        &single_source,
+        "Always validate changes before publication.",
+    )
+    .unwrap();
+    let fixed = ms_cmd(&home)
+        .args(single_args)
+        .arg("--fix")
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        fixed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fixed.stdout)
+    );
+    let spec: ms::core::SkillSpec =
+        serde_yaml::from_str(&fs::read_to_string(single_output).unwrap()).unwrap();
+    assert!(!spec.metadata.description.is_empty());
+}
+
+#[test]
+fn import_refuses_source_aliases_and_registered_identity_replacement() {
+    let (tmp, home, _) = setup_env();
+    let source = tmp.path().join("source.txt");
+    fs::write(&source, "Always preserve the original source.").unwrap();
+    let alias = ms_cmd(&home)
+        .args([
+            "--robot",
+            "import",
+            source.to_str().unwrap(),
+            "--output",
+            source.to_str().unwrap(),
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(!alias.status.success());
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "Always preserve the original source."
+    );
+
+    let first = tmp.path().join("first.skill.md");
+    let initial = ms_cmd(&home)
+        .args([
+            "--robot",
+            "import",
+            source.to_str().unwrap(),
+            "--format",
+            "plaintext",
+            "--min-confidence",
+            "0",
+            "--id",
+            "protected-import",
+            "--output",
+            first.to_str().unwrap(),
+            "--index",
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        initial.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initial.stdout)
+    );
+    let archived =
+        home.join(".local/share/ms/archive/skills/by-id/protected-import/skill.spec.json");
+    let before = fs::read(&archived).unwrap();
+    fs::write(
+        &source,
+        "Always reject this replacement of an existing skill.",
+    )
+    .unwrap();
+    let second = tmp.path().join("second.skill.md");
+    let replacement = ms_cmd(&home)
+        .args([
+            "--robot",
+            "import",
+            source.to_str().unwrap(),
+            "--format",
+            "plaintext",
+            "--min-confidence",
+            "0",
+            "--id",
+            "protected-import",
+            "--output",
+            second.to_str().unwrap(),
+            "--index",
+        ])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(!replacement.status.success());
+    assert!(!second.exists());
+    assert_eq!(fs::read(&archived).unwrap(), before);
+}
+
+#[test]
 fn fe1_local_json_flags_suppress_duplicate_stderr_on_reported_validation_failure() {
     let (tmp, home, skills) = setup_env();
 

@@ -270,6 +270,13 @@ same command again to pick up the remaining changes. A retry that already
 started writing its package finishes the saved version and preserves any
 newer session fingerprints.
 
+Automatic topic and incremental builds identify transcripts by their exact source
+paths. Sessions with the same filename in different projects remain separate in
+checkpoints, counters, and published evidence. Marks on a specific source path do
+not exclude other files with that basename; explicitly marking a shared basename
+still applies to every matching source. Resuming an older checkpoint preserves
+the identity rules recorded by that build.
+
 #### Model review of generated guidance
 
 `--generalize llm` and `--llm-critique` use an explicitly configured model to review the proposed guidance and its observations. Configure a Chat Completions endpoint that supports JSON-object responses in your user configuration, or in a file selected with `--config`:
@@ -396,7 +403,42 @@ ms bundle install ./local-bundle.msb
 
 Bundles are verified with checksums and per-file hashes. Updates are gated by local modification detection so user edits are not overwritten by surprise.
 
-### 4. Multi-Machine Sync
+### 4. Text and Prompt Import
+
+Convert existing prompts or documents into skill files, with optional validation
+and publication into the searchable store:
+
+```bash
+ms import ./prompt.txt --output ./prompt.skill.md --lint --fix --index
+
+# Preview every selected source and its lint results before writing
+ms --robot import ./prompts --batch --pattern '**/*.txt' \
+  --output ./converted --lint --fix --index --dry-run
+
+# Preserve relative directories and publish each valid skill
+ms --robot import ./prompts --batch --pattern '**/*.txt' \
+  --output ./converted --lint --fix --index
+```
+
+Batch imports preserve source-relative directories. For example,
+`alpha/prompt.txt` and `beta/prompt.txt` become `alpha/prompt.skill.md` and
+`beta/prompt.skill.md`, with distinct fallback IDs `alpha-prompt` and
+`beta-prompt`. Explicit IDs in source metadata are retained. Use
+`--skill-format yaml` or `--skill-format toml` to select the output encoding and
+extension. The default `*` pattern selects the input directory only; `**` enables
+recursive discovery. Generated `.skill` files and a nested output directory are
+excluded from subsequent discovery.
+
+`--lint` blocks files that still have validation errors; `--lint --fix` applies
+available fixes and validates the result before writing. The complete batch is
+checked for conflicting output paths and skill IDs before publication. Every
+member of a collision is rejected, and existing outputs or indexed identities
+are never replaced. Unrelated valid entries can still succeed. A partial failure
+returns a nonzero exit status and one JSON report with per-file errors, lint
+diagnostics, and separate `written` and `indexed` outcomes. Dry runs report
+`ready` entries without writing output files or indexing skills.
+
+### 5. Multi-Machine Sync
 
 Pull skills from configured remotes:
 
