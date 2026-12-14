@@ -262,6 +262,9 @@ fn is_safe_relative_path(path_str: &str) -> bool {
 pub struct MetaSkillManager<'a> {
     ctx: &'a AppContext,
     package_versions: &'a [PackageVersion],
+    /// Automatic discovery may choose only these canonical sources. Explicit
+    /// manual compositions keep the unrestricted default.
+    allowed_sources: Option<&'a HashSet<String>>,
 }
 
 impl<'a> MetaSkillManager<'a> {
@@ -270,6 +273,7 @@ impl<'a> MetaSkillManager<'a> {
         Self {
             ctx,
             package_versions: &[],
+            allowed_sources: None,
         }
     }
 
@@ -277,6 +281,17 @@ impl<'a> MetaSkillManager<'a> {
     pub(crate) const fn with_package_versions(mut self, versions: &'a [PackageVersion]) -> Self {
         self.package_versions = versions;
         self
+    }
+
+    #[must_use]
+    pub(crate) const fn with_allowed_sources(mut self, sources: &'a HashSet<String>) -> Self {
+        self.allowed_sources = Some(sources);
+        self
+    }
+
+    fn source_allowed(&self, id: &str) -> bool {
+        self.allowed_sources
+            .is_none_or(|sources| sources.contains(id))
     }
 
     /// Load a meta-skill and resolve all slices.
@@ -301,12 +316,13 @@ impl<'a> MetaSkillManager<'a> {
         let previously_loaded: HashSet<_> = condition_ctx
             .loaded_slices
             .iter()
-            .map(|(source, slice)| {
+            .filter_map(|(source, slice)| {
                 let canonical = resolve_skill_reference(&self.ctx.db, source)
                     .ok()
                     .flatten()
                     .map_or_else(|| source.clone(), |resolved| resolved.skill.id);
-                (canonical, slice.clone())
+                self.source_allowed(&canonical)
+                    .then(|| (canonical, slice.clone()))
             })
             .collect();
         let condition_ctx = &ConditionContext {
@@ -694,6 +710,12 @@ impl<'a> MetaSkillManager<'a> {
             return Err(MsError::ValidationFailed(format!(
                 "source '{}' is deprecated without an active replacement",
                 reference.skill_id
+            )));
+        }
+        if !self.source_allowed(&resolved.skill.id) {
+            return Err(MsError::ValidationFailed(format!(
+                "source '{}' is unavailable for automatic disclosure",
+                resolved.skill.id
             )));
         }
         canonical.skill_id = resolved.skill.id;
@@ -1526,6 +1548,15 @@ impl<'a> MetaSkillManager<'a> {
                     unavailable.insert(reference, error.to_string());
                 }
             }
+        }
+        // Keep excluded IDs, aliases and effective capabilities in the catalog's
+        // knowledge. Removing them could turn an exact unavailable reference
+        // into a different capability provider or a PATH binary. Exclude them
+        // from viable plans before choosing among alternate providers instead.
+        for id in cache.keys().filter(|id| !self.source_allowed(id)) {
+            unavailable
+                .entry(id.clone())
+                .or_insert_with(|| "source is unavailable for automatic disclosure".into());
         }
         let mut catalog = DependencyCatalog::new(cache, known, unavailable, references);
         catalog.warnings = warnings;
@@ -3076,6 +3107,62 @@ mod tests {
             key: (skill.into(), slice.into()),
             prerequisites: Vec::new(),
             required,
+        }
+    }
+
+    #[test]
+    fn meta_automatic_catalog_retries_capabilities_without_reinterpreting_exact_names() {
+        let specs: HashMap<_, _> = [
+            prerequisite_spec("consumer", &["runtime"], &[]),
+            prerequisite_spec("exact-consumer", &["a-hidden"], &[]),
+            prerequisite_spec("alias-consumer", &["hidden-alias"], &[]),
+            prerequisite_spec("a-hidden", &[], &["runtime"]),
+            prerequisite_spec("z-usable", &[], &["runtime", "a-hidden", "hidden-alias"]),
+        ]
+        .into_iter()
+        .map(|spec| (spec.metadata.id.clone(), spec))
+        .collect();
+        let references = HashMap::from([("hidden-alias".into(), "a-hidden".into())]);
+        let automatic = DependencyCatalog::new(
+            &specs,
+            HashSet::new(),
+            HashMap::from([(
+                "a-hidden".into(),
+                "excluded from automatic disclosure".into(),
+            )]),
+            references.clone(),
+        );
+        let conditions = ConditionContext {
+            working_dir: Path::new("."),
+            tech_stacks: &[],
+            loaded_slices: &HashSet::new(),
+        };
+        let context = PrerequisiteContext {
+            package_versions: &[],
+            specs: &specs,
+            catalog: &automatic,
+            conditions: &conditions,
+            mode: DependencyLoadMode::Auto,
+            pins: &SourcePins::default(),
+        };
+        let selected = context.resolve("consumer", &HashMap::new()).unwrap();
+        assert_eq!(selected.providers["runtime"], "z-usable");
+        assert_eq!(selected.ordered, ["z-usable", "consumer"]);
+        for source in ["exact-consumer", "alias-consumer"] {
+            assert!(
+                context.resolve(source, &HashMap::new()).is_err(),
+                "{source}"
+            );
+        }
+        let manual = DependencyCatalog::new(&specs, HashSet::new(), HashMap::new(), references);
+        let context = PrerequisiteContext {
+            catalog: &manual,
+            ..context
+        };
+        for source in ["consumer", "exact-consumer", "alias-consumer"] {
+            let selected = context.resolve(source, &HashMap::new()).unwrap();
+            assert_eq!(selected.ordered, ["a-hidden", source]);
+            assert!(!selected.selections.contains_key("z-usable"));
         }
     }
 

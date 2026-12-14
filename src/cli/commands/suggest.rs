@@ -20,7 +20,7 @@ use crate::core::SkillMetadata;
 use crate::core::requirements::SkillRequirementReport;
 use crate::error::{MsError, Result};
 use crate::meta_skills::MetaSkill;
-use crate::meta_skills::swarm::{PackObjective, SwarmContext, plan_swarm_packs};
+use crate::meta_skills::swarm::{PackObjective, SwarmContext, plan_swarm_packs_with_eligibility};
 use crate::search::hybrid::{TaskMatch, weight_task_matches};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
@@ -412,13 +412,29 @@ pub(crate) fn recommend(
         let mut result =
             build_recommendation(ctx, args, fingerprint, &[], &[], &[], &collected_context);
         if let Some(swarm) = &swarm {
-            attach_swarm_plan(ctx, &mut result, swarm, &collected_context, &[])?;
+            attach_swarm_plan(
+                ctx,
+                &mut result,
+                swarm,
+                &collected_context,
+                &[],
+                &HashSet::new(),
+            )?;
         }
         return Ok(result);
     }
     let favorites = preference_ids(ctx, "favorite")?;
     let hidden = preference_ids(ctx, "hidden")?;
     let catalog = super::load::prepare_requirement_catalog(ctx, all_skills, &hidden)?;
+    let swarm_allowed_sources = if swarm.is_some() {
+        catalog
+            .eligible_metadata()
+            .into_iter()
+            .map(|metadata| metadata.id)
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let all_skills = &catalog.skills;
     let requirement_reports = &catalog.reports;
     let mut scoring_context = suggestion_context(&collected_context, &capture, &user_history);
@@ -740,7 +756,14 @@ pub(crate) fn recommend(
             .chain(&discovery_suggestions)
             .map(|suggestion| (suggestion.skill_id.clone(), suggestion.score))
             .collect();
-        attach_swarm_plan(ctx, &mut result, swarm, &collected_context, &sources)?;
+        attach_swarm_plan(
+            ctx,
+            &mut result,
+            swarm,
+            &collected_context,
+            &sources,
+            &swarm_allowed_sources,
+        )?;
         return Ok(result);
     }
 
@@ -930,18 +953,20 @@ fn attach_swarm_plan(
     swarm: &SwarmContext,
     context: &CollectedContext,
     sources: &[(String, f32)],
+    allowed_sources: &HashSet<String>,
 ) -> Result<()> {
     let stacks: Vec<_> = context
         .detected_projects
         .iter()
         .map(|project| project.project_type.name().to_string())
         .collect();
-    result.output.swarm_plan = Some(plan_swarm_packs(
+    result.output.swarm_plan = Some(plan_swarm_packs_with_eligibility(
         ctx,
         sources,
         swarm,
         &context.cwd,
         &stacks,
+        Some(allowed_sources),
     )?);
     Ok(())
 }

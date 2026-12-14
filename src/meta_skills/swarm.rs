@@ -215,6 +215,19 @@ pub fn plan_swarm_packs(
     working_dir: &Path,
     tech_stacks: &[String],
 ) -> Result<SwarmPlan> {
+    plan_swarm_packs_with_eligibility(ctx, sources, context, working_dir, tech_stacks, None)
+}
+
+/// Automatic suggestions constrain both assigned roots and every prerequisite.
+/// Explicit callers retain the unrestricted public planning entry point.
+pub(crate) fn plan_swarm_packs_with_eligibility(
+    ctx: &AppContext,
+    sources: &[(String, f32)],
+    context: &SwarmContext,
+    working_dir: &Path,
+    tech_stacks: &[String],
+    allowed_sources: Option<&HashSet<String>>,
+) -> Result<SwarmPlan> {
     context.validate()?;
     let loaded_slices = HashSet::new();
     let conditions = ConditionContext {
@@ -222,7 +235,10 @@ pub fn plan_swarm_packs(
         tech_stacks,
         loaded_slices: &loaded_slices,
     };
-    let manager = MetaSkillManager::new(ctx);
+    let mut manager = MetaSkillManager::new(ctx);
+    if let Some(sources) = allowed_sources {
+        manager = manager.with_allowed_sources(sources);
+    }
     let mut catalog = resolve_catalog(ctx, &manager, sources, context, &conditions)?;
     let mut agents: Vec<_> = (0..context.agent_count)
         .map(|index| Allocation {

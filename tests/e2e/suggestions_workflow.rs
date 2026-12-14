@@ -48,6 +48,328 @@ fn write_suggestion_task_kit(
     Ok(())
 }
 
+fn automatic_task_kit_fixture(name: &str) -> Result<E2EFixture> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new(name);
+    let init = fixture.init();
+    fixture.assert_success(&init, "initialize automatic composition fixture");
+    for (id, requires, provides, tag, guidance) in [
+        (
+            "consumer",
+            "shared-runtime",
+            "",
+            "automatic-consumer",
+            "CONSUMER_COMPLETE_GUIDANCE",
+        ),
+        (
+            "a-hidden",
+            "",
+            "shared-runtime",
+            "provider",
+            "HIDDEN_PROVIDER_ONLY",
+        ),
+        (
+            "z-usable",
+            "",
+            "shared-runtime, a-hidden, hidden-alias",
+            "provider",
+            "VISIBLE_PROVIDER_GUIDANCE",
+        ),
+        (
+            "exact-consumer",
+            "a-hidden",
+            "",
+            "exact-consumer",
+            "EXACT_CONSUMER_GUIDANCE",
+        ),
+        (
+            "alias-consumer",
+            "hidden-alias",
+            "",
+            "alias-consumer",
+            "ALIAS_CONSUMER_GUIDANCE",
+        ),
+    ] {
+        fixture.create_skill(id, &format!(
+            "---\nid: {id}\nname: {id}\ndescription: Runtime selection fixture\nrequires: [{requires}]\nprovides: [{provides}]\ntags: [{tag}]\n---\n\n# {id}\n\n## Rules\n\n- {guidance}.\n"
+        ))?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index alternate capability providers");
+    let alias = fixture.run_ms(&[
+        "--robot",
+        "alias",
+        "add",
+        "hidden-alias",
+        "--target",
+        "a-hidden",
+    ]);
+    fixture.assert_success(&alias, "alias the excluded canonical source");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("a-hidden", "hidden")?;
+    drop(db);
+    let directory = fixture.ms_root.join("meta-skills");
+    let mut kit = suggestion_task_kit("automatic-kit", &["consumer", "hidden-alias"]);
+    kit.slices[1].required = false;
+    write_suggestion_task_kit(&directory, &kit)?;
+    for (id, source) in [
+        ("exact-kit", "exact-consumer"),
+        ("alias-kit", "alias-consumer"),
+        ("hidden-kit", "hidden-alias"),
+    ] {
+        write_suggestion_task_kit(&directory, &suggestion_task_kit(id, &[source]))?;
+    }
+    Ok(fixture)
+}
+
+#[test]
+fn task_kit_automatic_resolution_chooses_available_providers_before_packing() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = automatic_task_kit_fixture("automatic_task_kit_providers")?;
+    let preview = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "task-kit-fixture",
+        "--query",
+        "automatic-kit",
+        "--no-bandit",
+        "--pack",
+        "2000",
+        "--limit",
+        "10",
+    ]);
+    fixture.assert_success(&preview, "pack a kit using the eligible alternate provider");
+    let preview = preview.json();
+    let suggestions = preview["suggestions"].as_array().unwrap();
+    assert_eq!(suggestions.len(), 1, "{preview}");
+    assert_eq!(suggestions[0]["skill_id"], "automatic-kit");
+    assert_eq!(
+        suggestions[0]["source_skill_ids"],
+        serde_json::json!(["consumer", "z-usable"])
+    );
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["consumer", "a-hidden", "z-usable"] {
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            0,
+            "previews must not record loads"
+        );
+    }
+    drop(db);
+
+    let manual = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "automatic-kit",
+        "--kind",
+        "meta-skill",
+        "--pack",
+        "2000",
+        "--no-track",
+    ]);
+    fixture.assert_success(
+        &manual,
+        "explicit compositions retain manual source selection",
+    );
+    assert!(
+        manual.stdout.contains("HIDDEN_PROVIDER_ONLY"),
+        "{}",
+        manual.stdout
+    );
+    assert!(
+        !manual.stdout.contains("VISIBLE_PROVIDER_GUIDANCE"),
+        "{}",
+        manual.stdout
+    );
+
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "task-kit-fixture",
+        "--query",
+        "automatic-kit",
+        "--no-bandit",
+        "--load",
+        "--top",
+        "1",
+        "--limit",
+        "1",
+        "--budget",
+        "2000",
+        "--session",
+        "eligible-kit-agent",
+    ]);
+    fixture.assert_success(&loaded, "automatically load the available kit closure");
+    let loaded = loaded.json();
+    let roots = loaded["loaded_skills"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "{loaded}");
+    let root = &roots[0];
+    assert_eq!(root["kind"], "meta_skill");
+    assert_eq!(
+        root["source_skill_ids"],
+        serde_json::json!(["consumer", "z-usable"])
+    );
+    let content = root["content"].as_str().unwrap();
+    assert!(content.contains("CONSUMER_COMPLETE_GUIDANCE"));
+    assert!(content.contains("VISIBLE_PROVIDER_GUIDANCE"));
+    assert!(!content.contains("HIDDEN_PROVIDER_ONLY"));
+    assert_eq!(root["token_count"], suggestions[0]["packed_token_estimate"]);
+    let receipts = root["usage_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    for receipt in receipts {
+        assert_ne!(receipt["skill_id"], "a-hidden");
+        assert_eq!(receipt["session_id"], "eligible-kit-agent");
+        assert!(receipt["usage_id"].is_string());
+    }
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("consumer")?, 1);
+    assert_eq!(db.count_skill_usage("z-usable")?, 1);
+    assert_eq!(db.count_skill_usage("a-hidden")?, 0);
+    assert_eq!(db.count_skill_usage("automatic-kit")?, 0);
+    Ok(())
+}
+
+#[test]
+fn task_kit_automatic_resolution_preserves_exact_hidden_references() -> Result<()> {
+    let mut fixture = automatic_task_kit_fixture("automatic_task_kit_exact_references")?;
+    for id in ["exact-kit", "alias-kit", "hidden-kit"] {
+        let preview = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--domain",
+            "task-kit-fixture",
+            "--query",
+            id,
+            "--no-bandit",
+            "--pack",
+            "2000",
+            "--limit",
+            "10",
+        ]);
+        fixture.assert_success(
+            &preview,
+            "excluded exact IDs and aliases remain unavailable",
+        );
+        let preview = preview.json();
+        assert!(
+            preview["suggestions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| item["skill_id"] != id),
+            "{preview}"
+        );
+        let manual = fixture.run_ms(&[
+            "--robot",
+            "load",
+            id,
+            "--kind",
+            "meta-skill",
+            "--pack",
+            "2000",
+            "--no-track",
+        ]);
+        fixture.assert_success(
+            &manual,
+            "explicit requests may still name the hidden source",
+        );
+        assert!(
+            manual.stdout.contains("HIDDEN_PROVIDER_ONLY"),
+            "{}",
+            manual.stdout
+        );
+        assert!(
+            !manual.stdout.contains("VISIBLE_PROVIDER_GUIDANCE"),
+            "{}",
+            manual.stdout
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn swarm_suggestions_resolve_prerequisites_only_from_eligible_sources() -> Result<()> {
+    use ms::storage::sqlite::Database;
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = automatic_task_kit_fixture("swarm_eligible_providers")?;
+    let state_paths = [
+        FeedbackCollector::default_path(&fixture.ms_root),
+        fixture.ms_root.join("cooldowns.json"),
+        fixture.ms_root.join("bandit.json"),
+        fixture.ms_root.join("contextual_bandit.json"),
+    ];
+    let snapshot = || {
+        state_paths
+            .iter()
+            .map(|path| std::fs::read(path).ok())
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let output = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--for-ntm",
+        "--agents",
+        "2",
+        "--domain",
+        "automatic-consumer",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--budget",
+        "2000",
+        "--max-per-group",
+        "8",
+    ]);
+    fixture.assert_success(
+        &output,
+        "plan useful agent packs with the eligible alternate",
+    );
+    let output = output.json();
+    assert_eq!(
+        output["suggestions"].as_array().unwrap().len(),
+        1,
+        "{output}"
+    );
+    let agents = output["swarm_plan"]["agents"].as_array().unwrap();
+    assert!(
+        agents.iter().any(|agent| agent["content"]
+            .as_str()
+            .unwrap()
+            .contains("CONSUMER_COMPLETE_GUIDANCE")),
+        "{output}"
+    );
+    for agent in agents {
+        let content = agent["content"].as_str().unwrap();
+        assert!(!content.contains("HIDDEN_PROVIDER_ONLY"), "{agent}");
+        if content.contains("CONSUMER_COMPLETE_GUIDANCE") {
+            assert!(content.contains("VISIBLE_PROVIDER_GUIDANCE"), "{agent}");
+        }
+        assert!(
+            agent["slices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|slice| slice["skill_id"] != "a-hidden"),
+            "{agent}"
+        );
+    }
+    assert_eq!(
+        snapshot(),
+        before,
+        "swarm planning must preserve learning state"
+    );
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in ["consumer", "a-hidden", "z-usable"] {
+        assert_eq!(db.count_skill_usage(id)?, 0);
+    }
+    Ok(())
+}
+
 #[test]
 fn task_kit_suggestions_find_unindexed_compositions_and_load_source_receipts() -> Result<()> {
     use ms::storage::sqlite::Database;

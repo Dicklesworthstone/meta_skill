@@ -1903,8 +1903,19 @@ pub(super) fn load_meta_skill_in_dir(
     let session_id = crate::suggestions::tracking::resolve_session_id(args.session.as_deref())?;
     let contract = resolve_contract(ctx, args)?;
 
-    // Found a meta-skill, load it
-    let manager = MetaSkillManager::new(ctx).with_package_versions(&args.package_versions);
+    // Eligibility must constrain provider selection, not merely reject a
+    // completed pack that chose a hidden provider ahead of a usable alternate.
+    let allowed_sources = args
+        .auto
+        .then(|| {
+            build_dependency_indexes(ctx, true)
+                .map(|indexes| indexes.skills.into_keys().collect::<HashSet<_>>())
+        })
+        .transpose()?;
+    let mut manager = MetaSkillManager::new(ctx).with_package_versions(&args.package_versions);
+    if let Some(sources) = &allowed_sources {
+        manager = manager.with_allowed_sources(sources);
+    }
     let tech_stacks = detect_tech_stacks(working_dir);
 
     let condition_ctx = ConditionContext {
@@ -1924,10 +1935,9 @@ pub(super) fn load_meta_skill_in_dir(
     let result =
         manager.load_with_dependencies(meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = meta_source_skill_ids(&result);
-    if args.auto {
-        let eligible = build_dependency_indexes(ctx, true)?;
+    if let Some(eligible) = &allowed_sources {
         for source in &source_skill_ids {
-            if !eligible.skills.contains_key(source) {
+            if !eligible.contains(source) {
                 return Err(MsError::ValidationFailed(format!(
                     "cannot automatically load task kit '{}': source '{}' is hidden, deprecated, or has unmet requirements",
                     meta_skill.id, source
