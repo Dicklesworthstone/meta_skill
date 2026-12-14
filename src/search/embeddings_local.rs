@@ -1,80 +1,27 @@
-//! Local ML embedder (ONNX runtime)
+//! Deterministic subword embeddings.
 //!
-//! This module provides local ML-based embeddings using ONNX runtime.
-//! Currently a placeholder - requires `ort` crate to be implemented.
-//!
-//! ## Future Implementation
-//!
-//! When implemented, this will:
-//! - Load ONNX models (e.g., all-MiniLM-L6-v2)
-//! - Tokenize input using `HuggingFace` tokenizers
-//! - Run inference locally without network access
-//! - Provide higher quality embeddings than hash-based
-//!
-//! ## Configuration
-//!
-//! ```toml
-//! [search]
-//! embedding_backend = "local"
-//! model_path = "~/.cache/ms/models/all-MiniLM-L6-v2.onnx"
-//! ```
-//!
-//! ## Dependencies Required
-//!
-//! To implement this backend, add to Cargo.toml:
-//! ```toml
-//! ort = { version = "2.0", features = ["download-binaries"] }
-//! tokenizers = "0.15"
-//! ```
+//! This backend hashes character 3/4-grams and word 1/2-grams. It does not
+//! load a trained model or perform ONNX inference. Select it explicitly with
+//! `search.embedding_backend = "subword"`; the reserved `local` selection
+//! reports that model inference is unavailable instead of substituting vectors.
 
-use crate::error::{MsError, Result};
+use crate::error::Result;
 use crate::search::embeddings::{Embedder, accumulate_embedding, l2_normalize, tokenize};
 
-/// Local subword and ONNX-ready embedder.
-///
-/// Provides morphology-aware local embeddings combining character 3-grams,
-/// character 4-grams, word unigrams, and word bigrams via FNV-1a feature hashing,
-/// while reporting `NotImplemented` when explicitly asked to load an `.onnx` model
-/// without the `ort` runtime crate.
-pub struct LocalEmbedder {
+/// Morphology-aware feature hashing without a model or network access.
+pub struct SubwordEmbedder {
     dims: usize,
 }
 
-impl LocalEmbedder {
-    /// Create a new local embedder from a model path or subword descriptor.
-    ///
-    /// # Errors
-    ///
-    /// Returns `NotImplemented` when given an `.onnx` model path without the `ort` feature.
-    pub fn new(model_path: &std::path::Path, dims: usize) -> Result<Self> {
-        let is_onnx = model_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx"));
-        if is_onnx || model_path.to_string_lossy().contains(".onnx") {
-            return Err(MsError::NotImplemented(
-                "Local ONNX embeddings require the 'ort' crate. \
-                 Use embedding_backend='hash' or 'api' instead."
-                    .to_string(),
-            ));
-        }
-        Ok(Self::with_subword(dims))
-    }
-
-    /// Create a local subword (char 3/4-gram + word 1/2-gram) embedder.
+impl SubwordEmbedder {
+    /// Create a character 3/4-gram and word 1/2-gram embedder.
     #[must_use]
-    pub const fn with_subword(dims: usize) -> Self {
+    pub const fn new(dims: usize) -> Self {
         Self { dims }
-    }
-
-    /// Check if local ONNX runtime embeddings are available.
-    #[must_use]
-    pub const fn is_available() -> bool {
-        false
     }
 }
 
-impl Embedder for LocalEmbedder {
+impl Embedder for SubwordEmbedder {
     fn embed(&self, text: &str) -> Result<Vec<f32>> {
         if self.dims == 0 {
             return Ok(Vec::new());
@@ -114,34 +61,23 @@ impl Embedder for LocalEmbedder {
     }
 
     fn name(&self) -> &'static str {
-        "local"
+        "subword"
+    }
+
+    fn identity(&self) -> &'static str {
+        // Version the tokenizer and feature recipe together. Width is a
+        // separate component of every persisted-vector and query-cache key.
+        "subword:fnv1a:char3-4:word1-2:v1"
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
-    fn local_embedder_returns_not_implemented() {
-        let result = LocalEmbedder::new(Path::new("/fake/model.onnx"), 384);
-        assert!(result.is_err());
-        if let Err(MsError::NotImplemented(msg)) = result {
-            assert!(msg.contains("ort"));
-        } else {
-            panic!("Expected NotImplemented error");
-        }
-    }
-
-    #[test]
-    fn local_embedder_not_available() {
-        assert!(!LocalEmbedder::is_available());
-    }
-
-    #[test]
-    fn local_subword_embedder_produces_normalized_morphological_vectors() {
-        let embedder = LocalEmbedder::with_subword(128);
+    fn subword_embedder_produces_normalized_morphological_vectors() {
+        let embedder = SubwordEmbedder::new(128);
         let v1 = embedder.embed("refactoring rust modules").unwrap();
         let v2 = embedder.embed("refactor rust module").unwrap();
         let v3 = embedder.embed("kubernetes ingress controller").unwrap();
@@ -155,5 +91,16 @@ mod tests {
             sim_12 > sim_13,
             "morphologically related phrases should have higher cosine similarity"
         );
+    }
+
+    #[test]
+    fn subword_vectors_are_deterministic_for_unicode_and_empty_input() {
+        let embedder = SubwordEmbedder::new(64);
+        let text = "réparer les contrôleurs 🦀";
+        let first = embedder.embed(text).unwrap();
+        assert_eq!(first, embedder.embed(text).unwrap());
+        assert_eq!(first.len(), 64);
+        assert!(first.iter().all(|component| component.is_finite()));
+        assert_eq!(embedder.embed("   ").unwrap(), vec![0.0; 64]);
     }
 }

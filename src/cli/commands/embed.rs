@@ -15,7 +15,7 @@ pub struct EmbedArgs {
     /// Text to embed
     pub text: String,
 
-    /// Override embedding backend (hash, api, local)
+    /// Override embedding backend (hash, subword, api; local models unavailable)
     #[arg(long, short)]
     pub backend: Option<String>,
 
@@ -51,6 +51,7 @@ fn run_human(
 
     println!("{}", "Embedding Configuration".bold());
     println!("  Backend: {}", embedder.name().cyan());
+    println!("  Vector space: {}", embedder.identity().cyan());
     println!("  Dimensions: {}", embedder.dims().to_string().cyan());
     println!();
 
@@ -148,6 +149,7 @@ fn run_robot(
     let mut output = serde_json::json!({
         "status": "ok",
         "backend": embedder.name(),
+        "identity": embedder.identity(),
         "dimensions": embedder.dims(),
         "input": args.text,
         "embedding_length": embedding.len(),

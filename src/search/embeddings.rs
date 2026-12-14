@@ -3,7 +3,8 @@
 //! Supports multiple embedding strategies:
 //! - Hash: FNV-1a based, zero dependencies, fully deterministic
 //! - API: External embedding services (`OpenAI`, Voyage, etc.)
-//! - Local: ONNX runtime (not yet implemented)
+//! - Subword: Deterministic character/word feature hashing, no trained model
+//! - Local: Reserved for model inference; explicitly unavailable in this build
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -41,15 +42,15 @@ pub fn build_embedder(config: &SearchConfig) -> Result<Box<dyn Embedder>> {
 
     match backend.as_str() {
         "" | "hash" => Ok(Box::new(HashEmbedder::new(dims))),
-        "local" => {
-            let _onnx_available = crate::search::embeddings_local::LocalEmbedder::is_available();
-            let subword_path = std::path::Path::new("subword");
-            let embedder = crate::search::embeddings_local::LocalEmbedder::new(subword_path, dims)
-                .unwrap_or_else(|_| {
-                    crate::search::embeddings_local::LocalEmbedder::with_subword(dims)
-                });
-            Ok(Box::new(embedder))
-        }
+        "subword" => Ok(Box::new(
+            crate::search::embeddings_local::SubwordEmbedder::new(dims),
+        )),
+        "local" => Err(MsError::NotImplemented(
+            "Local model inference is unavailable in this build. Explicitly select \
+             search.embedding_backend='subword' for deterministic feature hashing, \
+             'hash' for word hashing, or 'api' for a model service. No model was loaded."
+                .to_string(),
+        )),
         "api" => {
             let api_key = std::env::var(&config.api_key_env).map_err(|_| {
                 MsError::Config(format!(
@@ -529,6 +530,36 @@ pub fn decode_f16_bytes(bytes: &[u8]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_subword_backend_has_its_own_vector_space() {
+        let mut config = SearchConfig::default();
+        config.embedding_backend = "subword".to_string();
+        let subword = build_embedder(&config).unwrap();
+        config.embedding_backend = "hash".to_string();
+        let hash = build_embedder(&config).unwrap();
+        assert_eq!(subword.name(), "subword");
+        assert_ne!(subword.identity(), "local");
+        assert_ne!(subword.identity(), hash.identity());
+        assert_eq!(subword.dims(), hash.dims());
+        assert_ne!(
+            subword.embed("refactoring rust modules").unwrap(),
+            hash.embed("refactoring rust modules").unwrap()
+        );
+    }
+
+    #[test]
+    fn configured_local_model_never_silently_uses_feature_hashing() {
+        let mut config = SearchConfig::default();
+        config.embedding_backend = "local".to_string();
+        match build_embedder(&config) {
+            Err(MsError::NotImplemented(message)) => {
+                assert!(message.contains("No model was loaded"));
+                assert!(message.contains("subword"));
+            }
+            _ => panic!("local model selection must report unavailable inference"),
+        }
+    }
 
     #[test]
     fn test_fnv1a_hash_known_value() {

@@ -15,8 +15,8 @@ use crate::core::resolution::resolve_skill_reference;
 use crate::error::{MsError, Result};
 use crate::search::hybrid::TaskMatch;
 use crate::search::{
-    FilterResult, HybridResult, RrfConfig, SearchContext, SearchFilters, SearchLayer, VectorIndex,
-    admit_semantic_candidates, build_embedder, fuse_results, matches_skill_record,
+    Embedder, FilterResult, HybridResult, RrfConfig, SearchContext, SearchFilters, SearchLayer,
+    VectorIndex, admit_semantic_candidates, build_embedder, fuse_results, matches_skill_record,
 };
 
 #[derive(Args, Debug)]
@@ -370,8 +370,27 @@ fn hybrid_candidates(
                 .into(),
         ));
     }
+    // Resolve the actual vector space before consulting the result cache.
+    // Equal-width backends (or two API models) cannot share a ranking, and
+    // an unavailable backend must not be hidden by a previously cached hit.
+    // A disabled semantic channel does not require credentials or a model.
+    let embedder = if config.semantic_weight > 0.0 {
+        match build_embedder(&ctx.config.search) {
+            Ok(embedder) => Some(embedder),
+            Err(err) if config.bm25_weight > 0.0 => {
+                debug!(target: "search", error = %err, "semantic backend unavailable; using BM25");
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let (identity, dims) = embedder
+        .as_deref()
+        .map_or(("disabled", 0), |backend| (backend.identity(), backend.dims()));
     let query_cache_key = format!(
-        "{}:{}:{}:{}\0{query}",
+        "{}:{}:{}:{}:{identity}:{dims}\0{query}",
         ctx.search.generation(),
         config.k,
         config.bm25_weight,
@@ -383,8 +402,8 @@ fn hybrid_candidates(
 
     // With zero semantic weight, never send query text to an external provider.
     let lexical = bm25_ranked(ctx, query, None, ALL)?;
-    let semantic = if config.semantic_weight > 0.0 {
-        match semantic_candidates(ctx, query, Some(&lexical)) {
+    let semantic = if let Some(embedder) = embedder.as_deref() {
+        match semantic_candidates(ctx, query, Some(&lexical), embedder) {
             Ok(hits) => hits,
             Err(err) if config.bm25_weight > 0.0 => {
                 // Do not cache an outage. The next request can retry.
@@ -543,9 +562,9 @@ fn semantic_candidates(
     ctx: &AppContext,
     query: &str,
     lexical: Option<&[(String, f32)]>,
+    embedder: &dyn Embedder,
 ) -> Result<Vec<(String, f32)>> {
-    let embedder = build_embedder(&ctx.config.search)?;
-    let query_embedding = ctx.cache.embed_query(embedder.as_ref(), query)?;
+    let query_embedding = ctx.cache.embed_query(embedder, query)?;
 
     // Load the embeddings that live in the query vector's space
     let mut vector_index = VectorIndex::new(embedder.dims());
@@ -574,7 +593,8 @@ fn search_semantic(
     filters: &SearchFilters,
     cwd: Option<&std::path::Path>,
 ) -> Result<RankedSearch> {
-    let search_results = semantic_candidates(ctx, &args.query, None)?;
+    let embedder = build_embedder(&ctx.config.search)?;
+    let search_results = semantic_candidates(ctx, &args.query, None, embedder.as_ref())?;
     let mut filter_audit = FilterResult::new(search_results.len(), filters);
 
     let mut results = Vec::new();
@@ -905,6 +925,99 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_cache_cannot_cross_embedding_backends() {
+        use std::sync::Arc;
+
+        use crate::config::Config;
+        use crate::search::{CacheLayer, SearchIndex};
+        use crate::storage::sqlite::EmbeddingRecord;
+        use crate::storage::{Database, GitArchive};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut ctx = AppContext {
+            ms_root: root.to_path_buf(),
+            config_path: root.join("config.toml"),
+            config: Config::default(),
+            db: Arc::new(Database::open(root.join("ms.db")).unwrap()),
+            git: Arc::new(GitArchive::open(root.join("archive")).unwrap()),
+            search: Arc::new(SearchIndex::open(root.join("index")).unwrap()),
+            cache: Arc::new(CacheLayer::new()),
+            robot_mode: true,
+            output_format: OutputFormat::Json,
+            verbosity: 0,
+            search_readonly_preferred: false,
+        };
+        let record = SkillRecord {
+            id: "backend-canary".into(),
+            name: "backend-canary".into(),
+            description: "zebradrive".into(),
+            version: Some("1.0.0".into()),
+            author: None,
+            source_path: "/skills/backend-canary/SKILL.md".into(),
+            source_layer: "project".into(),
+            git_remote: None,
+            git_commit: None,
+            content_hash: "canary".into(),
+            body: "zebradrive".into(),
+            metadata_json: "{}".into(),
+            assets_json: "[]".into(),
+            token_count: 1,
+            quality_score: 1.0,
+            indexed_at: String::new(),
+            modified_at: String::new(),
+            is_deprecated: false,
+            deprecation_reason: None,
+        };
+        ctx.db.upsert_skill(&record).unwrap();
+        let hash = build_embedder(&ctx.config.search).unwrap();
+        ctx.db
+            .upsert_embedding(&EmbeddingRecord {
+                skill_id: record.id,
+                dims: hash.dims(),
+                embedding: hash.embed("zebradrive").unwrap(),
+                embedder_type: hash.identity().to_string(),
+                content_hash: Some(record.content_hash),
+                computed_at: String::new(),
+            })
+            .unwrap();
+        let config = RrfConfig::with_weights(0.0, 1.0);
+        let initial = hybrid_candidates(&ctx, "zebradrive", &config)
+            .unwrap()
+            .unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].skill_id, "backend-canary");
+
+        // The new backend has no indexed vectors. Reusing the hash ranking
+        // would fabricate a successful retrieval in this different space.
+        ctx.config.search.embedding_backend = "subword".into();
+        let changed = hybrid_candidates(&ctx, "zebradrive", &config)
+            .unwrap()
+            .unwrap();
+        assert!(changed.is_empty());
+        ctx.config.search.embedding_backend = "hash".into();
+        assert_eq!(
+            hybrid_candidates(&ctx, "zebradrive", &config)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        ctx.config.search.embedding_backend = "local".into();
+        assert!(matches!(
+            hybrid_candidates(&ctx, "zebradrive", &config),
+            Err(MsError::NotImplemented(_))
+        ));
+        let fallback = RrfConfig::with_weights(0.5, 0.5);
+        assert!(
+            hybrid_candidates(&ctx, "zebradrive", &fallback)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     // ==================== truncate_str Tests ====================
 

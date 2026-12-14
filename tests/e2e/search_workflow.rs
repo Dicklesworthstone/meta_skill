@@ -853,3 +853,115 @@ fn embedding_outage_preserves_lexical_search_and_recovers_on_retry() -> Result<(
     assert!(!semantic.json()["results"].as_array().unwrap().is_empty());
     Ok(())
 }
+
+#[test]
+fn subword_backend_reindexes_legacy_vectors_in_its_own_space() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_subword_identity")?;
+    let configured = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "search.embedding_backend",
+        "subword",
+    ]);
+    fixture.assert_success(&configured, "select explicit subword retrieval");
+
+    // Old releases labeled subword vectors as local model output. Retain one
+    // such row alongside hash rows; neither is valid in the new vector space.
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        let mut legacy = db.get_embedding("alpha-search")?.unwrap();
+        legacy.embedder_type = "local".into();
+        db.upsert_embedding(&legacy)?;
+    }
+    let before = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "zebradrive",
+        "--search-type",
+        "semantic",
+    ]);
+    fixture.assert_success(&before, "ignore incompatible stored vectors");
+    assert_eq!(before.json()["count"], 0);
+
+    let embedded = fixture.run_ms(&[
+        "--robot",
+        "embed",
+        "refactoring rust modules",
+        "--full",
+    ]);
+    fixture.assert_success(&embedded, "explicit subword embedding");
+    let embedded = embedded.json();
+    assert_eq!(embedded["backend"], "subword");
+    let identity = embedded["identity"].as_str().expect("vector space identity");
+    assert!(identity.starts_with("subword:"));
+    assert_eq!(embedded["dimensions"], 384);
+    assert_eq!(embedded["embedding"].as_array().unwrap().len(), 384);
+
+    // No force flag or content edit: a changed backend alone must backfill.
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "reindex for the selected vector space");
+    assert_eq!(indexed.json()["embeddings"]["backend"], "subword");
+    assert_eq!(indexed.json()["embeddings"]["written"], 3);
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        let vectors = db.get_embeddings_for(identity, 384)?;
+        assert_eq!(vectors.len(), 3);
+        assert!(db.get_embeddings_for("local", 384)?.is_empty());
+        assert!(db.get_embeddings_for("hash", 384)?.is_empty());
+    }
+    let repeated = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&repeated, "reuse current subword vectors");
+    assert_eq!(repeated.json()["embeddings"]["written"], 0);
+
+    let after = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "zebradrive",
+        "--search-type",
+        "semantic",
+    ]);
+    fixture.assert_success(&after, "retrieve using subword vectors");
+    assert_eq!(after.json()["results"][0]["id"], "alpha-search");
+    Ok(())
+}
+
+#[test]
+fn unavailable_local_models_do_not_fabricate_embedding_success() -> Result<()> {
+    let mut fixture = setup_search_fixture("search_local_unavailable")?;
+    let configured = fixture.run_ms(&[
+        "--robot",
+        "config",
+        "search.embedding_backend",
+        "local",
+    ]);
+    fixture.assert_success(&configured, "select local model inference");
+    for args in [
+        vec!["--robot", "embed", "zebradrive"],
+        vec![
+            "--robot",
+            "search",
+            "zebradrive",
+            "--search-type",
+            "semantic",
+        ],
+    ] {
+        let output = fixture.run_ms(&args);
+        assert!(!output.success, "{args:?} must report unavailable inference");
+        let json = output.json();
+        assert_eq!(json["status"], "error");
+        let message = json["message"].as_str().expect("error message");
+        assert!(message.contains("No model was loaded"));
+        assert!(message.contains("subword"));
+    }
+
+    let hybrid = fixture.run_ms(&["--robot", "search", "zebradrive", "--explain"]);
+    fixture.assert_success(&hybrid, "explicitly labeled lexical fallback");
+    assert_eq!(hybrid.json()["search_type"], "bm25");
+    assert_eq!(hybrid.json()["results"][0]["id"], "alpha-search");
+
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "lexical index without a model");
+    assert!(indexed.json()["embeddings"]["backend"].is_null());
+    assert_eq!(indexed.json()["embeddings"]["written"], 0);
+    Ok(())
+}

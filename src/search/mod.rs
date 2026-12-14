@@ -46,7 +46,7 @@ pub use embeddings::{
     ApiEmbedder, Embedder, HashEmbedder, VectorIndex, build_embedder, l2_normalize,
     skill_embedding_text,
 };
-pub use embeddings_local::LocalEmbedder;
+pub use embeddings_local::SubwordEmbedder;
 pub use filters::{filter_hybrid_results, filter_skill_ids, matches_skill_record};
 pub use hybrid::{
     HybridResult, RrfConfig, admit_semantic_candidates, fuse_results, fuse_simple, fuse_with_limit,

@@ -73,6 +73,33 @@ Fields:
 - `auto_index`: re-index skills after ru sync completes.
 - `parallel`: number of parallel workers for `ru sync -j`.
 
+## Embedding Backends
+
+Set `search.embedding_backend` to choose the vector producer:
+
+| Value | Implementation |
+|-------|----------------|
+| `hash` | Deterministic word feature hashing (default). |
+| `subword` | Deterministic character 3/4-gram and word 1/2-gram hashing. No trained model is loaded. |
+| `api` | The configured embedding endpoint and model. |
+| `local` | Reserved for local model inference; returns `NotImplemented` in this build. |
+
+Earlier releases used `local` to label subword hashes. To retain that retrieval
+method, explicitly set `search.embedding_backend = "subword"` and run `ms index`.
+An unchanged index pass rebuilds vectors whose backend identity differs. Old
+`local` rows are never treated as model-generated or reused by the subword backend.
+
+`ms embed --backend subword --full "your query"` reports the actual backend,
+versioned vector-space identity, dimensions, and vector. Query embeddings and
+hybrid-result caches are separated by that identity and width. API vector spaces
+also distinguish the configured endpoint and model.
+
+A request that requires vectors (`ms embed` or semantic-only search) returns an
+error when its backend is unavailable. Hybrid search can use its enabled lexical
+channel and labels that result `bm25`; indexing preserves lexical discovery and
+reports that no embeddings were written. Selecting `local` never downloads a
+model or silently substitutes another embedder.
+
 ## Merge Semantics
 
 The merge behavior is per-field and must be deterministic:
