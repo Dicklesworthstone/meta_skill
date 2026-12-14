@@ -864,7 +864,9 @@ fn json_equivalent(left: &JsonValue, right: &JsonValue) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BlockType, PREAMBLE_SECTION_ID, compile_markdown, parse_markdown};
+    use super::{
+        BlockType, PREAMBLE_SECTION_ID, SpecLens, compile_markdown, frontmatter_error, parse_markdown,
+    };
 
     #[test]
     fn markdown_import_preserves_code_storage_and_unmodified_compound_blocks() {
@@ -1153,6 +1155,71 @@ mod tests {
         let parsed = parse_markdown(md).expect("parse");
         assert_eq!(parsed.metadata.name, "Tagged Skill");
         assert_eq!(parsed.metadata.tags, vec!["rust", "backend"]);
+    }
+
+    #[test]
+    fn descriptive_frontmatter_lists_normalize_and_roundtrip() {
+        let md = r#"---
+id: shared-recipes
+name: Shared Recipes
+description:
+  - "Find a recipe: choose its inputs."
+  - Verify its result.
+author: [kshitijk4poor, alt-glitch, purzbeats]
+license: [MIT, Apache-2.0]
+platforms: [linux, macos]
+---
+
+# Shared Recipes
+
+## Usage
+
+Follow the selected recipe.
+"#;
+        assert!(frontmatter_error(md).is_none());
+        let parsed = parse_markdown(md).expect("parse descriptive lists");
+        assert_eq!(parsed.metadata.id, "shared-recipes");
+        assert_eq!(
+            parsed.metadata.description,
+            "Find a recipe: choose its inputs.\nVerify its result."
+        );
+        assert_eq!(
+            parsed.metadata.author.as_deref(),
+            Some("kshitijk4poor, alt-glitch, purzbeats")
+        );
+        assert_eq!(parsed.metadata.license.as_deref(), Some("MIT, Apache-2.0"));
+        assert_eq!(parsed.metadata.platforms, vec!["linux", "macos"]);
+        SpecLens.verify_roundtrip(&parsed).expect("canonical roundtrip");
+        let compiled = compile_markdown(&parsed);
+        let reopened = parse_markdown(&compiled).expect("reopen compiled skill");
+        assert_eq!(
+            serde_json::to_value(&reopened).unwrap(),
+            serde_json::to_value(&parsed).unwrap()
+        );
+        assert_eq!(compile_markdown(&reopened), compiled);
+    }
+
+    #[test]
+    fn invalid_descriptive_frontmatter_identifies_the_field_and_item() {
+        for field in ["author", "license", "description"] {
+            for value in [
+                "[valid, 42]",
+                "[valid, true]",
+                "[valid, null]",
+                "[valid, [nested]]",
+            ] {
+                let md = format!("---\nname: Invalid Metadata\n{field}: {value}\n---\n");
+                let error = frontmatter_error(&md).expect("reject a nontext list item");
+                assert!(error.contains(&format!("{field}[1]")), "{error}");
+            }
+            let md = format!("---\nname: Invalid Metadata\n{field}: {{name: someone}}\n---\n");
+            let error = frontmatter_error(&md).expect("reject a metadata object");
+            assert!(error.contains(field), "{error}");
+        }
+        for field in ["id", "name", "version"] {
+            let md = format!("---\n{field}: [first, second]\n---\n");
+            assert!(frontmatter_error(&md).is_some());
+        }
     }
 
     #[test]

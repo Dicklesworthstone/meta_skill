@@ -310,3 +310,195 @@ Works on Linux, macOS, and Windows.
     fixture.generate_report();
     Ok(())
 }
+
+/// Third-party list metadata must survive the complete ingestion path (#270).
+#[test]
+fn list_metadata_reaches_search_load_and_canonical_storage() -> Result<()> {
+    let mut fixture = E2EFixture::new("list_metadata_ingestion");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let source = r#"---
+id: shared-recipes
+name: Shared Recipes
+description:
+  - Find quartzrecipe instructions.
+  - Verify orchidrecipe results.
+author: [kshitijk4poor, alt-glitch, purzbeats]
+license: [MIT, Apache-2.0]
+tags: [recipes]
+---
+
+# Shared Recipes
+
+## Usage
+
+Follow the selected recipe and check its output.
+"#;
+    fixture.create_skill("shared-recipes", source)?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index descriptive lists");
+    assert_eq!(output.json()["status"], "ok");
+    assert_eq!(output.json()["indexed"], 1);
+
+    let output = fixture.run_ms(&["--robot", "list"]);
+    fixture.assert_success(&output, "list imported skill");
+    assert_eq!(output.json()["count"], 1);
+    assert_eq!(output.json()["skills"][0]["id"], "shared-recipes");
+
+    let description = "Find quartzrecipe instructions.\nVerify orchidrecipe results.";
+    let output = fixture.run_ms(&["--robot", "show", "shared-recipes", "--meta"]);
+    fixture.assert_success(&output, "show normalized metadata");
+    let shown = output.json();
+    assert_eq!(shown["skill"]["description"], description);
+    assert_eq!(
+        shown["skill"]["author"],
+        "kshitijk4poor, alt-glitch, purzbeats"
+    );
+    assert_eq!(shown["skill"]["metadata"]["license"], "MIT, Apache-2.0");
+    for query in ["quartzrecipe", "orchidrecipe"] {
+        let output = fixture.run_ms(&["--robot", "search", query, "--search-type", "bm25"]);
+        fixture.assert_success(&output, "search each description item");
+        assert!(
+            output.json()["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["id"] == "shared-recipes")
+        );
+    }
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "shared-recipes",
+        "--level",
+        "full",
+        "--deps",
+        "off",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "load imported skill");
+    let loaded = output.json();
+    assert_eq!(loaded["data"]["frontmatter"]["description"], description);
+    assert!(
+        loaded["data"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Follow the selected recipe and check its output.")
+    );
+
+    let archive = fixture.ms_root.join("archive/skills/by-id/shared-recipes");
+    let canonical = std::fs::read_to_string(archive.join("skill.spec.json"))?;
+    let spec: ms::core::SkillSpec = serde_json::from_str(&canonical)?;
+    assert_eq!(spec.metadata.description, description);
+    assert_eq!(
+        spec.metadata.author.as_deref(),
+        Some("kshitijk4poor, alt-glitch, purzbeats")
+    );
+    assert_eq!(spec.metadata.license.as_deref(), Some("MIT, Apache-2.0"));
+    ms::core::spec_lens::SpecLens.verify_roundtrip(&spec)?;
+    assert_eq!(
+        std::fs::read_to_string(archive.join("SKILL.md"))?,
+        ms::core::spec_lens::compile_markdown(&spec)
+    );
+    let output = fixture.run_ms(&["--robot", "index", "--force"]);
+    fixture.assert_success(&output, "force reindex list metadata");
+    assert_eq!(output.json()["status"], "ok");
+    assert_eq!(output.json()["indexed"], 1);
+    assert_eq!(
+        std::fs::read_to_string(archive.join("skill.spec.json"))?,
+        canonical
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.skills_dirs["project"].join("shared-recipes/SKILL.md"))?,
+        source,
+        "normalization must not rewrite the downloaded source"
+    );
+    Ok(())
+}
+
+/// Invalid metadata must identify the field and leave the last usable skill intact.
+#[test]
+fn invalid_metadata_reports_the_field_without_replacing_an_indexed_skill() -> Result<()> {
+    let mut fixture = E2EFixture::new("invalid_list_metadata");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    fixture.create_skill(
+        "retained-skill",
+        "---\nid: retained-skill\nname: Retained Skill\ndescription: metadatacanary\nauthor: [First, Second]\n---\n\n## Usage\n\nKeep the working instructions.\n",
+    )?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index initial valid metadata");
+    assert_eq!(output.json()["status"], "ok");
+    let archive = fixture.ms_root.join("archive/skills/by-id/retained-skill");
+    let canonical = std::fs::read_to_string(archive.join("skill.spec.json"))?;
+
+    for (field, metadata) in [
+        ("author", "author: [First, {name: Second}]"),
+        ("license", "license: [MIT, [Apache-2.0]]"),
+        ("description", "description: [metadatacanary, true]"),
+    ] {
+        fixture.create_skill(
+            "retained-skill",
+            &format!(
+                "---\nid: retained-skill\nname: Retained Skill\n{metadata}\n---\n\n## Usage\n\nUnvalidated replacement.\n"
+            ),
+        )?;
+        let output = fixture.run_ms(&["--robot", "index", "--force"]);
+        fixture.assert_success(&output, "report rejected metadata");
+        let report = output.json();
+        assert_eq!(report["status"], "partial");
+        assert_eq!(report["indexed"], 0);
+        let errors = report["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{field}[1]")),
+            "{report}"
+        );
+        assert!(
+            std::path::Path::new(errors[0]["path"].as_str().unwrap())
+                .ends_with("retained-skill/SKILL.md")
+        );
+        assert_eq!(
+            std::fs::read_to_string(archive.join("skill.spec.json"))?,
+            canonical
+        );
+    }
+
+    let output = fixture.run_ms(&[
+        "--robot",
+        "search",
+        "metadatacanary",
+        "--search-type",
+        "bm25",
+    ]);
+    fixture.assert_success(&output, "retained metadata stays searchable");
+    assert!(
+        output.json()["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["id"] == "retained-skill")
+    );
+    let output = fixture.run_ms(&[
+        "--robot",
+        "load",
+        "retained-skill",
+        "--level",
+        "full",
+        "--deps",
+        "off",
+        "--no-track",
+    ]);
+    fixture.assert_success(&output, "retained skill still loads");
+    let content = output.json()["data"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(content.contains("Keep the working instructions."));
+    assert!(!content.contains("Unvalidated replacement."));
+    Ok(())
+}

@@ -179,8 +179,8 @@ pub struct SkillMetadata {
     /// Version
     #[serde(default)]
     pub version: String,
-    /// Description
-    #[serde(default)]
+    /// Description. Imported text lists are joined with newlines.
+    #[serde(default, deserialize_with = "deserialize_description")]
     pub description: String,
     /// Tags
     #[serde(default)]
@@ -194,15 +194,77 @@ pub struct SkillMetadata {
     /// Supported platforms
     #[serde(default)]
     pub platforms: Vec<String>,
-    /// Author
-    #[serde(default)]
+    /// Author. Imported author lists are joined with commas.
+    #[serde(default, deserialize_with = "deserialize_author")]
     pub author: Option<String>,
-    /// License
-    #[serde(default)]
+    /// License. Imported license lists retain their order as comma-separated text.
+    #[serde(default, deserialize_with = "deserialize_license")]
     pub license: Option<String>,
     /// Context tags for auto-loading relevance matching.
     #[serde(default, skip_serializing_if = "ContextTags::is_empty")]
     pub context: ContextTags,
+}
+
+// Normalize descriptive metadata at the shared schema boundary so Markdown,
+// JSON specs and imports all produce the same canonical scalar representation.
+// Identity and structural fields deliberately keep their original strict types.
+fn deserialize_metadata_text<'de, D>(
+    deserializer: D,
+    field: &str,
+    separator: &str,
+    optional: bool,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    use serde_json::Value;
+
+    let value = Value::deserialize(deserializer)
+        .map_err(|error| D::Error::custom(format!("{field}: {error}")))?;
+    match value {
+        Value::String(text) => Ok(Some(text)),
+        Value::Null if optional => Ok(None),
+        Value::Array(items) => {
+            let mut parts = Vec::with_capacity(items.len());
+            for (index, item) in items.into_iter().enumerate() {
+                match item {
+                    Value::String(text) => parts.push(text),
+                    _ => {
+                        return Err(D::Error::custom(format!(
+                            "{field}[{index}]: expected a string"
+                        )));
+                    }
+                }
+            }
+            Ok(Some(parts.join(separator)))
+        }
+        _ => Err(D::Error::custom(format!(
+            "{field}: expected a string or a sequence of strings"
+        ))),
+    }
+}
+
+fn deserialize_description<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_metadata_text(deserializer, "description", "\n", false)
+        .map(Option::unwrap_or_default)
+}
+
+fn deserialize_author<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_metadata_text(deserializer, "author", ", ", true)
+}
+
+fn deserialize_license<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_metadata_text(deserializer, "license", ", ", true)
 }
 
 /// A section in a skill
@@ -2166,6 +2228,90 @@ mod tests {
         let spec = SkillSpec::new("test-id", "Test Skill");
         assert_eq!(spec.metadata.id, "test-id");
         assert_eq!(spec.metadata.name, "Test Skill");
+    }
+
+    #[test]
+    fn descriptive_metadata_lists_have_a_canonical_scalar_form() {
+        let metadata: SkillMetadata = serde_json::from_value(serde_json::json!({
+            "description": ["Find a recipe.", "Verify its result."],
+            "author": ["kshitijk4poor", "alt-glitch", "purzbeats"],
+            "license": ["MIT", "Apache-2.0"],
+        }))
+        .unwrap();
+        assert_eq!(metadata.description, "Find a recipe.\nVerify its result.");
+        assert_eq!(
+            metadata.author.as_deref(),
+            Some("kshitijk4poor, alt-glitch, purzbeats")
+        );
+        assert_eq!(metadata.license.as_deref(), Some("MIT, Apache-2.0"));
+        let canonical = serde_json::to_value(&metadata).unwrap();
+        assert!(canonical["description"].is_string());
+        assert!(canonical["author"].is_string());
+        assert!(canonical["license"].is_string());
+        let reopened: SkillMetadata = serde_json::from_value(canonical.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reopened).unwrap(), canonical);
+    }
+
+    #[test]
+    fn descriptive_metadata_preserves_scalar_text_and_optional_defaults() {
+        let metadata: SkillMetadata = serde_json::from_value(serde_json::json!({
+            "description": "  Exact prose.\nAnother line.  ",
+            "author": "  Zoë, Ph.D.  ",
+            "license": "MIT OR Apache-2.0",
+        }))
+        .unwrap();
+        assert_eq!(metadata.description, "  Exact prose.\nAnother line.  ");
+        assert_eq!(metadata.author.as_deref(), Some("  Zoë, Ph.D.  "));
+        assert_eq!(metadata.license.as_deref(), Some("MIT OR Apache-2.0"));
+
+        let absent: SkillMetadata = serde_json::from_str("{}").unwrap();
+        assert!(absent.description.is_empty());
+        assert!(absent.author.is_none());
+        assert!(absent.license.is_none());
+        let nulls: SkillMetadata =
+            serde_json::from_str(r#"{"author":null,"license":null}"#).unwrap();
+        assert!(nulls.author.is_none());
+        assert!(nulls.license.is_none());
+        let empty: SkillMetadata =
+            serde_json::from_str(r#"{"description":[],"author":[],"license":[]}"#).unwrap();
+        assert!(empty.description.is_empty());
+        assert_eq!(empty.author.as_deref(), Some(""));
+        assert_eq!(empty.license.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn descriptive_metadata_rejects_nontext_values_with_field_context() {
+        use serde_json::json;
+
+        for field in ["description", "author", "license"] {
+            for value in [json!(42), json!(true), json!({"name": "someone"})] {
+                let mut metadata = json!({});
+                metadata[field] = value;
+                let error = serde_json::from_value::<SkillMetadata>(metadata)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(field), "{error}");
+            }
+            for item in [json!(42), json!(false), json!(null), json!({}), json!([])] {
+                let mut metadata = json!({});
+                metadata[field] = json!(["valid text", item]);
+                let error = serde_json::from_value::<SkillMetadata>(metadata)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(&format!("{field}[1]")), "{error}");
+            }
+        }
+        assert!(
+            serde_json::from_str::<SkillMetadata>(r#"{"description":null}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("description")
+        );
+        for field in ["id", "name", "version"] {
+            let mut metadata = json!({});
+            metadata[field] = json!(["first", "second"]);
+            assert!(serde_json::from_value::<SkillMetadata>(metadata).is_err());
+        }
     }
 
     #[test]
