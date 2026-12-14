@@ -71,6 +71,10 @@ pub struct CassClient {
 
     /// Shared deadline for one autonomous build attempt, including all probes.
     deadline: Option<Instant>,
+
+    /// Keep source identities unambiguous across projects. Older build
+    /// checkpoints retain their original filename-based identities.
+    source_path_ids: bool,
 }
 
 impl CassClient {
@@ -90,6 +94,7 @@ impl CassClient {
             fingerprint_cache: None,
             safety: None,
             deadline: None,
+            source_path_ids: false,
         }
     }
 
@@ -104,6 +109,7 @@ impl CassClient {
             fingerprint_cache: None,
             safety: None,
             deadline: None,
+            source_path_ids: false,
         }
     }
 
@@ -133,6 +139,7 @@ impl CassClient {
             fingerprint_cache: None,
             safety: None,
             deadline: None,
+            source_path_ids: false,
         };
         if let Ok(dir) = std::env::var("CASS_DATA_DIR") {
             if !dir.trim().is_empty() {
@@ -198,6 +205,14 @@ impl CassClient {
     #[must_use]
     pub const fn with_deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
+        self
+    }
+
+    /// Identify exported evidence by the exact catalog path. Search hits keep
+    /// their aliases so session marks can be resolved before choosing inputs.
+    #[must_use]
+    pub(crate) const fn with_source_path_ids(mut self, enabled: bool) -> Self {
+        self.source_path_ids = enabled;
         self
     }
 
@@ -298,9 +313,12 @@ impl CassClient {
             "json",
             "--include-tools",
         ])?;
-        let session = session_from_export(session_path, &output).map_err(|e| {
+        let mut session = session_from_export(session_path, &output).map_err(|e| {
             MsError::CassUnavailable(format!("Failed to parse session export: {e}"))
         })?;
+        if self.source_path_ids {
+            session.id.clone_from(&session.path);
+        }
         self.check_deadline()?;
         Ok(session)
     }
@@ -2375,6 +2393,39 @@ esac
         );
         let error = client.resolve_session_reference("target").unwrap_err();
         assert!(error.to_string().contains("multiple source paths"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_path_identities_keep_catalog_aliases_and_export_fingerprints() {
+        let directory = tempdir().unwrap();
+        let client = evidence_source_client(
+            directory.path(),
+            &serde_json::json!([
+                {"source_path": "/sessions/target.jsonl", "session_id": "marked-alias"}
+            ]),
+        );
+        let original = client.get_session("/sessions/target.jsonl").unwrap();
+        assert_eq!(original.id, "target");
+
+        let client = client.with_source_path_ids(true);
+        let hits = client
+            .selected_source_matches(&["/sessions/target.jsonl".into()])
+            .unwrap();
+        assert_eq!(hits[0].session_id, "marked-alias");
+        assert_eq!(
+            hits[0].source_keys(),
+            ["marked-alias", "/sessions/target.jsonl", "target"]
+        );
+        let exported = client.get_session(&hits[0].path).unwrap();
+        assert_eq!(exported.id, "/sessions/target.jsonl");
+        assert_eq!(exported.path, original.path);
+        assert_eq!(exported.content_hash, original.content_hash);
+        assert_eq!(exported.messages.len(), original.messages.len());
+        assert_eq!(
+            client.resolve_session_reference("marked-alias").unwrap().id,
+            "/sessions/target.jsonl"
+        );
     }
 
     #[test]

@@ -1093,7 +1093,6 @@ fn extend_with_cm_queries(
             }
         }
     }
-    validate_session_match_sources(matches.iter())?;
     Ok((used, may_have_more))
 }
 
@@ -2731,14 +2730,15 @@ fn append_auto_candidates(
     matches: Vec<crate::cass::SessionMatch>,
     incremental: Option<&CassClient>,
 ) -> Result<usize> {
-    // Two projects often use the same transcript basename. Every explicit
-    // selection has catalog-validated paths, including coverage and MCP
-    // handoffs without a pattern ID. Keep those identities through publication
-    // and verification. Apply marks against all aliases before replacing IDs.
-    let exact = !saved.options.source_paths.is_empty()
-        && matches
-            .iter()
-            .all(|hit| crate::cass::client::direct_evidence_path(&hit.path));
+    // Two projects often use the same transcript basename. New builds keep
+    // catalog paths as identities through publication and verification, for
+    // both topic searches and incremental scans. Retain the original policy
+    // when replaying an older checkpoint. Apply marks before replacing aliases.
+    let exact = saved.source_path_ids
+        || (!saved.options.source_paths.is_empty()
+            && matches
+                .iter()
+                .all(|hit| crate::cass::client::direct_evidence_path(&hit.path)));
     if !exact {
         validate_session_match_sources(
             saved
@@ -2758,9 +2758,11 @@ fn append_auto_candidates(
     for (path, mark) in &marks {
         if mark.excludes_positive_evidence() {
             saved.excluded_positive_sources.push(path.clone());
-            saved
-                .excluded_positive_sources
-                .push(crate::cass::client::session_id_from_path(path));
+            if !saved.source_path_ids {
+                saved
+                    .excluded_positive_sources
+                    .push(crate::cass::client::session_id_from_path(path));
+            }
         }
     }
     saved.excluded_positive_sources.sort();

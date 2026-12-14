@@ -1941,7 +1941,10 @@ fn exact_source_builds_keep_same_basename_evidence_and_alias_marks_after_resume(
 
     fs::rename(parked, transcript)?;
     let resumed = fixture.run_ms(&["--robot", "build", "--resume", &checkpoint.operation_id]);
-    fixture.assert_success(&resumed, "resume both same-basename sources without a pattern ID");
+    fixture.assert_success(
+        &resumed,
+        "resume both same-basename sources without a pattern ID",
+    );
     let published = resumed.json();
     assert_eq!(published["status"], "complete", "{published}");
     assert_eq!(published["sessions_used"], 2);
@@ -1952,7 +1955,10 @@ fn exact_source_builds_keep_same_basename_evidence_and_alias_marks_after_resume(
         &cass,
         &["--robot", "evidence", "verify", skill_id],
     );
-    fixture.assert_success(&verified, "verify both exact source paths without alias resolution");
+    fixture.assert_success(
+        &verified,
+        "verify both exact source paths without alias resolution",
+    );
     let audit = verified.json();
     assert!(audit["checked"].as_u64().unwrap() >= 2, "{audit}");
     assert_eq!(audit["verified"], audit["checked"], "{audit}");
@@ -2000,7 +2006,10 @@ fn exact_source_builds_keep_same_basename_evidence_and_alias_marks_after_resume(
             "0.0",
         ],
     );
-    fixture.assert_success(&with_marks, "preserve marked counterexamples with the same basename");
+    fixture.assert_success(
+        &with_marks,
+        "preserve marked counterexamples with the same basename",
+    );
     let marked = with_marks.json();
     assert_eq!(marked["status"], "complete", "{marked}");
     assert_eq!(marked["sessions_used"], 2, "{marked}");
@@ -2018,7 +2027,10 @@ fn exact_source_builds_keep_same_basename_evidence_and_alias_marks_after_resume(
             marked["skill_id"].as_str().unwrap(),
         ],
     );
-    fixture.assert_success(&verified, "verify positive and negative evidence independently");
+    fixture.assert_success(
+        &verified,
+        "verify positive and negative evidence independently",
+    );
     let audit = verified.json();
     assert_eq!(audit["verified"], audit["checked"], "{audit}");
     let citations = audit["citations"].as_array().unwrap();
@@ -2047,5 +2059,148 @@ fn exact_source_builds_keep_same_basename_evidence_and_alias_marks_after_resume(
             .all(|path| [first, second, failed].contains(&path)),
         "unselected and ignored paths must never be exported: {exports}"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn topic_and_incremental_builds_preserve_same_basename_sources_and_marks() -> Result<()> {
+    let first = "/first/shared.jsonl";
+    let second = "/second/shared.jsonl";
+    let failed = "/failed/shared.jsonl";
+    let ignored = "/ignored/shared.jsonl";
+    for (mode, query) in [("topic", "rollout lessons"), ("incremental", "*")] {
+        let mut fixture = setup_minimal(&format!("discovered_source_ids_{mode}"))?;
+        for (id, mark) in [
+            (first, "--exemplary"),
+            (second, "--exemplary"),
+            ("failed-alias", "--anti-pattern"),
+            ("ignored-alias", "--ignore"),
+        ] {
+            let marked = fixture.run_ms(&["--robot", "mark", id, mark]);
+            fixture.assert_success(&marked, "mark independent discovered sources");
+        }
+        let cass = paginated_cass(
+            &fixture,
+            &[
+                json!({
+                    "hits": [
+                        {"source_path":first, "session_id":"first-alias"},
+                        {"source_path":second, "session_id":"second-alias"},
+                        {"source_path":failed},
+                        {"source_path":ignored}
+                    ],
+                    "_meta":{"next_cursor":"page-1"}
+                }),
+                json!({
+                    "hits": [
+                        {"source_path":failed, "session_id":"failed-alias"},
+                        {"source_path":ignored, "session_id":"ignored-alias"}
+                    ],
+                    "_meta":{"next_cursor":null}
+                }),
+            ],
+        )?;
+        let build = [
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            query,
+            "--name",
+            "discovered-source-identities",
+            "--sessions",
+            "2",
+            // Preserve two-source corroboration while admitting short fixture exports.
+            "--min-sessions",
+            "2",
+            "--min-patterns",
+            "1",
+            "--min-confidence",
+            "0.1",
+            "--min-session-quality",
+            "0.0",
+        ];
+        let data = fixture.root.join("stand_in_cass_data");
+        let transcript = data.join("alpha-1.json");
+        let parked = transcript.with_extension("parked");
+        fs::rename(&transcript, &parked)?;
+        let interrupted = run_with_cass(&mut fixture, &cass, &build);
+        assert!(!interrupted.success);
+        let checkpoints = fs::read_dir(fixture.ms_root.join("checkpoints"))?
+            .collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(checkpoints.len(), 1, "{}", interrupted.stderr);
+        let checkpoint: ms::core::recovery::Checkpoint =
+            serde_json::from_slice(&fs::read(checkpoints[0].path())?)?;
+        assert_eq!(checkpoint.phase, "quality_filter");
+        let snapshot: serde_json::Value =
+            serde_json::from_str(checkpoint.get_state("auto_build_snapshot").unwrap())?;
+        assert_eq!(snapshot["source_path_ids"], true);
+        assert!(
+            snapshot["options"]["source_paths"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        let candidates = snapshot["candidates"].as_array().unwrap();
+        for candidate in candidates {
+            assert_eq!(
+                candidate["matched"]["session_id"],
+                candidate["matched"]["path"]
+            );
+        }
+        assert!(candidates.iter().any(|candidate| {
+            candidate["matched"]["path"] == failed && candidate["mark"] == "anti_pattern"
+        }));
+        let excluded = snapshot["excluded_positive_sources"].as_array().unwrap();
+        assert!(excluded.iter().any(|value| value == failed));
+        assert!(
+            excluded.iter().all(|value| value != "shared"),
+            "a source-specific negative mark must not exclude every matching basename"
+        );
+
+        fs::rename(parked, transcript)?;
+        let resumed = fixture.run_ms(&["--robot", "build", "--resume", &checkpoint.operation_id]);
+        fixture.assert_success(&resumed, "resume discovered same-basename sources");
+        let published = resumed.json();
+        assert_eq!(published["status"], "complete", "{published}");
+        assert_eq!(published["sessions_used"], 2);
+        assert_eq!(published["counterexample_sessions_used"], 1);
+        let skill_id = published["skill_id"].as_str().unwrap();
+        let verified = run_with_cass(
+            &mut fixture,
+            &cass,
+            &["--robot", "evidence", "verify", skill_id],
+        );
+        fixture.assert_success(
+            &verified,
+            "verify independently identified discovered evidence",
+        );
+        let audit = verified.json();
+        assert!(audit["checked"].as_u64().unwrap() >= 3, "{audit}");
+        assert_eq!(audit["verified"], audit["checked"], "{audit}");
+        let cited: std::collections::BTreeSet<_> = audit["citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|citation| citation["session_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            cited,
+            std::collections::BTreeSet::from([first, second, failed])
+        );
+        if query == "*" {
+            let idle = run_with_cass(&mut fixture, &cass, &build);
+            fixture.assert_success(&idle, "published paths are consumed independently");
+            assert_eq!(idle.json()["status"], "no_new_sessions");
+        }
+        let exports = fs::read_to_string(data.join("export.log"))?;
+        assert!(
+            exports
+                .lines()
+                .all(|path| [first, second, failed].contains(&path)),
+            "ignored aliases must not be exported: {exports}"
+        );
+    }
     Ok(())
 }

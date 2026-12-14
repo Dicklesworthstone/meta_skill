@@ -82,6 +82,10 @@ pub(super) struct AutoBuildCheckpoint {
     #[serde(default)]
     pub mcp: bool,
     pub algorithm_version: String,
+    /// New builds use exact source paths throughout extraction and evidence.
+    /// Missing on older snapshots: replay must keep their recorded identities.
+    #[serde(default)]
+    pub source_path_ids: bool,
     pub session_id: String,
     pub phase: BuildPhase,
     pub phase_progress: f64,
@@ -207,6 +211,7 @@ impl AutoBuildCheckpoint {
             schema_version: SCHEMA_VERSION,
             mcp: false,
             algorithm_version: ALGORITHM_VERSION.to_string(),
+            source_path_ids: true,
             session_id,
             phase: BuildPhase::SearchSessions,
             phase_progress: 0.0,
@@ -570,9 +575,12 @@ impl AutoBuildCheckpoint {
         for candidate in &self.candidates {
             if candidate.matched.session_id.is_empty()
                 || !candidate_ids.insert(candidate.matched.session_id.as_str())
+                || (self.source_path_ids
+                    && (candidate.matched.path.trim().is_empty()
+                        || candidate.matched.session_id != candidate.matched.path))
             {
                 return Err(invalid(
-                    "checkpoint has empty or duplicate session candidates",
+                    "checkpoint has empty, duplicate, or inconsistent session candidates",
                 ));
             }
         }
@@ -585,7 +593,7 @@ impl AutoBuildCheckpoint {
                     .iter()
                     .any(|candidate| {
                         candidate.matched.session_id == source.candidate_id
-                            && (self.options.source_paths.is_empty()
+                            && ((!self.source_path_ids && self.options.source_paths.is_empty())
                                 || (candidate.matched.path == source.session.path
                                     && (candidate.matched.session_id != candidate.matched.path
                                         || source.session.id == source.session.path)))
@@ -605,7 +613,7 @@ impl AutoBuildCheckpoint {
                     .iter()
                     .any(|candidate| {
                         candidate.matched.session_id == source.candidate_id
-                            && (self.options.source_paths.is_empty()
+                            && ((!self.source_path_ids && self.options.source_paths.is_empty())
                                 || (candidate.matched.path == source.session.path
                                     && (candidate.matched.session_id != candidate.matched.path
                                         || source.session.id == source.session.path)))
@@ -726,7 +734,8 @@ impl AutoBuildCheckpoint {
         }
         let mut client = CassClient::with_binary(binary.unwrap_or_else(|| Path::new("cass")))
             .with_session_pattern(&self.cass_config.session_pattern)
-            .with_since(self.since_cutoff);
+            .with_since(self.since_cutoff)
+            .with_source_path_ids(self.source_path_ids);
         if let Some(path) = &self.cass_data_dir {
             client = client.with_data_dir(path);
         }
@@ -811,6 +820,9 @@ mod tests {
             Some(cm_context),
         )
         .unwrap();
+        // Model an already persisted build, whose catalog alias and exported
+        // identity differ. New builds opt into source paths at construction.
+        saved.source_path_ids = false;
         saved.cm_queries_used = vec!["idempotent recovery".into()];
         let pattern = ExtractedPattern {
             id: "source-block-id".into(),
@@ -1143,6 +1155,24 @@ mod tests {
         assert_eq!(restored.counterexamples[0].session.id, negative);
         assert_eq!(restored.candidates[1].mark.as_deref(), Some("anti_pattern"));
 
+        // The same identities are valid for newly discovered topic and
+        // incremental builds, which have no explicit --source selection.
+        let mut discovered = restored.clone();
+        discovered.source_path_ids = true;
+        discovered.options.source_paths.clear();
+        let discovered = AutoBuildCheckpoint::restore(&envelope(&discovered)).unwrap();
+        assert_eq!(discovered.sources[0].session.id, positive);
+        assert_eq!(discovered.counterexamples[0].session.id, negative);
+        let mut wrong_candidate = discovered.clone();
+        wrong_candidate.candidates[0].matched.session_id = "shared".into();
+        assert!(wrong_candidate.validate().is_err());
+        let mut wrong_source = discovered.clone();
+        wrong_source.sources[0].session.path = "/unrelated/shared.jsonl".into();
+        assert!(wrong_source.validate().is_err());
+        let mut wrong_counterexample = discovered;
+        wrong_counterexample.counterexamples[0].session.id = "shared".into();
+        assert!(wrong_counterexample.validate().is_err());
+
         let mut changed = restored.clone();
         changed.sources[0].session.id = "shared".into();
         assert!(
@@ -1166,6 +1196,22 @@ mod tests {
         assert!(
             changed.validate().is_err(),
             "a saved counterexample must still belong to its catalog candidate"
+        );
+    }
+
+    #[test]
+    fn older_checkpoints_keep_their_original_source_identities() {
+        let original = extracted_snapshot();
+        let mut json = serde_json::to_value(&original).unwrap();
+        json.as_object_mut().unwrap().remove("source_path_ids");
+        let legacy: AutoBuildCheckpoint = serde_json::from_value(json).unwrap();
+        assert!(!legacy.source_path_ids);
+        let restored = AutoBuildCheckpoint::restore(&envelope(&legacy)).unwrap();
+        assert_eq!(restored.candidates[0].matched.session_id, "candidate-id");
+        assert_eq!(restored.sources[0].session.id, "actual-source-id");
+        assert_eq!(
+            restored.sources[0].patterns[0].evidence[0].session_id,
+            "actual-source-id"
         );
     }
 

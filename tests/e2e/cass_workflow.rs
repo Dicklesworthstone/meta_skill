@@ -1049,7 +1049,7 @@ esac
     assert_eq!(output.json()["status"], "complete");
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(built.join("build-manifest.json"))?)?;
-    assert_eq!(manifest["sessions_used"][0]["id"], "useful");
+    assert_eq!(manifest["sessions_used"][0]["id"], "/sessions/useful.jsonl");
     assert!(fs::read_to_string(built.join("SKILL.md"))?.contains("cargo test --workspace"));
     let exported = fs::read_to_string(fixture.root.join("export.log"))?;
     for path in ["/sessions/low-one.jsonl", "/sessions/low-two.jsonl"] {
@@ -1189,7 +1189,10 @@ esac
         assert_eq!(output.json()["status"], "complete");
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(destination.join("build-manifest.json"))?)?;
-        assert_eq!(manifest["sessions_used"][0]["id"], expected_source);
+        assert_eq!(
+            manifest["sessions_used"][0]["id"],
+            format!("/sessions/{expected_source}.jsonl")
+        );
         assert_eq!(manifest["sessions_used"].as_array().unwrap().len(), 1);
     }
     let mut args = common.to_vec();
@@ -1333,16 +1336,19 @@ esac
 case "$1" in
   --version) echo 'cass 0.6.0' ;;
   search) echo '{"hits":[{"session_id":"first-alias","source_path":"/project-a/shared.jsonl"},{"session_id":"second-alias","source_path":"/project-b/shared.jsonl"}],"_meta":{"next_cursor":null}}' ;;
-  *) echo 'ambiguous sources must be rejected before extraction' >&2; exit 64 ;;
+  export) echo 'source export unavailable' >&2; exit 64 ;;
+  *) exit 65 ;;
 esac
 "#,
     )?;
     let output = fixture.run_ms_with_env(&args, &environment);
     assert!(
         !output.success,
-        "Different sources with the same derived ID must not be silently collapsed"
+        "A failed export must remain resumable, even for same-basename sources"
     );
-    assert!(format!("{}{}", output.stdout, output.stderr).contains("multiple source paths"));
+    let failure = format!("{}{}", output.stdout, output.stderr);
+    assert!(failure.contains("source export unavailable"), "{failure}");
+    assert!(!failure.contains("multiple source paths"), "{failure}");
     assert_eq!(
         fs::read(built.join("build-manifest.json"))?,
         manifest_before_failure
@@ -3382,12 +3388,12 @@ mod marked_build_sources {
         let saved: Value =
             serde_json::from_str(envelope["state"]["auto_build_snapshot"].as_str().unwrap())?;
         assert_eq!(saved["sources"].as_array().unwrap().len(), 1);
-        assert_eq!(saved["sources"][0]["session"]["id"], "exemplary");
-        assert_eq!(saved["counterexamples"].as_array().unwrap().len(), 1);
         assert_eq!(
-            saved["counterexamples"][0]["session"]["id"],
-            "failed-rollout"
+            saved["sources"][0]["session"]["id"],
+            "/sessions/exemplary.jsonl"
         );
+        assert_eq!(saved["counterexamples"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["counterexamples"][0]["session"]["id"], FAILURE_PATH);
 
         // Replay must keep the original mark and sanitized inputs, even if the user
         // changes marks and CASS becomes unavailable between attempts.
@@ -3436,7 +3442,7 @@ mod marked_build_sources {
         assert!(marked.content.contains("rollout"));
         let evidence: ms::core::SkillEvidenceIndex =
             serde_json::from_str(&fs::read_to_string(built.join("evidence.json"))?)?;
-        assert_eq!(evidence.rules[&marked.id][0].session_id, "failed-rollout");
+        assert_eq!(evidence.rules[&marked.id][0].session_id, FAILURE_PATH);
         for block in &avoid.blocks {
             assert!(
                 !evidence.rules[&block.id].is_empty(),
@@ -3464,10 +3470,7 @@ mod marked_build_sources {
         }
         let manifest: Value =
             serde_json::from_str(&fs::read_to_string(built.join("build-manifest.json"))?)?;
-        assert_eq!(
-            manifest["counterexample_sessions"][0]["id"],
-            "failed-rollout"
-        );
+        assert_eq!(manifest["counterexample_sessions"][0]["id"], FAILURE_PATH);
         Ok(())
     }
 
