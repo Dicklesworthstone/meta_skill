@@ -66,6 +66,127 @@ struct DiscoveredSkill {
     companion_count: usize,
 }
 
+#[derive(Default)]
+struct SkillDiscovery {
+    skills: Vec<DiscoveredSkill>,
+    complete_roots: Vec<PathBuf>,
+    pruned_paths: Vec<(PathBuf, PathBuf)>,
+    failures: Vec<IndexSourceFailure>,
+}
+
+/// Rejected sources cannot be diagnosed by inspecting successful skill records.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct IndexSourceFailure {
+    pub path: PathBuf,
+    pub root: PathBuf,
+    pub error: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct IndexFailureState {
+    format_version: u32,
+    failures: Vec<IndexSourceFailure>,
+}
+
+const INDEX_FAILURES_FILE: &str = "index-failures.json";
+
+pub(super) fn index_source_failures(ms_root: &Path) -> Result<Vec<IndexSourceFailure>> {
+    let path = ms_root.join(INDEX_FAILURES_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let state: IndexFailureState = serde_json::from_slice(&bytes).map_err(|error| {
+        MsError::ValidationFailed(format!(
+            "cannot read indexing diagnostics {}: {error}",
+            path.display()
+        ))
+    })?;
+    if state.format_version != 1 {
+        return Err(MsError::ValidationFailed(format!(
+            "unsupported indexing diagnostics version {} in {}",
+            state.format_version,
+            path.display()
+        )));
+    }
+    Ok(state.failures)
+}
+
+/// Called under the publication lock after a completed indexing pass. A scoped
+/// scan settles only sources it visited or whose root it fully enumerated.
+fn publish_index_source_failures(
+    ms_root: &Path,
+    previous: Vec<IndexSourceFailure>,
+    discovery: &SkillDiscovery,
+    errors: &[(String, String)],
+) -> Result<usize> {
+    let attempted: HashSet<_> = discovery
+        .skills
+        .iter()
+        .map(|skill| std::path::absolute(&skill.path))
+        .collect::<std::io::Result<_>>()?;
+    let complete: Vec<_> = discovery
+        .complete_roots
+        .iter()
+        .map(std::path::absolute)
+        .collect::<std::io::Result<_>>()?;
+    let pruned: Vec<_> = discovery
+        .pruned_paths
+        .iter()
+        .map(|(root, path)| Ok((std::path::absolute(root)?, std::path::absolute(path)?)))
+        .collect::<std::io::Result<_>>()?;
+    let mut remaining: BTreeMap<_, _> = previous
+        .iter()
+        .filter(|failure| {
+            !attempted.contains(&failure.path)
+                && !complete.iter().any(|root| {
+                    // absolute() retains `..` on POSIX. A lexical prefix alone
+                    // can point outside the scanned root; only settle a suffix
+                    // that cannot escape this exact completed scope.
+                    failure.path.strip_prefix(root).is_ok_and(|relative| {
+                        !relative
+                            .components()
+                            .any(|component| matches!(component, std::path::Component::ParentDir))
+                    }) && !pruned
+                        .iter()
+                        .any(|(owner, path)| owner == root && failure.path.starts_with(path))
+                })
+        })
+        .map(|failure| (failure.path.clone(), failure.clone()))
+        .collect();
+    let source_errors = errors.iter().filter_map(|(path, error)| {
+        // Search-refresh failures identify registry skills rather than rejected
+        // source packages. This ledger records source ingestion and discovery.
+        discovery
+            .skills
+            .iter()
+            .find(|skill| skill.path.to_string_lossy() == path.as_str())
+            .map(|skill| IndexSourceFailure {
+                path: skill.path.clone(),
+                root: skill.root.clone(),
+                error: error.clone(),
+            })
+    });
+    for mut failure in discovery.failures.iter().cloned().chain(source_errors) {
+        failure.path = std::path::absolute(&failure.path)?;
+        failure.root = std::path::absolute(&failure.root)?;
+        remaining.insert(failure.path.clone(), failure);
+    }
+    let failures: Vec<_> = remaining.into_values().collect();
+    let count = failures.len();
+    if failures != previous {
+        crate::core::recovery::atomic_write(
+            &ms_root.join(INDEX_FAILURES_FILE),
+            &serde_json::to_vec_pretty(&IndexFailureState {
+                format_version: 1,
+                failures,
+            })?,
+        )?;
+    }
+    Ok(count)
+}
+
 /// Directory-name segments that are skipped when discovering skill packages.
 /// Conservative list — only entries that are unambiguously build artifacts,
 /// VCS internals, or our own data dirs. We do not skip `.github` or
@@ -220,10 +341,12 @@ fn index_once(
     if AppContext::has_pending_write_recovery(&ctx.ms_root)? {
         ctx.recover_pending_writes()?;
     }
+    // Preserve unreadable diagnostic state before making canonical changes.
+    let previous_failures = index_source_failures(&ctx.ms_root)?;
     let mutated_db = if ctx.output_format != OutputFormat::Human {
-        index_robot(ctx, roots, args, report)?
+        index_robot(ctx, roots, args, report, previous_failures)?
     } else {
-        index_human(ctx, roots, args)?
+        index_human(ctx, roots, args, previous_failures)?
     };
 
     // An index run leaves its whole write-ahead log in place, and every later process
@@ -248,6 +371,7 @@ fn snapshot_skill_mtimes(
     roots: &[SkillRoot],
 ) -> std::collections::BTreeMap<PathBuf, std::time::SystemTime> {
     discover_skill_files(roots)
+        .skills
         .into_iter()
         .flat_map(|entry| {
             let parent = entry
@@ -644,18 +768,23 @@ fn store_skill_embedding(
     Ok(true)
 }
 
-fn index_human(ctx: &AppContext, roots: &[SkillRoot], args: &IndexArgs) -> Result<bool> {
+fn index_human(
+    ctx: &AppContext,
+    roots: &[SkillRoot],
+    args: &IndexArgs,
+    previous_failures: Vec<IndexSourceFailure>,
+) -> Result<bool> {
     println!("{}", "Indexing skills...".bold());
     println!();
 
     let start = Instant::now();
 
     // First pass: discover all SKILL.md files
-    let skill_files = discover_skill_files(roots);
+    let discovery = discover_skill_files(roots);
+    let skill_files = &discovery.skills;
 
     if skill_files.is_empty() {
         println!("{}", "No SKILL.md files found".yellow());
-        return Ok(false);
     }
 
     let embedder = build_index_embedder(ctx);
@@ -669,8 +798,16 @@ fn index_human(ctx: &AppContext, roots: &[SkillRoot], args: &IndexArgs) -> Resul
             .progress_chars("#>-"),
     );
 
-    let pass = run_index_pass(ctx, &skill_files, embedder.as_deref(), args, Some(&pb))?;
+    let mut pass = run_index_pass(ctx, skill_files, embedder.as_deref(), args, Some(&pb))?;
     pb.finish_and_clear();
+    let unresolved_sources =
+        publish_index_source_failures(&ctx.ms_root, previous_failures, &discovery, &pass.errors)?;
+    pass.errors.extend(
+        discovery
+            .failures
+            .iter()
+            .map(|failure| (failure.path.display().to_string(), failure.error.clone())),
+    );
 
     let elapsed = start.elapsed();
 
@@ -699,6 +836,13 @@ fn index_human(ctx: &AppContext, roots: &[SkillRoot], args: &IndexArgs) -> Resul
         );
     }
 
+    if unresolved_sources > 0 {
+        println!(
+            "  {} unresolved source failure(s); run `ms doctor --check indexing` for paths and reasons",
+            unresolved_sources
+        );
+    }
+
     Ok(pass.mutated_db)
 }
 
@@ -707,14 +851,24 @@ fn index_robot(
     roots: &[SkillRoot],
     args: &IndexArgs,
     report: Option<&mut serde_json::Value>,
+    previous_failures: Vec<IndexSourceFailure>,
 ) -> Result<bool> {
     let start = Instant::now();
 
     // Discover skill files
-    let skill_files = discover_skill_files(roots);
+    let discovery = discover_skill_files(roots);
+    let skill_files = &discovery.skills;
     let embedder = build_index_embedder(ctx);
 
-    let pass = run_index_pass(ctx, &skill_files, embedder.as_deref(), args, None)?;
+    let mut pass = run_index_pass(ctx, skill_files, embedder.as_deref(), args, None)?;
+    let unresolved_sources =
+        publish_index_source_failures(&ctx.ms_root, previous_failures, &discovery, &pass.errors)?;
+    pass.errors.extend(
+        discovery
+            .failures
+            .iter()
+            .map(|failure| (failure.path.display().to_string(), failure.error.clone())),
+    );
 
     let elapsed = start.elapsed();
 
@@ -737,6 +891,7 @@ fn index_robot(
         "status": if errors.is_empty() { "ok" } else { "partial" },
         "indexed": pass.indexed,
         "errors": errors,
+        "unresolved_source_failures": unresolved_sources,
         "elapsed_ms": elapsed.as_millis() as u64,
         "embeddings": {
             "backend": embedder.as_ref().map(|e| e.name().to_string()),
@@ -1056,21 +1211,33 @@ fn run_index_pass(
     })
 }
 
-fn discover_skill_files(roots: &[SkillRoot]) -> Vec<DiscoveredSkill> {
-    let mut skill_files = Vec::new();
+fn discover_skill_files(roots: &[SkillRoot]) -> SkillDiscovery {
+    let mut discovery = SkillDiscovery::default();
     // Symlinks are followed (issue #173): a skills root whose entries are
     // symlinks into per-repo checkouts is a common install layout and used to
     // index as zero. Following links can make one real SKILL.md reachable
     // through several paths (link + target under the same roots), so identity
     // is tracked by canonical path and each skill indexes once — the first
     // discovery (and therefore its root/layer) wins. walkdir's own loop
-    // detection reports symlink cycles as errors, which are skipped.
+    // detection reports symlink cycles as diagnostics without blocking healthy
+    // packages elsewhere in the same root.
     let mut seen_canonical: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
 
     for root in roots {
-        if !root.path.exists() {
-            continue;
+        match root.path.try_exists() {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(error) => {
+                discovery.failures.push(IndexSourceFailure {
+                    path: root.path.clone(),
+                    root: root.path.clone(),
+                    error: format!("cannot inspect source root: {error}"),
+                });
+                continue;
+            }
         }
+        let mut complete = true;
+        let mut pruned_paths = Vec::new();
 
         // Filter out junk directories (`target/`, `node_modules/`, `.git/`,
         // etc.) before they ever get walked. Cuts discovery time on large
@@ -1089,11 +1256,27 @@ fn discover_skill_files(roots: &[SkillRoot]) -> Vec<DiscoveredSkill> {
                     return true;
                 }
                 let name = entry.file_name().to_string_lossy();
-                !is_skipped_skill_discovery_dir(name.as_ref())
-            })
-            .filter_map(std::result::Result::ok);
+                if is_skipped_skill_discovery_dir(name.as_ref()) {
+                    pruned_paths.push(entry.path().to_path_buf());
+                    false
+                } else {
+                    true
+                }
+            });
 
         for entry in walker {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    complete = false;
+                    discovery.failures.push(IndexSourceFailure {
+                        path: error.path().unwrap_or(&root.path).to_path_buf(),
+                        root: root.path.clone(),
+                        error: format!("source discovery failed: {error}"),
+                    });
+                    continue;
+                }
+            };
             if entry.file_type().is_file() && entry.file_name() == "SKILL.md" {
                 let canonical = entry
                     .path()
@@ -1103,7 +1286,7 @@ fn discover_skill_files(roots: &[SkillRoot]) -> Vec<DiscoveredSkill> {
                     continue;
                 }
                 let companion_count = count_companion_files(entry.path());
-                skill_files.push(DiscoveredSkill {
+                discovery.skills.push(DiscoveredSkill {
                     path: entry.path().to_path_buf(),
                     layer: root.layer,
                     root: root.path.clone(),
@@ -1111,9 +1294,17 @@ fn discover_skill_files(roots: &[SkillRoot]) -> Vec<DiscoveredSkill> {
                 });
             }
         }
+        if complete {
+            discovery.complete_roots.push(root.path.clone());
+        }
+        discovery.pruned_paths.extend(
+            pruned_paths
+                .into_iter()
+                .map(|path| (root.path.clone(), path)),
+        );
     }
 
-    skill_files
+    discovery
 }
 
 /// Count files in the same directory tree as a `SKILL.md`, excluding the
@@ -1979,6 +2170,188 @@ mod tests {
     // ==================== Discover Skill Files Tests ====================
 
     #[test]
+    fn source_failures_survive_unrelated_and_incomplete_scans() {
+        let temp = TempDir::new().unwrap();
+        let left = temp.path().join("left");
+        let right = temp.path().join("right");
+        let original = vec![
+            IndexSourceFailure {
+                path: left.join("bad/SKILL.md"),
+                root: left.clone(),
+                error: "invalid author[1]".into(),
+            },
+            IndexSourceFailure {
+                path: right.join("bad/SKILL.md"),
+                root: right.clone(),
+                error: "invalid license".into(),
+            },
+        ];
+        let scan = SkillDiscovery {
+            failures: original.clone(),
+            ..SkillDiscovery::default()
+        };
+        assert_eq!(
+            publish_index_source_failures(temp.path(), vec![], &scan, &[]).unwrap(),
+            2
+        );
+        let unrelated = SkillDiscovery {
+            complete_roots: vec![temp.path().join("healthy")],
+            ..SkillDiscovery::default()
+        };
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &unrelated, &[]).unwrap(),
+            2
+        );
+
+        // A readable file can recover even when another directory in its
+        // broader index root remains inaccessible.
+        let partial = SkillDiscovery {
+            skills: vec![DiscoveredSkill {
+                path: original[0].path.clone(),
+                root: left,
+                layer: SkillLayer::Project,
+                companion_count: 0,
+            }],
+            ..SkillDiscovery::default()
+        };
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &partial, &[]).unwrap(),
+            1
+        );
+        assert_eq!(index_source_failures(temp.path()).unwrap(), original[1..]);
+
+        // An absent root is not evidence that its rejected package recovered.
+        let absent = discover_skill_files(&[SkillRoot {
+            path: right.clone(),
+            layer: SkillLayer::Project,
+        }]);
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &absent, &[]).unwrap(),
+            1
+        );
+        fs::create_dir(&right).unwrap();
+        let empty = discover_skill_files(&[SkillRoot {
+            path: right,
+            layer: SkillLayer::Project,
+        }]);
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &empty, &[]).unwrap(),
+            0
+        );
+        assert!(index_source_failures(temp.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn source_failure_retries_replace_the_reason_without_duplicating_it() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("SKILL.md");
+        fs::write(&path, "# Source").unwrap();
+        let discovery = discover_skill_files(&[SkillRoot {
+            path: temp.path().to_path_buf(),
+            layer: SkillLayer::Project,
+        }]);
+        for message in ["invalid author[1]", "invalid license[0]"] {
+            let previous = index_source_failures(temp.path()).unwrap();
+            assert_eq!(
+                publish_index_source_failures(
+                    temp.path(),
+                    previous,
+                    &discovery,
+                    &[(path.display().to_string(), message.to_string())],
+                )
+                .unwrap(),
+                1
+            );
+            let saved = index_source_failures(temp.path()).unwrap();
+            assert_eq!(saved[0].error, message);
+            assert_eq!(saved[0].path, path);
+        }
+    }
+
+    #[test]
+    fn broader_scans_preserve_failures_reached_through_parent_components() {
+        let temp = TempDir::new().unwrap();
+        let scope = temp.path().join("scope");
+        let external = temp.path().join("external");
+        fs::create_dir(&scope).unwrap();
+        fs::create_dir(&external).unwrap();
+        let indirect = scope.join("..").join("external");
+        let source = indirect.join("SKILL.md");
+        fs::write(&source, "# Source").unwrap();
+        let explicit = discover_skill_files(&[SkillRoot {
+            path: indirect,
+            layer: SkillLayer::Project,
+        }]);
+        assert_eq!(explicit.skills.len(), 1);
+        publish_index_source_failures(
+            temp.path(),
+            vec![],
+            &explicit,
+            &[(source.display().to_string(), "rejected source".into())],
+        )
+        .unwrap();
+
+        let broad = discover_skill_files(&[SkillRoot {
+            path: scope.clone(),
+            layer: SkillLayer::Project,
+        }]);
+        assert!(broad.skills.is_empty());
+        assert_eq!(broad.complete_roots, [scope]);
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &broad, &[]).unwrap(),
+            1
+        );
+
+        // Retrying the exact external root still settles its own source even
+        // though that root was originally reached using a parent component.
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &explicit, &[]).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn broader_scans_preserve_failures_in_pruned_directories() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("target");
+        fs::create_dir(&root).unwrap();
+        let source = root.join("SKILL.md");
+        fs::write(&source, "# Source").unwrap();
+        let explicit = discover_skill_files(&[SkillRoot {
+            path: root.clone(),
+            layer: SkillLayer::Project,
+        }]);
+        publish_index_source_failures(
+            temp.path(),
+            vec![],
+            &explicit,
+            &[(source.display().to_string(), "rejected source".into())],
+        )
+        .unwrap();
+        let broad = discover_skill_files(&[SkillRoot {
+            path: temp.path().to_path_buf(),
+            layer: SkillLayer::Project,
+        }]);
+        assert!(broad.skills.is_empty());
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &broad, &[]).unwrap(),
+            1
+        );
+        let saved = index_source_failures(temp.path()).unwrap();
+        assert_eq!(
+            publish_index_source_failures(temp.path(), saved, &explicit, &[]).unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn test_discover_skill_files_empty_root() {
         let temp = TempDir::new().unwrap();
         let roots = vec![SkillRoot {
@@ -1986,7 +2359,7 @@ mod tests {
             layer: SkillLayer::Project,
         }];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         assert!(result.is_empty());
     }
 
@@ -2002,7 +2375,7 @@ mod tests {
             layer: SkillLayer::Project,
         }];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         assert_eq!(result.len(), 1);
         assert!(result[0].path.ends_with("SKILL.md"));
         assert_eq!(result[0].layer, SkillLayer::Project);
@@ -2023,7 +2396,7 @@ mod tests {
             layer: SkillLayer::User,
         }];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         assert_eq!(result.len(), 3);
         assert!(result.iter().all(|s| s.layer == SkillLayer::User));
     }
@@ -2041,7 +2414,7 @@ mod tests {
             layer: SkillLayer::Base,
         }];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         assert_eq!(result.len(), 1);
         assert!(result[0].path.to_string_lossy().contains("nested"));
     }
@@ -2068,7 +2441,7 @@ mod tests {
             layer: SkillLayer::Project,
         }];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         // Should find both the nested skill and the root-level SKILL.md
         assert_eq!(result.len(), 2);
     }
@@ -2080,7 +2453,7 @@ mod tests {
             layer: SkillLayer::Project,
         }];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         assert!(result.is_empty());
     }
 
@@ -2103,7 +2476,8 @@ mod tests {
         let result = discover_skill_files(&[SkillRoot {
             path: root.path().to_path_buf(),
             layer: SkillLayer::User,
-        }]);
+        }])
+        .skills;
         assert_eq!(result.len(), 1, "symlinked skill dir must be discovered");
         assert_eq!(result[0].layer, SkillLayer::User);
         // The discovered path stays under the symlinked root (so origins map
@@ -2127,7 +2501,8 @@ mod tests {
         let result = discover_skill_files(&[SkillRoot {
             path: root.path().to_path_buf(),
             layer: SkillLayer::Project,
-        }]);
+        }])
+        .skills;
         assert_eq!(
             result.len(),
             1,
@@ -2140,7 +2515,7 @@ mod tests {
     }
 
     /// A symlink cycle must neither hang discovery nor produce duplicates —
-    /// walkdir reports the loop as an error entry, which is skipped.
+    /// walkdir reports the loop as a diagnostic while preserving healthy files.
     #[cfg(unix)]
     #[test]
     fn test_discover_skill_files_symlink_cycle_terminates() {
@@ -2155,10 +2530,12 @@ mod tests {
             path: root.path().to_path_buf(),
             layer: SkillLayer::Project,
         }]);
-        assert_eq!(result.len(), 1, "cycle must not duplicate or hang");
+        assert_eq!(result.skills.len(), 1, "cycle must not duplicate or hang");
+        assert_eq!(result.failures.len(), 1);
+        assert!(result.complete_roots.is_empty());
     }
 
-    /// A dangling symlink is skipped without failing the whole discovery.
+    /// A dangling symlink is reported without rejecting unrelated packages.
     #[cfg(unix)]
     #[test]
     fn test_discover_skill_files_dangling_symlink_skipped() {
@@ -2172,8 +2549,10 @@ mod tests {
             path: root.path().to_path_buf(),
             layer: SkillLayer::Project,
         }]);
-        assert_eq!(result.len(), 1);
-        assert!(result[0].path.ends_with("ok-skill/SKILL.md"));
+        assert_eq!(result.skills.len(), 1);
+        assert!(result.skills[0].path.ends_with("ok-skill/SKILL.md"));
+        assert_eq!(result.failures.len(), 1);
+        assert!(result.complete_roots.is_empty());
     }
 
     #[test]
@@ -2201,7 +2580,7 @@ mod tests {
             },
         ];
 
-        let result = discover_skill_files(&roots);
+        let result = discover_skill_files(&roots).skills;
         assert_eq!(result.len(), 2);
 
         let project_skills: Vec<_> = result
@@ -2461,7 +2840,7 @@ mod tests {
             path: target_root.clone(),
             layer: SkillLayer::Project,
         }];
-        let discovered = discover_skill_files(&roots);
+        let discovered = discover_skill_files(&roots).skills;
         assert_eq!(
             discovered.len(),
             1,
@@ -2543,7 +2922,7 @@ mod tests {
             layer: SkillLayer::Project,
         }];
 
-        let discovered = discover_skill_files(&roots);
+        let discovered = discover_skill_files(&roots).skills;
         assert_eq!(
             discovered.len(),
             1,
@@ -2568,7 +2947,7 @@ mod tests {
             path: temp.path().to_path_buf(),
             layer: SkillLayer::Project,
         }];
-        let discovered = discover_skill_files(&roots);
+        let discovered = discover_skill_files(&roots).skills;
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].companion_count, 2);
     }

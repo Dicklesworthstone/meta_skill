@@ -222,6 +222,8 @@ fn execute_checks(ctx: &AppContext, args: &DoctorArgs, emit: bool) -> Result<Doc
                 | "output"
                 | "output-mode"
                 | "origins"
+                | "index"
+                | "indexing"
                 | "blobs"
                 | "requirements"
                 | "tools"
@@ -238,7 +240,7 @@ fn execute_checks(ctx: &AppContext, args: &DoctorArgs, emit: bool) -> Result<Doc
     {
         return Err(MsError::ValidationFailed(format!(
             "Unknown check: {check}. Available checks: database, archive, stores, transactions, \
-             safety, security, recovery, perf, output, origins, blobs, requirements, layers, beads"
+             safety, security, recovery, perf, output, origins, indexing, blobs, requirements, layers, beads"
         )));
     }
     let output = DoctorOutput::new(ctx, emit);
@@ -356,6 +358,14 @@ fn execute_checks(ctx: &AppContext, args: &DoctorArgs, emit: bool) -> Result<Doc
         })?;
     }
 
+    // Rejected files never become records, so store and origin checks alone
+    // cannot establish whether source ingestion was complete.
+    if run_only.is_none() {
+        record_check(ctx, &mut report, "indexing", |_| {
+            check_indexing_sources(ctx)
+        })?;
+    }
+
     // Check bundle blob store integrity when blobs are present
     if run_only.is_none() && ctx.git.root().join("bundles").join("blobs").exists() {
         record_check(ctx, &mut report, "blobs", |_| {
@@ -393,6 +403,7 @@ fn execute_checks(ctx: &AppContext, args: &DoctorArgs, emit: bool) -> Result<Doc
             "perf" => "perf",
             "output" | "output-mode" => "output",
             "origins" => "origins",
+            "index" | "indexing" => "indexing",
             "blobs" => "blobs",
             "requirements" | "tools" => "requirements",
             "layers" => "layers",
@@ -410,6 +421,7 @@ fn execute_checks(ctx: &AppContext, args: &DoctorArgs, emit: bool) -> Result<Doc
             "perf" => check_perf(ctx, verbose),
             "output" | "output-mode" => check_output_mode(ctx, verbose),
             "origins" => check_skill_origins(ctx, verbose),
+            "index" | "indexing" => check_indexing_sources(ctx),
             "blobs" => check_bundle_blobs(ctx, verbose),
             "requirements" | "tools" => check_system_requirements(ctx, verbose),
             "layers" => check_layers(ctx, verbose),
@@ -1133,6 +1145,36 @@ fn with_repair_context<T>(
     ctx.search.reload()?;
     ctx.cache.clear();
     Ok(result)
+}
+
+fn check_indexing_sources(ctx: &DoctorOutput<'_>) -> Result<usize> {
+    say_inline!(ctx, "Checking rejected skill sources... ");
+    let failures = match super::index::index_source_failures(&ctx.ms_root) {
+        Ok(failures) => failures,
+        Err(error) => {
+            say!(ctx, "{} {}", "[FAIL]", error);
+            return Ok(1);
+        }
+    };
+    if failures.is_empty() {
+        say!(ctx, "{} No unresolved source failures recorded", "[ok]");
+        return Ok(0);
+    }
+    say!(
+        ctx,
+        "{} {} unresolved source failure(s)",
+        "[!]",
+        failures.len()
+    );
+    for failure in &failures {
+        say!(ctx, "  {} — {}", failure.path.display(), failure.error);
+        say!(ctx, "    Index root: {}", failure.root.display());
+    }
+    say!(
+        ctx,
+        "  Correct the sources and rerun 'ms index <root>' to retry ingestion"
+    );
+    Ok(failures.len())
 }
 
 fn recovery_manager(ctx: &AppContext) -> RecoveryManager {
@@ -1910,6 +1952,27 @@ mod tests {
         ctx.search =
             Arc::new(crate::search::SearchIndex::open_readonly(ctx.ms_root.join("index")).unwrap());
         ctx.search_readonly_preferred = true;
+    }
+
+    #[test]
+    fn unreadable_index_diagnostics_remain_an_issue_without_being_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = inspection_context(temp.path());
+        let path = temp.path().join("index-failures.json");
+        std::fs::write(&path, b"{interrupted diagnostics").unwrap();
+        for fix in [false, true] {
+            let report = inspect(&ctx, &inspection_args("indexing", fix)).unwrap();
+            assert!(!report.is_healthy());
+            assert_eq!(report.issues_found, 1);
+            assert_eq!(report.issues_fixed, 0);
+            assert!(
+                report.checks[0]
+                    .messages
+                    .iter()
+                    .any(|message| { message.contains("cannot read indexing diagnostics") })
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"{interrupted diagnostics");
+        }
     }
 
     #[test]

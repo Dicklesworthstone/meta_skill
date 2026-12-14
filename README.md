@@ -1243,6 +1243,15 @@ do not initialize stores, replay journals, or perform repairs, including when a
 running server follows a replacement store. Interrupted backup restores remain
 the responsibility of `ms backup recover`.
 
+Indexing records rejected source files and directory-discovery failures even
+when other skills were imported successfully. `ms doctor --check indexing`
+(or the MCP request `{"check":"indexing"}`) reports their paths, reasons, and
+index roots. These failures are included in the default health check. Correct
+the affected files and rerun `ms index <root>` to clear resolved failures;
+indexing an unrelated directory preserves failures elsewhere. `doctor --fix`
+does not rewrite external skill sources. An absent source root also preserves
+its previous diagnostics until it can be scanned again.
+
 HTTP listens at `http://127.0.0.1:8080/mcp`. It binds to the loopback interface,
 validates Host and Origin, and bounds request sizes and connection admission.
 Each accepted request receives a JSON response; legacy notifications receive an

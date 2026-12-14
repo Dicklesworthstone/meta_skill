@@ -89,6 +89,70 @@ fn setup_minimal_workspace(scenario: &str) -> Result<E2EFixture> {
 // Tests
 // ============================================================================
 
+#[test]
+fn rejected_sources_remain_visible_until_their_own_scans_recover() -> Result<()> {
+    let mut fixture = setup_minimal_workspace("doctor_rejected_sources")?;
+    let invalid = "---\nname: Rejected\ndescription: Imported source\nauthor: [valid, true]\n---\n# Rejected\n";
+    fixture.create_skill("healthy", SKILL_BASIC)?;
+    fixture.create_skill("bad-one", invalid)?;
+    fixture.create_skill("bad-two", invalid)?;
+    let root = fixture.skills_dirs["project"].clone();
+    let first = root.join("bad-one");
+    let second = root.join("bad-two");
+    let healthy = root.join("healthy");
+    let indexed = fixture.run_ms(&["--robot", "index", root.to_str().unwrap()]);
+    fixture.assert_success(&indexed, "index healthy and rejected imports");
+    assert_eq!(indexed.json()["status"], "partial");
+    assert_eq!(indexed.json()["unresolved_source_failures"], 2);
+    let doctor = fixture.run_ms(&["--robot", "doctor"]);
+    fixture.assert_success(&doctor, "default doctor includes rejected sources");
+    let report = doctor.json();
+    let indexing = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "indexing")
+        .unwrap();
+    assert_eq!(indexing["issues_found"], 2);
+    assert_eq!(indexing["status"], "issues");
+    let messages = indexing["messages"].to_string();
+    assert!(messages.contains("bad-one"));
+    assert!(messages.contains("bad-two"));
+    assert!(messages.contains("author[1]"));
+    let unrelated = fixture.run_ms(&["--robot", "index", healthy.to_str().unwrap()]);
+    fixture.assert_success(&unrelated, "healthy scoped scan");
+    assert_eq!(unrelated.json()["status"], "ok");
+    assert_eq!(unrelated.json()["unresolved_source_failures"], 2);
+    let ledger = fixture.ms_root.join("index-failures.json");
+    let before = std::fs::read(&ledger)?;
+    let repair = fixture.run_ms(&["--robot", "doctor", "--check", "indexing", "--fix"]);
+    fixture.assert_success(&repair, "diagnoses preserve imported files");
+    assert_eq!(repair.json()["status"], "issues");
+    assert_eq!(repair.json()["issues_fixed"], 0);
+    assert_eq!(std::fs::read(&ledger)?, before);
+    assert_eq!(std::fs::read_to_string(first.join("SKILL.md"))?, invalid);
+    fixture.create_skill("bad-one", SKILL_EXTRA)?;
+    let repaired = fixture.run_ms(&["--robot", "index", first.to_str().unwrap()]);
+    fixture.assert_success(&repaired, "retry corrected nested source");
+    assert_eq!(repaired.json()["unresolved_source_failures"], 1);
+    let remaining = fixture.run_ms(&["--robot", "doctor", "--check", "index"]);
+    fixture.assert_success(&remaining, "diagnose remaining failure");
+    assert_eq!(remaining.json()["issues_found"], 1);
+    assert!(!remaining.stdout.contains("bad-one"));
+    assert!(remaining.stdout.contains("bad-two"));
+    fixture.create_skill(
+        "bad-two",
+        "---\nname: Second repaired\ndescription: Corrected source\n---\n# Second repaired\n",
+    )?;
+    let human = fixture.run_ms(&["index", second.to_str().unwrap()]);
+    fixture.assert_success(&human, "human indexing settles diagnostics");
+    let healthy = fixture.run_ms(&["--robot", "doctor", "--check", "indexing"]);
+    fixture.assert_success(&healthy, "all rejected sources recovered");
+    assert_eq!(healthy.json()["status"], "ok");
+    assert_eq!(healthy.json()["issues_found"], 0);
+    Ok(())
+}
+
 /// Doctor on a healthy, fully-initialized workspace should report no issues.
 #[test]
 fn test_doctor_healthy_workspace() -> Result<()> {

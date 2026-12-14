@@ -5185,6 +5185,55 @@ mod doctor_inspection {
     }
 
     #[test]
+    fn rejected_source_diagnostics_match_cli_and_refresh_in_a_running_server() -> Result<()> {
+        let mut fixture = setup_mcp_fixture("mcp_rejected_source")?;
+        fixture.create_skill(
+            "rejected-import",
+            "---\nname: Rejected\ndescription: Import\nlicense: [true]\n---\n# Rejected\n",
+        )?;
+        let source = fixture.skills_dirs["project"].join("rejected-import");
+        let indexed = fixture.run_ms(&["--robot", "index", source.to_str().unwrap()]);
+        fixture.assert_success(&indexed, "record failed import");
+        assert_eq!(indexed.json()["status"], "partial");
+        let cli = fixture.run_ms(&["--robot", "doctor", "--check", "indexing"]);
+        fixture.assert_success(&cli, "CLI source diagnostics");
+        let expected = cli.json();
+        assert_eq!(expected["issues_found"], 1);
+        let ledger = fixture.ms_root.join("index-failures.json");
+        let before = std::fs::read(&ledger)?;
+
+        let mut client = McpClient::spawn(&fixture, false)?;
+        client.initialize()?;
+        let tools = client.list_tools()?;
+        let schema = &tools.result().unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "doctor")
+            .unwrap()["inputSchema"];
+        assert!(
+            schema["properties"]["check"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("indexing"))
+        );
+        let response = client.call_tool("doctor", json!({"check":"indexing"}))?;
+        assert!(response.tool_is_error());
+        assert_eq!(payload(&response)?, expected);
+        assert!(response.tool_text().unwrap().contains("license[0]"));
+        assert_eq!(std::fs::read(&ledger)?, before);
+
+        fixture.create_skill("rejected-import", "---\nname: Repaired source\ndescription: Corrected license\nlicense: [MIT]\n---\n# Repaired source\n")?;
+        let repaired = fixture.run_ms(&["--robot", "index", source.to_str().unwrap()]);
+        fixture.assert_success(&repaired, "reindex while the diagnostic server is running");
+        assert_eq!(repaired.json()["unresolved_source_failures"], 0);
+        let response = client.call_tool("doctor", json!({"check":"indexing"}))?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        assert_eq!(payload(&response)?["issues_found"], 0);
+        Ok(())
+    }
+
+    #[test]
     #[cfg_attr(windows, ignore = "Windows cannot replace a store with live handles")]
     fn test_mcp_doctor_reads_replacement_without_initializing_it() -> Result<()> {
         let fixture = setup_mcp_fixture("mcp_doctor_old_generation")?;

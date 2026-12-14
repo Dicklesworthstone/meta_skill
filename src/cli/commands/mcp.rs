@@ -898,7 +898,7 @@ fn define_tools() -> Vec<Tool> {
                         "enum": [
                             "db", "database", "git", "archive", "stores", "consistency",
                             "transactions", "safety", "security", "recovery", "perf",
-                            "output", "output-mode", "origins", "blobs", "requirements",
+                            "output", "output-mode", "origins", "index", "indexing", "blobs", "requirements",
                             "tools", "layers", "beads"
                         ],
                         "description": "Run only this check; recovery includes durable publications, search and cache"
