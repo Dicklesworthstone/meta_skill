@@ -5,6 +5,7 @@
 pub mod brenner;
 pub mod client;
 pub mod mining;
+pub mod model_extraction;
 pub mod model_refinement;
 pub(crate) mod provenance;
 pub mod quality;

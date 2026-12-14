@@ -296,6 +296,46 @@ Automatic model builds freeze the complete proposed skill before review, includi
 
 Every completed automatic or guided review is checkpointed before the next request. A failed provider request leaves the build resumable without repeating completed judgments; automatic review resumes from its frozen CASS and CM inputs. `build status` includes automatic review totals and accepted/deferred counts. Changed guidance or evidence cannot reuse an old verdict. Older automatic model checkpoints that recorded only one review remain inspectable with a diagnostic, but require a new build for complete review coverage.
 
+#### Model-assisted extraction from natural-language sessions
+
+Use `--llm-extract` when the deterministic detectors miss useful guidance in the
+selected sessions. This explicit automatic-build option uses the same configured
+provider to extract additional constraints, workflows, decisions, and error
+resolution patterns, then reviews every proposed publication rule:
+
+```bash
+ms --config ./ms-user.toml build --auto --from-cass "component initialization" --llm-extract
+ms build status <build-id>
+ms build --resume <build-id>
+```
+
+The provider receives bounded batches of filtered, redacted transcript messages.
+Source IDs, filesystem paths, and credentials are excluded from the request
+envelope. Filtering and redaction at this boundary still apply when local build
+safety bypasses are selected. Each proposal must cite exact excerpts from messages
+in its batch; unknown message indices and invented excerpts reject the response.
+Saved evidence retains the complete sanitized cited message, so a short selected
+quote cannot hide that message's qualifications from subsequent review.
+The application assigns pattern IDs, frequency, and confidence itself. Model
+output cannot declare its own confidence or manufacture successful executions.
+
+Model observations start at confidence `0.6`, with the existing `0.1` increment
+for each additional independent session containing the same typed pattern, capped
+at `0.95`. Repetition in one session does not supply independent support. Normal
+session and pattern gates still apply, and low-confidence candidates remain in
+the uncertainty queue. Passing these gates leads to a separate review of the
+complete guidance against its evidence; a matching excerpt alone does not prove
+that the model's interpretation is correct.
+Guidance whose complete evidence or scope exceeds the review input limits is
+deferred for explicit review instead of approving a truncated input.
+
+Completed extraction batches, including empty responses, are checkpointed before
+the next request. Resume uses the saved sources and settings, retries only
+unfinished requests, and preserves completed review judgments. The new option is
+available for CLI automatic builds; exact `--pattern-id` selections and guided
+builds retain their existing extraction behavior. Existing `--generalize llm` and
+`--llm-critique` builds continue to request critique only.
+
 #### Review and publish deferred candidates
 
 Candidates with insufficient evidence or unresolved review concerns remain in a durable queue. Inspect the candidate, its source references, suggested searches, and decision history:

@@ -273,7 +273,12 @@ impl BuildSession {
             .iter()
             .take(saved.extraction_cursor)
             .map(|source| source.patterns.len())
-            .sum();
+            .sum::<usize>()
+            + saved
+                .model_patterns()?
+                .values()
+                .map(Vec::len)
+                .sum::<usize>();
         self.state.patterns_filtered = saved.filtered_patterns.len();
         saved.store(&mut self.checkpoint)?;
         self.save_checkpoint(ms_root)
@@ -525,7 +530,7 @@ pub struct BuildArgs {
     #[arg(long, conflicts_with_all = [
         "from_cass", "cass_path", "source_paths", "pattern_id", "tags", "since", "bead_id", "close_bead_on_success", "name", "sessions",
         "with_cm", "min_session_quality", "redaction_report", "no_redact",
-        "no_antipatterns", "no_injection_filter", "generalize", "llm_critique",
+        "no_antipatterns", "no_injection_filter", "generalize", "llm_critique", "llm_extract",
         "output", "output_spec", "min_confidence", "min_sessions", "min_patterns",
         "resolve_uncertainties",
     ])]
@@ -562,6 +567,14 @@ pub struct BuildArgs {
     /// Review generalizations using the configured model in cass.refinement
     #[arg(long)]
     pub llm_critique: bool,
+
+    /// Extract additional source-backed patterns with the configured model, then
+    /// review every publication rule. Sends filtered, redacted transcript text.
+    #[arg(long, requires_all = ["auto", "from_cass"], conflicts_with_all = [
+        "guided", "tui", "pattern_id", "redaction_report", "resolve_uncertainties",
+    ])]
+    #[serde(default)]
+    pub llm_extract: bool,
 
     /// Output directory for generated skill
     #[arg(long, short)]
@@ -1452,7 +1465,7 @@ fn build_transformer(
 }
 
 fn model_refinement_requested(args: &BuildArgs) -> bool {
-    args.llm_critique || args.generalize.trim().eq_ignore_ascii_case("llm")
+    args.llm_extract || args.llm_critique || args.generalize.trim().eq_ignore_ascii_case("llm")
 }
 
 fn configured_model_refiner(
@@ -1477,6 +1490,19 @@ pub fn run(ctx: &AppContext, args: &BuildArgs) -> Result<()> {
     if args.guided && args.auto {
         return Err(MsError::Config(
             "--guided and --auto are mutually exclusive".into(),
+        ));
+    }
+    if args.llm_extract
+        && (!args.auto
+            || args.from_cass.as_deref().is_none_or(str::is_empty)
+            || args.guided
+            || args.tui
+            || args.pattern_id.is_some()
+            || args.redaction_report
+            || args.resolve_uncertainties)
+    {
+        return Err(MsError::Config(
+            "--llm-extract requires --auto --from-cass and cannot be combined with a selected pattern or another build mode".into(),
         ));
     }
 
@@ -1825,6 +1851,7 @@ impl GuidedBuildSettings {
         if !args.guided
             || args.command.is_some()
             || args.auto
+            || args.llm_extract
             || args.resume.is_some()
             || args.redaction_report
             || args.resolve_uncertainties
@@ -3009,7 +3036,7 @@ fn run_auto_session_inner(
                             // contribute positive commands, session counts, or pattern counts.
                             let clean = crate::cass::mining::without_tainted_messages(
                                 &source,
-                                args.no_injection_filter,
+                                args.no_injection_filter && !args.llm_extract,
                             );
                             let cached = if args.no_redact {
                                 clean
@@ -3099,7 +3126,7 @@ fn run_auto_session_inner(
                             let phase_summary = source_phase_summary(&source);
                             let clean = crate::cass::mining::without_tainted_messages(
                                 &source,
-                                args.no_injection_filter,
+                                args.no_injection_filter && !args.llm_extract,
                             );
                             let cached = if args.no_redact {
                                 clean
@@ -3173,6 +3200,23 @@ fn run_auto_session_inner(
 
     if session.phase == BuildPhase::ExtractPatterns {
         debug!(target: "build", stage = "extract_patterns", "stage start");
+        if args.llm_extract {
+            run_auto_model_extraction(ctx, session, saved)?;
+        }
+        let mut model_patterns = saved.model_patterns()?;
+        let source_observations: Vec<_> = saved
+            .sources
+            .iter()
+            .map(|source| {
+                let mut observations = source.patterns.clone();
+                observations.extend(
+                    model_patterns
+                        .remove(&source.session.id)
+                        .unwrap_or_default(),
+                );
+                observations
+            })
+            .collect();
         if ctx.output_format == OutputFormat::Human {
             println!("\nPhase 3: Combining saved source patterns...");
         }
@@ -3180,19 +3224,22 @@ fn run_auto_session_inner(
             if session.is_timed_out() {
                 return output_auto_timeout(ctx, session, saved);
             }
-            let source = &saved.sources[saved.extraction_cursor];
             // A selected recipe may emerge only after combining histories.
             // Never expose unrelated per-source observations as its draft.
             if args.pattern_id.is_none() {
-                saved.patterns.extend(source.patterns.iter().cloned());
+                saved
+                    .patterns
+                    .extend(source_observations[saved.extraction_cursor].iter().cloned());
             }
             saved.extraction_cursor += 1;
-            session.phase_progress = saved.extraction_cursor as f64 / saved.sources.len() as f64
-                * if model_refinement_requested(&args) {
-                    0.5
-                } else {
-                    1.0
-                };
+            let start = if args.llm_extract { 0.25 } else { 0.0 };
+            let end = if model_refinement_requested(&args) {
+                0.5
+            } else {
+                1.0
+            };
+            session.phase_progress =
+                start + (end - start) * saved.extraction_cursor as f64 / saved.sources.len() as f64;
             if session.should_checkpoint() {
                 session.save_auto_checkpoint(&ctx.ms_root, saved)?;
             }
@@ -3204,7 +3251,8 @@ fn run_auto_session_inner(
             saved
                 .sources
                 .iter()
-                .map(|source| (&source.session, source.patterns.as_slice())),
+                .zip(&source_observations)
+                .map(|(source, patterns)| (&source.session, patterns.as_slice())),
             deadline,
         )?;
         if let Some(id) = &args.pattern_id {
@@ -3364,6 +3412,36 @@ fn run_auto_session_inner(
     output_auto_complete(ctx, session, saved)
 }
 
+fn run_auto_model_extraction(
+    ctx: &AppContext,
+    session: &mut BuildSession,
+    saved: &mut AutoBuildCheckpoint,
+) -> Result<()> {
+    let batches = saved.extraction_batches()?;
+    let mut extractor = None;
+    for batch in batches.iter().skip(saved.model_extraction.len()) {
+        if session.is_timed_out() {
+            return Err(MsError::Timeout(
+                "Model extraction exceeded the build duration".into(),
+            ));
+        }
+        if extractor.is_none() {
+            extractor = configured_model_refiner(&saved.options, &saved.cass_config)?;
+        }
+        let receipt = extractor
+            .as_ref()
+            .expect("explicit model extraction")
+            .extract(batch, session.deadline()?)?;
+        batch.validate_result(&receipt)?;
+        saved.model_extraction.push(receipt);
+        session.phase_progress = 0.25 * saved.model_extraction.len() as f64 / batches.len() as f64;
+        // Freeze an empty response too: retrying it could change the evidence,
+        // incur another provider request, or duplicate completed observations.
+        session.save_auto_checkpoint(&ctx.ms_root, saved)?;
+    }
+    Ok(())
+}
+
 fn run_auto_model_review(
     ctx: &AppContext,
     session: &mut BuildSession,
@@ -3423,7 +3501,7 @@ fn run_auto_model_review(
                     refiner
                         .as_ref()
                         .expect("explicit model build")
-                        .review(&candidate.input)
+                        .review_until(&candidate.input, session.deadline()?)
                         .map_err(crate::cass::transformation::model_refinement_error)?,
                 )
             } else {
@@ -4000,6 +4078,13 @@ fn assemble_auto_build(
         "build_type": "auto",
         "generalize": args.generalize,
         "llm_critique": args.llm_critique,
+        "model_extraction": {
+            "requested": args.llm_extract,
+            "model": args.llm_extract.then_some(&saved.cass_config.refinement.model),
+            "completed_batches": saved.model_extraction.len(),
+            "input_sha256": saved.model_extraction.iter().map(|receipt| &receipt.input_sha256).collect::<Vec<_>>(),
+            "patterns_observed": saved.model_patterns()?.values().map(Vec::len).sum::<usize>(),
+        },
         "model_refinement": {
             "requested": model_refinement_requested(args),
             "model": model_refinement_requested(args).then_some(&saved.cass_config.refinement.model),
@@ -4758,6 +4843,59 @@ esac
             args: BuildArgs,
         }
         TestCli::parse_from(["ms", "--auto", "--with-cm", "--from-cass", "error recovery"]).args
+    }
+
+    #[test]
+    fn model_extraction_requires_an_explicit_autonomous_source_build() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct TestCli {
+            #[command(flatten)]
+            args: BuildArgs,
+        }
+        let parse = |args: &[&str]| TestCli::try_parse_from(args).map(|cli| cli.args);
+        let enabled = [
+            "ms",
+            "--auto",
+            "--from-cass",
+            "error recovery",
+            "--llm-extract",
+        ];
+        assert!(parse(&enabled).unwrap().llm_extract);
+        assert!(!parse(&enabled[..4]).unwrap().llm_extract);
+        for args in [
+            vec!["ms", "--llm-extract"],
+            vec!["ms", "--from-cass", "topic", "--llm-extract"],
+            vec!["ms", "--resume", "build-id", "--llm-extract"],
+            vec![
+                "ms",
+                "--auto",
+                "--from-cass",
+                "topic",
+                "--guided",
+                "--llm-extract",
+            ],
+            vec![
+                "ms",
+                "--auto",
+                "--from-cass",
+                "topic",
+                "--redaction-report",
+                "--llm-extract",
+            ],
+        ] {
+            assert!(
+                parse(&args).is_err(),
+                "accepted incompatible options: {args:?}"
+            );
+        }
+        let mut legacy = serde_json::to_value(cm_build_args()).unwrap();
+        legacy.as_object_mut().unwrap().remove("llm_extract");
+        assert!(
+            !serde_json::from_value::<BuildArgs>(legacy)
+                .unwrap()
+                .llm_extract
+        );
     }
 
     #[test]
@@ -5867,6 +6005,7 @@ esac
             no_injection_filter: false,
             generalize: "llm".to_string(),
             llm_critique: true,
+            llm_extract: false,
             output: None,
             output_spec: None,
             min_confidence: 0.8,
@@ -5886,6 +6025,16 @@ esac
         args.generalize = "heuristic".into();
         args.llm_critique = false;
         assert!(build_transformer(CassClient::new(), &args, &config).is_ok());
+
+        args.llm_extract = true;
+        assert!(model_refinement_requested(&args));
+        assert!(configured_model_refiner(&args, &config).is_err());
+        assert!(
+            configured_model_refiner(&args, &configured)
+                .unwrap()
+                .is_some()
+        );
+        args.llm_extract = false;
 
         args.generalize = "unsupported".to_string();
         assert!(build_transformer(CassClient::new(), &args, &config).is_err());

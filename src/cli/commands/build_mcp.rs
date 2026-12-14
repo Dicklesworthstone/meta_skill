@@ -105,6 +105,7 @@ impl Request {
             no_injection_filter: false,
             generalize: "heuristic".into(),
             llm_critique: false,
+            llm_extract: false,
             output: None,
             output_spec: None,
             min_confidence: self.min_confidence.unwrap_or(0.8),
@@ -183,6 +184,7 @@ pub(super) fn validate_scope(ctx: &AppContext, saved: &AutoBuildCheckpoint) -> R
         || saved.cm_context.is_some()
         || options.generalize != "heuristic"
         || options.llm_critique
+        || options.llm_extract
         || saved.model_review.is_some()
     {
         return Err(invalid(

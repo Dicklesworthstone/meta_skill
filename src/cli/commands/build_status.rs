@@ -220,6 +220,27 @@ fn summarize(root: &Path, id: &str) -> Result<BuildSummary> {
                 ("patterns_extracted", saved.patterns.len()),
                 ("patterns_accepted", saved.filtered_patterns.len()),
             ]);
+            if saved.options.llm_extract {
+                summary.counts.extend([
+                    ("model_extraction_completed", saved.model_extraction.len()),
+                    (
+                        "model_extraction_patterns",
+                        saved.model_patterns()?.values().map(Vec::len).sum(),
+                    ),
+                ]);
+                match saved.extraction_batches() {
+                    Ok(batches) => {
+                        summary
+                            .counts
+                            .insert("model_extraction_batches", batches.len());
+                    }
+                    Err(error) => {
+                        // Preserve access to a valid frozen snapshot even when
+                        // its transcript cannot fit the provider input limits.
+                        summary.diagnostic = Some(public_text(&error.to_string()));
+                    }
+                }
+            }
             if let Some(review) = &saved.model_review {
                 let (total, decisions, accepted, deferred) = review.counts()?;
                 summary.counts.extend([

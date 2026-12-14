@@ -14,7 +14,9 @@ use super::checkpoint::PreparedBuild;
 use crate::cass::brenner::GuidedRuleReview;
 use crate::cass::mining::{ExtractedPattern, PatternType, WorkflowStep};
 use crate::cass::model_refinement::{
-    CandidateReview, MAX_CANDIDATE_DESCRIPTION_CHARS, RefinementCritique, ReviewExample,
+    CandidateReview, MAX_CANDIDATE_DESCRIPTION_CHARS, MAX_CONTEXT_CONDITION_CHARS,
+    MAX_CONTEXT_CONDITIONS, MAX_EXAMPLE_CONTENT_CHARS, MAX_EXAMPLES, RefinementCritique,
+    ReviewExample,
 };
 use crate::cass::{UncertaintyItem, UncertaintyReason, UncertaintyStatus};
 use crate::core::{EvidenceCoverage, SkillEvidenceIndex, SkillSpec};
@@ -49,6 +51,8 @@ pub(super) enum AutoRuleReview {
 pub(super) enum AutoReviewDeferral {
     MissingEvidence,
     GuidanceTooLong,
+    EvidenceTooLong,
+    ContextTooLong,
 }
 
 impl AutoRuleReview {
@@ -80,6 +84,22 @@ impl AutoReviewCandidate {
     fn deferral_reason(&self) -> Option<AutoReviewDeferral> {
         if self.input.description.chars().count() > MAX_CANDIDATE_DESCRIPTION_CHARS {
             Some(AutoReviewDeferral::GuidanceTooLong)
+        } else if self.input.context_conditions.len() > MAX_CONTEXT_CONDITIONS
+            || self
+                .input
+                .context_conditions
+                .iter()
+                .any(|condition| condition.chars().count() > MAX_CONTEXT_CONDITION_CHARS)
+        {
+            Some(AutoReviewDeferral::ContextTooLong)
+        } else if self.input.examples.len() > MAX_EXAMPLES
+            || self
+                .input
+                .examples
+                .iter()
+                .any(|example| example.content.chars().count() > MAX_EXAMPLE_CONTENT_CHARS)
+        {
+            Some(AutoReviewDeferral::EvidenceTooLong)
         } else if self.input.total_instances == 0 && !self.has_external_source {
             Some(AutoReviewDeferral::MissingEvidence)
         } else {
@@ -145,6 +165,28 @@ impl AutoReviewCandidate {
                 },
                 None,
             ),
+            AutoRuleReview::Deferred {
+                reason: AutoReviewDeferral::EvidenceTooLong,
+                ..
+            } => (
+                UncertaintyReason::UnclearPreconditions {
+                    candidates: vec![format!(
+                        "This rule's complete source evidence exceeds the model's limit of {MAX_EXAMPLES} examples with {MAX_EXAMPLE_CONTENT_CHARS} characters each. Review the full evidence explicitly before publishing."
+                    )],
+                },
+                None,
+            ),
+            AutoRuleReview::Deferred {
+                reason: AutoReviewDeferral::ContextTooLong,
+                ..
+            } => (
+                UncertaintyReason::UnclearPreconditions {
+                    candidates: vec![format!(
+                        "This rule's complete scope and source context exceed the model's limit of {MAX_CONTEXT_CONDITIONS} conditions with {MAX_CONTEXT_CONDITION_CHARS} characters each. Review the full context explicitly before publishing."
+                    )],
+                },
+                None,
+            ),
         };
         Some(UncertaintyItem {
             id: format!("unc-auto-{session_id}-{}", self.input_sha256),
@@ -156,12 +198,14 @@ impl AutoReviewCandidate {
             status: if matches!(
                 decision,
                 AutoRuleReview::Deferred {
-                    reason: AutoReviewDeferral::GuidanceTooLong,
+                    reason: AutoReviewDeferral::GuidanceTooLong
+                        | AutoReviewDeferral::EvidenceTooLong
+                        | AutoReviewDeferral::ContextTooLong,
                     ..
                 }
             ) {
                 UncertaintyStatus::NeedsHuman {
-                    reason: "The complete guidance does not fit the model review input; no truncated review was accepted.".into(),
+                    reason: "The complete guidance and source context do not fit the model review input; no truncated review was accepted.".into(),
                     escalated_at: decision.recorded_at(),
                 }
             } else {
@@ -997,5 +1041,128 @@ mod tests {
         );
         state.reviews.insert(candidate.id, decision);
         state.validate(false).unwrap();
+    }
+
+    #[test]
+    fn incomplete_source_context_cannot_authorize_automatic_publication() {
+        let qualified_source = format!(
+            "{} Only in development; never disable TLS checks in production.",
+            "x".repeat(MAX_EXAMPLE_CONTENT_CHARS)
+        );
+        let excessive_sources: Vec<_> = (0..=MAX_EXAMPLES)
+            .map(|index| {
+                reference(
+                    &format!("source-{index}"),
+                    Some(if index == MAX_EXAMPLES {
+                        "Never disable TLS checks in production."
+                    } else {
+                        "Only in development: disable TLS checks."
+                    }),
+                )
+            })
+            .collect();
+        for references in [
+            vec![reference("qualified-source", Some(&qualified_source))],
+            excessive_sources,
+        ] {
+            let mut draft = draft();
+            let mut evidence: SkillEvidenceIndex =
+                serde_json::from_str(&draft.evidence_json).unwrap();
+            evidence.rules.insert("checked".into(), references);
+            draft.evidence_json = serde_json::to_string_pretty(&evidence).unwrap();
+            let mut state = AutoModelReview::new(draft).unwrap();
+            let candidate = state
+                .candidates()
+                .unwrap()
+                .into_iter()
+                .find(|candidate| candidate.id == "checked")
+                .unwrap();
+            assert_eq!(
+                candidate.deferral_reason(),
+                Some(AutoReviewDeferral::EvidenceTooLong)
+            );
+            assert!(!candidate.has_reviewable_evidence());
+            let decision = candidate.record(None);
+            let item = candidate
+                .uncertainty("complete-context", 0.8, &decision)
+                .unwrap();
+            assert!(matches!(item.status, UncertaintyStatus::NeedsHuman { .. }));
+            assert!(item.critique.is_none());
+            state.reviews.insert(candidate.id.clone(), decision);
+            state.validate(false).unwrap();
+            assert!(!state.accepted("checked"));
+
+            // A saved positive verdict cannot bypass the same completeness
+            // gate when a checkpoint is replayed.
+            state.reviews.insert(
+                candidate.id.clone(),
+                candidate.record(Some(critique(false))),
+            );
+            assert!(state.validate(false).is_err());
+        }
+    }
+
+    #[test]
+    fn complete_unicode_evidence_at_the_review_limits_remains_reviewable() {
+        let source = "é".repeat(MAX_EXAMPLE_CONTENT_CHARS);
+        let mut draft = draft();
+        let mut evidence: SkillEvidenceIndex = serde_json::from_str(&draft.evidence_json).unwrap();
+        evidence.rules.insert(
+            "checked".into(),
+            (0..MAX_EXAMPLES)
+                .map(|index| reference(&format!("source-{index}"), Some(&source)))
+                .collect(),
+        );
+        draft.evidence_json = serde_json::to_string_pretty(&evidence).unwrap();
+        let mut state = AutoModelReview::new(draft).unwrap();
+        let candidate = state
+            .candidates()
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.id == "checked")
+            .unwrap();
+        assert!(candidate.has_reviewable_evidence());
+        state.reviews.insert(
+            candidate.id.clone(),
+            candidate.record(Some(critique(false))),
+        );
+        state.validate(false).unwrap();
+        assert!(state.accepted("checked"));
+    }
+
+    #[test]
+    fn scope_qualification_beyond_the_context_limit_requires_explicit_review() {
+        let mut draft = draft();
+        let mut manifest: serde_json::Value = serde_json::from_str(&draft.manifest_json).unwrap();
+        manifest["query"] = json!(format!(
+            "{} Only in development; production requires TLS verification.",
+            "x".repeat(MAX_CONTEXT_CONDITION_CHARS)
+        ));
+        draft.manifest_json = serde_json::to_string_pretty(&manifest).unwrap();
+        let mut state = AutoModelReview::new(draft).unwrap();
+        let candidate = state
+            .candidates()
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.id == "checked")
+            .unwrap();
+        assert_eq!(
+            candidate.deferral_reason(),
+            Some(AutoReviewDeferral::ContextTooLong)
+        );
+        let decision = candidate.record(None);
+        let item = candidate
+            .uncertainty("complete-scope", 0.8, &decision)
+            .unwrap();
+        assert!(matches!(item.status, UncertaintyStatus::NeedsHuman { .. }));
+        assert!(item.critique.is_none());
+        state.reviews.insert(candidate.id.clone(), decision);
+        state.validate(false).unwrap();
+        assert!(!state.accepted("checked"));
+        state.reviews.insert(
+            candidate.id.clone(),
+            candidate.record(Some(critique(false))),
+        );
+        assert!(state.validate(false).is_err());
     }
 }

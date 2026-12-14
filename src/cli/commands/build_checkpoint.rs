@@ -111,6 +111,10 @@ pub(super) struct AutoBuildCheckpoint {
     pub counterexamples: Vec<CounterexampleSource>,
     pub skipped_sessions: Vec<(String, f32)>,
     pub extraction_cursor: usize,
+    /// One validated receipt for every completed model request, including empty
+    /// extractions. Its digest binds the response to a frozen source batch.
+    #[serde(default)]
+    pub model_extraction: Vec<crate::cass::model_extraction::ExtractionResult>,
     pub patterns: Vec<ExtractedPattern>,
     pub refinement_done: bool,
     pub refinement_note: Option<String>,
@@ -224,6 +228,7 @@ impl AutoBuildCheckpoint {
             counterexamples: Vec::new(),
             skipped_sessions: Vec::new(),
             extraction_cursor: 0,
+            model_extraction: Vec::new(),
             patterns: Vec::new(),
             refinement_done: false,
             refinement_note: None,
@@ -358,6 +363,94 @@ impl AutoBuildCheckpoint {
         Ok(())
     }
 
+    pub(super) fn extraction_batches(
+        &self,
+    ) -> Result<Vec<crate::cass::model_extraction::ExtractionBatch>> {
+        if !self.options.llm_extract {
+            return Ok(Vec::new());
+        }
+        crate::cass::model_extraction::extraction_batches(
+            &self
+                .sources
+                .iter()
+                .map(|source| &source.session)
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Recreate observations from immutable extraction receipts. Never feed a
+    /// previously corroborated aggregate through the confidence calculation.
+    pub(super) fn model_patterns(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<ExtractedPattern>>> {
+        if self.model_extraction.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        let batches = self.extraction_batches()?;
+        if self.model_extraction.len() > batches.len() {
+            return Err(invalid(
+                "model extraction receipts exceed the frozen source batches",
+            ));
+        }
+        let mut patterns = std::collections::BTreeMap::<String, Vec<ExtractedPattern>>::new();
+        for (batch, receipt) in batches.iter().zip(&self.model_extraction) {
+            patterns
+                .entry(batch.session_id().to_owned())
+                .or_default()
+                .extend(batch.validate_result(receipt)?);
+        }
+        Ok(patterns)
+    }
+
+    fn validate_model_extraction(&self) -> Result<()> {
+        if !self.options.llm_extract {
+            if !self.model_extraction.is_empty() {
+                return Err(invalid(
+                    "model extraction requires explicit build authorization",
+                ));
+            }
+            return Ok(());
+        }
+        if self.mcp {
+            return Err(invalid("MCP builds cannot request model extraction"));
+        }
+        if matches!(
+            self.phase,
+            BuildPhase::SearchSessions | BuildPhase::QualityFilter
+        ) && !self.model_extraction.is_empty()
+        {
+            return Err(invalid(
+                "model extraction began before source filtering completed",
+            ));
+        }
+        // Freeze the selected sources before constructing requests. An input
+        // that exceeds the model's limits must not prevent the quality phase
+        // from saving its completed exports for inspection and replay.
+        let observations_started = self.extraction_cursor > 0
+            || self.model_review.is_some()
+            || self.refinement_done
+            || matches!(
+                self.phase,
+                BuildPhase::FilterPatterns | BuildPhase::Synthesize | BuildPhase::Complete
+            );
+        if self.model_extraction.is_empty() && !observations_started {
+            return Ok(());
+        }
+        let batches = self.extraction_batches()?;
+        if self.model_extraction.len() > batches.len() {
+            return Err(invalid(
+                "model extraction receipts exceed the frozen source batches",
+            ));
+        }
+        for (batch, receipt) in batches.iter().zip(&self.model_extraction) {
+            batch.validate_result(receipt)?;
+        }
+        if observations_started && self.model_extraction.len() != batches.len() {
+            return Err(invalid("checkpoint skipped unfinished model extraction"));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.schema_version != SCHEMA_VERSION || self.algorithm_version != ALGORITHM_VERSION {
             return Err(invalid(
@@ -369,6 +462,11 @@ impl AutoBuildCheckpoint {
             return Err(invalid("checkpoint is missing the build identity or query"));
         }
         if let Some(id) = &self.options.pattern_id {
+            if self.options.llm_extract {
+                return Err(invalid(
+                    "model extraction cannot alter an exact pattern selection",
+                ));
+            }
             self.validate_pattern_scope(id)?;
         }
         if !self.options.auto
@@ -428,6 +526,7 @@ impl AutoBuildCheckpoint {
         if let Some(context) = &self.cm_context {
             context.validate_options(&self.options)?;
         }
+        self.validate_model_extraction()?;
         if self.cm_queries_used.iter().any(|query| {
             self.cm_context
                 .as_ref()
@@ -436,7 +535,7 @@ impl AutoBuildCheckpoint {
             return Err(invalid("checkpoint contains an unsaved CM query"));
         }
         let method = self.options.generalize.trim().to_lowercase();
-        let requires_model = method == "llm" || self.options.llm_critique;
+        let requires_model = super::model_refinement_requested(&self.options);
         if requires_model && self.model_refinement_version != 2 {
             return Err(invalid(
                 "this checkpoint predates complete per-rule model review; start a new build to review every publication candidate",
@@ -680,6 +779,7 @@ mod tests {
             no_injection_filter: false,
             generalize: "heuristic".into(),
             llm_critique: false,
+            llm_extract: false,
             output: Some(output.clone()),
             output_spec: Some(output.join("export.spec.json")),
             min_confidence: 0.33,
@@ -816,6 +916,83 @@ mod tests {
         saved.refinement_done = true;
         saved.phase = BuildPhase::FilterPatterns;
         saved
+    }
+
+    #[test]
+    fn model_extraction_receipts_bind_completed_batches_and_allow_empty_results() {
+        let mut saved = extracted_snapshot();
+        saved.options.llm_extract = true;
+        saved.phase = BuildPhase::ExtractPatterns;
+        saved.extraction_cursor = 0;
+        saved.patterns.clear();
+        saved.refinement_done = false;
+        saved.refinement_note = None;
+        saved.refinement_critique = None;
+        saved.refinement_evidence.clear();
+        saved.sources[0].patterns.clear();
+        saved.sources[0].session.messages = vec![
+            serde_json::from_value(serde_json::json!({
+                "index":0, "role":"assistant",
+                "content":"The component synchronizes DOM-derived state after mounting."
+            }))
+            .unwrap(),
+        ];
+        saved.validate().unwrap();
+        assert!(saved.model_patterns().unwrap().is_empty());
+        let batches = saved.extraction_batches().unwrap();
+        assert_eq!(batches.len(), 1);
+        saved.model_extraction.push(
+            serde_json::from_value(serde_json::json!({
+                "input_sha256":batches[0].fingerprint(), "patterns":[]
+            }))
+            .unwrap(),
+        );
+        saved.validate().unwrap();
+        assert!(saved.model_patterns().unwrap().values().all(Vec::is_empty));
+        let restored = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+        assert_eq!(
+            restored.model_extraction.len(),
+            1,
+            "empty responses are completed work"
+        );
+        let mut changed = restored.clone();
+        changed.model_extraction[0].input_sha256 = "f".repeat(64);
+        assert!(changed.validate().is_err());
+        let mut changed = restored.clone();
+        changed.sources[0].session.messages[0]
+            .content
+            .push_str(" Changed observation.");
+        assert!(
+            changed.validate().is_err(),
+            "changed sources cannot reuse a receipt"
+        );
+        let mut changed = restored.clone();
+        changed
+            .model_extraction
+            .push(changed.model_extraction[0].clone());
+        assert!(
+            changed.validate().is_err(),
+            "completed batches cannot be duplicated"
+        );
+        let mut changed = restored.clone();
+        changed.options.llm_extract = false;
+        assert!(
+            changed.validate().is_err(),
+            "heuristic builds cannot claim model extractions"
+        );
+        let mut changed = restored.clone();
+        changed.phase = BuildPhase::QualityFilter;
+        assert!(
+            changed.validate().is_err(),
+            "quality filtering precedes model requests"
+        );
+        let mut changed = restored;
+        changed.model_extraction.clear();
+        changed.extraction_cursor = 1;
+        assert!(
+            changed.validate().is_err(),
+            "aggregation cannot skip unfinished model batches"
+        );
     }
 
     fn envelope(saved: &AutoBuildCheckpoint) -> Checkpoint {
