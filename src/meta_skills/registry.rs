@@ -16,6 +16,99 @@ pub struct MetaSkillRegistry {
     tech_stack_index: HashMap<String, Vec<String>>,
 }
 
+/// Request-local discovery for loaders and recommendations. Broken definitions
+/// retain their own diagnostics without hiding unrelated, usable task kits.
+#[derive(Debug, Default)]
+pub(crate) struct MetaSkillDiscovery {
+    pub(crate) registry: MetaSkillRegistry,
+    pub(crate) unavailable: HashMap<String, String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl MetaSkillDiscovery {
+    pub(crate) fn from_paths(paths: &[PathBuf]) -> Self {
+        let mut discovery = Self::default();
+        for path in paths {
+            if matches!(path.try_exists(), Ok(false)) {
+                continue;
+            }
+            for entry in WalkDir::new(path).follow_links(true).sort_by_file_name() {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        discovery
+                            .warnings
+                            .push(format!("task-kit discovery failed: {error}"));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if !path.is_file() || !is_meta_skill_file(path) {
+                    continue;
+                }
+                let content = std::fs::read_to_string(path);
+                let loaded = match &content {
+                    Ok(content) if !content.contains("[meta_skill]") => continue,
+                    Ok(content) => MetaSkillParser::parse_str(content, path).and_then(|meta| {
+                        let id = meta.id.clone();
+                        discovery.registry.insert(meta)?;
+                        discovery.unavailable.remove(&id);
+                        Ok(())
+                    }),
+                    Err(error) => Err(MsError::InvalidSkill(format!(
+                        "read meta-skill {}: {error}",
+                        path.display()
+                    ))),
+                };
+                if let Err(error) = loaded {
+                    let diagnostic = format!(
+                        "cannot load task-kit definition {}: {error}",
+                        path.display()
+                    );
+                    // A readable ID retains override precedence even if the
+                    // definition is invalid. Filenames never determine IDs.
+                    if let Some(id) = content
+                        .ok()
+                        .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
+                        .and_then(|doc| {
+                            doc.get("meta_skill")?
+                                .get("id")?
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                        })
+                    {
+                        discovery.unavailable.insert(id, diagnostic.clone());
+                    }
+                    discovery.warnings.push(diagnostic);
+                }
+            }
+        }
+        discovery.warnings.sort();
+        discovery.warnings.dedup();
+        discovery
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Result<Option<&MetaSkill>> {
+        if let Some(error) = self.unavailable.get(id) {
+            return Err(MsError::InvalidSkill(error.clone()));
+        }
+        Ok(self.registry.get(id))
+    }
+
+    /// Only definitions whose final override is valid may be recommended.
+    pub(crate) fn all(&self) -> Vec<&MetaSkill> {
+        let mut kits: Vec<_> = self
+            .registry
+            .all()
+            .into_iter()
+            .filter(|kit| !self.unavailable.contains_key(&kit.id))
+            .collect();
+        kits.sort_by(|left, right| left.id.cmp(&right.id));
+        kits
+    }
+}
+
 impl MetaSkillRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -277,6 +370,79 @@ mod tests {
     fn registry_default_is_empty() {
         let registry = MetaSkillRegistry::default();
         assert!(registry.all().is_empty());
+    }
+
+    #[test]
+    fn discovery_isolates_failures_and_respects_rejected_overrides() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let definition = |id: &str, name: &str, valid: bool| {
+            let mut text =
+                format!("[meta_skill]\nid = {id:?}\nname = {name:?}\ndescription = \"Task kit\"\n");
+            if valid {
+                text.push_str("\n[[slices]]\nskill_id = \"source\"\n");
+            }
+            text
+        };
+        std::fs::write(first.join("broken.toml"), "[meta_skill]\nname = [").unwrap();
+        std::fs::write(first.join("opaque.toml"), [0xff, 0xfe]).unwrap();
+        std::fs::write(
+            first.join("working.toml"),
+            definition("working", "Working", true),
+        )
+        .unwrap();
+        std::fs::write(
+            first.join("overridden.toml"),
+            definition("overridden", "Older", true),
+        )
+        .unwrap();
+        std::fs::write(
+            first.join("repaired.toml"),
+            definition("repaired", "Rejected", false),
+        )
+        .unwrap();
+        std::fs::write(
+            second.join("overridden.toml"),
+            definition("overridden", "Rejected override", false),
+        )
+        .unwrap();
+        std::fs::write(
+            second.join("repaired.toml"),
+            definition("repaired", "Repaired", true),
+        )
+        .unwrap();
+
+        let discovery = MetaSkillDiscovery::from_paths(&[first, second]);
+        let ids: Vec<_> = discovery
+            .all()
+            .into_iter()
+            .map(|kit| kit.id.as_str())
+            .collect();
+        assert_eq!(ids, ["repaired", "working"]);
+        assert_eq!(discovery.get("working").unwrap().unwrap().name, "Working");
+        assert_eq!(discovery.get("repaired").unwrap().unwrap().name, "Repaired");
+        let error = discovery.get("overridden").unwrap_err().to_string();
+        assert!(
+            error.contains("second") && error.contains("overridden.toml"),
+            "{error}"
+        );
+        assert!(discovery.get("opaque").unwrap().is_none());
+        assert!(discovery.get("unknown").unwrap().is_none());
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("broken.toml"))
+        );
+        assert!(
+            discovery
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("opaque.toml"))
+        );
     }
 
     #[test]

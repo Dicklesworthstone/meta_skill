@@ -462,6 +462,11 @@ fn define_tools() -> Vec<Tool> {
                         "type": "string",
                         "description": "Skill or meta-skill ID, or skill alias to load"
                     },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["skill", "meta_skill"],
+                        "description": "Select an ordinary skill or task kit explicitly. Without kind, an exact task-kit ID takes precedence."
+                    },
                     "package_versions": {
                         "type": "array",
                         "items": {"type": "string", "minLength": 1},
@@ -2239,6 +2244,7 @@ fn handle_tool_search(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
 #[derive(Deserialize)]
 struct LoadToolArgs {
     skill: String,
+    kind: Option<super::load::LoadKind>,
     #[serde(default)]
     package_versions: Vec<String>,
     session_id: Option<String>,
@@ -2338,6 +2344,7 @@ fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std:
     // return the metadata already available from `show`.
     let load_args = super::load::LoadArgs {
         skill: Some(args.skill.clone()),
+        kind: args.kind,
         package_versions,
         auto: false,
         no_track: args.no_track,
@@ -2396,6 +2403,7 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let token_estimate = loaded.total_token_count();
     let dependencies = loaded.dependency_payloads();
     let output = serde_json::json!({
+        "type": "skill",
         "cwd": working_dir.display().to_string(),
         "skill_id": loaded.skill_id,
         "usage_id": loaded.usage_id,
@@ -2450,6 +2458,7 @@ fn handle_tool_experiment_load(ctx: &AppContext, input: &Value) -> Result<ToolRe
         .map_err(|err| MsError::ValidationFailed(format!("invalid trial parameters: {err}")))?;
     let (options, cwd) = load_tool_options(&LoadToolArgs {
         skill: String::new(),
+        kind: Some(super::load::LoadKind::Skill),
         package_versions: args.package_versions,
         session_id: args.session_id,
         cwd: args.cwd,
@@ -2559,6 +2568,7 @@ fn handle_tool_pack(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         .map_err(|err| MsError::ValidationFailed(format!("Invalid pack parameters: {err}")))?;
     let options = LoadToolArgs {
         skill: String::new(),
+        kind: None,
         package_versions: args.package_versions,
         session_id: None,
         cwd: args.cwd,
@@ -3251,6 +3261,8 @@ fn suggestion_tool_item(
 ) -> Value {
     let mut item = serde_json::json!({
         "skill_id": suggestion.skill_id,
+        "kind": suggestion.kind,
+        "source_skill_ids": suggestion.source_skill_ids,
         "name": suggestion.name,
         "description": suggestion.description,
         "score": suggestion.confidence,

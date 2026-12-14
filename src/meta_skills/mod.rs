@@ -11,6 +11,7 @@ pub use manager::{
     SkippedSlice,
 };
 pub use parser::MetaSkillParser;
+pub(crate) use registry::MetaSkillDiscovery;
 pub use registry::{MetaSkillQuery, MetaSkillRegistry, MetaSkillRegistryStats};
 pub use types::{
     MetaDisclosureLevel, MetaSkill, MetaSkillDoc, MetaSkillHeader, MetaSkillMetadata,

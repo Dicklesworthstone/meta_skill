@@ -619,6 +619,7 @@ fn run_load(ctx: &AppContext, args: &ExperimentLoadArgs) -> Result<()> {
     let context_json = args.context.as_ref().map(read_json_file).transpose()?;
     let load_args = LoadArgs {
         skill: None,
+        kind: Some(super::load::LoadKind::Skill),
         package_versions: args.package_versions.clone(),
         auto: false,
         no_track: false,

@@ -32,7 +32,7 @@ use crate::core::resolution::{
 use crate::core::skill::{PackContract, SkillAssets, SkillBlock, SkillMetadata, SkillSpec};
 use crate::error::{MsError, Result};
 use crate::meta_skills::{
-    ConditionContext, MetaSkill, MetaSkillLoadResult, MetaSkillManager, MetaSkillRegistry,
+    ConditionContext, MetaSkill, MetaSkillDiscovery, MetaSkillLoadResult, MetaSkillManager,
 };
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::{
@@ -115,11 +115,23 @@ impl From<CliPackMode> for PackMode {
     }
 }
 
+/// Select the requested root when an ordinary skill and a task kit share an ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadKind {
+    Skill,
+    MetaSkill,
+}
+
 #[derive(Args, Debug, Clone)]
 pub struct LoadArgs {
     /// Skill ID or name to load (optional when using --auto)
     #[arg(required_unless_present = "auto")]
     pub skill: Option<String>,
+
+    /// Load an ordinary skill or task kit explicitly when their IDs overlap
+    #[arg(long, value_enum, conflicts_with = "auto")]
+    pub kind: Option<LoadKind>,
 
     /// Exact installed version for conditional guidance, repeat once per package
     #[arg(long = "package-version", value_name = "NAME=VERSION")]
@@ -1242,89 +1254,6 @@ impl PackSkillsResult {
     }
 }
 
-#[derive(Default)]
-struct PackMetaSkillDiscovery {
-    registry: MetaSkillRegistry,
-    unavailable: HashMap<String, String>,
-    warnings: Vec<String>,
-}
-
-impl PackMetaSkillDiscovery {
-    /// A broken definition must not hide later valid kits or prevent an
-    /// unrelated ordinary skill from being packed. Keep the registry's parser
-    /// and root precedence, but isolate failures to individual files.
-    fn from_paths(paths: &[PathBuf]) -> Self {
-        let mut discovery = Self::default();
-        for path in paths {
-            if matches!(path.try_exists(), Ok(false)) {
-                continue;
-            }
-            for entry in walkdir::WalkDir::new(path)
-                .follow_links(true)
-                .sort_by_file_name()
-            {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) => {
-                        discovery
-                            .warnings
-                            .push(format!("task-kit discovery failed: {error}"));
-                        continue;
-                    }
-                };
-                let path = entry.path();
-                if !path.is_file()
-                    || path.extension().and_then(|extension| extension.to_str()) != Some("toml")
-                {
-                    continue;
-                }
-                let content = std::fs::read_to_string(path);
-                let loaded = match &content {
-                    Ok(content) if !content.contains("[meta_skill]") => continue,
-                    Ok(content) => crate::meta_skills::MetaSkillParser::parse_str(content, path)
-                        .and_then(|meta| {
-                            let id = meta.id.clone();
-                            discovery.registry.insert(meta)?;
-                            discovery.unavailable.remove(&id);
-                            Ok(())
-                        }),
-                    Err(error) => Err(MsError::InvalidSkill(format!(
-                        "read meta-skill {}: {error}",
-                        path.display()
-                    ))),
-                };
-                if let Err(error) = loaded {
-                    let diagnostic = format!(
-                        "cannot load task-kit definition {}: {error}",
-                        path.display()
-                    );
-                    // A syntactically valid header can identify a rejected
-                    // kit even if its slices or metadata fail validation.
-                    // Never infer an ID from the filename: filenames need not
-                    // match IDs and must not shadow unrelated indexed skills.
-                    if let Some(id) = content
-                        .ok()
-                        .and_then(|content| toml::from_str::<toml::Value>(&content).ok())
-                        .and_then(|doc| {
-                            doc.get("meta_skill")?
-                                .get("id")?
-                                .as_str()
-                                .filter(|id| !id.is_empty())
-                                .map(str::to_string)
-                        })
-                    {
-                        discovery.unavailable.insert(id, diagnostic.clone());
-                    }
-                    discovery.warnings.push(diagnostic);
-                }
-            }
-        }
-        discovery.warnings.sort();
-        discovery.warnings.dedup();
-        discovery
-    }
-}
-
 /// Plan explicit skills and task kits in caller order under one budget. The
 /// shared load engines keep conditions, pins, contracts, composition, and
 /// prerequisite views identical to individual loads. This operation never
@@ -1347,8 +1276,7 @@ pub(super) fn pack_skills_in_dir(
     // Reject an invalid shared contract before beginning any root planning.
     resolve_contract(ctx, args)?;
     let indexes = build_dependency_indexes(ctx, false)?;
-    let meta_skills =
-        PackMetaSkillDiscovery::from_paths(&get_meta_skill_paths(&ctx.ms_root, working_dir));
+    let meta_skills = discover_meta_skills(ctx, working_dir);
     let mut batch = AutoLoadBatch::default();
     let mut first_requests = HashMap::<(PackedRootKind, String), usize>::new();
     let mut result = PackSkillsResult {
@@ -1920,7 +1848,7 @@ pub struct MetaSkillLoadResultWrapper {
 }
 
 /// A meta-skill attributes its disclosed content to each canonical source.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct MetaSourceUsageReceipt {
     pub skill_id: String,
     pub usage_id: String,
@@ -1944,26 +1872,29 @@ pub(crate) fn try_load_meta_skill_in_dir(
     skill_ref: &str,
     working_dir: &Path,
 ) -> Result<Option<MetaSkillLoadResultWrapper>> {
-    let mut registry = MetaSkillRegistry::new();
-    let meta_skill_paths = get_meta_skill_paths(&ctx.ms_root, working_dir);
-
-    // Load registry, but don't fail if no meta-skills exist
-    if registry.load_from_paths(&meta_skill_paths).unwrap_or(0) == 0 {
+    if args.kind == Some(LoadKind::Skill) {
         return Ok(None);
     }
-
-    // Try to find meta-skill by ID
-    let meta_skill = match registry.get(skill_ref) {
+    let discovery = discover_meta_skills(ctx, working_dir);
+    let meta_skill = match discovery.get(skill_ref)? {
         Some(ms) => ms,
+        None if args.kind == Some(LoadKind::MetaSkill) => {
+            return Err(MsError::SkillNotFound(format!("task kit: {skill_ref}")));
+        }
         None => return Ok(None),
     };
+    let mut result = load_meta_skill_in_dir(ctx, args, meta_skill, working_dir)?;
+    result.warnings.extend(discovery.warnings);
+    Ok(Some(result))
+}
 
-    load_meta_skill_in_dir(ctx, args, meta_skill, working_dir).map(Some)
+pub(super) fn discover_meta_skills(ctx: &AppContext, working_dir: &Path) -> MetaSkillDiscovery {
+    MetaSkillDiscovery::from_paths(&get_meta_skill_paths(&ctx.ms_root, working_dir))
 }
 
 /// Materialize an already-discovered kit through the same path for individual
 /// loads and shared-budget previews. The caller controls tracking via `args`.
-fn load_meta_skill_in_dir(
+pub(super) fn load_meta_skill_in_dir(
     ctx: &AppContext,
     args: &LoadArgs,
     meta_skill: &MetaSkill,
@@ -1993,6 +1924,17 @@ fn load_meta_skill_in_dir(
     let result =
         manager.load_with_dependencies(meta_skill, &budget, &condition_ctx, args.deps.into())?;
     let source_skill_ids = meta_source_skill_ids(&result);
+    if args.auto {
+        let eligible = build_dependency_indexes(ctx, true)?;
+        for source in &source_skill_ids {
+            if !eligible.skills.contains_key(source) {
+                return Err(MsError::ValidationFailed(format!(
+                    "cannot automatically load task kit '{}': source '{}' is hidden, deprecated, or has unmet requirements",
+                    meta_skill.id, source
+                )));
+            }
+        }
+    }
     let (usage_receipts, tracking_warnings) = if !args.no_track && !args.dry_run {
         record_meta_usage_in_session(ctx, &result, working_dir, !args.auto, session_id.as_deref())
     } else {
@@ -3880,6 +3822,7 @@ mod tests {
 
         let base_args = LoadArgs {
             skill: Some("test".to_string()),
+            kind: None,
             package_versions: Vec::new(),
             auto: false,
             no_track: false,

@@ -8,7 +8,7 @@ use tracing::debug;
 use crate::app::AppContext;
 use crate::cli::formatters::{
     LoadedSuggestionSkill, ScorePercentageBreakdown, SuggestionContext, SuggestionItem,
-    SuggestionOutput, SuggestionPack,
+    SuggestionKind, SuggestionOutput, SuggestionPack,
 };
 use crate::cli::output::Formattable;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
@@ -19,8 +19,9 @@ use crate::context::{
 use crate::core::SkillMetadata;
 use crate::core::requirements::SkillRequirementReport;
 use crate::error::{MsError, Result};
+use crate::meta_skills::MetaSkill;
 use crate::meta_skills::swarm::{PackObjective, SwarmContext, plan_swarm_packs};
-use crate::search::hybrid::weight_task_matches;
+use crate::search::hybrid::{TaskMatch, weight_task_matches};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
 use crate::suggestions::bandit::features::{
@@ -136,6 +137,10 @@ pub struct SuggestArgs {
 #[derive(Debug, Clone)]
 pub struct Suggestion {
     pub skill_id: String,
+    /// A task kit stays a composition; it never becomes a synthetic database skill.
+    pub meta_skill: Option<MetaSkill>,
+    pub source_skill_ids: Vec<String>,
+    pub token_estimate: Option<usize>,
     pub name: String,
     pub description: String,
     pub score: f32,
@@ -145,6 +150,27 @@ pub struct Suggestion {
     pub tags: Vec<String>,
     pub requirements: SkillRequirementReport,
     pub pack: Option<SuggestionPack>,
+}
+
+impl Suggestion {
+    fn kind(&self) -> SuggestionKind {
+        if self.meta_skill.is_some() {
+            SuggestionKind::MetaSkill
+        } else {
+            SuggestionKind::Skill
+        }
+    }
+
+    fn identity(&self) -> (SuggestionKind, &str) {
+        (self.kind(), &self.skill_id)
+    }
+
+    fn cooldown_key(&self) -> String {
+        match self.kind() {
+            SuggestionKind::Skill => self.skill_id.clone(),
+            SuggestionKind::MetaSkill => meta_cooldown_key(&self.skill_id),
+        }
+    }
 }
 
 /// Score breakdown for explanation mode.
@@ -465,6 +491,9 @@ pub(crate) fn recommend(
 
             Some(Suggestion {
                 skill_id: rec.skill_id.clone(),
+                meta_skill: None,
+                source_skill_ids: Vec::new(),
+                token_estimate: None,
                 name: skill.name.clone(),
                 description: skill.description.clone(),
                 score: score.clamp(0.0, 1.0),
@@ -487,6 +516,24 @@ pub(crate) fn recommend(
         })
         .collect();
 
+    // A swarm currently allocates ordinary source slices. Expanding a curated
+    // kit to whole sources here would discard its slice selection and pins.
+    if swarm.is_none() {
+        suggestions.extend(meta_skill_suggestions(
+            ctx,
+            args,
+            &collected_context.cwd,
+            &scoring_context,
+            &scorer,
+            query,
+            task_matches.as_ref(),
+            &skill_map,
+            requirement_reports,
+            &cache,
+            fingerprint,
+        ));
+    }
+
     // 9. Apply favorites boost (always, not just in personal mode).
     for suggestion in &mut suggestions {
         if suggestion.is_favorite {
@@ -497,7 +544,10 @@ pub(crate) fn recommend(
     }
     // 10. Apply personal mode (boost historical preferences).
     if args.personal {
-        for suggestion in &mut suggestions {
+        for suggestion in suggestions
+            .iter_mut()
+            .filter(|item| item.meta_skill.is_none())
+        {
             let frequency = user_history.skill_frequency(&suggestion.skill_id);
             let recency = user_history.skill_recency(&suggestion.skill_id);
             let personal_boost = frequency * 0.3 + recency * 0.2;
@@ -586,14 +636,14 @@ pub(crate) fn recommend(
             args.limit.min(args.top),
             args.pack.unwrap_or(total),
             &mut Some(total),
-            |id, budget| {
+            |candidate, budget| {
                 preview_suggestion_pack(
                     ctx,
                     args,
                     &collected_context.cwd,
                     indexes,
                     &mut batch,
-                    id,
+                    candidate,
                     budget,
                 )
             },
@@ -613,7 +663,7 @@ pub(crate) fn recommend(
                 limit,
                 cap,
                 &mut remaining_budget,
-                |id, budget| {
+                |candidate, budget| {
                     // Independent previews cannot reuse prerequisites from
                     // another suggestion that the user might never load.
                     preview_suggestion_pack(
@@ -622,7 +672,7 @@ pub(crate) fn recommend(
                         &collected_context.cwd,
                         indexes,
                         &mut super::load::AutoLoadBatch::default(),
-                        id,
+                        candidate,
                         budget,
                     )
                 },
@@ -644,10 +694,14 @@ pub(crate) fn recommend(
     // 14. Build discovery suggestions if requested.
     let mut discovery_suggestions: Vec<Suggestion> = Vec::new();
     if args.discover {
-        let suggested_ids: HashSet<_> = suggestions.iter().map(|s| &s.skill_id).collect();
+        let suggested_ids: HashSet<_> = suggestions.iter().map(Suggestion::identity).collect();
         let mut discovery_candidates: Vec<Suggestion> = discovery_pool
             .into_iter()
-            .filter(|s| !suggested_ids.contains(&s.skill_id) && s.breakdown.pull_count < 10)
+            .filter(|s| {
+                s.meta_skill.is_none()
+                    && !suggested_ids.contains(&s.identity())
+                    && s.breakdown.pull_count < 10
+            })
             .map(|mut suggestion| {
                 suggestion.is_discovery = true;
                 suggestion
@@ -723,6 +777,7 @@ pub(crate) fn recommend(
             let all_suggested_ids: Vec<String> = suggestions
                 .iter()
                 .chain(discovery_suggestions.iter())
+                .filter(|s| s.meta_skill.is_none())
                 .map(|s| s.skill_id.clone())
                 .collect();
             let mut attributions = HashMap::new();
@@ -796,7 +851,7 @@ pub(crate) fn recommend(
     if !cache_corrupt {
         let cooldown_seconds = ctx.config.disclosure.cooldown_seconds;
         for suggestion in suggestions.iter().chain(discovery_suggestions.iter()) {
-            cache.record(fingerprint, suggestion.skill_id.clone(), cooldown_seconds);
+            cache.record(fingerprint, suggestion.cooldown_key(), cooldown_seconds);
         }
         cache.purge_expired();
     }
@@ -1044,11 +1099,190 @@ fn eligible_suggestion(
     true
 }
 
+fn meta_cooldown_key(id: &str) -> String {
+    // NUL cannot occur in a file-backed skill ID. Preserve legacy ordinary
+    // cooldown keys while giving compositions a separate identity space.
+    format!("\0meta_skill:{id}")
+}
+
+/// Task-kit metadata is searchable before it has ever been loaded. Source
+/// matches supplement that metadata only when those sources are actually
+/// selected by the current conditions, pins, and available token budget.
+fn meta_task_score(meta: &MetaSkill, query: &str) -> f32 {
+    let terms: HashSet<_> = query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    if terms.is_empty() {
+        return 0.0;
+    }
+    let text = format!(
+        "{} {} {} {} {}",
+        meta.id,
+        meta.name,
+        meta.description,
+        meta.metadata.tags.join(" "),
+        meta.metadata.tech_stacks.join(" ")
+    );
+    let metadata_terms: HashSet<_> = text
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    terms.intersection(&metadata_terms).count() as f32 / terms.len() as f32
+}
+
+#[allow(clippy::too_many_arguments)]
+fn meta_skill_suggestions(
+    ctx: &AppContext,
+    args: &SuggestArgs,
+    working_dir: &Path,
+    context: &WorkingContext,
+    scorer: &RelevanceScorer,
+    query: Option<&str>,
+    task_matches: Option<&HashMap<String, TaskMatch>>,
+    skills: &HashMap<String, &SkillRecord>,
+    reports: &HashMap<String, SkillRequirementReport>,
+    cache: &SuggestionCooldownCache,
+    fingerprint: u64,
+) -> Vec<Suggestion> {
+    let discovery = super::load::discover_meta_skills(ctx, working_dir);
+    for warning in &discovery.warnings {
+        tracing::warn!(target: "suggest", "{warning}");
+    }
+    let total_budget = args
+        .budget
+        .unwrap_or(ctx.config.disclosure.token_budget as usize);
+    let budget = args.pack.map_or(total_budget, |cap| {
+        if args.budget.is_some() || args.load {
+            cap.min(total_budget)
+        } else {
+            cap
+        }
+    });
+    if budget == 0 {
+        return Vec::new();
+    }
+    // Task-kit IDs may equal ordinary skill IDs, but their usage is not the
+    // ordinary skill's usage. Score context without borrowing that history.
+    let mut context = context.clone();
+    context.historical_affinity.clear();
+    let mut suggestions = Vec::new();
+    for meta in discovery.all() {
+        if !args.ignore_cooldowns
+            && matches!(
+                cache.status(fingerprint, &meta_cooldown_key(&meta.id)),
+                CooldownStatus::Active { .. }
+            )
+        {
+            continue;
+        }
+        let mut tags = meta.metadata.tags.clone();
+        for stack in &meta.metadata.tech_stacks {
+            if !tags.iter().any(|tag| tag.eq_ignore_ascii_case(stack)) {
+                tags.push(stack.clone());
+            }
+        }
+        if let Some(domain) = &args.domain {
+            let domain = domain.to_lowercase();
+            if !tags.iter().any(|tag| tag.to_lowercase().contains(&domain))
+                && !meta.name.to_lowercase().contains(&domain)
+                && !meta.description.to_lowercase().contains(&domain)
+            {
+                continue;
+            }
+        }
+        let load = suggestion_load_args(args, &meta.id, SuggestionKind::MetaSkill, budget, true);
+        let preview = match super::load::load_meta_skill_in_dir(ctx, &load, meta, working_dir) {
+            Ok(preview) if preview.slices_loaded > 0 => preview,
+            Ok(_) => continue,
+            Err(error) => {
+                debug!(target: "suggest", kit = %meta.id, %error, "task kit unavailable in this context");
+                continue;
+            }
+        };
+        let task_score = query.map(|query| {
+            let source_score = task_matches.map_or(0.0, |matches| {
+                preview
+                    .source_skill_ids
+                    .iter()
+                    .filter_map(|id| matches.get(id))
+                    .map(|matched| matched.score())
+                    .sum::<f32>()
+                    / preview.source_skill_ids.len().max(1) as f32
+            });
+            meta_task_score(meta, query).max(source_score)
+        });
+        if task_score.is_some_and(|score| score <= 0.0) {
+            continue;
+        }
+        let mut metadata = SkillMetadata {
+            id: meta.id.clone(),
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            tags: tags.clone(),
+            ..SkillMetadata::default()
+        };
+        metadata.context.project_types = tags
+            .iter()
+            .filter(|tag| {
+                context.detected_projects.iter().any(|project| {
+                    tag.eq_ignore_ascii_case(project.project_type.id())
+                        || tag.eq_ignore_ascii_case(project.project_type.name())
+                })
+            })
+            .cloned()
+            .collect();
+        let declared_relevance = scorer.score(&metadata, &context);
+        let source_relevance = preview
+            .source_skill_ids
+            .iter()
+            .filter_map(|id| skills.get(id))
+            .map(|skill| scorer.score(&suggestion_metadata(skill, &context), &context))
+            .sum::<f32>()
+            / preview.source_skill_ids.len().max(1) as f32;
+        let relevance = declared_relevance.max(source_relevance);
+        let checks = preview
+            .source_skill_ids
+            .iter()
+            .filter_map(|id| reports.get(id))
+            .flat_map(|report| report.checks.iter().cloned())
+            .collect();
+        suggestions.push(Suggestion {
+            skill_id: meta.id.clone(),
+            meta_skill: Some(meta.clone()),
+            source_skill_ids: preview.source_skill_ids,
+            token_estimate: Some(preview.tokens_used),
+            name: meta.name.clone(),
+            description: meta.description.clone(),
+            score: task_score.map_or(relevance, |task| (task + relevance) / 2.0),
+            breakdown: ScoreBreakdown {
+                task_score,
+                contextual_score: relevance,
+                ..ScoreBreakdown::default()
+            },
+            is_discovery: false,
+            is_favorite: false,
+            tags,
+            requirements: SkillRequirementReport {
+                skill_id: meta.id.clone(),
+                skill_name: meta.name.clone(),
+                satisfied: true,
+                checks,
+            },
+            pack: None,
+        });
+    }
+    suggestions
+}
+
 fn sort_suggestions(suggestions: &mut [Suggestion]) {
     suggestions.sort_by(|a, b| {
         b.score
             .total_cmp(&a.score)
             .then_with(|| a.skill_id.cmp(&b.skill_id))
+            .then_with(|| a.kind().cmp(&b.kind()))
     });
 }
 
@@ -1065,12 +1299,14 @@ fn apply_suggestion_budget(
         if kept.len() == limit {
             break;
         }
-        let estimate = skill_map
-            .get(&suggestion.skill_id)
-            .map(|record| (record.body.len() / 4).max(16))
-            .unwrap_or_else(|| {
-                ((suggestion.name.len() + suggestion.description.len()) / 4).max(16)
-            });
+        let estimate = suggestion.token_estimate.unwrap_or_else(|| {
+            skill_map
+                .get(&suggestion.skill_id)
+                .map(|record| (record.body.len() / 4).max(16))
+                .unwrap_or_else(|| {
+                    ((suggestion.name.len() + suggestion.description.len()) / 4).max(16)
+                })
+        });
         if estimate <= remaining {
             remaining -= estimate;
             kept.push(suggestion);
@@ -1086,11 +1322,30 @@ fn preview_suggestion_pack(
     working_dir: &Path,
     indexes: &super::load::DependencyIndexes,
     batch: &mut super::load::AutoLoadBatch,
-    id: &str,
+    candidate: &mut Suggestion,
     budget: usize,
 ) -> Result<Option<SuggestionPack>> {
-    let load = suggestion_load_args(args, id, budget, true);
-    match batch.load(ctx, &load, id, working_dir, indexes) {
+    let load = suggestion_load_args(args, &candidate.skill_id, candidate.kind(), budget, true);
+    if let Some(meta) = &candidate.meta_skill {
+        return match super::load::load_meta_skill_in_dir(ctx, &load, meta, working_dir) {
+            Ok(result) if result.slices_loaded > 0 => {
+                candidate.source_skill_ids = result.source_skill_ids;
+                candidate.token_estimate = Some(result.tokens_used);
+                Ok(Some(SuggestionPack {
+                    pack_budget: budget,
+                    packed_token_estimate: result.tokens_used,
+                    slice_count: result.slices_loaded,
+                    dependencies: Vec::new(),
+                }))
+            }
+            Ok(_) => Ok(None),
+            Err(error) => {
+                debug!(target: "suggest", kit = %meta.id, %error, "task kit does not fit suggestion pack");
+                Ok(None)
+            }
+        };
+    }
+    match batch.load(ctx, &load, &candidate.skill_id, working_dir, indexes) {
         Ok(result) => Ok(Some(SuggestionPack {
             pack_budget: budget,
             packed_token_estimate: result.total_token_count(),
@@ -1109,7 +1364,7 @@ fn take_packed_suggestions(
     limit: usize,
     cap: usize,
     remaining: &mut Option<usize>,
-    mut preview: impl FnMut(&str, usize) -> Result<Option<SuggestionPack>>,
+    mut preview: impl FnMut(&mut Suggestion, usize) -> Result<Option<SuggestionPack>>,
 ) -> Result<Vec<Suggestion>> {
     let mut selected = 0;
     for candidate in candidates.iter_mut() {
@@ -1120,7 +1375,7 @@ fn take_packed_suggestions(
         if !candidate.requirements.satisfied {
             continue;
         }
-        let Some(pack) = preview(&candidate.skill_id, budget)? else {
+        let Some(pack) = preview(candidate, budget)? else {
             continue;
         };
         if let Some(balance) = remaining.as_mut() {
@@ -1137,12 +1392,17 @@ fn take_packed_suggestions(
 fn suggestion_load_args(
     args: &SuggestArgs,
     skill_id: &str,
+    kind: SuggestionKind,
     budget: usize,
     no_track: bool,
 ) -> super::load::LoadArgs {
     use super::load::{DepsMode, LoadArgs};
     LoadArgs {
         skill: Some(skill_id.to_owned()),
+        kind: Some(match kind {
+            SuggestionKind::Skill => super::load::LoadKind::Skill,
+            SuggestionKind::MetaSkill => super::load::LoadKind::MetaSkill,
+        }),
         package_versions: Vec::new(),
         // The internal loader uses this to enforce automatic eligibility
         // for the effective skill and its prerequisite providers as well.
@@ -1198,7 +1458,36 @@ fn auto_load_suggestions(
         let budget = args
             .pack
             .map_or(remaining_budget, |cap| cap.min(remaining_budget));
-        let load_args = suggestion_load_args(args, &suggestion.skill_id, budget, false);
+        let load_args =
+            suggestion_load_args(args, &suggestion.skill_id, suggestion.kind(), budget, false);
+        if let Some(meta) = &suggestion.meta_skill {
+            if let Ok(result) =
+                super::load::load_meta_skill_in_dir(ctx, &load_args, meta, working_dir)
+                && result.slices_loaded > 0
+            {
+                loaded_roots += 1;
+                remaining_budget = remaining_budget.saturating_sub(result.tokens_used);
+                let session_id = result
+                    .usage_receipts
+                    .first()
+                    .and_then(|receipt| receipt.session_id.clone());
+                loaded.push(LoadedSuggestionSkill {
+                    kind: SuggestionKind::MetaSkill,
+                    skill_id: result.meta_skill_id,
+                    source_skill_ids: result.source_skill_ids,
+                    usage_receipts: result.usage_receipts,
+                    source_rule_exposures: result.rule_exposures,
+                    name: result.meta_skill_name,
+                    token_count: result.tokens_used,
+                    content: Some(result.packed_content),
+                    dependencies_loaded: Vec::new(),
+                    usage_id: None,
+                    session_id,
+                    rule_exposures: Vec::new(),
+                });
+            }
+            continue;
+        }
         // Validate the full root + prerequisite budget before recording a load,
         // evaluating all conditions in the same project used for recommendation.
         if let Ok(result) = batch.load(ctx, &load_args, &suggestion.skill_id, working_dir, indexes)
@@ -1207,7 +1496,11 @@ fn auto_load_suggestions(
             remaining_budget = remaining_budget.saturating_sub(result.total_token_count());
             for dependency in result.dependencies {
                 loaded.push(LoadedSuggestionSkill {
+                    kind: SuggestionKind::Skill,
                     skill_id: dependency.skill_id,
+                    source_skill_ids: Vec::new(),
+                    usage_receipts: Vec::new(),
+                    source_rule_exposures: Default::default(),
                     name: dependency.name,
                     token_count: dependency.disclosed.token_estimate,
                     content: dependency.disclosed.body,
@@ -1218,7 +1511,11 @@ fn auto_load_suggestions(
                 });
             }
             loaded.push(LoadedSuggestionSkill {
+                kind: SuggestionKind::Skill,
                 skill_id: result.skill_id,
+                source_skill_ids: Vec::new(),
+                usage_receipts: Vec::new(),
+                source_rule_exposures: Default::default(),
                 name: result.name,
                 token_count: result.disclosed.token_estimate,
                 content: result.disclosed.body,
@@ -1274,7 +1571,9 @@ fn build_recommendation(
         };
 
         output.add_suggestion(SuggestionItem {
+            kind: s.kind(),
             skill_id: s.skill_id.clone(),
+            source_skill_ids: s.source_skill_ids.clone(),
             name: s.name.clone(),
             description: s.description.clone(),
             confidence: s.score,
@@ -1313,7 +1612,9 @@ fn build_recommendation(
         };
 
         output.add_suggestion(SuggestionItem {
+            kind: s.kind(),
             skill_id: s.skill_id.clone(),
+            source_skill_ids: s.source_skill_ids.clone(),
             name: s.name.clone(),
             description: s.description.clone(),
             confidence: s.score,
@@ -1333,7 +1634,11 @@ fn build_recommendation(
 }
 
 fn suggestion_percentages(suggestion: &Suggestion, bandit_blend: f32) -> ScorePercentageBreakdown {
-    let blend = bandit_blend.clamp(0.0, 1.0);
+    let blend = if suggestion.meta_skill.is_some() {
+        0.0
+    } else {
+        bandit_blend.clamp(0.0, 1.0)
+    };
     let context_share = if suggestion.breakdown.task_score.is_some() {
         0.5
     } else {
@@ -1365,6 +1670,12 @@ fn build_suggestion_reason(s: &Suggestion) -> Option<String> {
     let mut reasons: Vec<String> = Vec::new();
     if s.breakdown.task_score.is_some() {
         reasons.push("Task query match".to_string());
+    }
+    if s.meta_skill.is_some() {
+        reasons.push(format!(
+            "task kit with {} available sources",
+            s.source_skill_ids.len()
+        ));
     }
 
     // Favorite status is important - mention first
@@ -1607,6 +1918,9 @@ mod tests {
     ) -> Suggestion {
         Suggestion {
             skill_id: "test-skill".to_string(),
+            meta_skill: None,
+            source_skill_ids: Vec::new(),
+            token_estimate: None,
             name: "Test Skill".to_string(),
             description: "A test skill".to_string(),
             score: 0.5,
@@ -1641,15 +1955,17 @@ mod tests {
             item
         };
         let mut calls = Vec::new();
-        let mut preview = |id: &str, cap: usize| -> Result<Option<SuggestionPack>> {
-            calls.push((id.to_owned(), cap));
-            Ok((id != "too-large").then_some(SuggestionPack {
-                pack_budget: cap,
-                packed_token_estimate: cap.min(7),
-                slice_count: 1,
-                dependencies: Vec::new(),
-            }))
-        };
+        let mut preview =
+            |candidate: &mut Suggestion, cap: usize| -> Result<Option<SuggestionPack>> {
+                let id = candidate.skill_id.as_str();
+                calls.push((id.to_owned(), cap));
+                Ok((id != "too-large").then_some(SuggestionPack {
+                    pack_budget: cap,
+                    packed_token_estimate: cap.min(7),
+                    slice_count: 1,
+                    dependencies: Vec::new(),
+                }))
+            };
         let mut balance = Some(11);
         let mut main = vec![
             candidate("unavailable", false),
@@ -1693,17 +2009,19 @@ mod tests {
         }
         let mut balance = Some(12);
         let mut calls = Vec::new();
-        let reserved = take_packed_suggestions(&mut candidates, 2, 20, &mut balance, |id, cap| {
-            calls.push((id.to_owned(), cap));
-            let cost = if id == "shared" { 3 } else { 9 };
-            Ok((cost <= cap).then_some(SuggestionPack {
-                pack_budget: cap,
-                packed_token_estimate: cost,
-                slice_count: 1,
-                dependencies: vec!["provider".to_string()],
-            }))
-        })
-        .unwrap();
+        let reserved =
+            take_packed_suggestions(&mut candidates, 2, 20, &mut balance, |candidate, cap| {
+                let id = candidate.skill_id.as_str();
+                calls.push((id.to_owned(), cap));
+                let cost = if id == "shared" { 3 } else { 9 };
+                Ok((cost <= cap).then_some(SuggestionPack {
+                    pack_budget: cap,
+                    packed_token_estimate: cost,
+                    slice_count: 1,
+                    dependencies: vec!["provider".to_string()],
+                }))
+            })
+            .unwrap();
         assert_eq!(
             calls,
             [
@@ -1840,7 +2158,9 @@ mod tests {
 
     fn make_suggestion_item(name: &str, score: f32, discovery: bool) -> SuggestionItem {
         SuggestionItem {
+            kind: SuggestionKind::Skill,
             skill_id: format!("skill-{name}"),
+            source_skill_ids: Vec::new(),
             name: name.to_string(),
             description: format!("Description for {name}"),
             confidence: score,
@@ -2065,6 +2385,10 @@ mod tests {
     #[test]
     fn test_suggest_output_with_loaded_skills_json_and_human() {
         let mut output = SuggestionOutput::new().with_loaded_skills(vec![LoadedSuggestionSkill {
+            kind: SuggestionKind::Skill,
+            source_skill_ids: Vec::new(),
+            usage_receipts: Vec::new(),
+            source_rule_exposures: Default::default(),
             dependencies_loaded: Vec::new(),
             usage_id: Some("load-receipt".to_string()),
             session_id: Some("agent-a".to_string()),

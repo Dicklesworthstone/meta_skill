@@ -7,6 +7,23 @@ use crate::cli::output::{Formattable, OutputFormat};
 use crate::core::requirements::SkillRequirementReport;
 use crate::meta_skills::swarm::SwarmPlan;
 
+/// Typed identities keep a task kit distinct from an ordinary skill with the same ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionKind {
+    Skill,
+    MetaSkill,
+}
+
+impl SuggestionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::MetaSkill => "meta_skill",
+        }
+    }
+}
+
 /// Percentage breakdown of signal contributions to a suggestion score
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct ScorePercentageBreakdown {
@@ -96,8 +113,11 @@ impl std::fmt::Display for SuggestionPack {
 /// A skill suggestion with confidence and explanation
 #[derive(Debug, Clone)]
 pub struct SuggestionItem {
+    pub kind: SuggestionKind,
     /// Skill ID
     pub skill_id: String,
+    /// Canonical sources selected by a task kit's conditions and token budget.
+    pub source_skill_ids: Vec<String>,
     /// Skill name
     pub name: String,
     /// Short description
@@ -140,8 +160,17 @@ pub struct SuggestionContext {
 /// A suggested skill that was auto-loaded via `--load`
 #[derive(Debug, Clone, Serialize)]
 pub struct LoadedSuggestionSkill {
+    pub kind: SuggestionKind,
     /// Skill ID
     pub skill_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_skill_ids: Vec<String>,
+    /// Task kits attribute feedback to the sources whose content was delivered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub usage_receipts: Vec<crate::cli::commands::load::MetaSourceUsageReceipt>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub source_rule_exposures:
+        std::collections::BTreeMap<String, Vec<crate::suggestions::rules::RuleExposure>>,
     /// Skill name
     pub name: String,
     /// Estimated token count of disclosed content
@@ -180,7 +209,10 @@ pub struct SuggestionOutput {
 /// Serializable suggestion for JSON output
 #[derive(Debug, Clone, Serialize)]
 struct SuggestionJson {
+    kind: SuggestionKind,
     skill_id: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_skill_ids: Vec<String>,
     name: String,
     description: String,
     confidence: f32,
@@ -253,7 +285,9 @@ impl SuggestionOutput {
 
     fn to_suggestion_json(item: &SuggestionItem) -> SuggestionJson {
         SuggestionJson {
+            kind: item.kind,
             skill_id: item.skill_id.clone(),
+            source_skill_ids: item.source_skill_ids.clone(),
             name: item.name.clone(),
             description: item.description.clone(),
             confidence: item.confidence,
@@ -324,6 +358,23 @@ impl SuggestionOutput {
                     style(conf_str).dim()
                 };
                 out.push_str(&format!("{}\n", conf_styled));
+
+                if suggestion.kind == SuggestionKind::MetaSkill {
+                    out.push_str(&format!(
+                        "   Task kit {} · {} sources\n",
+                        suggestion.skill_id,
+                        suggestion.source_skill_ids.len()
+                    ));
+                }
+                out.push_str(&format!(
+                    "   Load: ms load '{}' --kind {}\n",
+                    suggestion.skill_id.replace('\'', "'\\''"),
+                    if suggestion.kind == SuggestionKind::MetaSkill {
+                        "meta-skill"
+                    } else {
+                        "skill"
+                    }
+                ));
 
                 // Description
                 if let Some(pack) = &suggestion.pack {
@@ -522,20 +573,28 @@ impl SuggestionOutput {
             }
             return output;
         }
-        let mut out = String::from("skill_id\tname\tconfidence\tis_discovery\treason\n");
+        let mut out = String::from("skill_id\tname\tconfidence\tis_discovery\treason\tkind\n");
 
         for s in &self.suggestions {
             let reason = s.reason.as_deref().unwrap_or("");
             out.push_str(&format!(
-                "{}\t{}\t{:.4}\tfalse\t{}\n",
-                s.skill_id, s.name, s.confidence, reason
+                "{}\t{}\t{:.4}\tfalse\t{}\t{}\n",
+                s.skill_id,
+                s.name,
+                s.confidence,
+                reason,
+                s.kind.as_str()
             ));
         }
         for s in &self.discovery_suggestions {
             let reason = s.reason.as_deref().unwrap_or("");
             out.push_str(&format!(
-                "{}\t{}\t{:.4}\ttrue\t{}\n",
-                s.skill_id, s.name, s.confidence, reason
+                "{}\t{}\t{:.4}\ttrue\t{}\t{}\n",
+                s.skill_id,
+                s.name,
+                s.confidence,
+                reason,
+                s.kind.as_str()
             ));
         }
 
@@ -589,7 +648,9 @@ mod tests {
 
     fn test_suggestion() -> SuggestionItem {
         SuggestionItem {
+            kind: SuggestionKind::Skill,
             skill_id: "git-commit".to_string(),
+            source_skill_ids: Vec::new(),
             name: "Git Commit".to_string(),
             description: "Best practices for git commits".to_string(),
             confidence: 0.85,

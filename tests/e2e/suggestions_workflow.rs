@@ -6,6 +6,369 @@
 use super::fixture::E2EFixture;
 use ms::error::Result;
 
+fn suggestion_task_kit(id: &str, sources: &[&str]) -> ms::meta_skills::MetaSkillDoc {
+    use ms::meta_skills::{
+        MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillSliceRef, PinStrategy,
+    };
+    let mut metadata = ms::meta_skills::MetaSkillMetadata::default();
+    metadata.tags = vec!["task-kit-fixture".into()];
+    MetaSkillDoc {
+        meta_skill: MetaSkillHeader {
+            id: id.into(),
+            name: format!("{id} task kit"),
+            description: format!("Complete guidance for {id}"),
+            pin_strategy: PinStrategy::LocalInstalled,
+            metadata,
+            min_context_tokens: 0,
+            recommended_context_tokens: 2000,
+        },
+        slices: sources
+            .iter()
+            .map(|id| MetaSkillSliceRef {
+                skill_id: (*id).into(),
+                slice_ids: Vec::new(),
+                level: Some(MetaDisclosureLevel::Deep),
+                priority: 10,
+                required: true,
+                conditions: Vec::new(),
+            })
+            .collect(),
+    }
+}
+
+fn write_suggestion_task_kit(
+    directory: &std::path::Path,
+    kit: &ms::meta_skills::MetaSkillDoc,
+) -> Result<()> {
+    std::fs::create_dir_all(directory)?;
+    std::fs::write(
+        directory.join(format!("{}.toml", kit.meta_skill.id)),
+        toml::to_string_pretty(kit).expect("serialize suggestion task kit"),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn task_kit_suggestions_find_unindexed_compositions_and_load_source_receipts() -> Result<()> {
+    use ms::storage::sqlite::Database;
+    use ms::suggestions::tracking::FeedbackCollector;
+
+    let mut fixture = setup_suggest_fixture("suggest_task_kit_receipts")?;
+    fixture.create_skill(
+        "operational-checks",
+        "---\nid: operational-checks\nname: Operational Checks\ndescription: Validate the deployment\nrequires: [git-workflow]\n---\n\n# Operational Checks\n\n## Rules\n\n- VERIFY_OPERATIONAL_RESULT before proceeding.\n",
+    )?;
+    let index = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&index, "index source with a prerequisite");
+    let kit = suggestion_task_kit("launch-protocol", &["operational-checks"]);
+    write_suggestion_task_kit(&fixture.ms_root.join("meta-skills"), &kit)?;
+    // A malformed unrelated definition cannot suppress a valid composition.
+    std::fs::write(
+        fixture.ms_root.join("meta-skills/broken.toml"),
+        "[meta_skill]\nid = \"broken\"\nname = [\n",
+    )?;
+    let state_paths = [
+        FeedbackCollector::default_path(&fixture.ms_root),
+        fixture.ms_root.join("cooldowns.json"),
+        fixture.ms_root.join("bandit.json"),
+        fixture.ms_root.join("contextual_bandit.json"),
+    ];
+    let snapshot = || {
+        state_paths
+            .iter()
+            .map(|path| std::fs::read(path).ok())
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot();
+    let preview = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--query",
+        "launch-protocol",
+        "--no-bandit",
+        "--explain",
+        "--pack",
+        "2000",
+        "--limit",
+        "1",
+    ]);
+    fixture.assert_success(&preview, "discover a composition by its own metadata");
+    let preview = preview.json();
+    let item = &preview["suggestions"][0];
+    assert_eq!(item["skill_id"], "launch-protocol", "{preview}");
+    assert_eq!(item["kind"], "meta_skill");
+    assert_eq!(
+        item["source_skill_ids"],
+        serde_json::json!(["git-workflow", "operational-checks"])
+    );
+    assert_eq!(item["requirements"]["satisfied"], true);
+    assert_eq!(item["breakdown"]["history_pct"], 0.0);
+    assert_eq!(item["breakdown"]["exploration_pct"], 0.0);
+    assert_eq!(
+        snapshot(),
+        before,
+        "packing must not publish a recommendation round"
+    );
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("launch-protocol")?.is_none());
+    assert_eq!(db.count_skill_usage("operational-checks")?, 0);
+    assert_eq!(db.count_skill_usage("git-workflow")?, 0);
+    drop(db);
+
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--query",
+        "launch-protocol",
+        "--no-bandit",
+        "--load",
+        "--top",
+        "1",
+        "--limit",
+        "1",
+        "--budget",
+        "2000",
+        "--session",
+        "kit-agent",
+    ]);
+    fixture.assert_success(&loaded, "load the recommended task kit");
+    let loaded = loaded.json();
+    let roots = loaded["loaded_skills"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "{loaded}");
+    let root = &roots[0];
+    assert_eq!(root["kind"], "meta_skill");
+    assert_eq!(root["skill_id"], "launch-protocol");
+    assert_eq!(root["source_skill_ids"], item["source_skill_ids"]);
+    assert_eq!(root["token_count"], item["packed_token_estimate"]);
+    assert!(root["token_count"].as_u64().unwrap() <= 2000);
+    assert!(
+        root["content"]
+            .as_str()
+            .unwrap()
+            .contains("VERIFY_OPERATIONAL_RESULT")
+    );
+    assert!(
+        root["content"]
+            .as_str()
+            .unwrap()
+            .contains("Write clear commit messages")
+    );
+    assert!(
+        root["usage_id"].is_null(),
+        "a kit is not a synthetic source load"
+    );
+    let receipts = root["usage_receipts"].as_array().unwrap();
+    assert_eq!(receipts.len(), 2);
+    for receipt in receipts {
+        assert!(receipt["usage_id"].is_string());
+        assert_eq!(receipt["session_id"], "kit-agent");
+    }
+    assert!(root["source_rule_exposures"].is_object());
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("launch-protocol")?.is_none());
+    assert_eq!(db.count_skill_usage("launch-protocol")?, 0);
+    assert_eq!(db.count_skill_usage("operational-checks")?, 1);
+    assert_eq!(db.count_skill_usage("git-workflow")?, 1);
+    let tracking = FeedbackCollector::load_for_session(&fixture.ms_root, Some("kit-agent"))?;
+    assert!(tracking.suggestions.pending_suggestions().is_empty());
+    Ok(())
+}
+
+#[test]
+fn task_kit_suggestions_keep_same_id_skills_distinct_in_cooldowns_and_loading() -> Result<()> {
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = E2EFixture::new("suggest_task_kit_identity");
+    let init = fixture.init();
+    fixture.assert_success(&init, "initialize");
+    fixture.create_skill(
+        "shared-root",
+        "---\nid: shared-root\nname: Shared Root\ndescription: Ordinary shared-root guidance\ntags: [ordinary-domain]\n---\n\n# Shared Root\n\n## Rules\n\n- ORDINARY_ID_GUIDANCE.\n",
+    )?;
+    fixture.create_skill(
+        "kit-source",
+        "---\nid: kit-source\nname: Kit Source\ndescription: Curated instructions\n---\n\n# Kit Source\n\n## Rules\n\n- CURATED_KIT_GUIDANCE.\n",
+    )?;
+    let index = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&index, "index distinct sources");
+    let mut kit = suggestion_task_kit("shared-root", &["kit-source"]);
+    kit.meta_skill.metadata.tags = vec!["kit-domain".into()];
+    write_suggestion_task_kit(&fixture.ms_root.join("meta-skills"), &kit)?;
+
+    for (domain, kind) in [("ordinary-domain", "skill"), ("kit-domain", "meta_skill")] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--query",
+            "shared-root",
+            "--domain",
+            domain,
+            "--no-bandit",
+        ]);
+        fixture.assert_success(&output, "same-ID recommendations have separate cooldowns");
+        let output = output.json();
+        assert_eq!(
+            output["suggestions"].as_array().unwrap().len(),
+            1,
+            "{output}"
+        );
+        assert_eq!(output["suggestions"][0]["kind"], kind, "{output}");
+    }
+    let cooled = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--query",
+        "shared-root",
+        "--domain",
+        "kit-domain",
+        "--no-bandit",
+    ]);
+    fixture.assert_success(&cooled, "a shown kit receives its own cooldown");
+    assert!(cooled.json()["suggestions"].as_array().unwrap().is_empty());
+
+    let loaded = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--query",
+        "shared-root",
+        "--ignore-cooldowns",
+        "--no-bandit",
+        "--load",
+        "--top",
+        "2",
+        "--limit",
+        "2",
+        "--pack",
+        "2000",
+        "--budget",
+        "4000",
+    ]);
+    fixture.assert_success(&loaded, "load both typed roots in one budget");
+    let loaded = loaded.json();
+    let roots = loaded["loaded_skills"].as_array().unwrap();
+    assert_eq!(roots.len(), 2, "{loaded}");
+    for (kind, expected, excluded) in [
+        ("skill", "ORDINARY_ID_GUIDANCE", "CURATED_KIT_GUIDANCE"),
+        ("meta_skill", "CURATED_KIT_GUIDANCE", "ORDINARY_ID_GUIDANCE"),
+    ] {
+        let root = roots.iter().find(|root| root["kind"] == kind).unwrap();
+        assert_eq!(root["skill_id"], "shared-root");
+        let content = root["content"].as_str().unwrap();
+        assert!(content.contains(expected), "{root}");
+        assert!(!content.contains(excluded), "{root}");
+    }
+    assert!(
+        roots
+            .iter()
+            .map(|root| root["token_count"].as_u64().unwrap())
+            .sum::<u64>()
+            <= 4000
+    );
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert_eq!(db.count_skill_usage("shared-root")?, 1);
+    assert_eq!(db.count_skill_usage("kit-source")?, 1);
+    Ok(())
+}
+
+#[test]
+fn task_kit_suggestions_enforce_scope_conditions_pins_and_automatic_eligibility() -> Result<()> {
+    use ms::meta_skills::{PinStrategy, SliceCondition};
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_suggest_fixture("suggest_task_kit_availability")?;
+    fixture.create_skill(
+        "unavailable-tool",
+        "---\nid: unavailable-tool\nname: Unavailable Tool\ndescription: Needs an absent tool\nrequires: [bin:meta_skill_test_nonexistent_suggestion_tool_92744]\n---\n\n# Missing Tool\n\n## Rules\n\n- Never load without the required tool.\n",
+    )?;
+    let index = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&index, "index hard requirement");
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    db.set_user_preference("rust-error-handling", "hidden")?;
+    db.update_skill_deprecation("rust-testing-patterns", true, Some("replaced"))?;
+    drop(db);
+    let directory = fixture.ms_root.join("meta-skills");
+    for (id, source) in [
+        ("hidden-kit", "rust-error-handling"),
+        ("deprecated-kit", "rust-testing-patterns"),
+        ("missing-tool-kit", "unavailable-tool"),
+        ("missing-source-kit", "unindexed-source"),
+    ] {
+        write_suggestion_task_kit(&directory, &suggestion_task_kit(id, &[source]))?;
+    }
+    let mut wrong_pin = suggestion_task_kit("wrong-pin-kit", &["git-workflow"]);
+    wrong_pin.meta_skill.pin_strategy = PinStrategy::ExactVersion("9999.0.0".into());
+    write_suggestion_task_kit(&directory, &wrong_pin)?;
+    let mut inactive = suggestion_task_kit("inactive-kit", &["git-workflow"]);
+    inactive.slices[0].conditions = vec![SliceCondition::FileExists {
+        value: "absent.flag".into(),
+    }];
+    write_suggestion_task_kit(&directory, &inactive)?;
+
+    for (project, source) in [("alpha", "git-workflow"), ("beta", "debug-techniques")] {
+        let cwd = fixture.root.join(project);
+        std::fs::create_dir_all(&cwd)?;
+        std::fs::write(cwd.join("project.flag"), project)?;
+        let mut kit = suggestion_task_kit("project-kit", &[source]);
+        kit.meta_skill.name = format!("{project} project kit");
+        kit.slices[0].conditions = vec![SliceCondition::FileExists {
+            value: "project.flag".into(),
+        }];
+        write_suggestion_task_kit(&cwd.join(".ms/meta-skills"), &kit)?;
+        let output = fixture.run_ms(&[
+            "--robot",
+            "suggest",
+            "--cwd",
+            cwd.to_str().unwrap(),
+            "--domain",
+            "task-kit-fixture",
+            "--no-bandit",
+            "--pack",
+            "2000",
+            "--limit",
+            "20",
+        ]);
+        fixture.assert_success(
+            &output,
+            "discover only usable kits in the requested project",
+        );
+        let output = output.json();
+        let items = output["suggestions"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{output}");
+        assert_eq!(items[0]["skill_id"], "project-kit");
+        assert_eq!(items[0]["name"], format!("{project} project kit"));
+        assert_eq!(items[0]["source_skill_ids"], serde_json::json!([source]));
+    }
+    let outside = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "task-kit-fixture",
+        "--no-bandit",
+        "--pack",
+        "2000",
+    ]);
+    fixture.assert_success(
+        &outside,
+        "project-local kits do not leak to another context",
+    );
+    assert!(outside.json()["suggestions"].as_array().unwrap().is_empty());
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for id in [
+        "git-workflow",
+        "debug-techniques",
+        "rust-error-handling",
+        "rust-testing-patterns",
+        "unavailable-tool",
+    ] {
+        assert_eq!(
+            db.count_skill_usage(id)?,
+            0,
+            "previews must remain untracked"
+        );
+    }
+    Ok(())
+}
+
 // =============================================================================
 // SKILL DEFINITIONS
 // =============================================================================
@@ -1103,7 +1466,15 @@ fn packed_suggestions_match_disclosure_without_consuming_the_recommendation_roun
     )?;
     let setup = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&setup, "index dependent skill");
-    let prior = fixture.run_ms(&["--robot", "suggest", "--domain", "thiserror", "--no-bandit", "--limit", "1"]);
+    let prior = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--domain",
+        "thiserror",
+        "--no-bandit",
+        "--limit",
+        "1",
+    ]);
     fixture.assert_success(&prior, "start a real recommendation round");
 
     let tracking_files = [
@@ -1112,41 +1483,81 @@ fn packed_suggestions_match_disclosure_without_consuming_the_recommendation_roun
         fixture.ms_root.join("bandit.json"),
         fixture.ms_root.join("contextual_bandit.json"),
     ];
-    let snapshot = || tracking_files.iter().map(|path| std::fs::read(path).ok()).collect::<Vec<_>>();
+    let snapshot = || {
+        tracking_files
+            .iter()
+            .map(|path| std::fs::read(path).ok())
+            .collect::<Vec<_>>()
+    };
     let prior_state = snapshot();
     assert!(prior_state[0].is_some());
     let load = fixture.run_ms(&[
-        "--robot", "load", "packed-task", "--no-track", "--pack", "800",
-        "--mode", "pitfall-safe", "--max-per-group", "1",
+        "--robot",
+        "load",
+        "packed-task",
+        "--no-track",
+        "--pack",
+        "800",
+        "--mode",
+        "pitfall-safe",
+        "--max-per-group",
+        "1",
     ]);
     fixture.assert_success(&load, "compute reference disclosure");
     let disclosed = &load.json()["data"];
 
     for _ in 0..2 {
         let preview = fixture.run_ms(&[
-            "--robot", "suggest", "--query", "packed-task", "--no-bandit", "--pack", "800",
-            "--mode", "pitfall_safe", "--max-per-group", "1", "--limit", "1",
+            "--robot",
+            "suggest",
+            "--query",
+            "packed-task",
+            "--no-bandit",
+            "--pack",
+            "800",
+            "--mode",
+            "pitfall_safe",
+            "--max-per-group",
+            "1",
+            "--limit",
+            "1",
         ]);
         fixture.assert_success(&preview, "preview dependent skill");
         let json = preview.json();
         let item = &json["suggestions"][0];
         assert_eq!(item["skill_id"], "packed-task", "{json}");
         assert_eq!(item["pack_budget"], 800, "{json}");
-        assert_eq!(item["packed_token_estimate"], disclosed["token_count"], "{json}");
+        assert_eq!(
+            item["packed_token_estimate"], disclosed["token_count"],
+            "{json}"
+        );
         assert_eq!(item["slice_count"], disclosed["slices_included"], "{json}");
         assert_eq!(item["dependencies"], serde_json::json!(["git-workflow"]));
         assert!(json.get("loaded_skills").is_none());
     }
 
     let tiny = fixture.run_ms(&[
-        "--robot", "suggest", "--domain", "pack-preview", "--no-bandit", "--ignore-cooldowns",
-        "--discover", "--pack", "800", "--budget", "1",
+        "--robot",
+        "suggest",
+        "--domain",
+        "pack-preview",
+        "--no-bandit",
+        "--ignore-cooldowns",
+        "--discover",
+        "--pack",
+        "800",
+        "--budget",
+        "1",
     ]);
     fixture.assert_success(&tiny, "reject a preview whose prerequisites do not fit");
     let tiny = tiny.json();
     assert!(tiny["suggestions"].as_array().unwrap().is_empty());
     assert!(tiny["discovery_suggestions"].as_array().unwrap().is_empty());
-    assert_eq!(snapshot(), prior_state, "previews must preserve the pending round");
+    assert_eq!(
+        snapshot(),
+        prior_state,
+        "previews must preserve the pending round"
+    );
     let db = Database::open(fixture.ms_root.join("ms.db"))?;
     assert_eq!(db.count_skill_usage("git-workflow")?, 0);
     assert_eq!(db.count_skill_usage("packed-task")?, 0);
@@ -2330,16 +2741,38 @@ fn test_effectiveness_reports_receipts_legacy_loads_and_actual_ratings() -> Resu
         fixture.assert_success(&settled, "record an outcome against its exact receipt");
     }
     let positive = fixture.run_ms(&[
-        "--robot", "feedback", "add", skill, "--usage", earlier, "--positive", "--rating", "2",
+        "--robot",
+        "feedback",
+        "add",
+        skill,
+        "--usage",
+        earlier,
+        "--positive",
+        "--rating",
+        "2",
     ]);
     fixture.assert_success(&positive, "positive feedback with a numeric rating");
     let rating = fixture.run_ms(&[
-        "--robot", "feedback", "add", skill, "--usage", &receipts[1], "--rating", "4",
+        "--robot",
+        "feedback",
+        "add",
+        skill,
+        "--usage",
+        &receipts[1],
+        "--rating",
+        "4",
     ]);
     fixture.assert_success(&rating, "rating with no declared polarity");
 
     let page = fixture.run_ms(&[
-        "--robot", "feedback", "effectiveness", skill, "--limit", "1", "--offset", "2",
+        "--robot",
+        "feedback",
+        "effectiveness",
+        skill,
+        "--limit",
+        "1",
+        "--offset",
+        "2",
     ]);
     fixture.assert_success(&page, "page through loads without changing totals");
     let report = &page.json()["report"];

@@ -10,6 +10,6 @@ mod suggestion;
 pub use search_results::SearchResults;
 pub use skill_card::SkillCard;
 pub use suggestion::{
-    LoadedSuggestionSkill, ScorePercentageBreakdown, SuggestionContext, SuggestionItem, SuggestionPack,
-    SuggestionOutput,
+    LoadedSuggestionSkill, ScorePercentageBreakdown, SuggestionContext, SuggestionItem,
+    SuggestionKind, SuggestionOutput, SuggestionPack,
 };

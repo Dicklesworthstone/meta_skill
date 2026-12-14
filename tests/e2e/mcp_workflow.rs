@@ -3207,6 +3207,27 @@ fn test_mcp_pack_mixes_task_kits_and_skills_without_false_dependency_credit() ->
             response.tool_text().unwrap(),
         )?);
     }
+    // Recommendations identify the root kind explicitly so a same-name kit
+    // cannot redirect the caller to different guidance when it is selected.
+    for (kind, expected) in [("meta_skill", &individual[0]), ("skill", &individual[1])] {
+        let response = client.call_tool(
+            "load",
+            json!({"skill": "pack-first", "kind": kind, "pack": 4000, "deps": "full", "no_track": true}),
+        )?;
+        assert!(!response.tool_is_error(), "{}", response.raw);
+        let loaded: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert_eq!(loaded["type"], kind);
+        assert_eq!(loaded["skill_id"], expected["skill_id"]);
+        assert_eq!(loaded["content"], expected["content"]);
+        assert_eq!(loaded["token_estimate"], expected["token_estimate"]);
+    }
+    for arguments in [
+        json!({"skill": "pack-second", "kind": "meta_skill", "no_track": true}),
+        json!({"skill": "pack-first", "kind": "unknown", "no_track": true}),
+    ] {
+        let rejected = client.call_tool("load", arguments)?;
+        assert!(rejected.tool_is_error(), "{}", rejected.raw);
+    }
     let budget: u64 = individual
         .iter()
         .map(|root| root["token_estimate"].as_u64().unwrap())
@@ -5777,6 +5798,99 @@ This is a test.
     let text = response.tool_text().expect("Should have tool text");
     println!("[MCP] Validate result: {}", &text[..text.len().min(500)]);
 
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_suggest_discovers_and_loads_task_kits_with_cli_parity() -> Result<()> {
+    use ms::meta_skills::PinStrategy;
+    use ms::storage::sqlite::Database;
+
+    let mut fixture = setup_mcp_fixture("mcp_suggest_task_kit")?;
+    write_mcp_pack_kit(
+        &fixture,
+        "launch-composition",
+        "rust-error-handling",
+        PinStrategy::LocalInstalled,
+        Vec::new(),
+    )?;
+    let cli = fixture.run_ms(&[
+        "--robot",
+        "suggest",
+        "--query",
+        "launch-composition",
+        "--pack",
+        "2000",
+        "--no-bandit",
+        "--explain",
+        "--limit",
+        "1",
+    ]);
+    fixture.assert_success(&cli, "CLI task-kit recommendation preview");
+    let cli = cli.json();
+    assert_eq!(cli["suggestions"][0]["kind"], "meta_skill", "{cli}");
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    let preview = client.call_tool(
+        "suggest",
+        json!({
+            "query": "launch-composition", "pack": 2000, "limit": 1,
+            "threshold": 0.0, "no_bandit": true, "explain": true
+        }),
+    )?;
+    assert!(!preview.tool_is_error(), "{}", preview.raw);
+    assert!(!preview.contains_ansi());
+    let payload: Value = serde_json::from_str(preview.tool_text().unwrap())?;
+    let kit = &payload["suggestions"][0];
+    for field in [
+        "kind",
+        "skill_id",
+        "source_skill_ids",
+        "requirements",
+        "pack_budget",
+        "packed_token_estimate",
+        "slice_count",
+    ] {
+        assert_eq!(
+            kit[field], cli["suggestions"][0][field],
+            "{field}: {payload}"
+        );
+    }
+    assert_eq!(kit["score"], cli["suggestions"][0]["confidence"]);
+    assert!(payload["loaded_skills"].as_array().unwrap().is_empty());
+    let loaded = client.call_tool(
+        "suggest",
+        json!({
+            "query": "launch-composition", "budget": 2000, "limit": 1,
+            "threshold": 0.0, "no_bandit": true, "load": true, "top": 1,
+            "session_id": "kit-agent"
+        }),
+    )?;
+    assert!(!loaded.tool_is_error(), "{}", loaded.raw);
+    let payload: Value = serde_json::from_str(loaded.tool_text().unwrap())?;
+    let roots = payload["loaded_skills"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "{payload}");
+    assert_eq!(roots[0]["kind"], "meta_skill");
+    assert_eq!(roots[0]["skill_id"], "launch-composition");
+    assert_eq!(roots[0]["source_skill_ids"], json!(["rust-error-handling"]));
+    assert_eq!(roots[0]["usage_receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        roots[0]["usage_receipts"][0]["skill_id"],
+        "rust-error-handling"
+    );
+    assert_eq!(roots[0]["usage_receipts"][0]["session_id"], "kit-agent");
+    assert!(roots[0]["usage_receipts"][0]["usage_id"].is_string());
+    assert!(
+        roots[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("error propagation")
+    );
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    assert!(db.get_skill("launch-composition")?.is_none());
+    assert_eq!(db.count_skill_usage("rust-error-handling")?, 1);
+    assert_eq!(db.count_skill_usage("launch-composition")?, 0);
     client.kill();
     Ok(())
 }
