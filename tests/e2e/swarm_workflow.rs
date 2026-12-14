@@ -8,6 +8,10 @@ use std::process::{Command, Stdio};
 use ms::core::overlay::{OverlayModification, SkillOverlay};
 use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
 use ms::error::Result;
+use ms::meta_skills::{
+    MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillMetadata, MetaSkillSliceRef,
+    PinStrategy, SliceCondition,
+};
 use serde_json::{Value, json};
 
 use super::fixture::E2EFixture;
@@ -150,6 +154,101 @@ fn learning_state(fixture: &E2EFixture) -> Vec<Option<Vec<u8>>> {
         .iter()
         .map(|path| fs::read(fixture.ms_root.join(path)).ok())
         .collect()
+}
+
+fn task_kit(id: &str, tags: &[&str], sources: &[(&str, &[&str])]) -> MetaSkillDoc {
+    MetaSkillDoc {
+        meta_skill: MetaSkillHeader {
+            id: id.into(),
+            name: format!("Team kit {id}"),
+            description: "Curated coordination instructions".into(),
+            pin_strategy: PinStrategy::LocalInstalled,
+            metadata: MetaSkillMetadata {
+                tags: tags.iter().map(|tag| (*tag).into()).collect(),
+                tech_stacks: vec!["rust".into()],
+                ..Default::default()
+            },
+            min_context_tokens: 0,
+            recommended_context_tokens: 1000,
+        },
+        slices: sources
+            .iter()
+            .map(|(source, ids)| MetaSkillSliceRef {
+                skill_id: (*source).into(),
+                slice_ids: ids.iter().map(|id| (*id).into()).collect(),
+                level: Some(MetaDisclosureLevel::Deep),
+                priority: 10,
+                required: true,
+                conditions: vec![],
+            })
+            .collect(),
+    }
+}
+
+fn write_task_kit(fixture: &E2EFixture, doc: &MetaSkillDoc) -> Result<()> {
+    let directory = fixture.ms_root.join("meta-skills");
+    fs::create_dir_all(&directory)?;
+    fs::write(
+        directory.join(format!("{}.toml", doc.meta_skill.id)),
+        toml::to_string_pretty(doc).expect("serialize task-kit fixture"),
+    )?;
+    Ok(())
+}
+
+fn write_swarm_source(fixture: &E2EFixture, spec: &SkillSpec) -> Result<()> {
+    fixture.create_skill(
+        &spec.metadata.id,
+        &ms::core::spec_lens::compile_markdown(spec),
+    )?;
+    fs::write(
+        fixture.skills_dirs["project"]
+            .join(&spec.metadata.id)
+            .join("skill.spec.json"),
+        serde_json::to_vec_pretty(spec)?,
+    )?;
+    Ok(())
+}
+
+fn rust_context(fixture: &E2EFixture) -> Result<()> {
+    fs::write(
+        fixture.root.join("Cargo.toml"),
+        "[package]\nname = \"swarm-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    Ok(())
+}
+
+fn kit_plan(
+    fixture: &mut E2EFixture,
+    domain: &str,
+    budget: usize,
+    groups: usize,
+    limit: usize,
+    replicate: bool,
+) -> Value {
+    let budget = budget.to_string();
+    let groups = groups.to_string();
+    let limit = limit.to_string();
+    let mut args = vec![
+        "--robot",
+        "suggest",
+        "--for-ntm",
+        "--domain",
+        domain,
+        "--budget",
+        &budget,
+        "--max-per-group",
+        &groups,
+        "--limit",
+        &limit,
+        "--ignore-cooldowns",
+        "--no-bandit",
+    ];
+    if replicate {
+        args.push("--replicate-pitfalls");
+    }
+    let result = fixture.run_ms(&args);
+    fixture.assert_success(&result, "plan coherent task-kit packs");
+    result.json()
 }
 
 fn cli_plan(fixture: &mut E2EFixture, options: &[&str]) -> Value {
@@ -342,9 +441,374 @@ fn swarm_objectives_and_replication_change_real_assignments() -> Result<()> {
 }
 
 #[test]
+fn task_kit_swarm_keeps_selected_sources_together_and_rechecks_constraints() -> Result<()> {
+    let mut fixture = fixture("swarm_task_kit_constraints")?;
+    rust_context(&fixture)?;
+    let mut kit = task_kit(
+        "curated-kit",
+        &["curated-swarm"],
+        &[
+            ("swarm-work", &["apply"]),
+            ("swarm-review", &["review-check"]),
+        ],
+    );
+    for reference in &mut kit.slices {
+        reference.conditions.push(SliceCondition::FileExists {
+            value: "active.marker".into(),
+        });
+    }
+    write_task_kit(&fixture, &kit)?;
+    let inactive = kit_plan(&mut fixture, "curated-swarm", 600, 8, 10, false);
+    assert!(inactive["suggestions"].as_array().unwrap().is_empty());
+    fs::write(fixture.root.join("active.marker"), "active")?;
+    let pinned = fixture.run_ms(&[
+        "--robot",
+        "meta",
+        "pin",
+        "curated-kit",
+        "--policy",
+        "content",
+    ]);
+    fixture.assert_success(&pinned, "pin the effective selected source recipes");
+    let before = learning_state(&fixture);
+    let active = kit_plan(&mut fixture, "curated-swarm", 600, 8, 10, false);
+    let plan = &active["swarm_plan"];
+    assert_closed_plan(plan);
+    assert_eq!(active["suggestions"].as_array().unwrap().len(), 1);
+    assert_eq!(active["suggestions"][0]["kind"], "meta_skill");
+    let occupied: Vec<_> = plan["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|agent| !agent["assigned_roots"].as_array().unwrap().is_empty())
+        .collect();
+    assert_eq!(occupied.len(), 1, "one coherent kit occupies one agent");
+    let assigned = &occupied[0]["assigned_roots"][0];
+    assert_eq!(assigned["kind"], "meta_skill");
+    assert_eq!(assigned["skill_id"], "curated-kit");
+    let selected: BTreeSet<_> = assigned["slices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|slice| {
+            (
+                slice["skill_id"].as_str().unwrap(),
+                slice["slice_id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    for expected in [
+        ("swarm-work", "apply"),
+        ("swarm-work", "preflight"),
+        ("swarm-review", "review-check"),
+    ] {
+        assert!(
+            selected.contains(&expected),
+            "missing kit closure member {expected:?}"
+        );
+    }
+    let content = occupied[0]["content"].as_str().unwrap();
+    for unselected in [
+        "SWARM_WORKER_EXAMPLE",
+        "SWARM_PITFALL",
+        "SWARM_EFFECTIVE_REVIEW",
+    ] {
+        assert!(
+            !content.contains(unselected),
+            "unselected source slice disclosed"
+        );
+    }
+    assert_eq!(
+        active["swarm_plan"],
+        kit_plan(&mut fixture, "curated-swarm", 600, 8, 10, false)["swarm_plan"]
+    );
+    assert_eq!(before, learning_state(&fixture));
+
+    let hidden = fixture.run_ms(&["--robot", "hide", "swarm-review"]);
+    fixture.assert_success(&hidden, "hide a required task-kit source");
+    let unavailable = kit_plan(&mut fixture, "curated-swarm", 600, 8, 10, false);
+    assert!(unavailable["suggestions"].as_array().unwrap().is_empty());
+    let unhidden = fixture.run_ms(&["--robot", "unhide", "swarm-review"]);
+    fixture.assert_success(&unhidden, "restore source eligibility");
+    assert_eq!(
+        active["swarm_plan"],
+        kit_plan(&mut fixture, "curated-swarm", 600, 8, 10, false)["swarm_plan"]
+    );
+
+    let path = fixture.skills_dirs["project"].join("swarm-work/skill.spec.json");
+    let mut changed: SkillSpec = serde_json::from_slice(&fs::read(path)?)?;
+    changed.sections[0]
+        .blocks
+        .iter_mut()
+        .find(|block| block.id == "apply")
+        .unwrap()
+        .content
+        .push_str("\nCHANGED_AFTER_CONTENT_PIN");
+    write_swarm_source(&fixture, &changed)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index changed pinned source");
+    let drifted = kit_plan(&mut fixture, "curated-swarm", 600, 8, 10, false);
+    assert!(drifted["suggestions"].as_array().unwrap().is_empty());
+    assert_eq!(before, learning_state(&fixture));
+    let db = ms::storage::Database::open_readonly(fixture.ms_root.join("ms.db"))?;
+    for id in [
+        "curated-kit",
+        "swarm-work",
+        "swarm-review",
+        "swarm-foundation",
+    ] {
+        assert_eq!(db.count_skill_usage(id)?, 0);
+        assert_eq!(db.count_skill_feedback(id)?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn task_kit_swarm_preserves_typed_roots_when_ids_match_sources() -> Result<()> {
+    let mut fixture = fixture("swarm_task_kit_id_collision")?;
+    rust_context(&fixture)?;
+    write_task_kit(
+        &fixture,
+        &task_kit(
+            "swarm-work",
+            &["swarm"],
+            &[("swarm-review", &["review-check"])],
+        ),
+    )?;
+    let before = learning_state(&fixture);
+    let output = kit_plan(&mut fixture, "swarm", 1200, 8, 10, false);
+    let plan = &output["swarm_plan"];
+    assert_closed_plan(plan);
+    let roots: Vec<_> = plan["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|agent| agent["assigned_roots"].as_array().unwrap())
+        .collect();
+    assert!(
+        roots
+            .iter()
+            .any(|root| root["kind"] == "skill" && root["skill_id"] == "swarm-work")
+    );
+    let kit = roots
+        .iter()
+        .find(|root| root["kind"] == "meta_skill" && root["skill_id"] == "swarm-work")
+        .expect("the same-named task kit remains a distinct root");
+    assert!(
+        kit["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|slice| slice["skill_id"] != "swarm-work")
+    );
+    assert!(
+        kit["slices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|slice| slice["skill_id"] == "swarm-review")
+    );
+    assert_eq!(before, learning_state(&fixture));
+    Ok(())
+}
+
+#[test]
+fn infeasible_task_kits_do_not_consume_the_only_swarm_suggestion_slot() -> Result<()> {
+    let mut fixture = fixture("swarm_task_kit_fallback")?;
+    rust_context(&fixture)?;
+    let huge = "KIT_TOO_LARGE ".repeat(300);
+    for spec in [
+        source(
+            "grouped-source",
+            &[
+                ("one", BlockType::Rule, "GROUPED_REQUIRED_ONE"),
+                ("two", BlockType::Rule, "GROUPED_REQUIRED_TWO"),
+            ],
+        ),
+        source("expensive-source", &[("large", BlockType::Rule, &huge)]),
+        source(
+            "feasible-source",
+            &[("small", BlockType::Command, "FEASIBLE_LATER_KIT")],
+        ),
+    ] {
+        write_swarm_source(&fixture, &spec)?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index constrained task-kit sources");
+    for kit in [
+        task_kit(
+            "a-grouped-kit",
+            &["coherent-fallback"],
+            &[("grouped-source", &["one", "two"])],
+        ),
+        task_kit(
+            "b-expensive-kit",
+            &["coherent-fallback"],
+            &[("expensive-source", &["large"])],
+        ),
+        task_kit(
+            "c-feasible-kit",
+            &["coherent-fallback"],
+            &[("feasible-source", &["small"])],
+        ),
+    ] {
+        write_task_kit(&fixture, &kit)?;
+    }
+    let before = learning_state(&fixture);
+    let output = kit_plan(&mut fixture, "coherent-fallback", 300, 1, 1, false);
+    assert_eq!(output["suggestions"].as_array().unwrap().len(), 1);
+    assert_eq!(output["suggestions"][0]["skill_id"], "c-feasible-kit");
+    assert_closed_plan(&output["swarm_plan"]);
+    let content: String = output["swarm_plan"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|agent| agent["content"].as_str().unwrap())
+        .collect();
+    assert!(content.contains("FEASIBLE_LATER_KIT"));
+    assert!(!content.contains("GROUPED_REQUIRED"));
+    assert!(!content.contains("KIT_TOO_LARGE"));
+    assert_eq!(before, learning_state(&fixture));
+    Ok(())
+}
+
+#[test]
+fn replicated_task_kit_is_rejected_atomically_and_later_kit_still_fits() -> Result<()> {
+    let mut fixture = fixture("swarm_task_kit_atomic_replication")?;
+    rust_context(&fixture)?;
+    let first_content = "REPLICATED_FIRST ".repeat(12);
+    let second_content = "REPLICATED_REJECTED ".repeat(12);
+    let first_source = source(
+        "first-source",
+        &[("hazard", BlockType::Pitfall, &first_content)],
+    );
+    let mut second_source = source(
+        "second-source",
+        &[("hazard", BlockType::Pitfall, &second_content)],
+    );
+    let fallback_source = source(
+        "fallback-source",
+        &[("small", BlockType::Command, "FALLBACK_AFTER_REJECTION")],
+    );
+    for spec in [&first_source, &second_source, &fallback_source] {
+        write_swarm_source(&fixture, spec)?;
+    }
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index replicated task-kit sources");
+    for kit in [
+        task_kit(
+            "a-replicated-kit",
+            &["coherent-replication", "first-only"],
+            &[("first-source", &["hazard"])],
+        ),
+        task_kit(
+            "b-rejected-kit",
+            &["coherent-replication", "second-only"],
+            &[("second-source", &["hazard"])],
+        ),
+        task_kit(
+            "c-fallback-kit",
+            &["coherent-replication"],
+            &[("fallback-source", &["small"])],
+        ),
+    ] {
+        write_task_kit(&fixture, &kit)?;
+    }
+    let first = kit_plan(&mut fixture, "first-only", 1000, 8, 10, true);
+    let second = kit_plan(&mut fixture, "second-only", 1000, 8, 10, true);
+    let first_leader = first["swarm_plan"]["agents"][0]["content"]
+        .as_str()
+        .unwrap();
+    let second_body = second["swarm_plan"]["agents"][0]["content"]
+        .as_str()
+        .unwrap()
+        .split_once("\n\n---\n\n")
+        .unwrap()
+        .1;
+    // Leader and worker role headers have the same length. Reviewer is two
+    // bytes longer: force a combined closure to fit the first two exactly,
+    // then fail at the final agent after provisional assignments were made.
+    let combined_bytes = first_leader.len() + second_body.len();
+    let padding = (4 - combined_bytes % 4) % 4;
+    second_source.sections[0].blocks[0]
+        .content
+        .push_str(&"x".repeat(padding));
+    write_swarm_source(&fixture, &second_source)?;
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "align the collective replication budget boundary");
+    let budget = (combined_bytes + padding).div_ceil(4);
+    for standalone in [&first, &second] {
+        assert!(
+            standalone["swarm_plan"]["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|agent| { agent["token_estimate"].as_u64().unwrap() as usize + 1 < budget }),
+            "each complete kit must fit every agent in isolation"
+        );
+    }
+    let before = learning_state(&fixture);
+    let output = kit_plan(&mut fixture, "coherent-replication", budget, 8, 10, true);
+    let plan = &output["swarm_plan"];
+    assert_closed_plan(plan);
+    let agents = plan["agents"].as_array().unwrap();
+    for agent in agents {
+        let content = agent["content"].as_str().unwrap();
+        assert!(content.contains("REPLICATED_FIRST"));
+        assert!(
+            !content.contains("REPLICATED_REJECTED"),
+            "no provisional replica may survive"
+        );
+        assert!(
+            !agent["assigned_roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|root| root["skill_id"] == "b-rejected-kit")
+        );
+    }
+    assert!(agents.iter().any(|agent| {
+        agent["content"]
+            .as_str()
+            .unwrap()
+            .contains("FALLBACK_AFTER_REJECTION")
+    }));
+    assert!(
+        plan["uncovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|omission| {
+                omission["kind"] == "meta_skill" && omission["skill_id"] == "b-rejected-kit"
+            })
+    );
+    assert_eq!(before, learning_state(&fixture));
+    Ok(())
+}
+
+#[test]
 fn mcp_swarm_preview_matches_cli_and_repeats_without_state_changes() -> Result<()> {
     let mut fixture = fixture("swarm_mcp_parity")?;
+    rust_context(&fixture)?;
+    write_task_kit(
+        &fixture,
+        &task_kit(
+            "swarm-coherent-kit",
+            &["swarm"],
+            &[
+                ("swarm-work", &["apply"]),
+                ("swarm-review", &["review-check"]),
+            ],
+        ),
+    )?;
     let expected = cli_plan(&mut fixture, &["--limit", "1", "--discover"]);
+    assert!(expected["agents"].as_array().unwrap().iter().any(|agent| {
+        agent["assigned_roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|root| root["kind"] == "meta_skill")
+    }));
     let before = learning_state(&fixture);
     let mut child = Command::new(env!("CARGO_BIN_EXE_ms"))
         .args(["mcp", "serve"])

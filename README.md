@@ -607,23 +607,33 @@ pack's group limits.
 | `safety-first` | Requires the selected sources' policies, critical rules, and active pitfalls in every agent's pack before allocating other guidance. |
 
 `--replicate-pitfalls` requires active pitfalls in every pack with either other
-objective. Required safety guidance that cannot fit produces an actionable budget
-or group-limit error. A pack always includes its own source policies and transitive
-prerequisites; another agent's context cannot satisfy them. Canonical composition,
-aliases, overlays, conditions, and learned rule utilities use the same resolver as
-normal skill loading.
+objective. An ordinary skill's required safety guidance that cannot fit produces
+an actionable budget or group-limit error. A pack always includes its own source
+policies and transitive prerequisites; another agent's context cannot satisfy
+them. Canonical composition, aliases, overlays, conditions, and learned rule
+utilities use the same resolver as normal skill loading.
+
+Task kits also participate in team planning. A kit is one coherent assignment:
+its selected slices, required context, and transitive prerequisites stay together
+on an agent. Its original recipe, pins, source eligibility, and conditions are
+checked again before rendering. When a kit carries guidance that must be
+replicated, the entire kit must fit on every agent. A kit that cannot fit is
+skipped so later feasible suggestions can still be considered.
 
 The JSON `swarm_plan` includes each agent's role, assigned skill and slice IDs,
-actual packed `content`, `token_estimate`, and rationale. Plan totals distinguish
-unique slices from repeated copies, and `uncovered` and `warnings` explain omitted
-guidance or empty packs. The MCP `suggest` tool accepts the same options using
-`for_ntm`, `agents`, `objective`, and `replicate_pitfalls`.
+actual packed `content`, `token_estimate`, and rationale. `assigned_roots`
+distinguishes ordinary skills from task kits and records each assignment's exact
+source slices; a kit and a skill can share an ID without being conflated. Plan
+totals distinguish unique slices from repeated copies, and `uncovered` and
+`warnings` explain omitted guidance or empty packs. The MCP `suggest` tool accepts
+the same options using `for_ntm`, `agents`, `objective`, and `replicate_pitfalls`.
 
 Planning is a deterministic preview for the same sources and context. It creates
 no usage receipts, suggestion exposure rounds, cooldown updates, or learning
 rewards. `--load`, state-reset flags, and exploration overrides are incompatible
-with this mode. Plans support up to 32 agents, 64 source skills, and 256 candidate
-slices; narrow `--query`, `--domain`, or `--limit` for larger libraries.
+with this mode. Plans support up to 32 agents, 64 requested skills or task kits,
+and 256 candidate assignments; narrow `--query`, `--domain`, or `--limit` for larger
+libraries.
 
 ### Composing Skills
 

@@ -62,6 +62,19 @@ pub struct ResolvedSlice {
 }
 
 impl ResolvedSlice {
+    /// Recipe priority and required flags may differ, but shared source content
+    /// must retain the same safety and packing semantics throughout a plan.
+    pub(crate) fn same_source_snapshot(&self, other: &Self) -> bool {
+        self.skill_id == other.skill_id
+            && self.slice_id == other.slice_id
+            && self.content == other.content
+            && self.token_estimate == other.token_estimate
+            && self.packing.slice_type == other.packing.slice_type
+            && self.packing.utility_score.to_bits() == other.packing.utility_score.to_bits()
+            && self.packing.coverage_group == other.packing.coverage_group
+            && self.packing.tags == other.packing.tags
+    }
+
     pub(crate) const fn slice_type(&self) -> SliceType {
         self.packing.slice_type
     }
@@ -2494,7 +2507,10 @@ impl<'a> MetaSkillManager<'a> {
         bytes.div_ceil(4)
     }
 
-    fn render_packed_content(slices: &[ResolvedSlice], meta_skill: &MetaSkill) -> String {
+    pub(crate) fn render_packed_content(
+        slices: &[ResolvedSlice],
+        meta_skill: &MetaSkill,
+    ) -> String {
         let mut output = Self::render_header(meta_skill);
         let mut source = None;
         for slice in slices {
@@ -2790,6 +2806,29 @@ mod tests {
                 tags: Vec::new(),
                 source_aliases: Vec::new(),
             },
+        }
+    }
+
+    #[test]
+    fn shared_source_snapshot_rejects_planning_metadata_drift() {
+        let source = budget_slice("source", "rule", "Unchanged text", true);
+        let mut recipe = source.clone();
+        recipe.required = false;
+        recipe.priority = 0;
+        assert!(source.same_source_snapshot(&recipe));
+
+        let mut critical = source.clone();
+        critical.packing.tags.push("critical".into());
+        let mut group = source.clone();
+        group.packing.coverage_group = Some("different".into());
+        let mut kind = source.clone();
+        kind.packing.slice_type = SliceType::Pitfall;
+        let mut utility = source.clone();
+        utility.packing.utility_score = 0.25;
+        let mut estimate = source.clone();
+        estimate.token_estimate += 1;
+        for changed in [critical, group, kind, utility, estimate] {
+            assert!(!source.same_source_snapshot(&changed));
         }
     }
 

@@ -20,7 +20,9 @@ use crate::core::SkillMetadata;
 use crate::core::requirements::SkillRequirementReport;
 use crate::error::{MsError, Result};
 use crate::meta_skills::MetaSkill;
-use crate::meta_skills::swarm::{PackObjective, SwarmContext, plan_swarm_packs_with_eligibility};
+use crate::meta_skills::swarm::{
+    PackObjective, SwarmContext, SwarmInput, plan_swarm_inputs_with_eligibility, preview_task_kit,
+};
 use crate::search::hybrid::{TaskMatch, weight_task_matches};
 use crate::storage::sqlite::SkillRecord;
 use crate::suggestions::bandit::contextual::ContextualBandit;
@@ -532,23 +534,22 @@ pub(crate) fn recommend(
         })
         .collect();
 
-    // A swarm currently allocates ordinary source slices. Expanding a curated
-    // kit to whole sources here would discard its slice selection and pins.
-    if swarm.is_none() {
-        suggestions.extend(meta_skill_suggestions(
-            ctx,
-            args,
-            &collected_context.cwd,
-            &scoring_context,
-            &scorer,
-            query,
-            task_matches.as_ref(),
-            &skill_map,
-            requirement_reports,
-            &cache,
-            fingerprint,
-        ));
-    }
+    // Kits participate as coherent roots; their original recipes and selected
+    // source closures survive collective allocation.
+    suggestions.extend(meta_skill_suggestions(
+        ctx,
+        args,
+        &collected_context.cwd,
+        &scoring_context,
+        &scorer,
+        query,
+        task_matches.as_ref(),
+        &skill_map,
+        requirement_reports,
+        &cache,
+        fingerprint,
+        swarm.as_ref().map(|swarm| (swarm, &swarm_allowed_sources)),
+    ));
 
     // 9. Apply favorites boost (always, not just in personal mode).
     for suggestion in &mut suggestions {
@@ -754,7 +755,16 @@ pub(crate) fn recommend(
         let sources: Vec<_> = suggestions
             .iter()
             .chain(&discovery_suggestions)
-            .map(|suggestion| (suggestion.skill_id.clone(), suggestion.score))
+            .map(|suggestion| match &suggestion.meta_skill {
+                Some(meta) => SwarmInput::MetaSkill {
+                    meta: meta.clone(),
+                    relevance: suggestion.score,
+                },
+                None => SwarmInput::Skill {
+                    skill_id: suggestion.skill_id.clone(),
+                    relevance: suggestion.score,
+                },
+            })
             .collect();
         attach_swarm_plan(
             ctx,
@@ -952,7 +962,7 @@ fn attach_swarm_plan(
     result: &mut RecommendationResult,
     swarm: &SwarmContext,
     context: &CollectedContext,
-    sources: &[(String, f32)],
+    sources: &[SwarmInput],
     allowed_sources: &HashSet<String>,
 ) -> Result<()> {
     let stacks: Vec<_> = context
@@ -960,7 +970,7 @@ fn attach_swarm_plan(
         .iter()
         .map(|project| project.project_type.name().to_string())
         .collect();
-    result.output.swarm_plan = Some(plan_swarm_packs_with_eligibility(
+    result.output.swarm_plan = Some(plan_swarm_inputs_with_eligibility(
         ctx,
         sources,
         swarm,
@@ -1236,6 +1246,7 @@ fn meta_skill_suggestions(
     reports: &HashMap<String, SkillRequirementReport>,
     cache: &SuggestionCooldownCache,
     fingerprint: u64,
+    swarm: Option<(&SwarmContext, &HashSet<String>)>,
 ) -> Vec<Suggestion> {
     let discovery = super::load::discover_meta_skills(ctx, working_dir);
     for warning in &discovery.warnings {
@@ -1274,34 +1285,52 @@ fn meta_skill_suggestions(
                 continue;
             }
         }
-        let load = suggestion_load_args(args, &meta.id, SuggestionKind::MetaSkill, budget, true);
-        let preview = match super::load::load_meta_skill_in_dir(ctx, &load, meta, working_dir) {
-            Ok(preview) if preview.slices_loaded > 0 => preview,
-            Ok(_) => continue,
-            Err(error) => {
-                debug!(target: "suggest", kit = %meta.id, %error, "task kit unavailable in this context");
-                continue;
+        let (source_skill_ids, tokens_used) = if let Some((swarm, allowed_sources)) = swarm {
+            let stacks: Vec<_> = context
+                .detected_projects
+                .iter()
+                .map(|project| project.project_type.name().to_string())
+                .collect();
+            match preview_task_kit(ctx, meta, swarm, working_dir, &stacks, allowed_sources) {
+                Ok(preview) => (
+                    super::load::meta_source_skill_ids(&preview),
+                    preview.tokens_used,
+                ),
+                Err(error) => {
+                    debug!(target: "suggest", kit = %meta.id, %error, "task kit cannot form a coherent agent pack");
+                    continue;
+                }
+            }
+        } else {
+            let load =
+                suggestion_load_args(args, &meta.id, SuggestionKind::MetaSkill, budget, true);
+            match super::load::load_meta_skill_in_dir(ctx, &load, meta, working_dir) {
+                Ok(preview) if preview.slices_loaded > 0 => {
+                    (preview.source_skill_ids, preview.tokens_used)
+                }
+                Ok(_) => continue,
+                Err(error) => {
+                    debug!(target: "suggest", kit = %meta.id, %error, "task kit unavailable in this context");
+                    continue;
+                }
             }
         };
         let task_score = query.map(|query| {
             let source_score = task_matches.map_or(0.0, |matches| {
-                preview
-                    .source_skill_ids
+                source_skill_ids
                     .iter()
                     .filter_map(|id| matches.get(id))
                     .map(|matched| matched.score())
                     .sum::<f32>()
-                    / preview.source_skill_ids.len().max(1) as f32
+                    / source_skill_ids.len().max(1) as f32
             });
             meta_task_score(meta, query).max(source_score)
         });
         if task_score.is_some_and(|score| score <= 0.0) {
             continue;
         }
-        let relevance =
-            rank_meta_skill(meta, &preview.source_skill_ids, skills, context, scorer).score;
-        let checks = preview
-            .source_skill_ids
+        let relevance = rank_meta_skill(meta, &source_skill_ids, skills, context, scorer).score;
+        let checks = source_skill_ids
             .iter()
             .filter_map(|id| reports.get(id))
             .flat_map(|report| report.checks.iter().cloned())
@@ -1309,8 +1338,8 @@ fn meta_skill_suggestions(
         suggestions.push(Suggestion {
             skill_id: meta.id.clone(),
             meta_skill: Some(meta.clone()),
-            source_skill_ids: preview.source_skill_ids,
-            token_estimate: Some(preview.tokens_used),
+            source_skill_ids,
+            token_estimate: Some(tokens_used),
             name: meta.name.clone(),
             description: meta.description.clone(),
             score: task_score.map_or(relevance, |task| (task + relevance) / 2.0),
