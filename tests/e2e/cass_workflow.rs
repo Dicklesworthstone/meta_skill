@@ -3428,6 +3428,148 @@ mod mined_anti_patterns {
     }
 
     #[test]
+    fn successful_receipts_and_copied_diagnostics_never_publish_pitfalls() -> Result<()> {
+        let session = json!([
+            {"role": "assistant", "tool_calls": [{
+                "id": "format", "name": "Bash", "arguments": {"command": "cargo fmt --check"}
+            }]},
+            {"role": "tool", "tool_results": [{
+                "tool_call_id": "format", "content": "Exit code: 0\nOutput:\nclean"
+            }]},
+            {"role": "assistant", "tool_calls": [{
+                "id": "docs", "name": "Bash", "arguments": {"command": "cat diagnostics.md"}
+            }]},
+            {
+                "role": "tool",
+                "content": "error: runtime at line 7\npermission denied",
+                "tool_results": [{
+                    "tool_call_id": "docs",
+                    "content": "Process exited with code 0\nOutput:\nerror: runtime at line 7\npermission denied"
+                }]
+            },
+            {"role": "assistant", "tool_calls": [{
+                "id": "tests", "name": "Bash", "arguments": {"command": "cargo test --locked"}
+            }]},
+            {"role": "tool", "tool_results": [{
+                "tool_call_id": "tests",
+                "content": "Process exited with code 0\nOutput:\ntest result: ok. 13 passed; 0 failed"
+            }]},
+        ]);
+        let report: Value = serde_json::from_str(&mine("mine_successful_receipts", &session)?)?;
+        assert_eq!(report["count"], 0, "{report}");
+
+        let (mut fixture, cass) = build_bench("build_successful_receipts", &session)?;
+        let skill = build(&mut fixture, &cass, &[]);
+        assert!(skill.contains("cargo test --locked"), "{skill}");
+        let spec: ms::core::SkillSpec =
+            serde_json::from_slice(&fs::read(fixture.root.join("built/skill.spec.json"))?)?;
+        assert!(!spec.sections.iter().any(|section| section.id == "avoid"));
+        Ok(())
+    }
+
+    #[test]
+    fn polled_failure_builds_pitfall_with_original_command_evidence() -> Result<()> {
+        let call = |id: &str, name: &str, arguments: Value| {
+            json!({"type": "response_item", "payload": {
+                "type": "function_call", "name": name, "call_id": id, "arguments": arguments
+            }})
+        };
+        let output = |id: &str, content: &str| {
+            json!({"type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": id, "output": content
+            }})
+        };
+        let mut session = json!([
+            call(
+                "launch",
+                "exec_command",
+                json!({"cmd": "make deploy-staging"})
+            ),
+            output(
+                "launch",
+                "Process running with session ID 17\nOutput:\nworking"
+            ),
+            call(
+                "format",
+                "exec_command",
+                json!({"cmd": "cargo fmt --check"})
+            ),
+            output("format", "Process exited with code 0\nOutput:\nclean"),
+            call(
+                "poll",
+                "write_stdin",
+                json!({"session_id": 17, "chars": ""})
+            ),
+            output(
+                "poll",
+                "Process exited with code 2\nOutput:\npermission denied"
+            ),
+            call(
+                "tests",
+                "exec_command",
+                json!({"cmd": "cargo test --locked"})
+            ),
+            output(
+                "tests",
+                "Process exited with code 0\nOutput:\ntest result: ok. 4 passed; 0 failed"
+            ),
+        ]);
+        let (mut fixture, cass) = build_bench("build_polled_failure", &session)?;
+        build(&mut fixture, &cass, &["--session-path", SESSION_PATH]);
+        let spec: ms::core::SkillSpec =
+            serde_json::from_slice(&fs::read(fixture.root.join("built/skill.spec.json"))?)?;
+        let avoid = spec
+            .sections
+            .iter()
+            .find(|section| section.id == "avoid")
+            .unwrap();
+        assert_eq!(avoid.blocks.len(), 1, "{avoid:?}");
+        let pitfall = &avoid.blocks[0];
+        assert!(
+            pitfall.content.contains("make deploy-staging"),
+            "{pitfall:?}"
+        );
+        assert!(!pitfall.content.contains("write_stdin"), "{pitfall:?}");
+        assert!(
+            !pitfall.content.contains("cargo fmt --check"),
+            "{pitfall:?}"
+        );
+        let evidence: ms::core::SkillEvidenceIndex =
+            serde_json::from_slice(&fs::read(fixture.root.join("built/evidence.json"))?)?;
+        let references = &evidence.rules[&pitfall.id];
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].session_id, SESSION_PATH);
+        assert_eq!(references[0].message_range, (0, 5));
+        assert!(references[0].source_hash.is_some());
+
+        let args = [
+            "--robot",
+            "evidence",
+            "verify",
+            &spec.metadata.id,
+            "--rule",
+            &pitfall.id,
+        ];
+        let env = [("MS_CASS_PATH", cass.to_str().unwrap())];
+        let verified = fixture.run_ms_with_env(&args, &env);
+        fixture.assert_success(&verified, "verify invocation and terminal failure source");
+        let report = verified.json();
+        assert_eq!(report["checked"], 1, "{report}");
+        assert_eq!(report["verified"], 1, "{report}");
+
+        // Keep the failed receipt identical, but change the claimed cause. A
+        // citation of only the poll result would incorrectly still verify.
+        session[0]["payload"]["arguments"]["cmd"] = json!("make deploy-production");
+        fs::write(fixture.root.join("export.json"), session.to_string())?;
+        let changed = fixture.run_ms_with_env(&args, &env);
+        assert!(!changed.success);
+        let report = changed.json();
+        assert_eq!(report["changed"], 1, "{report}");
+        assert_eq!(report["verified"], 0, "{report}");
+        Ok(())
+    }
+
+    #[test]
     fn test_mine_leaves_out_tainted_corrections() -> Result<()> {
         let rules = mine("mine_tainted", &session())?;
         assert!(rules.contains(CLEAN), "a clean correction stays: {rules}");

@@ -1627,7 +1627,7 @@ pub(crate) fn is_shell_tool(name: &str) -> bool {
 }
 
 impl ToolCall {
-    fn is_stdin(&self) -> bool {
+    pub(crate) fn is_stdin(&self) -> bool {
         matches!(self.name.as_str(), "write_stdin" | "functions.write_stdin")
     }
 
@@ -2017,6 +2017,20 @@ impl<'a> ExcludedCalls<'a> {
             .get(&(pos, ordinal))
             .copied()
             .unwrap_or(&result.tool_call_id)
+    }
+
+    /// Identify the unique invocation that owns this result. A terminal
+    /// read-only poll resolves to its original shell launch; an unpaired poll
+    /// remains a transport call so consumers can avoid blaming another action.
+    pub(crate) fn source_call(
+        &self,
+        pos: usize,
+        ordinal: usize,
+        result: &ToolResult,
+    ) -> Option<(usize, &'a ToolCall)> {
+        let id = self.source_id(pos, ordinal, result);
+        let &(start, call) = self.calls.get(id)?.as_ref()?;
+        (start <= pos).then_some((start, call))
     }
 
     /// Test output in an early chunk only counts if the owning command

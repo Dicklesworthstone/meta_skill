@@ -6,7 +6,7 @@
 //! - Failure signals (test failures, build errors, exceptions)
 //! - User markers (explicit anti-pattern annotations)
 
-use crate::cass::client::Session;
+use crate::cass::client::{ExcludedCalls, InvocationOutcome, Session, ToolCall, ToolResult};
 use crate::error::Result;
 
 use super::types::{
@@ -172,18 +172,16 @@ impl DefaultDetector {
     fn find_preceding_action(&self, session: &Session, signal_idx: usize) -> Option<ActionSummary> {
         // Look backwards for the most recent action
         for i in (0..signal_idx).rev() {
-            if let Some(msg) = session.messages.get(i) {
+            if let Some(msg) = session.messages.get(i)
+                && msg.role == "assistant"
+            {
                 // Check for tool calls
                 for tool in &msg.tool_calls {
                     // Skip read-only tools
-                    if is_read_only_tool(&tool.name) {
+                    if is_read_only_tool(&tool.name) || tool.is_stdin() {
                         continue;
                     }
-                    return Some(ActionSummary {
-                        description: format!("{} call", tool.name),
-                        tool_name: Some(tool.name.clone()),
-                        message_idx: i,
-                    });
+                    return Some(summarize_action(i, tool));
                 }
             }
         }
@@ -194,10 +192,16 @@ impl DefaultDetector {
 impl AntiPatternDetector for DefaultDetector {
     fn detect_signals(&self, session: &Session) -> Vec<AntiPatternSignal> {
         let mut signals = Vec::new();
+        let calls = ExcludedCalls::from_messages(&session.messages);
 
         for (idx, msg) in session.messages.iter().enumerate() {
-            // Check message content for failure signals
-            if let Some(signal_type) = detect_failure_in_content(&msg.content) {
+            // Tool output is evidence only through its receipt. Some exports
+            // repeat it in content; scanning that prose would undo the outcome
+            // check below and count the same failure twice.
+            if msg.tool_results.is_empty()
+                && matches!(msg.role.as_str(), "assistant" | "user")
+                && let Some(signal_type) = detect_failure_in_content(&msg.content)
+            {
                 signals.push(AntiPatternSignal {
                     signal_type,
                     message_idx: idx,
@@ -207,15 +211,19 @@ impl AntiPatternDetector for DefaultDetector {
             }
 
             // Check tool results for failures
-            for tool_result in &msg.tool_results {
-                if let Some(signal_type) =
-                    detect_failure_in_tool_result(&tool_result.content, tool_result.is_error)
-                {
+            for (ordinal, tool_result) in msg.tool_results.iter().enumerate() {
+                if let Some(signal_type) = detect_failure_in_tool_result(tool_result) {
+                    let source = calls.source_call(idx, ordinal, tool_result);
+                    if source.is_some_and(|(_, call)| call.is_stdin()) {
+                        // A failed poll with no known process owner describes
+                        // transport failure, not a failure of the last command.
+                        continue;
+                    }
                     signals.push(AntiPatternSignal {
                         signal_type,
                         message_idx: idx,
                         context: self.get_context_window(session, idx),
-                        preceding_action: self.find_preceding_action(session, idx),
+                        preceding_action: source.map(|(pos, call)| summarize_action(pos, call)),
                     });
                 }
             }
@@ -324,6 +332,18 @@ impl AntiPatternDetector for DefaultDetector {
 // Helper Functions
 // =============================================================================
 
+/// Keep the actual command, rather than merging all failures of one tool into
+/// a generic "Bash call" anti-pattern. Callers sanitize the source beforehand.
+fn summarize_action(message_idx: usize, tool: &ToolCall) -> ActionSummary {
+    ActionSummary {
+        description: tool
+            .shell_command()
+            .map_or_else(|| format!("{} call", tool.name), str::to_owned),
+        tool_name: Some(tool.name.clone()),
+        message_idx,
+    }
+}
+
 /// Truncate content to a maximum length (character-aware for UTF-8 safety)
 fn truncate_content(content: &str, max_chars: usize) -> String {
     let char_count = content.chars().count();
@@ -426,34 +446,25 @@ fn detect_failure_in_content(content: &str) -> Option<FailureSignalType> {
 }
 
 /// Detect failure in tool result
-fn detect_failure_in_tool_result(result: &str, is_error: bool) -> Option<FailureSignalType> {
-    let result_lower = result.to_lowercase();
-
-    // If marked as error, always treat as failure
-    if is_error {
-        if result_lower.contains("test") {
-            return Some(FailureSignalType::TestFailure);
-        } else if result_lower.contains("permission") || result_lower.contains("denied") {
-            return Some(FailureSignalType::PermissionError);
-        } else if result_lower.contains("timeout") || result_lower.contains("timed out") {
-            return Some(FailureSignalType::Timeout);
-        } else if result_lower.contains("build") || result_lower.contains("compil") {
-            return Some(FailureSignalType::BuildError);
-        }
-        return Some(FailureSignalType::RuntimeException);
+fn detect_failure_in_tool_result(result: &ToolResult) -> Option<FailureSignalType> {
+    // Share the same terminal-outcome rules as positive pattern extraction:
+    // "0 failed", a running process, or arbitrary diagnostic text is not proof
+    // of failure. is_error and nonzero process receipts remain authoritative.
+    if result.observed_outcome() != Some(InvocationOutcome::Failed) {
+        return None;
     }
-
-    // Check for implicit failure indicators even if not marked as error
-    if result_lower.contains("error") || result_lower.contains("failed") {
-        if result_lower.contains("test") {
-            return Some(FailureSignalType::TestFailure);
-        } else if result_lower.contains("build") || result_lower.contains("compil") {
-            return Some(FailureSignalType::BuildError);
-        }
-        return Some(FailureSignalType::RuntimeException);
+    let result_lower = result.content.to_lowercase();
+    if result_lower.contains("test") {
+        Some(FailureSignalType::TestFailure)
+    } else if result_lower.contains("permission") || result_lower.contains("denied") {
+        Some(FailureSignalType::PermissionError)
+    } else if result_lower.contains("timeout") || result_lower.contains("timed out") {
+        Some(FailureSignalType::Timeout)
+    } else if result_lower.contains("build") || result_lower.contains("compil") {
+        Some(FailureSignalType::BuildError)
+    } else {
+        Some(FailureSignalType::RuntimeException)
     }
-
-    None
 }
 
 /// Detect rollback commands
@@ -665,11 +676,18 @@ pub fn signals_to_evidence(
         .into_iter()
         .filter_map(|signal| {
             let context = extract_context(&signal, session).ok()?;
+            let mut message_indices = Vec::new();
+            if let Some(action) = &signal.preceding_action {
+                message_indices.push(action.message_idx);
+            }
+            if message_indices.last() != Some(&signal.message_idx) {
+                message_indices.push(signal.message_idx);
+            }
 
             let incident = FailureIncident {
                 description: signal.signal_type.description().to_string(),
                 failed_action: context.failed_action.clone(),
-                message_indices: vec![signal.message_idx],
+                message_indices,
                 context: IncidentContext {
                     before: signal
                         .context
@@ -774,6 +792,191 @@ pub fn corrections_to_evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn structured_session(records: Value) -> Session {
+        let mut messages: Vec<crate::cass::client::SessionMessage> =
+            serde_json::from_value(records).unwrap();
+        for (index, message) in messages.iter_mut().enumerate() {
+            message.index = index;
+        }
+        Session {
+            id: "source".to_string(),
+            path: "/sessions/source.jsonl".to_string(),
+            messages,
+            metadata: Default::default(),
+            content_hash: String::new(),
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: Value) -> Value {
+        json!({
+            "role": "assistant",
+            "tool_calls": [{"id": id, "name": name, "arguments": arguments}]
+        })
+    }
+
+    fn receipt(id: &str, content: &str, is_error: bool) -> Value {
+        json!({
+            "role": "tool",
+            "content": content,
+            "tool_results": [{"tool_call_id": id, "content": content, "is_error": is_error}]
+        })
+    }
+
+    #[test]
+    fn successful_unknown_and_running_receipts_do_not_become_failures() {
+        for content in [
+            "test result: ok. 13 passed; 0 failed",
+            "Process exited with code 0\nOutput:\nerror: runtime at line 7\npermission denied",
+            "documentation describes errors and failed retries",
+            "Process running with session ID 17\nOutput:\ntest failed during setup",
+        ] {
+            let session = structured_session(json!([
+                call(
+                    "run",
+                    "functions.exec_command",
+                    json!({"cmd": "cargo test"})
+                ),
+                receipt("run", content, false),
+            ]));
+            assert!(
+                DefaultDetector::default()
+                    .detect_signals(&session)
+                    .is_empty(),
+                "a failure needs a terminal receipt, not diagnostic words: {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_receipts_preserve_command_and_both_evidence_locations() {
+        for (content, is_error) in [
+            ("Process exited with code 2\nOutput:\nmissing target", false),
+            ("The operation could not be completed", true),
+            ("test result: FAILED. 1 passed; 2 failed", false),
+        ] {
+            let session = structured_session(json!([
+                call("run", "Bash", json!({"command": "make deploy-staging"})),
+                receipt("run", content, is_error),
+            ]));
+            let signals = DefaultDetector::default().detect_signals(&session);
+            assert_eq!(signals.len(), 1, "duplicated content is not new evidence");
+            let action = signals[0].preceding_action.as_ref().unwrap();
+            assert_eq!(action.description, "make deploy-staging");
+            assert_eq!(action.message_idx, 0);
+            let evidence = signals_to_evidence(signals, &session);
+            assert_eq!(evidence[0].incident.message_indices, [0, 1]);
+            assert_eq!(evidence[0].incident.context.tool.as_deref(), Some("Bash"));
+        }
+    }
+
+    #[test]
+    fn out_of_order_parallel_failures_use_the_named_invocation() {
+        let session = structured_session(json!([
+            {"role": "assistant", "tool_calls": [
+                {"id": "format", "name": "Bash", "arguments": {"command": "cargo fmt --check"}},
+                {"id": "compile", "name": "Bash", "arguments": {"command": "cargo build --release"}},
+            ]},
+            call("later", "Bash", json!({"command": "cargo clippy"})),
+            receipt("format", "Exit code: 0\nOutput:\nclean", false),
+            receipt("compile", "Exit code: 101\nOutput:\nbuild failed", false),
+        ]));
+        let signals = DefaultDetector::default().detect_signals(&session);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].signal_type, FailureSignalType::BuildError);
+        let action = signals[0].preceding_action.as_ref().unwrap();
+        assert_eq!(action.description, "cargo build --release");
+        assert_eq!(action.message_idx, 0);
+        assert_eq!(
+            signals_to_evidence(signals, &session)[0]
+                .incident
+                .message_indices,
+            [0, 3]
+        );
+    }
+
+    fn polled_failure(chars: &str) -> Session {
+        structured_session(json!([
+            call(
+                "launch",
+                "functions.exec_command",
+                json!({"cmd": "make deploy-staging"})
+            ),
+            receipt(
+                "launch",
+                "Process running with session ID 17\nOutput:\nworking",
+                false
+            ),
+            call(
+                "other",
+                "functions.exec_command",
+                json!({"cmd": "cargo fmt --check"})
+            ),
+            receipt("other", "Exit code: 0\nOutput:\nclean", false),
+            call(
+                "poll",
+                "functions.write_stdin",
+                json!({"session_id": 17, "chars": chars})
+            ),
+            receipt(
+                "poll",
+                "Process exited with code 2\nOutput:\npermission denied",
+                false
+            ),
+        ]))
+    }
+
+    #[test]
+    fn terminal_poll_failure_belongs_to_original_shell_launch() {
+        let session = polled_failure("");
+        let signals = DefaultDetector::default().detect_signals(&session);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].signal_type, FailureSignalType::PermissionError);
+        assert_eq!(signals[0].message_idx, 5);
+        let action = signals[0].preceding_action.as_ref().unwrap();
+        assert_eq!(action.description, "make deploy-staging");
+        assert_eq!(action.tool_name.as_deref(), Some("functions.exec_command"));
+        assert_eq!(action.message_idx, 0);
+        assert_eq!(
+            signals_to_evidence(signals, &session)[0]
+                .incident
+                .message_indices,
+            [0, 5]
+        );
+    }
+
+    #[test]
+    fn interactive_and_unmatched_poll_failures_do_not_blame_other_commands() {
+        let detector = DefaultDetector::default();
+        assert!(detector.detect_signals(&polled_failure("n\n")).is_empty());
+        let session = structured_session(json!([
+            call("other", "Bash", json!({"command": "cargo fmt --check"})),
+            call("poll", "write_stdin", json!({"session_id": 99})),
+            receipt("poll", "error: unknown process", true),
+        ]));
+        assert!(detector.detect_signals(&session).is_empty());
+    }
+
+    #[test]
+    fn missing_or_duplicate_call_ids_never_guess_a_failed_action() {
+        for id in ["missing", "duplicate"] {
+            let session = structured_session(json!([
+                call("duplicate", "Bash", json!({"command": "cargo fmt --check"})),
+                call("duplicate", "Bash", json!({"command": "cargo build"})),
+                receipt(id, "Exit code: 2\nOutput:\nfailed", false),
+            ]));
+            let signals = DefaultDetector::default().detect_signals(&session);
+            assert_eq!(signals.len(), 1);
+            assert!(signals[0].preceding_action.is_none());
+            assert_eq!(
+                signals_to_evidence(signals, &session)[0]
+                    .incident
+                    .message_indices,
+                [2]
+            );
+        }
+    }
 
     #[test]
     fn test_detect_test_failure() {
