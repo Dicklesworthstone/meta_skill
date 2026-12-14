@@ -2701,11 +2701,11 @@ fn append_auto_candidates(
     matches: Vec<crate::cass::SessionMatch>,
     incremental: Option<&CassClient>,
 ) -> Result<usize> {
-    // Two projects often use the same transcript basename. A pattern
-    // selection has explicit, catalog-validated paths. Keep them as the
-    // identities from discovery through publication and later verification.
-    // Apply marks against *all* aliases before replacing the identifier.
-    let exact = saved.options.pattern_id.is_some()
+    // Two projects often use the same transcript basename. Every explicit
+    // selection has catalog-validated paths, including coverage and MCP
+    // handoffs without a pattern ID. Keep those identities through publication
+    // and verification. Apply marks against all aliases before replacing IDs.
+    let exact = !saved.options.source_paths.is_empty()
         && matches
             .iter()
             .all(|hit| crate::cass::client::direct_evidence_path(&hit.path));
@@ -2979,7 +2979,7 @@ fn run_auto_session_inner(
                 if candidate.mark.as_deref() == Some("anti_pattern") {
                     if args.include_antipatterns() {
                         let client = cass_client.as_ref().expect("quality client");
-                        let (source, prior_fingerprint) =
+                        let (mut source, prior_fingerprint) =
                             match client.export_for_build(&candidate.matched.path) {
                                 Ok(source) => source,
                                 Err(error) => {
@@ -2987,6 +2987,11 @@ fn run_auto_session_inner(
                                     return Err(error);
                                 }
                             };
+                        if !args.source_paths.is_empty()
+                            && candidate.matched.session_id == source.path
+                        {
+                            source.id.clone_from(&source.path);
+                        }
                         let already_saved = saved
                             .sources
                             .iter()
@@ -3032,7 +3037,9 @@ fn run_auto_session_inner(
                     if source.metadata.message_count == 0 {
                         source.metadata.message_count = source.messages.len();
                     }
-                    if args.pattern_id.is_some() && candidate.matched.session_id == source.path {
+                    if !args.source_paths.is_empty()
+                        && candidate.matched.session_id == source.path
+                    {
                         source.id.clone_from(&source.path);
                     }
                     let already_saved = saved

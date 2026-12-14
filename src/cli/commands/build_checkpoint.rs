@@ -486,8 +486,10 @@ impl AutoBuildCheckpoint {
                     .iter()
                     .any(|candidate| {
                         candidate.matched.session_id == source.candidate_id
-                            && (self.options.pattern_id.is_none()
-                                || candidate.matched.path == source.session.path)
+                            && (self.options.source_paths.is_empty()
+                                || (candidate.matched.path == source.session.path
+                                    && (candidate.matched.session_id != candidate.matched.path
+                                        || source.session.id == source.session.path)))
                             && !matches!(candidate.mark.as_deref(), Some("ignore" | "anti_pattern"))
                     })
             {
@@ -504,6 +506,10 @@ impl AutoBuildCheckpoint {
                     .iter()
                     .any(|candidate| {
                         candidate.matched.session_id == source.candidate_id
+                            && (self.options.source_paths.is_empty()
+                                || (candidate.matched.path == source.session.path
+                                    && (candidate.matched.session_id != candidate.matched.path
+                                        || source.session.id == source.session.path)))
                             && candidate.mark.as_deref() == Some("anti_pattern")
                     })
             {
@@ -910,6 +916,80 @@ mod tests {
         assert!(parse(&id, &["--source", "/sessions/source.jsonl", "--with-cm"]).is_err());
         assert!(parse(&id[..id.len() - 1], &source).is_err());
         assert!(parse(&id.replace('a', "A"), &source).is_err());
+    }
+
+    #[test]
+    fn exact_source_checkpoints_preserve_positive_and_counterexample_path_identities() {
+        let mut saved = extracted_snapshot();
+        saved.options.with_cm = false;
+        saved.options.no_antipatterns = false;
+        saved.cm_context = None;
+        saved.cm_queries_used.clear();
+        saved.refinement_note = None;
+        saved.refinement_evidence.clear();
+        saved.options.source_paths = vec![saved.sources[0].session.path.clone()];
+        // Previously saved explicit selections keep their original unambiguous
+        // IDs; their source paths must still match the processed candidates.
+        AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+
+        let positive = "/first/shared.jsonl";
+        let negative = "/second/shared.jsonl";
+        saved.options.source_paths = vec![positive.into(), negative.into()];
+        saved.options.sessions = 2;
+        saved.candidates[0].matched.session_id = positive.into();
+        saved.candidates[0].matched.path = positive.into();
+        saved.sources[0].candidate_id = positive.into();
+        saved.sources[0].session.id = positive.into();
+        saved.sources[0].session.path = positive.into();
+        saved.sources[0].patterns[0].evidence[0].session_id = positive.into();
+        saved.sources[0].phase_summary = serde_json::json!({"session_id":positive});
+        saved.patterns = saved.sources[0].patterns.clone();
+
+        let mut candidate = saved.candidates[0].clone();
+        candidate.matched.session_id = negative.into();
+        candidate.matched.path = negative.into();
+        candidate.mark = Some("anti_pattern".into());
+        candidate.mark_reason = Some("Do not skip rollout verification".into());
+        saved.candidates.push(candidate);
+        let mut source = saved.sources[0].session.clone();
+        source.id = negative.into();
+        source.path = negative.into();
+        saved.counterexamples.push(CounterexampleSource {
+            candidate_id: negative.into(),
+            prior_fingerprint: None,
+            session: source,
+        });
+        saved.quality_cursor = 2;
+
+        let restored = AutoBuildCheckpoint::restore(&envelope(&saved)).unwrap();
+        assert_eq!(restored.sources[0].session.id, positive);
+        assert_eq!(restored.counterexamples[0].session.id, negative);
+        assert_eq!(restored.candidates[1].mark.as_deref(), Some("anti_pattern"));
+
+        let mut changed = restored.clone();
+        changed.sources[0].session.id = "shared".into();
+        assert!(
+            changed.validate().is_err(),
+            "a path-identified positive source must not fall back to a basename"
+        );
+        changed = restored.clone();
+        changed.counterexamples[0].session.id = "shared".into();
+        assert!(
+            changed.validate().is_err(),
+            "a path-identified counterexample must not fall back to a basename"
+        );
+        changed = restored.clone();
+        changed.sources[0].session.path = "/unselected/shared.jsonl".into();
+        assert!(
+            changed.validate().is_err(),
+            "a saved positive source must still belong to its catalog candidate"
+        );
+        changed = restored;
+        changed.counterexamples[0].session.path = "/unselected/shared.jsonl".into();
+        assert!(
+            changed.validate().is_err(),
+            "a saved counterexample must still belong to its catalog candidate"
+        );
     }
 
     #[test]

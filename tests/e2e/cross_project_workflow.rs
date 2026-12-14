@@ -1843,3 +1843,209 @@ fn coverage_suggestions_build_the_selected_topic_and_close_its_gap() -> Result<(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn exact_source_builds_keep_same_basename_evidence_and_alias_marks_after_resume() -> Result<()> {
+    let mut fixture = setup_minimal("exact_source_identity_handoff")?;
+    let topic = "cross project rollout checks";
+    let first = "/first/shared.jsonl";
+    let second = "/second/shared.jsonl";
+    let failed = "/failed/shared.jsonl";
+    let ignored = "/ignored/shared.jsonl";
+    for (id, mark) in [
+        (first, "--exemplary"),
+        (second, "--exemplary"),
+        ("failed-alias", "--anti-pattern"),
+        ("ignored-alias", "--ignore"),
+    ] {
+        let out = fixture.run_ms(&["--robot", "mark", id, mark, "--topics", topic]);
+        fixture.assert_success(&out, "mark independent catalog sources");
+    }
+    let cass = paginated_cass(
+        &fixture,
+        &[
+            json!({
+                "hits": [
+                    {"source_path":first, "session_id":"first-alias", "workspace":"first"},
+                    {"source_path":second, "session_id":"second-alias", "workspace":"second"},
+                    {"source_path":failed, "workspace":"failed"},
+                    {"source_path":ignored, "workspace":"ignored"},
+                    {"source_path":"/outside/shared.jsonl", "workspace":"outside"}
+                ],
+                "_meta":{"next_cursor":"page-1"}
+            }),
+            json!({
+                "hits": [
+                    {"source_path":failed, "session_id":"failed-alias", "workspace":"failed"},
+                    {"source_path":ignored, "session_id":"ignored-alias", "workspace":"ignored"}
+                ],
+                "_meta":{"next_cursor":null}
+            }),
+        ],
+    )?;
+    let suggest_args = [
+        "--robot",
+        "coverage",
+        "suggest",
+        "--min-sessions",
+        "2",
+        "--cass-path",
+        cass.to_str().unwrap(),
+    ];
+    let output = fixture.run_ms(&suggest_args);
+    fixture.assert_success(&output, "recommend independent sources sharing a filename");
+    let report = output.json();
+    assert_eq!(report["total_gaps"], 1, "{report}");
+    let recommendation = &report["topics"][0];
+    assert_eq!(recommendation["topic"], topic);
+    assert_eq!(recommendation["eligible_sessions"], 2);
+    assert_eq!(recommendation["source_paths"], json!([first, second]));
+    let argv = recommendation["build_argv"].as_array().unwrap();
+    assert!(
+        argv.iter()
+            .all(|arg| !arg.as_str().unwrap().starts_with("--pattern-id"))
+    );
+    let mut build = vec!["--robot"];
+    build.extend(argv[1..].iter().map(|arg| arg.as_str().unwrap()));
+    // Two tiny fixture sessions supply independent evidence. Keep that source
+    // gate while lowering only the content thresholds for these short exports.
+    build.extend([
+        "--min-sessions",
+        "2",
+        "--min-patterns",
+        "1",
+        "--min-confidence",
+        "0.1",
+        "--min-session-quality",
+        "0.0",
+    ]);
+
+    let data = fixture.root.join("stand_in_cass_data");
+    let transcript = data.join("alpha-1.json");
+    let parked = transcript.with_extension("parked");
+    fs::rename(&transcript, &parked)?;
+    let interrupted = fixture.run_ms(&build);
+    assert!(!interrupted.success);
+    let checkpoints =
+        fs::read_dir(fixture.ms_root.join("checkpoints"))?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(checkpoints.len(), 1, "{}", interrupted.stderr);
+    let checkpoint: ms::core::recovery::Checkpoint =
+        serde_json::from_slice(&fs::read(checkpoints[0].path())?)?;
+    let snapshot: serde_json::Value =
+        serde_json::from_str(checkpoint.get_state("auto_build_snapshot").unwrap())?;
+    assert_eq!(snapshot["options"]["source_paths"], json!([first, second]));
+    assert_eq!(snapshot["candidates"][0]["matched"]["session_id"], first);
+    assert_eq!(snapshot["candidates"][1]["matched"]["session_id"], second);
+    assert_eq!(checkpoint.phase, "quality_filter");
+
+    fs::rename(parked, transcript)?;
+    let resumed = fixture.run_ms(&["--robot", "build", "--resume", &checkpoint.operation_id]);
+    fixture.assert_success(&resumed, "resume both same-basename sources without a pattern ID");
+    let published = resumed.json();
+    assert_eq!(published["status"], "complete", "{published}");
+    assert_eq!(published["sessions_used"], 2);
+    assert_eq!(published["counterexample_sessions_used"], 0);
+    let skill_id = published["skill_id"].as_str().unwrap();
+    let verified = run_with_cass(
+        &mut fixture,
+        &cass,
+        &["--robot", "evidence", "verify", skill_id],
+    );
+    fixture.assert_success(&verified, "verify both exact source paths without alias resolution");
+    let audit = verified.json();
+    assert!(audit["checked"].as_u64().unwrap() >= 2, "{audit}");
+    assert_eq!(audit["verified"], audit["checked"], "{audit}");
+    let cited: std::collections::BTreeSet<_> = audit["citations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|citation| citation["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(cited, std::collections::BTreeSet::from([first, second]));
+    let covered = fixture.run_ms(&suggest_args);
+    fixture.assert_success(&covered, "published topic closes the original coverage gap");
+    assert_eq!(covered.json()["total_gaps"], 0);
+
+    // Explicit builds can include counterexamples too. Resolve marks across
+    // every catalog alias before assigning the same path identity to both kinds.
+    let with_marks = run_with_cass(
+        &mut fixture,
+        &cass,
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "selected rollout sources",
+            "--name",
+            "exact-source-counterexamples",
+            "--source",
+            first,
+            "--source",
+            second,
+            "--source",
+            failed,
+            "--source",
+            ignored,
+            "--sessions",
+            "4",
+            "--min-sessions",
+            "2",
+            "--min-patterns",
+            "1",
+            "--min-confidence",
+            "0.1",
+            "--min-session-quality",
+            "0.0",
+        ],
+    );
+    fixture.assert_success(&with_marks, "preserve marked counterexamples with the same basename");
+    let marked = with_marks.json();
+    assert_eq!(marked["status"], "complete", "{marked}");
+    assert_eq!(marked["sessions_used"], 2, "{marked}");
+    assert_eq!(marked["counterexample_sessions_used"], 1, "{marked}");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(marked["manifest_path"].as_str().unwrap())?)?;
+    assert_eq!(manifest["counterexample_sessions"][0]["id"], failed);
+    let verified = run_with_cass(
+        &mut fixture,
+        &cass,
+        &[
+            "--robot",
+            "evidence",
+            "verify",
+            marked["skill_id"].as_str().unwrap(),
+        ],
+    );
+    fixture.assert_success(&verified, "verify positive and negative evidence independently");
+    let audit = verified.json();
+    assert_eq!(audit["verified"], audit["checked"], "{audit}");
+    let citations = audit["citations"].as_array().unwrap();
+    let cited: std::collections::BTreeSet<_> = citations
+        .iter()
+        .map(|citation| citation["session_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cited,
+        std::collections::BTreeSet::from([first, second, failed])
+    );
+    assert!(
+        citations.iter().any(|citation| {
+            citation["session_id"] == failed
+                && citation["rule_id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("marked-pitfall-")
+        }),
+        "{audit}"
+    );
+    let exports = fs::read_to_string(data.join("export.log"))?;
+    assert!(
+        exports
+            .lines()
+            .all(|path| [first, second, failed].contains(&path)),
+        "unselected and ignored paths must never be exported: {exports}"
+    );
+    Ok(())
+}
