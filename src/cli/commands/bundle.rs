@@ -1472,6 +1472,7 @@ fn print_dependency_report(reports: &[DependencyReport]) {
 struct BundleSkillOverlay<'a> {
     incoming: HashMap<String, crate::core::SkillSpec>,
     invalid: HashMap<String, String>,
+    db: &'a crate::storage::Database,
     committed: crate::core::resolution::DbSkillRepository<'a>,
 }
 
@@ -1502,6 +1503,51 @@ impl crate::core::resolution::SkillRepository for BundleSkillOverlay<'_> {
                 .cloned()
                 .unwrap_or(reference.spec),
         ))
+    }
+
+    fn resolve_reference(
+        &self,
+        reference: &str,
+    ) -> Result<Option<crate::core::resolution::RepositorySkillReference>> {
+        use crate::core::resolution::{RepositorySkillReference, resolve_skill_reference};
+
+        // Publishing an incoming copy does not reactivate a retired ID. Follow
+        // its existing replacement for runtime and composition references,
+        // then read the replacement's incoming spec when it is being updated.
+        // Raw get() still exposes each package member for artifact validation.
+        if self
+            .db
+            .get_skill(reference)?
+            .is_some_and(|record| record.is_deprecated)
+        {
+            let Some(resolved) = resolve_skill_reference(self.db, reference)? else {
+                return Ok(None);
+            };
+            let canonical_id = resolved.skill.id;
+            let Some(spec) = self.get(&canonical_id)? else {
+                return Ok(None);
+            };
+            return Ok(Some(RepositorySkillReference {
+                canonical_id,
+                spec,
+                chain: resolved.chain,
+                warnings: resolved.warnings,
+            }));
+        }
+
+        Ok(self.get(reference)?.map(|spec| {
+            let canonical_id = spec.metadata.id.clone();
+            let mut chain = vec![reference.to_string()];
+            if reference != canonical_id {
+                chain.push(canonical_id.clone());
+            }
+            RepositorySkillReference {
+                canonical_id,
+                spec,
+                chain,
+                warnings: Vec::new(),
+            }
+        }))
     }
 }
 
@@ -1574,15 +1620,14 @@ fn expand_bundle_package_selection(
     selected: &[String],
     preserve_committed: &HashSet<String>,
 ) -> Result<BTreeSet<String>> {
-    use crate::core::dependencies::{
-        DependencyGraph, DependencyLoadMode, DependencyResolver, DisclosureLevel,
-    };
+    use crate::core::dependencies::DependencyGraph;
     use crate::core::requirements::is_environment_requirement;
     use crate::core::resolution::{DbSkillRepository, SkillRepository, resolve_full};
 
     let mut repository = BundleSkillOverlay {
         incoming: HashMap::new(),
         invalid: HashMap::new(),
+        db: &ctx.db,
         committed: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
     };
     let mut package_ids = BTreeSet::new();
@@ -1615,8 +1660,10 @@ fn expand_bundle_package_selection(
     }
 
     // Both installed skills and pending dependency bundles can satisfy a
-    // capability. Resolve their metadata against incoming replacements too.
-    let mut source_ids: BTreeSet<_> = repository.incoming.keys().cloned().collect();
+    // capability. Retain failed candidates for exact-reference diagnostics,
+    // without letting an unusable alternative veto a selective installation.
+    let mut source_ids = package_ids.clone();
+    let mut deprecated = HashSet::new();
     let mut offset = 0;
     loop {
         let records = ctx.db.list_skills(200, offset)?;
@@ -1624,27 +1671,177 @@ fn expand_bundle_package_selection(
             break;
         }
         offset += records.len();
+        deprecated.extend(
+            records
+                .iter()
+                .filter(|record| record.is_deprecated)
+                .map(|record| record.id.clone()),
+        );
         source_ids.extend(records.into_iter().map(|record| record.id));
     }
-    let mut providers: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut metadata = BTreeMap::new();
+    let mut composition = BTreeMap::new();
+    let mut unavailable = BTreeMap::new();
     for id in source_ids {
-        // Unrelated invalid members must not break a selective install. If a
-        // required provider cannot resolve, traversal below reports its error.
-        let Ok(Some(source)) = repository.get(&id) else {
-            continue;
+        let source = match repository.get(&id) {
+            Ok(Some(source)) => source,
+            Ok(None) => {
+                unavailable.insert(id.clone(), MsError::SkillNotFound(id).to_string());
+                continue;
+            }
+            Err(error) => {
+                unavailable.insert(id, error.to_string());
+                continue;
+            }
         };
-        let metadata = resolve_full(&source, &repository)
-            .map(|resolved| resolved.spec.metadata)
-            .unwrap_or(source.metadata);
-        for capability in &metadata.provides {
-            let capability = capability.trim();
-            if !capability.is_empty() {
-                providers
-                    .entry(capability.to_string())
-                    .or_default()
-                    .insert(metadata.id.clone());
+        let canonical = source.metadata.id.clone();
+        if metadata.contains_key(&canonical) {
+            continue;
+        }
+        match resolve_full(&source, &repository) {
+            Ok(resolved) => {
+                let sources: BTreeSet<_> = resolved
+                    .inheritance_chain
+                    .into_iter()
+                    .chain(resolved.included_from)
+                    .filter(|source_id| source_id != &canonical)
+                    .collect();
+                composition.insert(canonical.clone(), sources);
+                metadata.insert(canonical, resolved.spec.metadata);
+            }
+            Err(error) => {
+                unavailable.insert(canonical.clone(), error.to_string());
+                metadata.insert(canonical, source.metadata);
             }
         }
+    }
+
+    let mut known: HashSet<_> = metadata.keys().chain(unavailable.keys()).cloned().collect();
+    known.extend(
+        metadata
+            .values()
+            .flat_map(|source| &source.provides)
+            .map(|capability| capability.trim().to_string())
+            .filter(|capability| !capability.is_empty()),
+    );
+    let mut graph = DependencyGraph::new();
+    for (id, source) in &metadata {
+        let mut provides: Vec<_> = source
+            .provides
+            .iter()
+            // Retired sources remain readable for explicit inheritance and
+            // includes, but cannot provide runtime capabilities. Updating their
+            // package preserves the database's existing retirement status.
+            .filter(|_| !deprecated.contains(id))
+            .map(|capability| capability.trim().to_string())
+            .filter(|capability| !capability.is_empty())
+            .collect();
+        provides.push(id.clone());
+        provides.sort();
+        provides.dedup();
+        let requirements = (|| -> Result<Vec<String>> {
+            if let Some(reason) = unavailable.get(id) {
+                return Err(MsError::ValidationFailed(reason.clone()));
+            }
+            let mut requires = Vec::new();
+            for requirement in &source.requires {
+                let requirement = requirement.trim();
+                if requirement.is_empty() || is_environment_requirement(requirement) {
+                    continue;
+                }
+                // Exact IDs and aliases own their names. Keep capability
+                // alternatives intact for the shared dependency planner.
+                if let Some(reference) = repository.resolve_reference(requirement)? {
+                    if deprecated.contains(&reference.canonical_id) {
+                        return Err(MsError::ValidationFailed(format!(
+                            "skill '{id}' requires deprecated reference '{requirement}' without an active replacement"
+                        )));
+                    }
+                    requires.push(reference.canonical_id);
+                } else if deprecated.contains(id)
+                    && source
+                        .provides
+                        .iter()
+                        .any(|capability| capability.trim() == requirement)
+                {
+                    // Preserve a composition source's locally satisfied inputs
+                    // without advertising it to unrelated runtime dependents.
+                    continue;
+                } else if known.contains(requirement)
+                    || crate::core::skill::resolve_tool(requirement).is_none()
+                {
+                    requires.push(requirement.to_string());
+                }
+            }
+            Ok(requires)
+        })();
+        match requirements {
+            Ok(requires) => graph.add_skill(id.clone(), requires, provides),
+            Err(error) => {
+                let reason = error.to_string();
+                unavailable.insert(id.clone(), reason.clone());
+                graph.add_unavailable_skill(id.clone(), provides, reason);
+            }
+        }
+    }
+    for (id, reason) in &unavailable {
+        if graph.get_node(id).is_none() {
+            graph.add_unavailable_skill(id.clone(), vec![id.clone()], reason.clone());
+        }
+    }
+    graph.build_edges();
+
+    // Composition sources must also be installable, including their own
+    // prerequisites. They are not runtime edges: a parent's requirements may
+    // legitimately refer back to a child that overrides the inherited metadata.
+    // Exclude unusable compositions before choosing a capability provider, and
+    // repeat because one exclusion can invalidate another composition's plan.
+    loop {
+        let required_sources: BTreeSet<_> = composition
+            .iter()
+            .filter(|(id, _)| !unavailable.contains_key(*id))
+            .flat_map(|(_, sources)| sources.iter().cloned())
+            .collect();
+        let mut viable = HashSet::new();
+        let mut failures = BTreeMap::new();
+        for source in required_sources {
+            if viable.contains(&source) {
+                continue;
+            }
+            match bundle_dependency_plan(&graph, &source) {
+                Ok(plan) => viable.extend(plan.ordered.into_iter().map(|entry| entry.skill_id)),
+                Err(error) => {
+                    failures.insert(source, error.to_string());
+                }
+            }
+        }
+        let rejected: Vec<_> = composition
+            .iter()
+            .filter(|(id, _)| !unavailable.contains_key(*id))
+            .filter_map(|(id, sources)| {
+                sources.iter().find_map(|source| {
+                    failures.get(source).map(|reason| {
+                        (
+                            id.clone(),
+                            format!("composition source '{source}' is unavailable: {reason}"),
+                        )
+                    })
+                })
+            })
+            .collect();
+        if rejected.is_empty() {
+            break;
+        }
+        for (id, reason) in rejected {
+            let provides = graph
+                .get_node(&id)
+                .expect("resolved source node")
+                .provides
+                .clone();
+            graph.add_unavailable_skill(id.clone(), provides, reason.clone());
+            unavailable.insert(id, reason);
+        }
+        graph.build_edges();
     }
 
     let mut result: BTreeSet<_> = selected.iter().cloned().collect();
@@ -1654,59 +1851,49 @@ fn expand_bundle_package_selection(
         .cloned()
         .collect();
     let mut visited = HashSet::new();
-    let mut graph = DependencyGraph::new();
     while let Some(id) = pending.pop_first() {
         if !visited.insert(id.clone()) {
             continue;
         }
-        let source = repository
-            .get(&id)?
-            .ok_or_else(|| MsError::SkillNotFound(id.clone()))?;
-        let resolved = resolve_full(&source, &repository).map_err(|error| {
-            MsError::ValidationFailed(format!("cannot select bundle skill '{id}': {error}"))
-        })?;
-        let mut added: BTreeSet<_> = resolved
-            .inheritance_chain
+        let plan = bundle_dependency_plan(&graph, &id)?;
+        let mut added: BTreeSet<_> = plan
+            .ordered
             .into_iter()
-            .chain(resolved.included_from)
+            .map(|entry| entry.skill_id)
             .collect();
-        let mut required_ids = BTreeSet::new();
-        for requirement in &resolved.spec.metadata.requires {
-            let requirement = requirement.trim();
-            if requirement.is_empty() || is_environment_requirement(requirement) {
-                continue;
-            }
-            // Exact IDs and aliases always own their names, even if another
-            // member claims to provide a capability with that spelling.
-            if let Some(reference) = repository.resolve_reference(requirement)? {
-                required_ids.insert(reference.canonical_id);
-            } else if let Some(matches) = providers.get(requirement) {
-                // A capability supplied by this skill is already satisfied;
-                // an explicit requires-self ID above remains a real cycle.
-                required_ids.extend(matches.iter().filter(|provider| *provider != &id).cloned());
-            } else if crate::core::skill::resolve_tool(requirement).is_none() {
-                return Err(MsError::ValidationFailed(format!(
-                    "cannot select bundle skill '{id}': missing required skill or capability '{requirement}'. Install its provider or include it in the bundle; use bin:, tool: or env: for environment requirements"
-                )));
-            }
+        if let Some(sources) = composition.get(&id) {
+            added.extend(sources.iter().cloned());
         }
-        added.extend(required_ids.iter().cloned());
-        graph.add_skill(id.clone(), required_ids.into_iter().collect(), vec![id]);
-        pending.extend(added.iter().cloned());
+        pending.extend(added.iter().filter(|id| !visited.contains(*id)).cloned());
         result.extend(added.into_iter().filter(|id| package_ids.contains(id)));
     }
-    graph.build_edges();
-    let resolver = DependencyResolver::new(&graph);
-    for id in &result {
-        let plan = resolver.resolve(id, DisclosureLevel::Full, DependencyLoadMode::Full)?;
-        if let Some(cycle) = plan.cycles.first() {
-            return Err(MsError::ValidationFailed(format!(
-                "cannot select bundle skill '{id}': dependency cycle: {}",
-                cycle.join(" -> ")
-            )));
-        }
-    }
     Ok(result)
+}
+
+fn bundle_dependency_plan(
+    graph: &crate::core::dependencies::DependencyGraph,
+    id: &str,
+) -> Result<crate::core::dependencies::ResolvedDependencyPlan> {
+    use crate::core::dependencies::{DependencyLoadMode, DependencyResolver, DisclosureLevel};
+
+    let plan = DependencyResolver::new(graph).resolve(
+        id,
+        DisclosureLevel::Full,
+        DependencyLoadMode::Full,
+    )?;
+    if let Some(missing) = plan.missing.first() {
+        return Err(MsError::ValidationFailed(format!(
+            "cannot select bundle skill '{}': missing required skill or capability '{}'. Install its provider or include it in the bundle; use bin:, tool: or env: for environment requirements",
+            missing.required_by, missing.capability
+        )));
+    }
+    if let Some(cycle) = plan.cycles.first() {
+        return Err(MsError::ValidationFailed(format!(
+            "cannot select bundle skill '{id}': dependency cycle: {}",
+            cycle.join(" -> ")
+        )));
+    }
+    Ok(plan)
 }
 
 /// Resolve the prospective graph, including existing dependents, before sealing
@@ -1721,6 +1908,7 @@ fn preflight_bundle_resolution(
     let mut overlay = BundleSkillOverlay {
         incoming: HashMap::new(),
         invalid: HashMap::new(),
+        db: &ctx.db,
         committed: DbSkillRepository::with_archive(&ctx.db, &ctx.git),
     };
     for (package, selected) in candidates {
@@ -4599,7 +4787,8 @@ mod tests {
         root.metadata.provides = vec!["local-capability".into()];
         let foundation = crate::core::SkillSpec::new("foundation", "Foundation");
         let mut impostor = crate::core::SkillSpec::new("unrelated", "Unrelated");
-        impostor.metadata.provides = vec!["foundation".into()];
+        impostor.metadata.provides = vec!["foundation".into(), "local-capability".into()];
+        impostor.metadata.requires = vec!["missing-unrelated-prerequisite".into()];
         let source = InstallSource::File {
             path: "release.msb".into(),
         };
@@ -4617,6 +4806,251 @@ mod tests {
         .unwrap();
         assert_eq!(selected, ["foundation", "root"]);
         preflight_bundle_resolution(&ctx, &[(&candidate.package, &selected)]).unwrap();
+    }
+
+    #[test]
+    fn selective_bundle_closure_uses_viable_providers_across_pending_packages() {
+        use crate::core::skill::{IncludePosition, IncludeTarget, SkillInclude};
+
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["portable-capability".into()];
+        let provider = |id: &str| {
+            let mut spec = crate::core::SkillSpec::new(id, id);
+            spec.metadata.provides = vec!["portable-capability".into()];
+            spec
+        };
+        let mut cyclic = provider("a-cyclic");
+        cyclic.metadata.requires = vec!["root".into()];
+        let mut missing = provider("b-missing");
+        missing.metadata.requires = vec!["missing-provider-prerequisite".into()];
+        let mut unresolved = provider("c-unresolved");
+        unresolved.extends = Some("missing-parent".into());
+        let mut composed = provider("d-composed");
+        composed.extends = Some("broken-base".into());
+        composed.metadata.requires = vec!["env:OPTIONAL_PROVIDER_CONTEXT".into()];
+        let mut broken_base = crate::core::SkillSpec::new("broken-base", "Broken base");
+        broken_base.metadata.requires = vec!["missing-base-prerequisite".into()];
+        let mut usable = provider("z-usable");
+        usable.extends = Some("base".into());
+        usable.includes.push(SkillInclude {
+            skill: "rules".into(),
+            into: IncludeTarget::Rules,
+            prefix: None,
+            sections: None,
+            position: IncludePosition::Append,
+        });
+        let base = crate::core::SkillSpec::new("base", "Base");
+        let mut rules = crate::core::SkillSpec::new("rules", "Rules");
+        rules.metadata.requires = vec!["helper".into()];
+        let helper = crate::core::SkillSpec::new("helper", "Helper");
+        let root_package = publication_package(
+            &[root, cyclic, missing, unresolved, composed, broken_base],
+            false,
+        );
+        let providers =
+            publication_package_named(&[usable, base, rules, helper], false, "providers");
+
+        for packages in [
+            vec![&root_package, &providers],
+            vec![&providers, &root_package],
+        ] {
+            let selected =
+                expand_bundle_package_selection(&ctx, &packages, &["root".into()], &HashSet::new())
+                    .unwrap();
+            assert_eq!(
+                selected.into_iter().collect::<Vec<_>>(),
+                ["base", "helper", "root", "rules", "z-usable"]
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_provider_planning_preserves_exact_ids_and_aliases() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let foundation = crate::core::SkillSpec::new("foundation", "Foundation");
+        crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+            .unwrap()
+            .write_skills_batch(std::slice::from_ref(&foundation))
+            .unwrap();
+        ctx.db
+            .upsert_alias(
+                "legacy-foundation",
+                "foundation",
+                "manual",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        for reference in ["foundation", "legacy-foundation"] {
+            for missing in [false, true] {
+                let mut root = crate::core::SkillSpec::new("root", "Root");
+                root.metadata.requires = vec![reference.into()];
+                root.metadata.provides = vec![reference.into()];
+                let mut exact = foundation.clone();
+                if missing {
+                    exact.metadata.requires = vec!["missing-exact-prerequisite".into()];
+                }
+                let mut impostor = crate::core::SkillSpec::new("impostor", "Impostor");
+                impostor.metadata.provides = vec![reference.into()];
+                let package = publication_package(&[root, exact, impostor], false);
+                let selected = expand_bundle_package_selection(
+                    &ctx,
+                    &[&package],
+                    &["root".into()],
+                    &HashSet::new(),
+                );
+                if missing {
+                    assert!(
+                        selected
+                            .unwrap_err()
+                            .to_string()
+                            .contains("missing-exact-prerequisite")
+                    );
+                } else {
+                    assert_eq!(
+                        selected.unwrap().into_iter().collect::<Vec<_>>(),
+                        ["foundation", "root"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bundle_composition_sources_do_not_create_runtime_dependency_cycles() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.extends = Some("parent".into());
+        root.metadata.requires = vec!["helper".into()];
+        let mut parent = crate::core::SkillSpec::new("parent", "Parent");
+        parent.metadata.requires = vec!["root".into()];
+        let helper = crate::core::SkillSpec::new("helper", "Helper");
+        let package = publication_package(&[root, parent, helper], false);
+        let selected =
+            expand_bundle_package_selection(&ctx, &[&package], &["root".into()], &HashSet::new())
+                .unwrap();
+        assert_eq!(
+            selected.into_iter().collect::<Vec<_>>(),
+            ["helper", "parent", "root"]
+        );
+
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["root".into()];
+        root.metadata.provides = vec!["root".into()];
+        let package = publication_package(&[root], false);
+        assert!(
+            expand_bundle_package_selection(&ctx, &[&package], &["root".into()], &HashSet::new())
+                .unwrap_err()
+                .to_string()
+                .contains("dependency cycle")
+        );
+    }
+
+    #[test]
+    fn bundle_provider_planning_respects_retirements_and_active_replacements() {
+        let temp = TempDir::new().unwrap();
+        let ctx = publication_context(temp.path());
+        let tx =
+            crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
+                .unwrap();
+        let mut retired = crate::core::SkillSpec::new("a-retired", "Retired");
+        retired.metadata.provides = vec!["portable-capability".into()];
+        retired.metadata.requires = vec!["portable-capability".into()];
+        tx.write_skills_batch(std::slice::from_ref(&retired))
+            .unwrap();
+        ctx.db
+            .update_skill_deprecation("a-retired", true, Some("retired locally"))
+            .unwrap();
+        let mut root = crate::core::SkillSpec::new("root", "Root");
+        root.metadata.requires = vec!["portable-capability".into()];
+        let mut live = crate::core::SkillSpec::new("z-live", "Live");
+        live.metadata.provides = vec!["portable-capability".into(), "a-retired".into()];
+
+        for incoming_retired in [false, true] {
+            let mut specs = vec![root.clone(), live.clone()];
+            if incoming_retired {
+                specs.push(retired.clone());
+            }
+            let package = publication_package(&specs, false);
+            let selected = expand_bundle_package_selection(
+                &ctx,
+                &[&package],
+                &["root".into()],
+                &HashSet::new(),
+            )
+            .unwrap();
+            assert_eq!(selected.into_iter().collect::<Vec<_>>(), ["root", "z-live"]);
+        }
+
+        let mut composed = crate::core::SkillSpec::new("composed", "Composed");
+        composed.extends = Some("a-retired".into());
+        let package = publication_package(&[composed], false);
+        let selected = expand_bundle_package_selection(
+            &ctx,
+            &[&package],
+            &["composed".into()],
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(selected.into_iter().collect::<Vec<_>>(), ["composed"]);
+
+        root.metadata.requires = vec!["a-retired".into()];
+        let package = publication_package(&[root.clone(), live.clone()], false);
+        assert!(
+            expand_bundle_package_selection(&ctx, &[&package], &["root".into()], &HashSet::new())
+                .unwrap_err()
+                .to_string()
+                .contains("deprecated")
+        );
+
+        let mut replacement = crate::core::SkillSpec::new("replacement", "Replacement");
+        tx.write_skills_batch(std::slice::from_ref(&replacement))
+            .unwrap();
+        ctx.db
+            .upsert_alias(
+                "a-retired",
+                "replacement",
+                "deprecated",
+                "2026-01-01T00:00:00Z",
+            )
+            .unwrap();
+        replacement.metadata.requires = vec!["helper".into()];
+        let helper = crate::core::SkillSpec::new("helper", "Helper");
+        let package = publication_package(
+            &[
+                root,
+                live,
+                replacement.clone(),
+                helper.clone(),
+                retired.clone(),
+            ],
+            false,
+        );
+        let selected =
+            expand_bundle_package_selection(&ctx, &[&package], &["root".into()], &HashSet::new())
+                .unwrap();
+        assert_eq!(
+            selected.into_iter().collect::<Vec<_>>(),
+            ["helper", "replacement", "root"]
+        );
+
+        let mut composed = crate::core::SkillSpec::new("composed", "Composed");
+        composed.extends = Some("a-retired".into());
+        let package = publication_package(&[composed, retired, replacement, helper], false);
+        let selected = expand_bundle_package_selection(
+            &ctx,
+            &[&package],
+            &["composed".into()],
+            &HashSet::new(),
+        )
+        .unwrap()
+        .into_iter()
+        .collect::<Vec<_>>();
+        assert_eq!(selected, ["composed", "helper", "replacement"]);
+        preflight_bundle_resolution(&ctx, &[(&package, &selected)]).unwrap();
     }
 
     #[test]

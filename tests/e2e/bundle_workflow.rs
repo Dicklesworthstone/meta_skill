@@ -330,18 +330,11 @@ fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()
     producer.assert_success(&exported, "export prerequisite closure from an alias");
     assert_eq!(
         exported.json()["skills"],
-        serde_json::json!([
-            "base",
-            "prerequisite",
-            "provider-a",
-            "provider-b",
-            "root",
-            "rules"
-        ])
+        serde_json::json!(["base", "prerequisite", "provider-a", "root", "rules"])
     );
     assert_eq!(
         exported.json()["included_dependencies"],
-        serde_json::json!(["base", "prerequisite", "provider-a", "provider-b", "rules"])
+        serde_json::json!(["base", "prerequisite", "provider-a", "rules"])
     );
 
     let mut consumer = E2EFixture::new("bundle_closure_consumer");
@@ -376,7 +369,7 @@ fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()
     assert!(content.contains("portable rules procedure"));
     assert!(content.contains("portable root procedure"));
     let dependencies = data["data"]["dependencies_loaded"].as_array().unwrap();
-    for id in ["prerequisite", "provider-a", "provider-b"] {
+    for id in ["prerequisite", "provider-a"] {
         assert!(
             dependencies.contains(&serde_json::json!(id)),
             "missing {id}: {data}"
@@ -392,6 +385,7 @@ fn indexed_bundle_closure_is_portable_without_the_authors_aliases() -> Result<()
         std::fs::read_to_string(archive.join("base/references/guide.md"))?,
         "Portable prerequisite reference"
     );
+    assert!(!archive.join("provider-b").exists());
     assert!(!archive.join("unrelated").exists());
     Ok(())
 }
@@ -404,12 +398,29 @@ fn selective_bundle_updates_add_new_required_members_without_installing_unrelate
     producer.assert_success(&initialized, "initialize producer");
     let mut root = portable_bundle_spec("root");
     root.extends = Some("base".into());
-    root.metadata.requires = vec!["portable-capability".into()];
+    root.metadata.requires = vec!["portable-capability".into(), "local-capability".into()];
+    root.metadata.provides = vec!["local-capability".into()];
     let mut provider = portable_bundle_spec("provider");
     provider.metadata.provides = vec!["portable-capability".into()];
+    let mut cyclic = portable_bundle_spec("a-cyclic-provider");
+    cyclic.metadata.provides = vec!["portable-capability".into()];
+    cyclic.metadata.requires = vec!["root".into()];
+    let mut missing = portable_bundle_spec("b-missing-provider");
+    missing.metadata.provides = vec!["portable-capability".into()];
+    missing.metadata.requires = vec!["missing-provider-prerequisite".into()];
+    let mut unresolved = portable_bundle_spec("c-unresolved-provider");
+    unresolved.metadata.provides = vec!["portable-capability".into()];
+    unresolved.extends = Some("missing-composition-source".into());
+    let mut local_shadow = portable_bundle_spec("local-shadow");
+    local_shadow.metadata.provides = vec!["local-capability".into()];
+    local_shadow.metadata.requires = vec!["missing-local-prerequisite".into()];
     for spec in [
         &root,
         &provider,
+        &cyclic,
+        &missing,
+        &unresolved,
+        &local_shadow,
         &portable_bundle_spec("base"),
         &portable_bundle_spec("unrelated"),
     ] {
@@ -451,7 +462,40 @@ fn selective_bundle_updates_add_new_required_members_without_installing_unrelate
     );
     assert_eq!(
         installed.json()["skipped"],
-        serde_json::json!(["unrelated"])
+        serde_json::json!([
+            "a-cyclic-provider",
+            "b-missing-provider",
+            "c-unresolved-provider",
+            "local-shadow",
+            "unrelated"
+        ])
+    );
+    let loaded = consumer.run_ms(&[
+        "--robot",
+        "load",
+        "root",
+        "--full",
+        "--deps",
+        "full",
+        "--no-track",
+    ]);
+    consumer.assert_success(
+        &loaded,
+        "load the selected usable provider after installation",
+    );
+    assert_eq!(
+        loaded.json()["data"]["dependencies_loaded"],
+        serde_json::json!(["provider"])
+    );
+    let data = loaded.json();
+    let content = data["data"]["content"].as_str().unwrap();
+    assert!(content.contains("portable base procedure"));
+    assert!(content.contains("portable root procedure"));
+    assert!(
+        data["data"]["dependencies"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("portable provider procedure")
     );
 
     root.metadata.version = "2.0.0".into();
@@ -490,7 +534,15 @@ fn selective_bundle_updates_add_new_required_members_without_installing_unrelate
             .contains(&serde_json::json!("new-prerequisite"))
     );
     assert!(archive.join("new-prerequisite/skill.spec.json").is_file());
-    assert!(!archive.join("unrelated").exists());
+    for omitted in [
+        "a-cyclic-provider",
+        "b-missing-provider",
+        "c-unresolved-provider",
+        "local-shadow",
+        "unrelated",
+    ] {
+        assert!(!archive.join(omitted).exists());
+    }
     Ok(())
 }
 
