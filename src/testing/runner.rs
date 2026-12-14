@@ -429,6 +429,7 @@ impl<'a> SkillTestRunner<'a> {
 
     /// Run a single test.
     fn run_test(&self, skill_id: &str, test: &TestDefinition) -> Result<TestResult> {
+        test.validate()?;
         let start = Instant::now();
         let timeout = self
             .options

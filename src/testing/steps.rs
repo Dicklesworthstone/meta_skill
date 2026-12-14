@@ -10,14 +10,16 @@ use std::time::{Duration, Instant};
 
 use crate::app::AppContext;
 use crate::cli::commands::load::{LoadArgs, LoadResult, load_skill_in_dir};
+use crate::cli::commands::search::{SearchArgs, search_ranked_skills};
 use crate::core::assets::render_companion;
 use crate::core::disclosure::DisclosureLevel;
+use crate::core::resolution::resolve_skill_reference;
 use crate::error::{MsError, Result};
 use crate::security::SafetyGate;
 
 use super::definition::{
     Assertions, Condition, CopyStep, IfStep, LoadSkillStep, MkdirStep, RemoveStep, RunStep,
-    SetStep, SleepStep, TestStep, WriteFileStep,
+    SearchStep, SetStep, SleepStep, TestStep, WriteFileStep,
 };
 
 /// Step executor that manages test context and executes steps
@@ -42,7 +44,7 @@ impl<'a> StepExecutor<'a> {
         }
     }
 
-    /// Set the target skill ID for `load_skill` steps.
+    /// Set the target skill ID for loading and retrieval assertions.
     #[must_use]
     pub fn with_skill_id(mut self, skill_id: String) -> Self {
         self.skill_id = Some(skill_id);
@@ -63,6 +65,7 @@ impl<'a> StepExecutor<'a> {
     pub fn execute(&mut self, step: &TestStep) -> Result<()> {
         match step {
             TestStep::LoadSkill { load_skill } => self.load_skill(load_skill),
+            TestStep::Search { search } => self.search(search),
             TestStep::If { if_step } => {
                 if self.verbose {
                     println!("[STEP] if condition");
@@ -99,6 +102,79 @@ impl<'a> StepExecutor<'a> {
         Ok(())
     }
 
+    fn search(&mut self, step: &SearchStep) -> Result<()> {
+        // A failed query or target lookup must never inherit an earlier rank.
+        self.test_ctx.clear_retrieval();
+        let mut search = step.clone();
+        search.query = self.test_ctx.expand(&step.query);
+        search.target = step
+            .target
+            .as_deref()
+            .or(self.skill_id.as_deref())
+            .map(|target| self.test_ctx.expand(target));
+        search.tags = step
+            .tags
+            .iter()
+            .map(|tag| self.test_ctx.expand(tag))
+            .collect();
+        search.layer = step.layer.as_ref().map(|layer| self.test_ctx.expand(layer));
+        search.cwd = step.cwd.as_ref().map(|cwd| self.test_ctx.expand(cwd));
+        search.validate()?;
+
+        let target = search.target.as_deref().ok_or_else(|| {
+            MsError::ValidationFailed(
+                "search requires a target skill; set target or use StepExecutor::with_skill_id"
+                    .into(),
+            )
+        })?;
+        let target = resolve_skill_reference(&self.ctx.db, target)?
+            .ok_or_else(|| MsError::SkillNotFound(target.to_string()))?
+            .skill
+            .id;
+        let cwd = search
+            .cwd
+            .as_ref()
+            .map(|cwd| -> Result<PathBuf> {
+                let path = std::env::current_dir()?.join(cwd);
+                if !path.is_dir() {
+                    return Err(MsError::ValidationFailed(format!(
+                        "search.cwd is not a directory: {}",
+                        path.display()
+                    )));
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        let args = SearchArgs {
+            query: search.query,
+            limit: search.limit,
+            tags: (!search.tags.is_empty()).then(|| search.tags.join(",")),
+            layer: search.layer,
+            min_quality: search.min_quality,
+            include_deprecated: search.include_deprecated,
+            search_type: search.search_type,
+            snippets: false,
+            explain: false,
+        };
+        let results = search_ranked_skills(self.ctx, &args, cwd.as_deref())?;
+        self.test_ctx.retrieval_rank = results
+            .iter()
+            .position(|(id, _)| id == &target)
+            .map(|position| position + 1);
+        if self.verbose {
+            eprintln!(
+                "[STEP] search query={:?} target={target} rank={:?}",
+                args.query, self.test_ctx.retrieval_rank
+            );
+        }
+        self.test_ctx.last_retrieval = Some(RetrievalObservation {
+            query: args.query,
+            target,
+            results,
+        });
+        Ok(())
+    }
+
     /// Get a reference to the test context
     #[must_use]
     pub const fn test_context(&self) -> &TestContext {
@@ -123,6 +199,15 @@ pub struct TestContext {
     pub tokens_used: usize,
     /// Retrieval rank (if applicable)
     pub retrieval_rank: Option<usize>,
+    /// Actual query and ranked catalog results from the last successful search.
+    pub last_retrieval: Option<RetrievalObservation>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RetrievalObservation {
+    pub query: String,
+    pub target: String,
+    pub results: Vec<(String, f32)>,
 }
 
 /// Info about a loaded skill
@@ -140,7 +225,12 @@ impl TestContext {
     fn clear_load(&mut self) {
         self.loaded_skill = None;
         self.tokens_used = 0;
+        self.clear_retrieval();
+    }
+
+    fn clear_retrieval(&mut self) {
         self.retrieval_rank = None;
+        self.last_retrieval = None;
     }
 
     /// Expand variables in a string (${var} syntax)
@@ -168,6 +258,12 @@ pub fn execute_step(
             Err(MsError::ValidationFailed(
                 "load_skill requires an application context and target skill; use StepExecutor"
                     .to_string(),
+            ))
+        }
+        TestStep::Search { .. } => {
+            ctx.clear_retrieval();
+            Err(MsError::ValidationFailed(
+                "search requires an application context; use StepExecutor".into(),
             ))
         }
         TestStep::Run { run } => execute_run(run, ctx, verbose, safety),
@@ -426,6 +522,7 @@ fn execute_run(
 }
 
 fn execute_assert(step: &Assertions, ctx: &mut TestContext, verbose: bool) -> Result<()> {
+    step.validate()?;
     if verbose {
         println!("[STEP] assert");
     }
@@ -551,6 +648,17 @@ fn execute_assert(step: &Assertions, ctx: &mut TestContext, verbose: bool) -> Re
             if rank > max_rank {
                 failures.push(format!("retrieval_rank_le: {rank} > {max_rank}"));
             }
+        } else if let Some(observation) = &ctx.last_retrieval {
+            let returned = observation
+                .results
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            failures.push(format!(
+                "retrieval_rank_le: target '{}' not retrieved for query {:?}; returned [{}]",
+                observation.target, observation.query, returned
+            ));
         } else {
             failures.push("retrieval_rank_le: no retrieval rank recorded".to_string());
         }
@@ -1096,6 +1204,64 @@ mod tests {
             ..Default::default()
         };
         assert!(execute_assert(&step, &mut ctx, false).is_err());
+    }
+
+    #[test]
+    fn missing_retrieval_reports_the_actual_query_target_and_results() {
+        let mut ctx = TestContext {
+            last_retrieval: Some(RetrievalObservation {
+                query: "transaction rollback".into(),
+                target: "wanted-skill".into(),
+                results: vec![("other-skill".into(), 0.7)],
+            }),
+            ..Default::default()
+        };
+        let assertion = Assertions {
+            retrieval_rank_le: Some(2),
+            ..Default::default()
+        };
+        let error = execute_assert(&assertion, &mut ctx, false)
+            .unwrap_err()
+            .to_string();
+        for detail in [
+            "not retrieved",
+            "transaction rollback",
+            "wanted-skill",
+            "other-skill",
+        ] {
+            assert!(error.contains(detail), "{error}");
+        }
+        assert!(execute_assert(&Assertions::default(), &mut ctx, false).is_err());
+    }
+
+    #[test]
+    fn standalone_nested_search_clears_previous_observations() {
+        let mut ctx = TestContext {
+            retrieval_rank: Some(1),
+            last_retrieval: Some(RetrievalObservation {
+                query: "previous query".into(),
+                target: "previous-target".into(),
+                results: vec![("previous-target".into(), 1.0)],
+            }),
+            ..Default::default()
+        };
+        let step = TestStep::If {
+            if_step: IfStep {
+                condition: Condition::default(),
+                then_steps: vec![TestStep::Search {
+                    search: serde_yaml::from_str("query: new query").unwrap(),
+                }],
+                else_steps: None,
+            },
+        };
+        let error = execute_step(&step, &mut ctx, false, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires an application context")
+        );
+        assert!(ctx.retrieval_rank.is_none());
+        assert!(ctx.last_retrieval.is_none());
     }
 
     fn load_step(level: &str, budget: Option<usize>) -> LoadSkillStep {

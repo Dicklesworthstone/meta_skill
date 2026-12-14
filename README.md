@@ -1029,8 +1029,27 @@ ms bundle create my-bundle --skills release-workflow
 ms bundle install ./my-bundle.msb --skills release-workflow
 ```
 
+Ship an authored task kit with all of its source skills:
+
+```bash
+ms bundle create team-standards --meta-skills shipping-kit --output team-standards.msb
+ms install ./team-standards.msb --meta-skills shipping-kit
+ms load shipping-kit --kind meta-skill
+```
+
+Task-kit definitions are covered by the bundle's checksum and signatures. Export
+includes every authored source branch, even when its condition is inactive on
+the producer, and validates existing version and content pins before transport.
+Import checks source versions, selected slices, and prerequisites before making
+the kit visible. Definitions and source skills share the same recoverable
+publication. `--meta-skills` and `--skills` may be combined; an ordinary
+`--skills` selection does not implicitly install task kits. Selected updates
+follow the installed kits and their new prerequisites, and bundle removal
+unregisters the installed definitions. Local authored TOML overrides remain
+independently editable and take precedence over installed definitions.
+
 To publish a curated collection, select roots by indexed tags and minimum quality,
-or export the entire active index:
+or export the entire active index and available task kits:
 
 ```bash
 ms bundle create rust-toolkit --tags rust,systems --min-quality 0.8
@@ -1316,6 +1335,35 @@ ms requirements --all --format json  # Diagnose the catalog; nonzero on unmet re
 ms test rust-error-handling          # Run skill tests
 ms update --check                    # Check for CLI updates
 ```
+
+Skill tests can exercise actual retrieval before checking loaded guidance:
+
+```yaml
+name: error-handling-retrieval
+skill: rust-error-handling
+steps:
+  - search:
+      query: "error handling patterns"
+      search_type: bm25
+      limit: 10
+  - assert:
+      retrieval_rank_le: 3
+  - load_skill:
+      level: standard
+      budget: 700
+  - assert:
+      skill_loaded: true
+      tokens_used_lt: 701
+```
+
+`search` uses the normal CLI ranking pipeline and records the canonical target's
+one-based rank. The target defaults to the skill under test; an explicit `target`
+may use an ID or alias. Search filters and `cwd` work inside conditional steps,
+and each search clears the previous observation before attempting the query.
+An unretrieved target reports the query and returned IDs. Test searches and loads
+do not record usage. Test documents require nonempty `steps`; unsupported
+`type`/`tests` suite documents, misspelled assertions, and multi-action step maps
+fail validation instead of becoming passing tests.
 
 Merge proposals include a canonical snapshot and an editable Markdown draft.
 Review the reported `draft_path`, then use the proposal's source IDs and target to

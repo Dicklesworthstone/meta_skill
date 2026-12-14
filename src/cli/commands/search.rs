@@ -129,6 +129,21 @@ pub(super) fn search_json(
     }
 }
 
+/// Return canonical skill IDs and scores in final CLI rank order without
+/// emitting output or recording usage. Test steps consume this same pipeline.
+pub(crate) fn search_ranked_skills(
+    ctx: &AppContext,
+    args: &SearchArgs,
+    cwd: Option<&std::path::Path>,
+) -> Result<Vec<(String, f32)>> {
+    let filters = args.filters().map_err(MsError::ValidationFailed)?;
+    Ok(execute_search(ctx, args, &filters, cwd)?
+        .results
+        .into_iter()
+        .map(|(skill, score)| (skill.id, score))
+        .collect())
+}
+
 fn execute_search(
     ctx: &AppContext,
     args: &SearchArgs,

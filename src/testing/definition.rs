@@ -10,6 +10,7 @@ use crate::error::{MsError, Result};
 
 /// A complete test definition (YAML spec)
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TestDefinition {
     /// Test name (required)
     pub name: String,
@@ -63,10 +64,13 @@ pub type TestSpec = TestDefinition;
 ///     level: standard
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum TestStep {
     /// Load a skill
     LoadSkill { load_skill: LoadSkillStep },
+
+    /// Search the real skill catalog and record the target's retrieval rank.
+    Search { search: SearchStep },
 
     /// Run a shell command
     Run { run: RunStep },
@@ -119,6 +123,83 @@ fn default_level() -> String {
     "standard".to_string()
 }
 
+/// Search with the same ranking, aliases, filters, and context as `ms search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchStep {
+    pub query: String,
+    /// Target ID or alias; defaults to the skill whose tests are running.
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default = "default_search_type")]
+    pub search_type: String,
+    #[serde(default = "default_search_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub layer: Option<String>,
+    #[serde(default)]
+    pub min_quality: Option<f32>,
+    #[serde(default)]
+    pub include_deprecated: bool,
+    /// Project directory for context ranking; supports test variables.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+fn default_search_type() -> String {
+    "hybrid".into()
+}
+
+const fn default_search_limit() -> usize {
+    20
+}
+
+impl SearchStep {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.query.trim().is_empty() {
+            return Err(MsError::ValidationFailed(
+                "search.query must not be empty".into(),
+            ));
+        }
+        if self.limit == 0 {
+            return Err(MsError::ValidationFailed(
+                "search.limit must be greater than zero".into(),
+            ));
+        }
+        if !matches!(self.search_type.as_str(), "hybrid" | "bm25" | "semantic") {
+            return Err(MsError::ValidationFailed(format!(
+                "invalid search.search_type '{}'; expected hybrid, bm25, or semantic",
+                self.search_type
+            )));
+        }
+        if self
+            .target
+            .as_ref()
+            .is_some_and(|target| target.trim().is_empty())
+        {
+            return Err(MsError::ValidationFailed(
+                "search.target must not be empty".into(),
+            ));
+        }
+        if self.cwd.as_ref().is_some_and(|cwd| cwd.trim().is_empty()) {
+            return Err(MsError::ValidationFailed(
+                "search.cwd must not be empty".into(),
+            ));
+        }
+        if self
+            .min_quality
+            .is_some_and(|quality| !quality.is_finite() || !(0.0..=1.0).contains(&quality))
+        {
+            return Err(MsError::ValidationFailed(
+                "search.min_quality must be between 0 and 1".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Run a command step
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunStep {
@@ -143,6 +224,7 @@ pub struct RunStep {
 
 /// Assert conditions step
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssertStep {
     /// Expected exit code (from previous run)
     pub exit_code: Option<i32>,
@@ -179,6 +261,34 @@ pub struct AssertStep {
 
     /// Retrieval rank should be at most
     pub retrieval_rank_le: Option<usize>,
+}
+
+impl AssertStep {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.exit_code.is_none()
+            && self.stdout_contains.is_none()
+            && self.stdout_not_contains.is_none()
+            && self.stderr_empty.is_none()
+            && self.file_exists.is_none()
+            && self.file_contains.is_none()
+            && self.skill_loaded.is_none()
+            && self.content_contains.is_none()
+            && self.content_not_contains.is_none()
+            && self.sections_present.is_none()
+            && self.tokens_used_lt.is_none()
+            && self.retrieval_rank_le.is_none()
+        {
+            return Err(MsError::ValidationFailed(
+                "assert must include at least one check".into(),
+            ));
+        }
+        if self.retrieval_rank_le == Some(0) {
+            return Err(MsError::ValidationFailed(
+                "retrieval_rank_le must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// File contains assertion
@@ -297,8 +407,60 @@ pub enum Requirement {
 impl TestSpec {
     /// Parse a test spec from YAML
     pub fn from_yaml(content: &str) -> Result<Self> {
-        serde_yaml::from_str(content)
-            .map_err(|err| MsError::ValidationFailed(format!("invalid test YAML: {err}")))
+        let value: serde_yaml::Value = serde_yaml::from_str(content)
+            .map_err(|err| MsError::ValidationFailed(format!("invalid test YAML: {err}")))?;
+        if value.as_mapping().is_some_and(|document| {
+            document.contains_key(serde_yaml::Value::String("type".into()))
+                || document.contains_key(serde_yaml::Value::String("tests".into()))
+        }) {
+            return Err(MsError::ValidationFailed(
+                "unsupported test document format: type/tests suites are not implemented; use non-empty steps with search, load_skill, and assert".into(),
+            ));
+        }
+        let definition: Self = serde_yaml::from_value(value)
+            .map_err(|err| MsError::ValidationFailed(format!("invalid test YAML: {err}")))?;
+        definition.validate()?;
+        Ok(definition)
+    }
+
+    /// Validate a finished definition, leaving programmatic construction free
+    /// to assemble its steps before parsing or execution reaches this boundary.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return Err(MsError::ValidationFailed(
+                "test name must not be empty".into(),
+            ));
+        }
+        if self.steps.is_empty() {
+            return Err(MsError::ValidationFailed(format!(
+                "test '{}' must contain at least one executable step",
+                self.name
+            )));
+        }
+        fn validate_steps(steps: &[TestStep]) -> Result<()> {
+            for step in steps {
+                match step {
+                    TestStep::Search { search } => search.validate()?,
+                    TestStep::Assert { assert } => assert.validate()?,
+                    TestStep::If { if_step } => {
+                        validate_steps(&if_step.then_steps)?;
+                        if let Some(steps) = &if_step.else_steps {
+                            validate_steps(steps)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        if let Some(steps) = &self.setup {
+            validate_steps(steps)?;
+        }
+        validate_steps(&self.steps)?;
+        if let Some(steps) = &self.cleanup {
+            validate_steps(steps)?;
+        }
+        Ok(())
     }
 
     /// Load a test spec from a file
@@ -309,7 +471,9 @@ impl TestSpec {
                 format!("read test file {}: {err}", path.display()),
             ))
         })?;
-        Self::from_yaml(&content)
+        Self::from_yaml(&content).map_err(|error| {
+            MsError::ValidationFailed(format!("invalid test file {}: {error}", path.display()))
+        })
     }
 
     /// Check if this test should be skipped based on conditions
@@ -461,6 +625,91 @@ steps:
     }
 
     #[test]
+    fn search_steps_parse_with_defaults_and_nested_filters() {
+        let definition = TestDefinition::from_yaml(
+            r#"
+name: retrieval
+steps:
+  - search: {query: error handling}
+  - if:
+      condition: {}
+      then:
+        - search:
+            query: "${query}"
+            target: related-skill
+            search_type: bm25
+            limit: 7
+            tags: [rust, cli]
+            layer: project
+            min_quality: 0.5
+            include_deprecated: true
+            cwd: "${project}"
+        - assert: {retrieval_rank_le: 3}
+"#,
+        )
+        .unwrap();
+        let TestStep::Search { search } = &definition.steps[0] else {
+            panic!("expected search step");
+        };
+        assert_eq!(search.search_type, "hybrid");
+        assert_eq!(search.limit, 20);
+        assert!(search.target.is_none());
+        let TestStep::If { if_step } = &definition.steps[1] else {
+            panic!("expected conditional search");
+        };
+        let TestStep::Search { search } = &if_step.then_steps[0] else {
+            panic!("expected nested search step");
+        };
+        assert_eq!(search.target.as_deref(), Some("related-skill"));
+        assert_eq!(search.limit, 7);
+        assert_eq!(search.tags, ["rust", "cli"]);
+        assert_eq!(search.cwd.as_deref(), Some("${project}"));
+    }
+
+    #[test]
+    fn unsupported_suites_and_empty_or_misspelled_checks_cannot_pass() {
+        for kind in ["retrieval", "packing"] {
+            let yaml = format!("name: unsupported\ntype: {kind}\ntests: [{{query: errors}}]\n");
+            let error = TestDefinition::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains("type/tests"), "{error}");
+            assert!(error.contains("steps"), "{error}");
+        }
+        for yaml in [
+            "name: empty\n",
+            "name: empty\nsteps: []\n",
+            "name: ' '\nsteps: [{assert: {skill_loaded: false}}]\n",
+            "name: typo\nsteps: [{assert: {retrival_rank_le: 2}}]\n",
+            "name: empty-assert\nsteps: [{assert: {}}]\n",
+            "name: invalid-rank\nsteps: [{assert: {retrieval_rank_le: 0}}]\n",
+            "name: invalid-query\nsteps: [{search: {query: ' '}}]\n",
+            "name: invalid-limit\nsteps: [{search: {query: error, limit: 0}}]\n",
+            "name: invalid-mode\nsteps: [{search: {query: error, search_type: typo}}]\n",
+            "name: invalid-quality\nsteps: [{search: {query: error, min_quality: .nan}}]\n",
+            "name: invalid-search-key\nsteps: [{search: {query: error, limti: 2}}]\n",
+            "name: ambiguous-step\nsteps: [{search: {query: error}, assert: {retrieval_rank_le: 1}}]\n",
+            "name: invalid-step-key\nstpes: [{search: {query: error}}]\n",
+        ] {
+            assert!(TestDefinition::from_yaml(yaml).is_err(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn only_finished_definitions_require_executable_steps() {
+        let mut definition: TestDefinition = serde_yaml::from_str("name: incremental\n").unwrap();
+        assert!(definition.steps.is_empty());
+        assert!(definition.validate().is_err());
+        definition.steps.push(TestStep::Assert {
+            assert: AssertStep {
+                skill_loaded: Some(false),
+                ..Default::default()
+            },
+        });
+        definition.validate().unwrap();
+        let encoded = serde_yaml::to_string(&definition).unwrap();
+        assert_eq!(TestDefinition::from_yaml(&encoded).unwrap().steps.len(), 1);
+    }
+
+    #[test]
     fn parse_run_step() {
         let yaml = r#"
 name: test
@@ -519,13 +768,13 @@ steps:
 
     #[test]
     fn parse_minimal_spec() {
-        let yaml = "name: minimal\nsteps: []\n";
+        let yaml = "name: minimal\nsteps: [{assert: {skill_loaded: false}}]\n";
         let spec = TestSpec::from_yaml(yaml).unwrap();
         assert_eq!(spec.name, "minimal");
         assert!(spec.description.is_none());
         assert!(spec.skill.is_none());
         assert!(spec.setup.is_none());
-        assert!(spec.steps.is_empty());
+        assert_eq!(spec.steps.len(), 1);
         assert!(spec.cleanup.is_none());
         assert!(spec.timeout.is_none());
         assert!(spec.tags.is_empty());
@@ -678,7 +927,7 @@ steps:
     fn parse_skip_conditions() {
         let yaml = r#"
 name: test
-steps: []
+steps: [{assert: {skill_loaded: false}}]
 skip_if:
   - platform: windows
   - command_missing: nonexistent-cmd
@@ -702,7 +951,7 @@ skip_if:
     fn parse_requirements() {
         let yaml = r#"
 name: test
-steps: []
+steps: [{assert: {skill_loaded: false}}]
 requires:
   - command: git
   - env: HOME
@@ -726,7 +975,8 @@ requires:
 
     #[test]
     fn has_tag_case_insensitive() {
-        let yaml = "name: test\nsteps: []\ntags: [Smoke, Integration]\n";
+        let yaml =
+            "name: test\nsteps: [{assert: {skill_loaded: false}}]\ntags: [Smoke, Integration]\n";
         let spec = TestSpec::from_yaml(yaml).unwrap();
         assert!(spec.has_tag("smoke"));
         assert!(spec.has_tag("SMOKE"));
@@ -737,7 +987,7 @@ requires:
 
     #[test]
     fn should_skip_returns_none_without_conditions() {
-        let yaml = "name: test\nsteps: []\n";
+        let yaml = "name: test\nsteps: [{assert: {skill_loaded: false}}]\n";
         let spec = TestSpec::from_yaml(yaml).unwrap();
         assert!(spec.should_skip().is_none());
     }
@@ -746,7 +996,7 @@ requires:
     fn should_skip_env_missing() {
         let yaml = r#"
 name: test
-steps: []
+steps: [{assert: {skill_loaded: false}}]
 skip_if:
   - env_missing: MS_TEST_NONEXISTENT_VAR_12345
 "#;
@@ -758,7 +1008,7 @@ skip_if:
 
     #[test]
     fn check_requirements_passes_when_none() {
-        let yaml = "name: test\nsteps: []\n";
+        let yaml = "name: test\nsteps: [{assert: {skill_loaded: false}}]\n";
         let spec = TestSpec::from_yaml(yaml).unwrap();
         assert!(spec.check_requirements().is_ok());
     }
@@ -767,7 +1017,7 @@ skip_if:
     fn check_requirements_fails_missing_command() {
         let yaml = r#"
 name: test
-steps: []
+steps: [{assert: {skill_loaded: false}}]
 requires:
   - command: nonexistent_command_xyz_99
 "#;
