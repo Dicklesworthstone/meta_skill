@@ -351,7 +351,7 @@ impl<'a> SimulationEngine<'a> {
         code: &str,
         source: &str,
     ) -> Result<ElementResult> {
-        let (cmd, path, note) = sandbox.prepare_code(language, code)?;
+        let (cmd, path) = sandbox.prepare_code(language, code)?;
         sandbox.guard_command(&cmd)?;
         self.safety.enforce(&cmd, None)?;
 
@@ -372,7 +372,7 @@ impl<'a> SimulationEngine<'a> {
             stdout: Some(result.stdout),
             stderr: Some(result.stderr),
             exit_code: Some(result.exit_code),
-            note,
+            note: None,
         })
     }
 }
@@ -623,28 +623,33 @@ impl SimulationSandbox {
         Ok(())
     }
 
-    fn prepare_code(
-        &self,
-        language: &str,
-        code: &str,
-    ) -> Result<(String, PathBuf, Option<String>)> {
+    fn prepare_code(&self, language: &str, code: &str) -> Result<(String, PathBuf)> {
         let ext = extension_for_language(language);
-        let filename = format!("snippet_{}.{}", uuid::Uuid::new_v4(), ext);
-        let path = self.workspace.path().join(filename);
+        // Only generated ASCII names enter the shell command. Running relative
+        // to the workspace also handles temp paths with spaces or metacharacters.
+        // The underscore-only stem is a valid Rust crate name.
+        let stem = format!("snippet_{}", uuid::Uuid::new_v4().simple());
+        let filename = format!("{stem}.{ext}");
+        let path = self.workspace.path().join(&filename);
         std::fs::write(&path, code).map_err(|err| {
             MsError::Config(format!("write code snippet {}: {err}", path.display()))
         })?;
 
-        let (cmd, note) = match language {
-            "python" | "py" => (format!("python3 {}", path.display()), None),
-            "javascript" | "js" => (format!("node {}", path.display()), None),
-            "bash" | "sh" | "shell" => (format!("bash {}", path.display()), None),
+        let cmd = match language {
+            "python" | "py" => format!("python3 {filename}"),
+            "javascript" | "js" => format!("node {filename}"),
+            "bash" | "sh" | "shell" => format!("bash {filename}"),
             "rust" | "rs" => {
-                let bin = path.with_extension("bin");
-                (
-                    format!("rustc {} -o {}", path.display(), bin.display()),
-                    Some("compiled only (binary not executed)".to_string()),
-                )
+                let executable = format!("{stem}{}", std::env::consts::EXE_SUFFIX);
+                let invocation = if cfg!(windows) {
+                    format!(".\\{executable}")
+                } else {
+                    format!("./{executable}")
+                };
+                // One guarded subprocess keeps compilation, execution and pipe
+                // draining inside the same timeout and output bounds. `&&`
+                // preserves compiler failures and never runs a failed build.
+                format!("rustc {filename} -o {executable} && {invocation}")
             }
             _ => {
                 return Err(MsError::NotImplemented(format!(
@@ -653,7 +658,7 @@ impl SimulationSandbox {
             }
         };
 
-        Ok((cmd, path, note))
+        Ok((cmd, path))
     }
 
     fn execute_command(&mut self, cmd: &str, cwd: Option<&Path>) -> Result<CommandResult> {
@@ -926,6 +931,139 @@ mod tests {
         let spec = runnable_spec(BlockType::Command, "```sh\nprintf must-not-run");
         let dir = TempDir::new().unwrap();
         assert!(extract_elements(&spec, dir.path()).is_err());
+    }
+
+    fn execute_snippet(
+        sandbox: &mut SimulationSandbox,
+        language: &str,
+        code: &str,
+    ) -> Result<CommandResult> {
+        let (command, path) = sandbox.prepare_code(language, code)?;
+        sandbox.guard_command(&command)?;
+        sandbox.execute_command(&command, path.parent())
+    }
+
+    #[test]
+    fn rust_snippets_execute_in_the_workspace_and_preserve_both_streams() {
+        let mut sandbox = SimulationSandbox::new(SimulationConfig::default()).unwrap();
+        sandbox.workspace = tempfile::Builder::new()
+            .prefix("rust simulation's $workspace ")
+            .tempdir()
+            .unwrap();
+        std::fs::write(
+            sandbox.workspace.path().join("fixture.txt"),
+            "fixture input",
+        )
+        .unwrap();
+        let result = execute_snippet(
+            &mut sandbox,
+            "rust",
+            r#"fn main() {
+                let unused_variable = 1;
+                assert_eq!(std::fs::read_to_string("fixture.txt").unwrap(), "fixture input");
+                std::fs::write("runtime-result.txt", "executed").unwrap();
+                println!("RUST_RUNTIME_STDOUT");
+                eprintln!("RUST_RUNTIME_STDERR");
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        assert_eq!(result.stdout.trim(), "RUST_RUNTIME_STDOUT");
+        assert!(
+            result.stderr.contains("unused_variable"),
+            "{}",
+            result.stderr
+        );
+        assert!(
+            result.stderr.contains("RUST_RUNTIME_STDERR"),
+            "{}",
+            result.stderr
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.workspace.path().join("runtime-result.txt")).unwrap(),
+            "executed"
+        );
+        assert!(
+            sandbox
+                .fs_changes()
+                .unwrap()
+                .created
+                .contains(&"runtime-result.txt".into())
+        );
+    }
+
+    #[test]
+    fn rust_snippets_fail_on_runtime_panics_and_do_not_run_failed_builds() {
+        let mut sandbox = SimulationSandbox::new(SimulationConfig::default()).unwrap();
+        let runtime = execute_snippet(
+            &mut sandbox,
+            "rs",
+            r#"fn main() {
+                println!("REACHED_RUNTIME_ASSERTION");
+                panic!("RUST_RUNTIME_FAILURE");
+            }"#,
+        )
+        .unwrap();
+        assert_ne!(
+            runtime.exit_code, 0,
+            "a compiled panic must fail simulation"
+        );
+        assert!(runtime.stdout.contains("REACHED_RUNTIME_ASSERTION"));
+        assert!(runtime.stderr.contains("RUST_RUNTIME_FAILURE"));
+
+        let compiler = execute_snippet(
+            &mut sandbox,
+            "rust",
+            r#"fn main() {
+                std::fs::write("failed-build-ran.txt", "incorrect").unwrap();
+                nonexistent_simulation_function();
+            }"#,
+        )
+        .unwrap();
+        assert_ne!(compiler.exit_code, 0);
+        assert!(compiler.stderr.contains("nonexistent_simulation_function"));
+        assert!(
+            !sandbox
+                .workspace
+                .path()
+                .join("failed-build-ran.txt")
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_snippets_keep_the_compiled_program_inside_the_simulation_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut sandbox = SimulationSandbox::new(SimulationConfig::default()).unwrap();
+        let tools = sandbox.workspace.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        let compiler = tools.join("rustc");
+        // A deterministic compiler fixture avoids depending on rustc speed.
+        // Its output enters a nonterminating runtime phase, so compilation
+        // success alone cannot satisfy this test or restart the total budget.
+        std::fs::write(
+            &compiler,
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  case \"$1\" in\n    -o) output=\"$2\"; shift 2;;\n    *) shift;;\n  esac\ndone\ncat > \"$output\" <<'EOF'\n#!/bin/sh\nprintf running > runtime-started\nwhile :; do sleep 1; done\nEOF\nchmod +x \"$output\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&compiler, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inherited = std::env::var_os("PATH").unwrap_or_default();
+        let path =
+            std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&inherited)))
+                .unwrap();
+        sandbox
+            .env
+            .insert("PATH".into(), path.to_string_lossy().into());
+        let start = Instant::now();
+        sandbox.deadline = Some(start + Duration::from_secs(2));
+        let error = execute_snippet(&mut sandbox, "rust", "fn main() {}")
+            .err()
+            .expect("the compiled program must remain subject to the total deadline");
+        assert!(matches!(error, MsError::Timeout(_)), "{error}");
+        assert!(sandbox.workspace.path().join("runtime-started").exists());
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]
