@@ -12,7 +12,7 @@ use crate::cli::formatters::{
 };
 use crate::cli::output::Formattable;
 use crate::context::collector::{CollectedContext, ContextCollector, ContextCollectorConfig};
-use crate::context::scoring::WorkingContext;
+use crate::context::scoring::{RankedSkill, WorkingContext};
 use crate::context::{
     ContextCapture, ContextFingerprint, DetectedProject, RelevanceScorer, ScoringWeights,
 };
@@ -1158,6 +1158,71 @@ fn meta_task_score(meta: &MetaSkill, query: &str) -> f32 {
     terms.intersection(&metadata_terms).count() as f32 / terms.len() as f32
 }
 
+pub(super) fn meta_skill_tags(meta: &MetaSkill) -> Vec<String> {
+    let mut tags = meta.metadata.tags.clone();
+    for stack in &meta.metadata.tech_stacks {
+        if !tags.iter().any(|tag| tag.eq_ignore_ascii_case(stack)) {
+            tags.push(stack.clone());
+        }
+    }
+    tags
+}
+
+/// Rank the kit's declared context and the sources its loader actually selected.
+/// A kit can share an ID with an ordinary skill, but never inherits that skill's
+/// usage history. Both automatic entry points use this same contextual score.
+pub(super) fn rank_meta_skill(
+    meta: &MetaSkill,
+    source_skill_ids: &[String],
+    skills: &HashMap<String, &SkillRecord>,
+    context: &WorkingContext,
+    scorer: &RelevanceScorer,
+) -> RankedSkill {
+    let mut context = context.clone();
+    context.historical_affinity.clear();
+    let tags = meta_skill_tags(meta);
+    let mut metadata = SkillMetadata {
+        id: meta.id.clone(),
+        name: meta.name.clone(),
+        description: meta.description.clone(),
+        tags: tags.clone(),
+        ..SkillMetadata::default()
+    };
+    metadata.context.project_types = tags
+        .iter()
+        .filter(|tag| {
+            context.detected_projects.iter().any(|project| {
+                tag.eq_ignore_ascii_case(project.project_type.id())
+                    || tag.eq_ignore_ascii_case(project.project_type.name())
+            })
+        })
+        .cloned()
+        .collect();
+    let declared_relevance = scorer.score(&metadata, &context);
+    let mut breakdown = scorer.breakdown(&metadata, &context);
+    let mut source_relevance = 0.0;
+    let mut source_breakdown = crate::context::scoring::ScoreBreakdown::default();
+    let source_count = source_skill_ids.len().max(1) as f32;
+    for source in source_skill_ids.iter().filter_map(|id| skills.get(id)) {
+        let metadata = suggestion_metadata(source, &context);
+        source_relevance += scorer.score(&metadata, &context) / source_count;
+        let factors = scorer.breakdown(&metadata, &context);
+        source_breakdown.project_type += factors.project_type / source_count;
+        source_breakdown.file_patterns += factors.file_patterns / source_count;
+        source_breakdown.tools += factors.tools / source_count;
+        source_breakdown.signals += factors.signals / source_count;
+    }
+    if source_relevance > declared_relevance {
+        breakdown = source_breakdown;
+    }
+    RankedSkill {
+        skill_id: meta.id.clone(),
+        skill_name: meta.name.clone(),
+        score: declared_relevance.max(source_relevance),
+        breakdown,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn meta_skill_suggestions(
     ctx: &AppContext,
@@ -1189,10 +1254,6 @@ fn meta_skill_suggestions(
     if budget == 0 {
         return Vec::new();
     }
-    // Task-kit IDs may equal ordinary skill IDs, but their usage is not the
-    // ordinary skill's usage. Score context without borrowing that history.
-    let mut context = context.clone();
-    context.historical_affinity.clear();
     let mut suggestions = Vec::new();
     for meta in discovery.all() {
         if !args.ignore_cooldowns
@@ -1203,12 +1264,7 @@ fn meta_skill_suggestions(
         {
             continue;
         }
-        let mut tags = meta.metadata.tags.clone();
-        for stack in &meta.metadata.tech_stacks {
-            if !tags.iter().any(|tag| tag.eq_ignore_ascii_case(stack)) {
-                tags.push(stack.clone());
-            }
-        }
+        let tags = meta_skill_tags(meta);
         if let Some(domain) = &args.domain {
             let domain = domain.to_lowercase();
             if !tags.iter().any(|tag| tag.to_lowercase().contains(&domain))
@@ -1242,32 +1298,8 @@ fn meta_skill_suggestions(
         if task_score.is_some_and(|score| score <= 0.0) {
             continue;
         }
-        let mut metadata = SkillMetadata {
-            id: meta.id.clone(),
-            name: meta.name.clone(),
-            description: meta.description.clone(),
-            tags: tags.clone(),
-            ..SkillMetadata::default()
-        };
-        metadata.context.project_types = tags
-            .iter()
-            .filter(|tag| {
-                context.detected_projects.iter().any(|project| {
-                    tag.eq_ignore_ascii_case(project.project_type.id())
-                        || tag.eq_ignore_ascii_case(project.project_type.name())
-                })
-            })
-            .cloned()
-            .collect();
-        let declared_relevance = scorer.score(&metadata, &context);
-        let source_relevance = preview
-            .source_skill_ids
-            .iter()
-            .filter_map(|id| skills.get(id))
-            .map(|skill| scorer.score(&suggestion_metadata(skill, &context), &context))
-            .sum::<f32>()
-            / preview.source_skill_ids.len().max(1) as f32;
-        let relevance = declared_relevance.max(source_relevance);
+        let relevance =
+            rank_meta_skill(meta, &preview.source_skill_ids, skills, context, scorer).score;
         let checks = preview
             .source_skill_ids
             .iter()

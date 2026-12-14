@@ -335,14 +335,53 @@ pub fn run(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
 /// Result of auto-load operation
 #[derive(Debug)]
-pub struct AutoLoadResult {
-    pub context_summary: ContextSummary,
-    pub candidates: Vec<RankedSkill>,
-    pub loaded: Vec<LoadResult>,
-    pub skipped: Vec<String>,
-    pub total_tokens: usize,
-    pub threshold: f32,
-    pub max_skills: usize,
+struct AutoLoadResult {
+    context_summary: ContextSummary,
+    candidates: Vec<AutoLoadCandidate>,
+    loaded: Vec<PackedRoot>,
+    skipped: Vec<AutoLoadIdentity>,
+    total_tokens: usize,
+    threshold: f32,
+    max_skills: usize,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug)]
+struct AutoLoadCandidate {
+    ranked: RankedSkill,
+    meta_skill: Option<MetaSkill>,
+    source_skill_ids: Vec<String>,
+    tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct AutoLoadIdentity {
+    kind: PackedRootKind,
+    skill_id: String,
+}
+
+impl AutoLoadCandidate {
+    fn kind(&self) -> PackedRootKind {
+        if self.meta_skill.is_some() {
+            PackedRootKind::MetaSkill
+        } else {
+            PackedRootKind::Skill
+        }
+    }
+
+    fn identity(&self) -> AutoLoadIdentity {
+        AutoLoadIdentity {
+            kind: self.kind(),
+            skill_id: self.ranked.skill_id.clone(),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self.kind() {
+            PackedRootKind::Skill => self.ranked.skill_id.clone(),
+            PackedRootKind::MetaSkill => format!("{} (task kit)", self.ranked.skill_id),
+        }
+    }
 }
 
 /// Summary of detected context
@@ -446,53 +485,16 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let catalog = prepare_requirement_catalog(ctx, records, &hidden)?;
     let skills = catalog.eligible_metadata();
 
-    if skills.is_empty() && !args.dry_run {
-        match ctx.output_format {
-            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
-                let output = serde_json::json!({
-                    "status": "ok",
-                    "data": {
-                        "context": context_summary_to_json(&context_summary),
-                        "candidates": [],
-                        "loaded": [],
-                        "skipped": [],
-                        "total_tokens": 0,
-                        "threshold": threshold,
-                        "max_skills": max_skills,
-                        "message": "No eligible skills to auto-load"
-                    }
-                });
-                match ctx.output_format {
-                    OutputFormat::Toon => {
-                        println!("{}", toon_rust::encode(output, None));
-                    }
-                    OutputFormat::Jsonl => {
-                        println!("{}", serde_json::to_string(&output)?);
-                    }
-                    _ => {
-                        println!("{}", serde_json::to_string_pretty(&output)?);
-                    }
-                }
-            }
-            _ => {
-                println!(
-                    "No eligible skills to auto-load. Index skills or inspect requirements with 'ms suggest --explain'."
-                );
-            }
-        }
-        return Ok(());
-    }
-
     // Score and rank skills
     let scorer = RelevanceScorer::default();
-    let mut candidates = scorer.rank(&skills, &scoring_context);
+    let mut ranked_skills = scorer.rank(&skills, &scoring_context);
 
     // Blend in bandit scores from historical learning
-    let skill_ids: Vec<String> = candidates.iter().map(|c| c.skill_id.clone()).collect();
+    let skill_ids: Vec<String> = ranked_skills.iter().map(|c| c.skill_id.clone()).collect();
     let bandit_scores = get_bandit_scores(ctx, &collected, &skill_ids, &history);
 
     // Apply learned relevance and the same favorite boost used by suggestions.
-    for candidate in &mut candidates {
+    for candidate in &mut ranked_skills {
         if let Some(&bandit_score) = bandit_scores.get(&candidate.skill_id) {
             candidate.score = (1.0 - blend_factor) * candidate.score + blend_factor * bandit_score;
         }
@@ -500,22 +502,44 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             candidate.score = (candidate.score + 0.25).clamp(0.0, 1.0);
         }
     }
+    let skill_tags: HashMap<_, _> = skills
+        .iter()
+        .map(|skill| (skill.id.as_str(), &skill.tags))
+        .collect();
+    let mut candidates: Vec<_> = ranked_skills
+        .into_iter()
+        .map(|ranked| AutoLoadCandidate {
+            tags: skill_tags
+                .get(ranked.skill_id.as_str())
+                .map_or_else(Vec::new, |tags| (*tags).clone()),
+            ranked,
+            meta_skill: None,
+            source_skill_ids: Vec::new(),
+        })
+        .collect();
+    let total_budget = args.pack.or_else(|| {
+        args.for_ntm
+            .then_some(ctx.config.disclosure.token_budget as usize)
+    });
+    let (kits, warnings) = auto_meta_candidates(
+        ctx,
+        args,
+        &working_dir,
+        &catalog.skills,
+        &scoring_context,
+        &scorer,
+        total_budget,
+    );
+    candidates.extend(kits);
     sort_auto_candidates(&mut candidates);
 
     // Apply NTM swarm role diversification if --for-ntm is enabled
     if args.for_ntm {
-        let skill_tags: HashMap<String, Vec<String>> = skills
-            .iter()
-            .map(|s| (s.id.clone(), s.tags.clone()))
-            .collect();
         let mut seen_primary_tags = HashSet::new();
         for candidate in &mut candidates {
-            if let Some(primary) = skill_tags
-                .get(&candidate.skill_id)
-                .and_then(|tags| tags.first())
-            {
+            if let Some(primary) = candidate.tags.first() {
                 if !seen_primary_tags.insert(primary.to_lowercase()) {
-                    candidate.score = (candidate.score * 0.85).clamp(0.0, 1.0);
+                    candidate.ranked.score = (candidate.ranked.score * 0.85).clamp(0.0, 1.0);
                 }
             }
         }
@@ -523,43 +547,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
 
     // Apply thresholds and limits only after all score adjustments.
     sort_auto_candidates(&mut candidates);
-    candidates.retain(|candidate| candidate.score >= threshold);
-
-    if candidates.is_empty() && !args.dry_run {
-        match ctx.output_format {
-            OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
-                let output = serde_json::json!({
-                    "status": "ok",
-                    "data": {
-                        "context": context_summary_to_json(&context_summary),
-                        "candidates": [],
-                        "loaded": [],
-                        "skipped": [],
-                        "total_tokens": 0,
-                        "threshold": threshold,
-                        "max_skills": max_skills,
-                        "message": format!("No skills match threshold {threshold}")
-                    }
-                });
-                match ctx.output_format {
-                    OutputFormat::Toon => {
-                        println!("{}", toon_rust::encode(output, None));
-                    }
-                    OutputFormat::Jsonl => {
-                        println!("{}", serde_json::to_string(&output)?);
-                    }
-                    _ => {
-                        println!("{}", serde_json::to_string_pretty(&output)?);
-                    }
-                }
-            }
-            _ => {
-                println!("No skills match threshold {threshold}.");
-                println!("Try lowering the threshold with --threshold 0.1");
-            }
-        }
-        return Ok(());
-    }
+    candidates.retain(|candidate| candidate.ranked.score >= threshold);
 
     // Load skills (with optional confirmation)
     let mut loaded_results = Vec::new();
@@ -567,25 +555,16 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     let mut skipped = Vec::new();
     let mut total_tokens = 0usize;
     let mut batch = AutoLoadBatch::default();
-    let ntm_budget = if args.for_ntm {
-        Some(
-            args.pack
-                .unwrap_or(ctx.config.disclosure.token_budget as usize),
-        )
-    } else {
-        args.pack
-    };
-
     let indexes = DependencyIndexes::new(skills, catalog.known, catalog.references);
     for candidate in &candidates {
         // Failed disclosures and declined confirmations do not consume a slot.
         if loaded_results.len() + preview.len() >= max_skills {
-            skipped.push(candidate.skill_id.clone());
+            skipped.push(candidate.identity());
             continue;
         }
-        if let Some(budget) = ntm_budget {
+        if let Some(budget) = total_budget {
             if total_tokens >= budget {
-                skipped.push(candidate.skill_id.clone());
+                skipped.push(candidate.identity());
                 continue;
             }
         }
@@ -593,7 +572,8 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         if args.confirm && !args.dry_run && ctx.output_format == OutputFormat::Human {
             print!(
                 "Load {} (score: {:.2})? [Y/n] ",
-                candidate.skill_id, candidate.score
+                candidate.label(),
+                candidate.ranked.score
             );
             io::stdout().flush()?;
 
@@ -602,7 +582,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             let input = input.trim().to_lowercase();
 
             if input == "n" || input == "no" {
-                skipped.push(candidate.skill_id.clone());
+                skipped.push(candidate.identity());
                 continue;
             }
         }
@@ -611,30 +591,47 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         // Pass only the remaining allowance to each subsequent candidate.
         let mut candidate_args = args.clone();
         candidate_args.no_track |= args.dry_run;
-        if let Some(budget) = ntm_budget {
+        if let Some(budget) = total_budget {
             candidate_args.pack = Some(budget.saturating_sub(total_tokens));
         }
-        match batch.load(
-            ctx,
-            &candidate_args,
-            &candidate.skill_id,
-            &working_dir,
-            &indexes,
-        ) {
+        let loaded = if let Some(meta) = &candidate.meta_skill {
+            load_meta_skill_in_dir(ctx, &candidate_args, meta, &working_dir)
+                .map(|result| PackedRoot::MetaSkill(Box::new(result)))
+        } else {
+            batch
+                .load(
+                    ctx,
+                    &candidate_args,
+                    &candidate.ranked.skill_id,
+                    &working_dir,
+                    &indexes,
+                )
+                .map(|result| PackedRoot::Skill(Box::new(result)))
+        };
+        match loaded {
+            Ok(PackedRoot::MetaSkill(result)) if result.slices_loaded == 0 => {
+                // An inactive or header-only kit is not a successful root and
+                // must not consume the slot or budget needed by later guidance.
+                skipped.push(candidate.identity());
+            }
             Ok(result) => {
                 let tokens = result.total_token_count();
                 total_tokens = total_tokens.saturating_add(tokens);
                 if args.dry_run {
-                    preview.push((candidate, tokens));
+                    let sources = match &result {
+                        PackedRoot::Skill(_) => Vec::new(),
+                        PackedRoot::MetaSkill(meta) => meta.source_skill_ids.clone(),
+                    };
+                    preview.push((candidate, tokens, sources));
                 } else {
                     loaded_results.push(result);
                 }
             }
             Err(e) => {
                 if ctx.verbosity > 0 {
-                    eprintln!("warning: failed to load {}: {}", candidate.skill_id, e);
+                    eprintln!("warning: failed to load {}: {}", candidate.label(), e);
                 }
-                skipped.push(candidate.skill_id.clone());
+                skipped.push(candidate.identity());
             }
         }
     }
@@ -648,6 +645,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
             total_tokens,
             threshold,
             max_skills,
+            &warnings,
         );
     }
 
@@ -670,6 +668,7 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         total_tokens,
         threshold,
         max_skills,
+        warnings,
     };
 
     match ctx.output_format {
@@ -680,12 +679,62 @@ fn run_auto_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
     }
 }
 
-fn sort_auto_candidates(candidates: &mut [RankedSkill]) {
+fn sort_auto_candidates(candidates: &mut [AutoLoadCandidate]) {
     candidates.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.skill_id.cmp(&b.skill_id))
+        b.ranked
+            .score
+            .total_cmp(&a.ranked.score)
+            .then_with(|| a.ranked.skill_id.cmp(&b.ranked.skill_id))
+            .then_with(|| a.kind().cmp(&b.kind()))
     });
+}
+
+/// Discover and preview task kits with the exact same options used for the
+/// eventual load. Invalid, inactive, pinned-out and ineligible kits cannot
+/// occupy a root slot or borrow relevance from sources they would not emit.
+fn auto_meta_candidates(
+    ctx: &AppContext,
+    args: &LoadArgs,
+    working_dir: &Path,
+    records: &[SkillRecord],
+    context: &WorkingContext,
+    scorer: &RelevanceScorer,
+    total_budget: Option<usize>,
+) -> (Vec<AutoLoadCandidate>, Vec<String>) {
+    let discovery = discover_meta_skills(ctx, working_dir);
+    let mut warnings = discovery.warnings.clone();
+    let sources: HashMap<_, _> = records
+        .iter()
+        .map(|skill| (skill.id.clone(), skill))
+        .collect();
+    let mut candidates = Vec::new();
+    for meta in discovery.all() {
+        let mut preview_args = args.clone();
+        preview_args.no_track = true;
+        preview_args.dry_run = true;
+        preview_args.pack = total_budget;
+        let preview = match load_meta_skill_in_dir(ctx, &preview_args, meta, working_dir) {
+            Ok(preview) if preview.slices_loaded > 0 => preview,
+            Ok(_) => continue,
+            Err(error) => {
+                warnings.push(format!("Task kit '{}' is unavailable: {error}", meta.id));
+                continue;
+            }
+        };
+        candidates.push(AutoLoadCandidate {
+            ranked: super::suggest::rank_meta_skill(
+                meta,
+                &preview.source_skill_ids,
+                &sources,
+                context,
+                scorer,
+            ),
+            meta_skill: Some(meta.clone()),
+            source_skill_ids: preview.source_skill_ids,
+            tags: super::suggest::meta_skill_tags(meta),
+        });
+    }
+    (candidates, warnings)
 }
 
 /// Convert `CollectedContext` to `WorkingContext` for scoring
@@ -745,7 +794,7 @@ fn default_bandit_path(ms_root: &std::path::Path) -> PathBuf {
 /// outcome. Usage is already in SQLite; the tracker retains feedback context.
 fn record_auto_load_events(
     ctx: &AppContext,
-    loaded_skills: &[LoadResult],
+    loaded_skills: &[PackedRoot],
     config: &crate::config::AutoLoadConfig,
     verbosity: i32,
 ) {
@@ -788,7 +837,17 @@ fn record_auto_load_events(
     };
 
     for result in loaded_skills {
-        bandit.register_skill(&result.skill_id);
+        match result {
+            PackedRoot::Skill(skill) => bandit.register_skill(&skill.skill_id),
+            PackedRoot::MetaSkill(meta) => {
+                // A task kit contributes evidence only for its actual sources.
+                // Registering the kit ID would corrupt an ordinary skill with
+                // that ID and invent a bandit arm with no skill content.
+                for source in &meta.source_skill_ids {
+                    bandit.register_skill(source);
+                }
+            }
+        }
     }
 
     if let Err(err) = bandit.save(&bandit_path) {
@@ -964,14 +1023,16 @@ fn context_summary_to_json(summary: &ContextSummary) -> serde_json::Value {
 }
 
 /// Output dry-run results
+#[allow(clippy::too_many_arguments)]
 fn output_dry_run(
     ctx: &AppContext,
     context_summary: &ContextSummary,
-    preview: &[(&RankedSkill, usize)],
-    skipped: &[String],
+    preview: &[(&AutoLoadCandidate, usize, Vec<String>)],
+    skipped: &[AutoLoadIdentity],
     total_tokens: usize,
     threshold: f32,
     max_skills: usize,
+    warnings: &[String],
 ) -> Result<()> {
     match ctx.output_format {
         OutputFormat::Json | OutputFormat::Jsonl | OutputFormat::Toon => {
@@ -980,25 +1041,29 @@ fn output_dry_run(
                 "dry_run": true,
                 "data": {
                     "context": context_summary_to_json(context_summary),
-                    "would_load": preview.iter().map(|(c, tokens)| {
+                    "would_load": preview.iter().map(|(c, tokens, sources)| {
                         serde_json::json!({
-                            "skill_id": c.skill_id,
-                            "name": c.skill_name,
-                            "score": c.score,
+                            "kind": c.kind(),
+                            "skill_id": c.ranked.skill_id,
+                            "name": c.ranked.skill_name,
+                            "score": c.ranked.score,
+                            "source_skill_ids": sources,
                             "token_count": tokens,
                             "breakdown": {
-                                "project_type": c.breakdown.project_type,
-                                "file_patterns": c.breakdown.file_patterns,
-                                "tools": c.breakdown.tools,
-                                "signals": c.breakdown.signals
+                                "project_type": c.ranked.breakdown.project_type,
+                                "file_patterns": c.ranked.breakdown.file_patterns,
+                                "tools": c.ranked.breakdown.tools,
+                                "signals": c.ranked.breakdown.signals
                             }
                         })
                     }).collect::<Vec<_>>(),
                     "threshold": threshold,
                     "max_skills": max_skills,
                     "total_tokens": total_tokens,
-                    "skipped": skipped
-                }
+                    "skipped": skipped.iter().map(|root| &root.skill_id).collect::<Vec<_>>(),
+                    "skipped_roots": skipped,
+                },
+                "warnings": warnings,
             });
             match ctx.output_format {
                 OutputFormat::Toon => {
@@ -1013,16 +1078,19 @@ fn output_dry_run(
             }
         }
         OutputFormat::Plain => {
-            for (candidate, _) in preview {
-                println!("{}", candidate.skill_id);
+            for (candidate, _, _) in preview {
+                println!("{}", candidate.label());
             }
         }
         OutputFormat::Tsv => {
-            println!("skill_id\tname\tscore");
-            for (candidate, _) in preview {
+            println!("skill_id\tname\tscore\tkind");
+            for (candidate, _, _) in preview {
                 println!(
-                    "{}\t{}\t{:.2}",
-                    candidate.skill_id, candidate.skill_name, candidate.score
+                    "{}\t{}\t{:.2}\t{}",
+                    candidate.ranked.skill_id,
+                    candidate.ranked.skill_name,
+                    candidate.ranked.score,
+                    candidate.kind().as_str(),
                 );
             }
         }
@@ -1030,19 +1098,19 @@ fn output_dry_run(
             println!("Would load skills:");
             println!();
 
-            for (i, (candidate, tokens)) in preview.iter().enumerate() {
+            for (i, (candidate, tokens, _)) in preview.iter().enumerate() {
                 println!(
                     "  {}. {} (score: {:.2}, ~{tokens} tokens)",
                     i + 1,
-                    candidate.skill_id,
-                    candidate.score
+                    candidate.label(),
+                    candidate.ranked.score
                 );
                 if ctx.verbosity > 0 {
                     println!(
                         "     | project: {:.2}, files: {:.2}, tools: {:.2}",
-                        candidate.breakdown.project_type,
-                        candidate.breakdown.file_patterns,
-                        candidate.breakdown.tools
+                        candidate.ranked.breakdown.project_type,
+                        candidate.ranked.breakdown.file_patterns,
+                        candidate.ranked.breakdown.tools
                     );
                 }
             }
@@ -1055,6 +1123,11 @@ fn output_dry_run(
         }
     }
 
+    if !ctx.output_format.is_machine_readable() {
+        for warning in warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
     Ok(())
 }
 
@@ -1083,18 +1156,19 @@ fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
     if !result.candidates.is_empty() {
         println!("Relevant skills found:");
         for candidate in &result.candidates {
-            let status = if result
-                .loaded
-                .iter()
-                .any(|l| l.skill_id == candidate.skill_id)
-            {
+            let status = if result.loaded.iter().any(|root| {
+                root.kind() == candidate.kind() && root.skill_id() == candidate.ranked.skill_id
+            }) {
                 "[ok]"
             } else {
                 "[-]"
             };
             println!(
                 "  {} [{:.2}] {} - {}",
-                status, candidate.score, candidate.skill_id, candidate.skill_name
+                status,
+                candidate.ranked.score,
+                candidate.label(),
+                candidate.ranked.skill_name
             );
         }
         println!();
@@ -1106,7 +1180,10 @@ fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
         println!();
 
         for load_result in &result.loaded {
-            output_human(ctx, load_result, args)?;
+            match load_result {
+                PackedRoot::Skill(skill) => output_human(ctx, skill, args)?,
+                PackedRoot::MetaSkill(meta) => output_human_meta(ctx, meta, args)?,
+            }
             println!();
         }
     }
@@ -1115,9 +1192,19 @@ fn output_auto_human(ctx: &AppContext, result: &AutoLoadResult, args: &LoadArgs)
     println!("{} {} tokens", "─".repeat(40), result.total_tokens);
 
     if !result.skipped.is_empty() {
-        println!("Skipped: {}", result.skipped.join(", "));
+        let skipped: Vec<_> = result
+            .skipped
+            .iter()
+            .map(|root| match root.kind {
+                PackedRootKind::Skill => root.skill_id.clone(),
+                PackedRootKind::MetaSkill => format!("{} (task kit)", root.skill_id),
+            })
+            .collect();
+        println!("Skipped: {}", skipped.join(", "));
     }
-
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
     Ok(())
 }
 
@@ -1131,13 +1218,16 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult) -> Result<()> {
             "context": context_summary_to_json(&result.context_summary),
             "candidates": result.candidates.iter().map(|c| {
                 serde_json::json!({
-                    "skill_id": c.skill_id,
-                    "name": c.skill_name,
-                    "score": c.score
+                    "kind": c.kind(),
+                    "skill_id": c.ranked.skill_id,
+                    "name": c.ranked.skill_name,
+                    "score": c.ranked.score,
+                    "source_skill_ids": c.source_skill_ids,
                 })
             }).collect::<Vec<_>>(),
-            "loaded": result.loaded.iter().map(|l| {
-                serde_json::json!({
+            "loaded": result.loaded.iter().map(|root| match root {
+                PackedRoot::Skill(l) => serde_json::json!({
+                    "kind": "skill",
                     "skill_id": l.skill_id,
                     "name": l.name,
                     "token_count": l.total_token_count(),
@@ -1152,14 +1242,31 @@ fn output_auto_robot(ctx: &AppContext, result: &AutoLoadResult) -> Result<()> {
                     "usage_id": l.usage_id,
                     "session_id": l.session_id,
                     "rule_exposures": l.rule_exposures,
-                })
+                }),
+                PackedRoot::MetaSkill(meta) => serde_json::json!({
+                    "kind": "meta_skill",
+                    "skill_id": meta.meta_skill_id,
+                    "name": meta.meta_skill_name,
+                    "token_count": meta.tokens_used,
+                    "root_token_count": meta.tokens_used,
+                    "content": meta.packed_content,
+                    "slices_loaded": meta.slices_loaded,
+                    "slices_skipped": meta.slices_skipped,
+                    "source_skill_ids": meta.source_skill_ids,
+                    "usage_receipts": meta.usage_receipts,
+                    "source_rule_exposures": meta.rule_exposures,
+                    "warnings": meta.warnings,
+                    "usage_id": serde_json::Value::Null,
+                    "session_id": meta.usage_receipts.first().and_then(|receipt| receipt.session_id.as_deref()),
+                }),
             }).collect::<Vec<_>>(),
-            "skipped": result.skipped,
+            "skipped": result.skipped.iter().map(|root| &root.skill_id).collect::<Vec<_>>(),
+            "skipped_roots": result.skipped,
             "total_tokens": result.total_tokens,
             "threshold": result.threshold,
             "max_skills": result.max_skills
         },
-        "warnings": []
+        "warnings": result.warnings,
     });
     match ctx.output_format {
         OutputFormat::Toon => {
@@ -1216,21 +1323,45 @@ pub(super) enum PackRequestStatus {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum PackedRootKind {
     Skill,
     MetaSkill,
 }
 
+impl PackedRootKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Skill => "skill",
+            Self::MetaSkill => "meta_skill",
+        }
+    }
+}
+
 /// Ordinary skills expose prerequisites separately; a task kit carries its
 /// selected sources and their prerequisite slices in one rendered document.
+#[derive(Debug)]
 pub(super) enum PackedRoot {
     Skill(Box<LoadResult>),
     MetaSkill(Box<MetaSkillLoadResultWrapper>),
 }
 
 impl PackedRoot {
+    fn kind(&self) -> PackedRootKind {
+        match self {
+            Self::Skill(_) => PackedRootKind::Skill,
+            Self::MetaSkill(_) => PackedRootKind::MetaSkill,
+        }
+    }
+
+    fn skill_id(&self) -> &str {
+        match self {
+            Self::Skill(skill) => &skill.skill_id,
+            Self::MetaSkill(meta) => &meta.meta_skill_id,
+        }
+    }
+
     fn total_token_count(&self) -> usize {
         match self {
             Self::Skill(skill) => skill.total_token_count(),

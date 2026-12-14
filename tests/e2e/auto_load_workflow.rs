@@ -165,6 +165,359 @@ fn index_skills(fixture: &mut E2EFixture) {
     fixture.assert_success(&output, "index");
 }
 
+mod task_kits {
+    use super::{E2EFixture, Result, fs, index_skills, setup_auto_load_fixture};
+    use ms::core::{BlockType, SkillBlock, SkillSection, SkillSpec};
+    use ms::meta_skills::{
+        MetaDisclosureLevel, MetaSkillDoc, MetaSkillHeader, MetaSkillSliceRef, PinStrategy,
+        SliceCondition,
+    };
+    use serde_json::{Value, json};
+
+    fn fixture(name: &str) -> Result<E2EFixture> {
+        let mut fixture = setup_auto_load_fixture(name)?;
+        fs::write(
+            fixture.root.join("Cargo.toml"),
+            "[package]\nname = \"kit-test\"\nversion = \"0.1.0\"\n",
+        )?;
+        let configured = fixture.run_ms(&["--robot", "config", "auto_load.bandit_blend", "0"]);
+        fixture.assert_success(&configured, "use deterministic contextual ranking");
+        Ok(fixture)
+    }
+
+    fn source(id: &str, content: &str) -> SkillSpec {
+        let mut spec = SkillSpec::new(id, id);
+        spec.metadata.version = "1.0.0".into();
+        spec.metadata.description = format!("Source guidance for {id}");
+        spec.sections.push(SkillSection {
+            id: "rules".into(),
+            title: "Rules".into(),
+            blocks: vec![SkillBlock {
+                id: "guidance".into(),
+                block_type: BlockType::Rule,
+                content: content.into(),
+            }],
+        });
+        spec
+    }
+
+    fn write_source(fixture: &E2EFixture, spec: &SkillSpec) -> Result<()> {
+        let directory = fixture.root.join("skills").join(&spec.metadata.id);
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join("SKILL.md"),
+            ms::core::spec_lens::compile_markdown(spec),
+        )?;
+        fs::write(
+            directory.join("skill.spec.json"),
+            serde_json::to_string_pretty(spec)?,
+        )?;
+        Ok(())
+    }
+
+    fn kit(id: &str, sources: &[&str]) -> MetaSkillDoc {
+        let mut metadata = ms::meta_skills::MetaSkillMetadata::default();
+        metadata.tech_stacks = vec!["rust".into()];
+        MetaSkillDoc {
+            meta_skill: MetaSkillHeader {
+                id: id.into(),
+                name: format!("Task kit {id}"),
+                description: "Curated instructions for the current Rust project".into(),
+                pin_strategy: PinStrategy::LocalInstalled,
+                metadata,
+                min_context_tokens: 0,
+                recommended_context_tokens: 2000,
+            },
+            slices: sources
+                .iter()
+                .map(|id| MetaSkillSliceRef {
+                    skill_id: (*id).into(),
+                    slice_ids: vec!["guidance".into()],
+                    level: Some(MetaDisclosureLevel::Deep),
+                    priority: 10,
+                    required: true,
+                    conditions: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn write_kit(fixture: &E2EFixture, definition: &MetaSkillDoc) -> Result<()> {
+        let directory = fixture.ms_root.join("meta-skills");
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join(format!("{}.toml", definition.meta_skill.id)),
+            toml::to_string_pretty(definition).expect("serialize task kit"),
+        )?;
+        Ok(())
+    }
+
+    fn auto(fixture: &mut E2EFixture, flags: &[&str]) -> Value {
+        let mut args = vec!["--robot", "load", "--auto"];
+        args.extend_from_slice(flags);
+        let output = fixture.run_ms(&args);
+        fixture.assert_success(&output, "automatically load typed skill and task-kit roots");
+        output.json()
+    }
+
+    fn identities(value: &Value, field: &str) -> Vec<(String, String, u64)> {
+        value["data"][field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|root| {
+                (
+                    root["kind"].as_str().unwrap().to_string(),
+                    root["skill_id"].as_str().unwrap().to_string(),
+                    root["token_count"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn usage_ids(fixture: &E2EFixture) -> Vec<String> {
+        let db = rusqlite::Connection::open(fixture.ms_root.join("ms.db")).unwrap();
+        db.prepare("SELECT skill_id FROM skill_usage ORDER BY skill_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn automatic_task_kits_keep_source_receipts_and_overlapping_ids_distinct() -> Result<()> {
+        let mut fixture = fixture("auto_task_kit_receipts")?;
+        for (id, text) in [
+            ("source-a", "SOURCE_A_INSTRUCTIONS"),
+            ("source-b", "SOURCE_B_INSTRUCTIONS"),
+            ("shared-id", "ORDINARY_SHARED_ID_INSTRUCTIONS"),
+        ] {
+            write_source(&fixture, &source(id, text))?;
+        }
+        index_skills(&mut fixture);
+        write_kit(&fixture, &kit("shared-id", &["source-a", "source-b"]))?;
+
+        let flags = ["--threshold", "0.1", "--max-skills", "1", "--pack", "1000"];
+        let preview = auto(&mut fixture, &[flags.as_slice(), &["--dry-run"]].concat());
+        let untracked = auto(&mut fixture, &[flags.as_slice(), &["--no-track"]].concat());
+        assert_eq!(
+            identities(&preview, "would_load"),
+            identities(&untracked, "loaded")
+        );
+        assert!(usage_ids(&fixture).is_empty());
+        assert_eq!(untracked["data"]["loaded"].as_array().unwrap().len(), 1);
+        let root = &untracked["data"]["loaded"][0];
+        assert_eq!(root["kind"], "meta_skill");
+        assert_eq!(root["skill_id"], "shared-id");
+        assert_eq!(root["source_skill_ids"], json!(["source-a", "source-b"]));
+        assert_eq!(root["usage_receipts"], json!([]));
+        assert!(
+            root["content"]
+                .as_str()
+                .unwrap()
+                .contains("SOURCE_A_INSTRUCTIONS")
+        );
+        assert!(
+            !root["content"]
+                .as_str()
+                .unwrap()
+                .contains("ORDINARY_SHARED_ID")
+        );
+
+        let tracked = auto(
+            &mut fixture,
+            &[flags.as_slice(), &["--session", "kit-agent"]].concat(),
+        );
+        let receipts = tracked["data"]["loaded"][0]["usage_receipts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(receipts.iter().all(|receipt| {
+            receipt["usage_id"].is_string() && receipt["session_id"] == "kit-agent"
+        }));
+        assert_eq!(usage_ids(&fixture), ["source-a", "source-b"]);
+        let bandit: Value =
+            serde_json::from_slice(&fs::read(fixture.ms_root.join("contextual_bandit.json"))?)?;
+        assert!(bandit["arms"].get("shared-id").is_none());
+
+        let mixed = auto(
+            &mut fixture,
+            &[
+                "--threshold",
+                "0",
+                "--max-skills",
+                "10",
+                "--pack",
+                "2000",
+                "--no-track",
+            ],
+        );
+        let same_id: Vec<_> = mixed["data"]["loaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|root| root["skill_id"] == "shared-id")
+            .collect();
+        assert_eq!(same_id.len(), 2);
+        let ordinary = same_id.iter().find(|root| root["kind"] == "skill").unwrap();
+        assert!(
+            ordinary["content"]
+                .as_str()
+                .unwrap()
+                .contains("ORDINARY_SHARED_ID_INSTRUCTIONS")
+        );
+        assert!(same_id.iter().any(|root| root["kind"] == "meta_skill"));
+        assert!(mixed["data"]["total_tokens"].as_u64().unwrap() <= 2000);
+        assert_eq!(usage_ids(&fixture), ["source-a", "source-b"]);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_task_kits_honor_project_conditions_versions_pins_and_source_eligibility()
+    -> Result<()> {
+        let mut fixture = fixture("auto_task_kit_conditions")?;
+        let mut spec = source(
+            "conditional-source",
+            "::: if package:widget >= 2.0.0 :::\nMODERN_WIDGET_INSTRUCTIONS\n::: endif :::",
+        );
+        write_source(&fixture, &spec)?;
+        index_skills(&mut fixture);
+        let mut definition = kit("conditional-kit", &["conditional-source"]);
+        definition.meta_skill.pin_strategy = PinStrategy::ExactVersion("1.0.0".into());
+        definition.slices[0]
+            .conditions
+            .push(SliceCondition::FileExists {
+                value: "active.marker".into(),
+            });
+        write_kit(&fixture, &definition)?;
+        fs::write(fixture.ms_root.join("meta-skills/broken.toml"), "[broken")?;
+        let flags = ["--threshold", "0.1", "--pack", "1000", "--no-track"];
+        let modern = [flags.as_slice(), &["--package-version", "widget=2.0.0"]].concat();
+
+        let inactive = auto(&mut fixture, &modern);
+        assert!(identities(&inactive, "loaded").is_empty());
+        fs::write(fixture.root.join("active.marker"), "active")?;
+        let old = auto(
+            &mut fixture,
+            &[flags.as_slice(), &["--package-version", "widget=1.0.0"]].concat(),
+        );
+        assert!(identities(&old, "loaded").is_empty());
+        let active = auto(&mut fixture, &modern);
+        assert_eq!(active["data"]["loaded"][0]["kind"], "meta_skill");
+        assert!(
+            active["data"]["loaded"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("MODERN_WIDGET_INSTRUCTIONS")
+        );
+        assert!(
+            active["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| { warning.as_str().unwrap().contains("broken.toml") })
+        );
+
+        definition.meta_skill.pin_strategy = PinStrategy::ExactVersion("9.0.0".into());
+        write_kit(&fixture, &definition)?;
+        let mismatched = auto(&mut fixture, &modern);
+        assert!(identities(&mismatched, "loaded").is_empty());
+        assert!(
+            mismatched["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| { warning.as_str().unwrap().contains("conditional-kit") })
+        );
+
+        definition.meta_skill.pin_strategy = PinStrategy::ExactVersion("1.0.0".into());
+        write_kit(&fixture, &definition)?;
+        let hidden = fixture.run_ms(&["--robot", "hide", "conditional-source"]);
+        fixture.assert_success(&hidden, "hide a required task-kit source");
+        assert!(identities(&auto(&mut fixture, &modern), "loaded").is_empty());
+        let unhidden = fixture.run_ms(&["--robot", "unhide", "conditional-source"]);
+        fixture.assert_success(&unhidden, "restore source eligibility");
+        spec.metadata.requires = vec!["tool:ms-missing-auto-kit-tool-17".into()];
+        write_source(&fixture, &spec)?;
+        index_skills(&mut fixture);
+        assert!(identities(&auto(&mut fixture, &modern), "loaded").is_empty());
+        assert!(usage_ids(&fixture).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_task_kits_continue_after_a_root_exceeds_the_remaining_budget() -> Result<()> {
+        let mut fixture = fixture("auto_task_kit_budget")?;
+        let mut first = source("a-first", &"FIRST_ROOT_GUIDANCE ".repeat(40));
+        first.metadata.context.project_types = vec!["rust".into()];
+        first.metadata.context.file_patterns = vec!["Cargo.toml".into()];
+        write_source(&fixture, &first)?;
+        write_source(
+            &fixture,
+            &source("large-source", &"LARGE_KIT_GUIDANCE ".repeat(45)),
+        )?;
+        write_source(&fixture, &source("small-source", "SMALL_KIT_GUIDANCE"))?;
+        index_skills(&mut fixture);
+        write_kit(&fixture, &kit("b-large-kit", &["large-source"]))?;
+        let mut fallback = kit("c-small-kit", &["small-source", "large-source"]);
+        fallback.slices[1].required = false;
+        fallback.slices[1].priority = 1;
+        write_kit(&fixture, &fallback)?;
+
+        let mut cost = |id: &str, field: &str| {
+            let output = fixture.run_ms(&["--robot", "load", id, "--pack", "5000", "--no-track"]);
+            fixture.assert_success(&output, "measure a complete root disclosure");
+            output.json()["data"][field].as_u64().unwrap()
+        };
+        let first_cost = cost("a-first", "token_count");
+        let large_cost = cost("b-large-kit", "tokens_used");
+        let fallback_cost = cost("c-small-kit", "tokens_used");
+        assert!(fallback_cost > large_cost);
+        let budget = first_cost + large_cost - 1;
+        assert!(budget >= fallback_cost);
+        let budget_string = budget.to_string();
+        let flags = [
+            "--threshold",
+            "0.1",
+            "--max-skills",
+            "2",
+            "--pack",
+            &budget_string,
+        ];
+        let preview = auto(&mut fixture, &[flags.as_slice(), &["--dry-run"]].concat());
+        let actual = auto(&mut fixture, &flags);
+        assert_eq!(
+            identities(&preview, "would_load"),
+            identities(&actual, "loaded")
+        );
+        let roots = actual["data"]["loaded"].as_array().unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0]["skill_id"], "a-first");
+        assert_eq!(roots[0]["kind"], "skill");
+        assert_eq!(roots[1]["skill_id"], "c-small-kit");
+        assert_eq!(roots[1]["kind"], "meta_skill");
+        assert_eq!(roots[1]["source_skill_ids"], json!(["small-source"]));
+        assert_eq!(
+            preview["data"]["would_load"][1]["source_skill_ids"],
+            roots[1]["source_skill_ids"]
+        );
+        assert_eq!(
+            actual["data"]["skipped_roots"],
+            json!([
+                {"kind": "meta_skill", "skill_id": "b-large-kit"}
+            ])
+        );
+        assert_eq!(
+            actual["data"]["skipped_roots"],
+            preview["data"]["skipped_roots"]
+        );
+        assert!(actual["data"]["total_tokens"].as_u64().unwrap() <= budget);
+        assert_eq!(usage_ids(&fixture), ["a-first", "small-source"]);
+        Ok(())
+    }
+}
+
 // =============================================================================
 // TEST: AUTO-LOAD RUST PROJECT
 // =============================================================================
