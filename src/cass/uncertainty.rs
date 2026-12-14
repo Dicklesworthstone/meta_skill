@@ -409,6 +409,9 @@ fn literal_query_phrase(text: &str) -> Option<String> {
 fn pattern_query_anchor(pattern: &ExtractedPattern) -> Option<String> {
     use super::mining::PatternType;
     let source_text: Vec<&str> = match &pattern.pattern_type {
+        PatternType::ConstraintPattern { rule, scope, .. } => std::iter::once(rule.as_str())
+            .chain(scope.iter().map(String::as_str))
+            .collect(),
         PatternType::CommandPattern { commands, .. } => {
             commands.iter().map(String::as_str).collect()
         }

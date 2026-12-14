@@ -1269,6 +1269,100 @@ fn test_auto_build_emits_canonical_spec_and_valid_yaml() -> Result<()> {
 
 #[cfg(unix)]
 #[test]
+fn test_auto_build_mines_plain_constraints_into_loadable_rules_with_source_evidence() -> Result<()>
+{
+    let mut fixture = E2EFixture::new("auto_build_plain_constraints");
+    let initialized = fixture.init();
+    fixture.assert_success(&initialized, "init");
+    let rule = "Never release the migration lock before committing, unless the transaction was rolled back.";
+    let rationale = "Because another worker could observe a partial schema.";
+    let session = serde_json::json!([
+        {"role":"user","content":format!(
+            "# Database migrations\n\nFor production deployments only.\n\n{rule}\n\n{rationale}\n\n\
+             > Never validate the quoted fixture.\n\nThe cache always returns the same result."
+        )},
+        {"role":"assistant","content":"Understood. This records the production migration requirement."}
+    ]);
+    let cass = stand_in_cass(&fixture, &session)?;
+    let dcg = stand_in_dcg(&fixture)?;
+    let built = fixture.root.join("plain-constraint-skill");
+    let output = fixture.run_ms_with_env(
+        &[
+            "--robot",
+            "build",
+            "--auto",
+            "--from-cass",
+            "migration lock",
+            "--sessions",
+            "1",
+            "--min-sessions",
+            "1",
+            "--min-patterns",
+            "1",
+            "--min-session-quality",
+            "0",
+            "--min-confidence",
+            "0.6",
+            "--no-antipatterns",
+            "--name",
+            "Production migration invariants",
+            "--output",
+            built.to_str().unwrap(),
+        ],
+        &[
+            ("MS_CASS_PATH", cass.to_str().unwrap()),
+            ("MS_SAFETY_DCG_BIN", dcg.to_str().unwrap()),
+        ],
+    );
+    fixture.assert_success(
+        &output,
+        "build a usable skill from prose without tool calls",
+    );
+    assert_eq!(output.json()["status"], "complete");
+    let patterns: Vec<ms::cass::mining::ExtractedPattern> =
+        serde_json::from_slice(&fs::read(built.join("patterns.json"))?)?;
+    assert_eq!(patterns.len(), 1);
+    assert!(matches!(
+        &patterns[0].pattern_type,
+        ms::cass::PatternType::ConstraintPattern {
+            rule: mined,
+            severity: ms::cass::mining::ConstraintSeverity::Critical,
+            ..
+        } if mined == rule
+    ));
+    let spec: ms::core::SkillSpec =
+        serde_json::from_slice(&fs::read(built.join("skill.spec.json"))?)?;
+    ms::core::validation::validate(&spec)?;
+    let block = &spec.sections[0].blocks[0];
+    assert_eq!(spec.sections[0].id, "invariants");
+    assert_eq!(block.block_type, ms::core::BlockType::Rule);
+    assert_eq!(block.id, patterns[0].id);
+    for source_text in [
+        rule,
+        rationale,
+        "Database migrations",
+        "For production deployments only.",
+    ] {
+        assert!(block.content.contains(source_text), "{source_text}");
+    }
+    assert!(!block.content.contains("quoted fixture"));
+    assert!(!block.content.contains("cache always"));
+    let evidence: ms::core::SkillEvidenceIndex =
+        serde_json::from_slice(&fs::read(built.join("evidence.json"))?)?;
+    assert_eq!(evidence.coverage.total_rules, 1);
+    assert_eq!(evidence.coverage.rules_with_evidence, 1);
+    let refs = &evidence.rules[&block.id];
+    assert_eq!(refs.len(), 1);
+    assert!(!refs[0].session_id.is_empty());
+    assert_eq!(refs[0].message_range, (0, 0));
+    assert_eq!(refs[0].excerpt.as_deref(), Some(rule));
+    let loaded = assert_registered_build(&mut fixture, &built, "migration")?;
+    assert!(loaded["data"]["content"].as_str().unwrap().contains(rule));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn test_auto_build_keeps_action_conditions_config_values_and_safeguards() -> Result<()> {
     let mut fixture = E2EFixture::new("auto_build_instruction_fidelity");
     let initialized = fixture.init();

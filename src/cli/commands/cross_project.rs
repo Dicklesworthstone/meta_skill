@@ -701,6 +701,9 @@ pub(super) fn pattern_id(pattern: &ExtractedPattern) -> Result<String> {
 
 fn pattern_label(pattern: &ExtractedPattern) -> String {
     match &pattern.pattern_type {
+        PatternType::ConstraintPattern { rule, .. } => {
+            format!("Invariant: {}", truncate_string(&one_line(rule), 50))
+        }
         PatternType::CommandPattern { commands, .. } => {
             if pattern.tags.iter().any(|tag| tag == "shared-recipe") {
                 let steps = commands
@@ -764,6 +767,7 @@ fn pattern_example(pattern: &ExtractedPattern) -> Option<String> {
     }
 
     match &pattern.pattern_type {
+        PatternType::ConstraintPattern { rule, .. } => Some(truncate_string(&one_line(rule), 80)),
         PatternType::CommandPattern { commands, .. } => commands
             .first()
             .map(|cmd| truncate_string(&one_line(cmd), 80)),

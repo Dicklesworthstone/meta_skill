@@ -2347,20 +2347,23 @@ pub(super) fn synthesize_build_spec(
     });
     for pattern in ordered {
         let (rank, section_id, title, block_type) = match &pattern.pattern_type {
-            PatternType::CommandPattern { .. } => (0, "commands", "Commands", BlockType::Command),
-            PatternType::CodePattern { .. } => (1, "examples", "Examples", BlockType::Code),
-            PatternType::WorkflowPattern { .. } => {
-                (2, "checklist", "Checklist", BlockType::Checklist)
+            PatternType::ConstraintPattern { .. } => {
+                (0, "invariants", "Invariants", BlockType::Rule)
             }
-            PatternType::DecisionPattern { .. } => (3, "decisions", "Decisions", BlockType::Text),
-            PatternType::ErrorPattern { .. } => (4, "pitfalls", "Pitfalls", BlockType::Pitfall),
+            PatternType::CommandPattern { .. } => (1, "commands", "Commands", BlockType::Command),
+            PatternType::CodePattern { .. } => (2, "examples", "Examples", BlockType::Code),
+            PatternType::WorkflowPattern { .. } => {
+                (3, "checklist", "Checklist", BlockType::Checklist)
+            }
+            PatternType::DecisionPattern { .. } => (4, "decisions", "Decisions", BlockType::Text),
+            PatternType::ErrorPattern { .. } => (5, "pitfalls", "Pitfalls", BlockType::Pitfall),
             PatternType::RefactorPattern { .. } => {
-                (5, "refactoring", "Refactoring", BlockType::Text)
+                (6, "refactoring", "Refactoring", BlockType::Text)
             }
             PatternType::ConfigPattern { .. } => {
-                (6, "configuration", "Configuration", BlockType::Rule)
+                (7, "configuration", "Configuration", BlockType::Rule)
             }
-            PatternType::ToolPattern { .. } => (7, "tools", "Tools", BlockType::Text),
+            PatternType::ToolPattern { .. } => (8, "tools", "Tools", BlockType::Text),
         };
         let content = crate::cass::Pattern::from_extracted(pattern).content;
         sections
@@ -3037,8 +3040,7 @@ fn run_auto_session_inner(
                     if source.metadata.message_count == 0 {
                         source.metadata.message_count = source.messages.len();
                     }
-                    if !args.source_paths.is_empty()
-                        && candidate.matched.session_id == source.path
+                    if !args.source_paths.is_empty() && candidate.matched.session_id == source.path
                     {
                         source.id.clone_from(&source.path);
                     }
