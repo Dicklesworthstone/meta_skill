@@ -162,6 +162,7 @@ fn arb_search() -> impl Strategy<Value = SearchConfig> {
                     api_endpoint: "https://api.openai.com/v1/embeddings".to_string(),
                     api_model: "text-embedding-3-small".to_string(),
                     api_key_env: "OPENAI_API_KEY".to_string(),
+                    ..SearchConfig::default()
                 }
             },
         )

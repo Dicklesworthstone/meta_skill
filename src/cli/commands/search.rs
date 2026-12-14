@@ -386,15 +386,15 @@ fn hybrid_candidates(
     } else {
         None
     };
-    let (identity, dims) = embedder
-        .as_deref()
-        .map_or(("disabled", 0), |backend| (backend.identity(), backend.dims()));
+    let (identity, dims) = embedder.as_deref().map_or(("disabled", 0), |backend| {
+        (backend.identity(), backend.dims())
+    });
     let query_cache_key = format!(
         "{}:{}:{}:{}:{identity}:{dims}\0{query}",
         ctx.search.generation(),
         config.k,
         config.bm25_weight,
-        config.semantic_weight
+        config.semantic_weight,
     );
     if let Some(cached) = ctx.cache.get_query(&query_cache_key, ALL) {
         return Ok(Some(cached));
@@ -1007,9 +1007,15 @@ mod tests {
         );
 
         ctx.config.search.embedding_backend = "local".into();
+        #[cfg(not(feature = "local-embeddings"))]
         assert!(matches!(
             hybrid_candidates(&ctx, "zebradrive", &config),
             Err(MsError::NotImplemented(_))
+        ));
+        #[cfg(feature = "local-embeddings")]
+        assert!(matches!(
+            hybrid_candidates(&ctx, "zebradrive", &config),
+            Err(MsError::Config(_))
         ));
         let fallback = RrfConfig::with_weights(0.5, 0.5);
         assert!(

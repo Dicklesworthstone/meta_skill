@@ -98,6 +98,10 @@ zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2
 half = "2.7.1"
 wide = "1.1.1"
 ring = "0.17.14"
+# Optional offline model inference. Dynamic loading avoids build-time runtime
+# or model downloads; users explicitly provide their ONNX Runtime and models.
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["load-dynamic", "api-17"] }
+tokenizers = { version = "=0.23.1", optional = true, default-features = false, features = ["fancy-regex"] }
 
 # Parallelism
 rayon = "1.11.0"
@@ -155,6 +159,7 @@ rusqlite = { version = "0.43.0", features = ["bundled", "modern_sqlite"] }
 
 [features]
 default = []
+local-embeddings = ["dep:ort", "dep:tokenizers"]
 
 [[bench]]
 name = "search_perf"

@@ -22,6 +22,8 @@ const USER_ONLY_KEYS: &[&str] = &[
     "ru.ru_path",
     "search.api_endpoint",
     "search.api_key_env",
+    "search.model_path",
+    "search.tokenizer_path",
 ];
 
 /// Whether `key` is one a repository's `.ms/config.toml` is not allowed to set.
@@ -254,6 +256,18 @@ impl Config {
         }
         if let Some(value) = env_u32("MS_SEARCH_EMBEDDING_DIMS")? {
             self.search.embedding_dims = value;
+        }
+        if let Some(value) = env_string("MS_SEARCH_MODEL_PATH") {
+            self.search.model_path = Some(PathBuf::from(value));
+        }
+        if let Some(value) = env_string("MS_SEARCH_TOKENIZER_PATH") {
+            self.search.tokenizer_path = Some(PathBuf::from(value));
+        }
+        if let Some(value) = env_u32("MS_SEARCH_LOCAL_MAX_TOKENS")? {
+            self.search.local_max_tokens = value as usize;
+        }
+        if let Some(value) = env_string("MS_SEARCH_LOCAL_POOLING") {
+            self.search.local_pooling = value;
         }
         if let Some(value) = env_f32("MS_SEARCH_BM25_WEIGHT")? {
             validate_weight("MS_SEARCH_BM25_WEIGHT", value)?;
@@ -543,6 +557,26 @@ pub struct SearchConfig {
     /// Environment variable containing API key
     #[serde(default)]
     pub api_key_env: String,
+    /// Explicit ONNX model file for the local backend. Never downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<PathBuf>,
+    /// Matching Hugging Face tokenizer.json for the local model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokenizer_path: Option<PathBuf>,
+    /// Maximum tokens including special tokens for local inference.
+    #[serde(default = "default_local_max_tokens")]
+    pub local_max_tokens: usize,
+    /// Pool token outputs with an attention-masked mean or the CLS token.
+    #[serde(default = "default_local_pooling")]
+    pub local_pooling: String,
+}
+
+const fn default_local_max_tokens() -> usize {
+    256
+}
+
+fn default_local_pooling() -> String {
+    "mean".to_string()
 }
 
 impl Default for SearchConfig {
@@ -556,6 +590,10 @@ impl Default for SearchConfig {
             api_endpoint: "https://api.openai.com/v1/embeddings".to_string(),
             api_model: "text-embedding-3-small".to_string(),
             api_key_env: "OPENAI_API_KEY".to_string(),
+            model_path: None,
+            tokenizer_path: None,
+            local_max_tokens: default_local_max_tokens(),
+            local_pooling: default_local_pooling(),
         }
     }
 }
@@ -585,6 +623,18 @@ impl SearchConfig {
         }
         if let Some(value) = patch.api_key_env {
             self.api_key_env = value;
+        }
+        if let Some(value) = patch.model_path {
+            self.model_path = Some(value);
+        }
+        if let Some(value) = patch.tokenizer_path {
+            self.tokenizer_path = Some(value);
+        }
+        if let Some(value) = patch.local_max_tokens {
+            self.local_max_tokens = value;
+        }
+        if let Some(value) = patch.local_pooling {
+            self.local_pooling = value;
         }
     }
 }
@@ -1173,6 +1223,10 @@ struct SearchPatch {
     pub api_endpoint: Option<String>,
     pub api_model: Option<String>,
     pub api_key_env: Option<String>,
+    pub model_path: Option<PathBuf>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub local_max_tokens: Option<usize>,
+    pub local_pooling: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -2181,6 +2235,35 @@ cold_start_threshold = 50
             config.search.api_key_env,
             Config::default().search.api_key_env
         );
+    }
+
+    #[test]
+    fn local_model_paths_require_explicit_user_configuration() {
+        let project = load_from_project(
+            "[search]\nembedding_backend = \"local\"\nmodel_path = \"./model.onnx\"\ntokenizer_path = \"./tokenizer.json\"\n",
+        );
+        assert!(project.search.model_path.is_none());
+        assert!(project.search.tokenizer_path.is_none());
+
+        let temp = TempDir::new().unwrap();
+        let ms_root = temp.path().join(".ms");
+        std::fs::create_dir_all(&ms_root).unwrap();
+        let path = temp.path().join("user.toml");
+        std::fs::write(&path,
+            "[search]\nembedding_backend = \"local\"\nmodel_path = \"/models/model.onnx\"\ntokenizer_path = \"/models/tokenizer.json\"\nlocal_max_tokens = 128\nlocal_pooling = \"cls\"\n",
+        ).unwrap();
+        let config = Config::load(Some(&path), &ms_root).unwrap();
+        assert_eq!(
+            config.search.model_path.as_deref(),
+            Some(Path::new("/models/model.onnx"))
+        );
+        assert_eq!(
+            config.search.tokenizer_path.as_deref(),
+            Some(Path::new("/models/tokenizer.json"))
+        );
+        assert_eq!(config.search.local_max_tokens, 128);
+        assert_eq!(config.search.local_pooling, "cls");
+        assert_eq!(config.search.embedding_dims, 384);
     }
 
     #[test]

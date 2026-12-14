@@ -2,9 +2,9 @@
 //!
 //! Supports multiple embedding strategies:
 //! - Hash: FNV-1a based, zero dependencies, fully deterministic
+//! - Subword: deterministic character n-grams and word features
 //! - API: External embedding services (`OpenAI`, Voyage, etc.)
-//! - Subword: Deterministic character/word feature hashing, no trained model
-//! - Local: Reserved for model inference; explicitly unavailable in this build
+//! - Local: offline ONNX model inference (optional `local-embeddings` feature)
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -45,12 +45,35 @@ pub fn build_embedder(config: &SearchConfig) -> Result<Box<dyn Embedder>> {
         "subword" => Ok(Box::new(
             crate::search::embeddings_local::SubwordEmbedder::new(dims),
         )),
-        "local" => Err(MsError::NotImplemented(
-            "Local model inference is unavailable in this build. Explicitly select \
-             search.embedding_backend='subword' for deterministic feature hashing, \
-             'hash' for word hashing, or 'api' for a model service. No model was loaded."
-                .to_string(),
-        )),
+        "local" => {
+            if !crate::search::embeddings_local::LocalEmbedder::is_available() {
+                return Err(MsError::NotImplemented(
+                    "Local ONNX embeddings require a build with --features local-embeddings. \
+                     No model was loaded. Explicitly select search.embedding_backend='subword' \
+                     for deterministic feature hashing, 'hash', or 'api' for a model service."
+                        .into(),
+                ));
+            }
+            let model_path = config.model_path.as_deref().ok_or_else(|| {
+                MsError::Config(
+                    "Local embeddings require search.model_path and search.tokenizer_path. \
+                     No model was loaded. Choose embedding_backend='subword' explicitly for deterministic feature hashing"
+                        .to_string(),
+                )
+            })?;
+            let tokenizer_path = config.tokenizer_path.as_deref().ok_or_else(|| {
+                MsError::Config("Local embeddings require search.tokenizer_path. No model was loaded. Choose embedding_backend='subword' explicitly for feature hashing".to_string())
+            })?;
+            Ok(Box::new(
+                crate::search::embeddings_local::LocalEmbedder::new(
+                    &expand_model_path(model_path),
+                    &expand_model_path(tokenizer_path),
+                    dims,
+                    config.local_max_tokens,
+                    &config.local_pooling,
+                )?,
+            ))
+        }
         "api" => {
             let api_key = std::env::var(&config.api_key_env).map_err(|_| {
                 MsError::Config(format!(
@@ -69,6 +92,15 @@ pub fn build_embedder(config: &SearchConfig) -> Result<Box<dyn Embedder>> {
             "unknown embedding backend: {other}"
         ))),
     }
+}
+
+fn expand_model_path(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(suffix) = path.strip_prefix("~")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(suffix);
+    }
+    path.to_path_buf()
 }
 
 /// Hash embedder using FNV-1a
@@ -552,13 +584,17 @@ mod tests {
     fn configured_local_model_never_silently_uses_feature_hashing() {
         let mut config = SearchConfig::default();
         config.embedding_backend = "local".to_string();
-        match build_embedder(&config) {
-            Err(MsError::NotImplemented(message)) => {
-                assert!(message.contains("No model was loaded"));
-                assert!(message.contains("subword"));
-            }
-            _ => panic!("local model selection must report unavailable inference"),
-        }
+        let error = match build_embedder(&config) {
+            Err(error) => error,
+            Ok(_) => panic!("local model selection must require a configured model"),
+        };
+        #[cfg(not(feature = "local-embeddings"))]
+        assert!(matches!(&error, MsError::NotImplemented(_)));
+        #[cfg(feature = "local-embeddings")]
+        assert!(matches!(&error, MsError::Config(_)));
+        let message = error.to_string();
+        assert!(message.contains("No model was loaded"));
+        assert!(message.contains("subword"));
     }
 
     #[test]

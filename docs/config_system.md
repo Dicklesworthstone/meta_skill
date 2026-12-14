@@ -27,7 +27,8 @@ Overrides:
 A project's `.ms/config.toml` can arrive with any repository, so `ms` ignores these keys in it
 and warns when one asks for something other than the default: `[safety]`, `[security]`, `[update]`,
 `agent_mail.endpoint`, `cass.cass_path`, `cm.cm_path`, `cm.default_flags`, `ru.ru_path`,
-`search.api_endpoint` and `search.api_key_env`. Set them in your global config, in a file named by
+`search.api_endpoint`, `search.api_key_env`, `search.model_path`, and
+`search.tokenizer_path`. Set them in your global config, in a file named by
 `MS_CONFIG` or `--config`, or in the environment. `ms config set` refuses them in a project's config.
 
 ## File Structure (TOML)
@@ -82,7 +83,7 @@ Set `search.embedding_backend` to choose the vector producer:
 | `hash` | Deterministic word feature hashing (default). |
 | `subword` | Deterministic character 3/4-gram and word 1/2-gram hashing. No trained model is loaded. |
 | `api` | The configured embedding endpoint and model. |
-| `local` | Reserved for local model inference; returns `NotImplemented` in this build. |
+| `local` | Offline ONNX model inference when built with the `local-embeddings` feature. |
 
 Earlier releases used `local` to label subword hashes. To retain that retrieval
 method, explicitly set `search.embedding_backend = "subword"` and run `ms index`.
@@ -99,6 +100,57 @@ error when its backend is unavailable. Hybrid search can use its enabled lexical
 channel and labels that result `bm25`; indexing preserves lexical discovery and
 reports that no embeddings were written. Selecting `local` never downloads a
 model or silently substitutes another embedder.
+
+### Offline ONNX inference
+
+Build the optional backend with `cargo build --release --features local-embeddings`.
+Install ONNX Runtime 1.17 or newer separately and, when it is not on the system
+library path, set `ORT_DYLIB_PATH` to its shared library. Building or selecting
+this backend never downloads a runtime, model, or tokenizer.
+
+Supply a self-contained ONNX encoder and its matching Hugging Face
+`tokenizer.json` in your global or explicitly selected configuration:
+
+```toml
+[search]
+embedding_backend = "local"
+embedding_dims = 384
+model_path = "~/models/all-MiniLM-L6-v2/model.onnx"
+tokenizer_path = "~/models/all-MiniLM-L6-v2/tokenizer.json"
+local_max_tokens = 256
+local_pooling = "mean"
+```
+
+The supported model contract is int64 `[1, sequence]` inputs named `input_ids`
+and, optionally, `attention_mask` and `token_type_ids`. A fixed sequence width
+must equal `local_max_tokens`, and the tokenizer must define padding for such a
+model. Token outputs are float32 `[1, sequence, embedding_dims]`; `mean` pooling
+uses the attention mask and `cls` selects the first unmasked token. A model's
+exported `sentence_embedding` (`[1, embedding_dims]`) takes precedence over
+token outputs so learned pooling or projection is preserved. Every result is
+validated and L2-normalized. Models that use external tensor files are rejected;
+export a single ONNX file with its weights embedded.
+
+Probe an explicit model without changing saved settings:
+
+```bash
+ms --robot embed "rust error handling" --backend local \
+  --model-path /models/model.onnx --tokenizer-path /models/tokenizer.json \
+  --dimensions 384 --max-tokens 256 --pooling mean --full
+```
+
+The corresponding environment overrides are `MS_SEARCH_MODEL_PATH`,
+`MS_SEARCH_TOKENIZER_PATH`, `MS_SEARCH_LOCAL_MAX_TOKENS`, and
+`MS_SEARCH_LOCAL_POOLING`. Run `ms index` after changing the model or tokenizer.
+Exact file contents, pooling, token limit, and dimensions determine the vector
+space identity. Search rejects stale vectors even when replacement files have
+the same names and output dimensions; an ordinary index pass rebuilds them.
+
+Default builds return a typed `NotImplemented` error for model-required calls.
+Feature-enabled builds return configuration or embedding errors for missing,
+incompatible, or unusable models. Hybrid retrieval and indexing retain the
+labeled lexical-only behavior described above; no failure produces replacement
+hash vectors under a model identity.
 
 ## Merge Semantics
 

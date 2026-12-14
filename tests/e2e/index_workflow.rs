@@ -1129,6 +1129,128 @@ fn answer_embedding_request(
     .expect("write response");
 }
 
+/// Native local inference must use its exact model/tokenizer vector space in
+/// CLI probes, indexing, and semantic retrieval, even after in-place updates.
+#[cfg(feature = "local-embeddings")]
+#[test]
+#[ignore = "requires an installed ONNX Runtime shared library; set ORT_DYLIB_PATH"]
+fn local_model_and_tokenizer_replacements_rebuild_the_indexed_vector_space() -> Result<()> {
+    use ms::storage::Database;
+
+    let mut fixture = setup_index_fixture("index_local_embedding_identity")?;
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/embeddings");
+    let model = fixture.ms_root.join("model.onnx");
+    let tokenizer = fixture.ms_root.join("tokenizer.json");
+    std::fs::copy(assets.join("model.onnx"), &model)?;
+    std::fs::copy(assets.join("tokenizer.json"), &tokenizer)?;
+    let config_path = fixture.config_path.clone();
+    let db_path = fixture.ms_root.join("ms.db");
+    let base_config = std::fs::read_to_string(&config_path)?;
+    let configure = |backend: &str| -> Result<()> {
+        let mut config: toml::Table = base_config.parse().expect("generated config parses");
+        let search = config["search"].as_table_mut().expect("search table");
+        search.insert("embedding_backend".into(), backend.into());
+        search.insert("embedding_dims".into(), 3.into());
+        search.insert(
+            "model_path".into(),
+            model.to_string_lossy().into_owned().into(),
+        );
+        search.insert(
+            "tokenizer_path".into(),
+            tokenizer.to_string_lossy().into_owned().into(),
+        );
+        search.insert("local_max_tokens".into(), 8.into());
+        search.insert("local_pooling".into(), "mean".into());
+        std::fs::write(&config_path, config.to_string())?;
+        Ok(())
+    };
+    let identities = || -> Result<Vec<String>> {
+        let db = Database::open(&db_path)?;
+        let skills = db.list_skills(100, 0)?;
+        assert_eq!(skills.len(), 3);
+        let mut identities = Vec::new();
+        for skill in skills {
+            let record = db.get_embedding(&skill.id)?.expect("embedding row");
+            assert_eq!(record.dims, 3);
+            identities.push(record.embedder_type);
+        }
+        identities.sort();
+        identities.dedup();
+        assert_eq!(identities.len(), 1);
+        Ok(identities)
+    };
+
+    configure("subword")?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index explicit subword vectors");
+    assert_eq!(output.json()["embeddings"]["written"], 3);
+    let subword = identities()?;
+
+    configure("local")?;
+    let output = fixture.run_ms(&[
+        "--robot",
+        "embed",
+        "rust",
+        "--backend",
+        "local",
+        "--model-path",
+        model.to_str().expect("model path"),
+        "--tokenizer-path",
+        tokenizer.to_str().expect("tokenizer path"),
+        "--dimensions",
+        "3",
+        "--max-tokens",
+        "8",
+        "--pooling",
+        "mean",
+        "--full",
+    ]);
+    fixture.assert_success(&output, "native local embedding probe");
+    let probe = output.json();
+    assert_eq!(probe["backend"], "local");
+    assert_eq!(probe["dimensions"], 3);
+    let vector = probe["embedding"].as_array().expect("full embedding");
+    assert_eq!(vector.len(), 3);
+    for (actual, expected) in vector.iter().zip([0.6, 0.8, 0.0]) {
+        assert!((actual.as_f64().unwrap() - expected).abs() < 1e-6);
+    }
+    let search = ["--robot", "search", "rust", "--search-type", "semantic"];
+    let output = fixture.run_ms(&search);
+    fixture.assert_success(&output, "exclude old subword vectors");
+    assert_eq!(output.json()["count"], 0);
+
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index native vectors");
+    assert_eq!(output.json()["embeddings"]["written"], 3);
+    assert_eq!(output.json()["embeddings"]["identity"], probe["identity"]);
+    let first = identities()?;
+    assert_ne!(first, subword);
+    assert!(first[0].starts_with("local:onnx:"));
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "reuse unchanged native vectors");
+    assert_eq!(output.json()["embeddings"]["written"], 0);
+
+    // Replace bytes at the same configured paths, with the same output width.
+    let mut previous = first;
+    for (replacement, destination) in [("static.onnx", &model), ("tokenizer-left.json", &tokenizer)]
+    {
+        std::fs::copy(assets.join(replacement), destination)?;
+        let output = fixture.run_ms(&search);
+        fixture.assert_success(&output, "exclude superseded vector space");
+        assert_eq!(output.json()["count"], 0);
+        let output = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&output, "reindex after replacing local assets");
+        assert_eq!(output.json()["embeddings"]["written"], 3);
+        let current = identities()?;
+        assert_ne!(current, previous);
+        previous = current;
+    }
+    let output = fixture.run_ms(&search);
+    fixture.assert_success(&output, "search current native vectors");
+    assert!(output.json()["count"].as_u64().unwrap() > 0);
+    Ok(())
+}
+
 /// Regression test for issue #218: unchanged skills kept their vectors when
 /// `api_model` or `api_endpoint` moved to another space of the same width,
 /// because freshness only compared the backend name `"api"`.

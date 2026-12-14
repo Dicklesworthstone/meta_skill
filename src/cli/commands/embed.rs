@@ -7,7 +7,7 @@ use colored::Colorize;
 
 use crate::app::AppContext;
 use crate::cli::output::OutputFormat;
-use crate::error::Result;
+use crate::error::{MsError, Result};
 use crate::search::embeddings::build_embedder;
 
 #[derive(Args, Debug)]
@@ -15,9 +15,29 @@ pub struct EmbedArgs {
     /// Text to embed
     pub text: String,
 
-    /// Override embedding backend (hash, subword, api; local models unavailable)
+    /// Override embedding backend (hash, subword, api, local)
     #[arg(long, short)]
     pub backend: Option<String>,
+
+    /// Explicit local ONNX model file (never downloaded)
+    #[arg(long)]
+    pub model_path: Option<std::path::PathBuf>,
+
+    /// Tokenizer JSON matching the local model
+    #[arg(long)]
+    pub tokenizer_path: Option<std::path::PathBuf>,
+
+    /// Override vector dimensions; must match the selected model
+    #[arg(long)]
+    pub dimensions: Option<u32>,
+
+    /// Maximum local input tokens, including special tokens
+    #[arg(long)]
+    pub max_tokens: Option<usize>,
+
+    /// Local token pooling: mean or cls
+    #[arg(long, value_parser = ["mean", "cls"])]
+    pub pooling: Option<String>,
 
     /// Show full embedding vector (default: summary only)
     #[arg(long)]
@@ -33,6 +53,34 @@ pub fn run(ctx: &AppContext, args: &EmbedArgs) -> Result<()> {
     let mut config = ctx.config.search.clone();
     if let Some(ref backend) = args.backend {
         config.embedding_backend = backend.clone();
+    }
+    if (args.model_path.is_some()
+        || args.tokenizer_path.is_some()
+        || args.max_tokens.is_some()
+        || args.pooling.is_some())
+        && !config
+            .embedding_backend
+            .trim()
+            .eq_ignore_ascii_case("local")
+    {
+        return Err(MsError::Config(
+            "model, tokenizer, max-tokens, and pooling options require the local embedding backend; pass --backend local".into(),
+        ));
+    }
+    if let Some(path) = &args.model_path {
+        config.model_path = Some(path.clone());
+    }
+    if let Some(path) = &args.tokenizer_path {
+        config.tokenizer_path = Some(path.clone());
+    }
+    if let Some(dims) = args.dimensions {
+        config.embedding_dims = dims;
+    }
+    if let Some(max_tokens) = args.max_tokens {
+        config.local_max_tokens = max_tokens;
+    }
+    if let Some(pooling) = &args.pooling {
+        config.local_pooling.clone_from(pooling);
     }
 
     if ctx.output_format != OutputFormat::Human {

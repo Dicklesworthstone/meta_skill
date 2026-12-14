@@ -539,10 +539,9 @@ fn expand_path(input: &str) -> PathBuf {
 /// Build the embedding backend once per index run.
 ///
 /// Semantic search reads `skill_embeddings`, so indexing must populate it
-/// (issue #192). Returns `None` when embeddings are disabled by config, or
-/// when the configured backend cannot be constructed: a missing API key or
-/// an unimplemented backend must not stop lexical indexing, so the reason is
-/// reported on stderr once and the run continues without embeddings.
+/// (issue #192). Returns `None` when embeddings are disabled or the backend
+/// cannot be loaded. Lexical discovery remains available; the reason is
+/// reported on stderr and the index report names no active vector backend.
 fn build_index_embedder(ctx: &AppContext) -> Option<Box<dyn Embedder>> {
     if !ctx.config.search.use_embeddings {
         return None;
@@ -741,6 +740,8 @@ fn index_robot(
         "elapsed_ms": elapsed.as_millis() as u64,
         "embeddings": {
             "backend": embedder.as_ref().map(|e| e.name().to_string()),
+            "identity": embedder.as_ref().map(|e| e.identity().to_string()),
+            "dimensions": embedder.as_ref().map(|e| e.dims()),
             "written": pass.embedded,
         },
         "package_summary": {
