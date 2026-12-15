@@ -9,6 +9,69 @@ All notable changes to **ms** (Meta Skill CLI) are documented here.
 
 ---
 
+## [v0.4.2] -- 2026-12-14
+
+### Skill ingestion, metadata and batch imports
+
+- **Normalize list-valued descriptive metadata during skill ingestion ([#270](https://github.com/Dicklesworthstone/meta_skill/issues/270)).**
+  `SkillMetadata` now accepts `author`, `license`, and `description` as either
+  a scalar string or a sequence of strings at the shared boundary, normalizing
+  lists into canonical scalar metadata while keeping strict structural field
+  validation and actionable error paths.
+- **Validated batch imports and recoverable canonical publication.**
+  Single and batch imports now plan all selected entries before publication,
+  reject output and skill-ID collisions cleanly, share lint/auto-fix behavior,
+  and publish files and search-index updates under the existing writer lock and
+  2PC transaction without clobbering competing writers.
+
+### Portable task kits, bundles and suggestions
+
+- **Portable task kits and coordinated bundle installation.**
+  Bundle manifests now carry authenticated authored task-kit definitions,
+  publish selected kits with their source skills through recoverable registry
+  transactions, resolve capability providers under version and content pins,
+  and preserve included slice identities across alias exports.
+- **Contextual task-kit loading, shared-budget packs and multi-agent plan coherence.**
+  Automatic loading, MCP packs, suggestions, and multi-agent plans now select
+  eligible capability providers, isolate broken kit definitions, deliver loaded
+  guidance with typed source attribution, and keep curated task kits coherent
+  within budget.
+- **Attributed feedback learning.**
+  Recommendations and CLI/MCP loads reconcile with observed CASS test outcomes
+  to learn project-specific signal weights and skill preferences.
+
+### CASS mining, evidence and search
+
+- **Exact source-path identities and resumable multi-topic skill queues.**
+  Automatic CASS mining keeps transcripts sharing a filename across projects
+  distinct by exact source path, resolves session marks across aliases,
+  preserves legacy checkpoint replay semantics, and supports resumable
+  multi-topic build queues with durable publication handoffs.
+- **Offline ONNX embeddings and subword retrieval.**
+  Added offline ONNX embeddings with model-bound vector identities, separated
+  subword retrieval, isolated cached vector spaces, and executed retrieval
+  tests against the real search pipeline.
+- **Evidence verification, Rust simulations and shared deadlines.**
+  Frozen evidence citations verify against live excerpts, anti-pattern mining
+  grounds in correlated terminal tool outcomes, Rust simulations propagate real
+  runtime failures, and skill-test deadlines apply across setup, nested steps,
+  and process I/O.
+
+### Storage, sync and diagnostics
+
+- **Journaled recovery, Git sync retries and FrankenSQLite upgrade.**
+  Doctor diagnostics run shared journaled repairs across CLI and MCP, Git sync
+  retries from fetched upstream with deferred acknowledgments, and storage uses
+  the updated FrankenSQLite driver (`fsqlite-error` 0.6.0) and `toml` 1.2.3.
+- **Quality-gate fixes.**
+  Added `#[serde(default)]` to `SessionMatch.path` so missing-path CASS hits
+  surface structured validation errors instead of parse errors, hardened
+  transient `ExecutableFileBusy` retries when invoking CASS, and fixed bundle
+  test-helper semver validation, `GlobalLock` ordering, doctor canonical asset
+  assertions, and deduplicated uncertainty session counts.
+
+---
+
 ## [v0.4.1] -- 2026-11-23
 
 ### Security, integrity and overlay diagnostics
