@@ -5378,7 +5378,8 @@ mod tests {
                     } else {
                         PathBuf::from(&spec.metadata.id)
                     },
-                    version: Some(spec.metadata.version.clone()),
+                    version: (!spec.metadata.version.trim().is_empty())
+                        .then(|| spec.metadata.version.clone()),
                     hash: None,
                     optional: false,
                 })
@@ -6395,12 +6396,12 @@ mod tests {
     fn bundle_recovery_does_not_select_unrelated_members_when_only_retained_skills_remain() {
         let temp = TempDir::new().unwrap();
         let ctx = publication_context(temp.path());
-        let _lock = GlobalLock::acquire(&ctx.ms_root).unwrap();
         let retained = crate::core::SkillSpec::new("retained-member", "Retained member");
         crate::storage::TxManager::new(ctx.db.clone(), ctx.git.clone(), ctx.ms_root.clone())
             .unwrap()
             .write_skills_batch(&[retained.clone()])
             .unwrap();
+        let _lock = GlobalLock::acquire(&ctx.ms_root).unwrap();
         let original = publication_package(&[retained.clone()], true);
         let mut previous = publication_record(&original);
         previous.version = "1.0.0".into();

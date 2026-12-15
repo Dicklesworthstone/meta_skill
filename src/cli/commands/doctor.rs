@@ -2120,7 +2120,13 @@ mod tests {
         )
         .unwrap();
         std::fs::write(canonical.join("evidence.json"), b"{}").unwrap();
-        std::fs::write(canonical.join("scripts/check.sh"), "echo abandonedquasar\n").unwrap();
+        std::fs::write(source.join("scripts/check.sh"), "echo abandonedquasar\n").unwrap();
+        let dirty_assets = crate::core::assets::discover(&source.join("SKILL.md")).unwrap();
+        std::fs::write(
+            canonical.join("assets.json"),
+            serde_json::to_vec(&dirty_assets).unwrap(),
+        )
+        .unwrap();
         let uncommitted = ctx.git.skill_path("uncommitted-doctor").unwrap();
         std::fs::create_dir_all(&uncommitted).unwrap();
         std::fs::write(
@@ -2169,9 +2175,12 @@ mod tests {
         let restored_assets: crate::core::skill::SkillAssets =
             serde_json::from_str(&restored.assets_json).unwrap();
         assert_eq!(restored_assets.files[0].sha256, assets.files[0].sha256);
+        let canonical_assets: crate::core::assets::AssetSnapshot =
+            serde_json::from_slice(&std::fs::read(canonical.join("assets.json")).unwrap()).unwrap();
+        assert_eq!(canonical_assets, assets);
         assert_eq!(
-            std::fs::read_to_string(canonical.join("scripts/check.sh")).unwrap(),
-            "echo committednebula\n"
+            canonical_assets.files[0].content.as_deref(),
+            Some("echo committednebula\n")
         );
         assert!(db.get_skill("uncommitted-doctor").unwrap().is_none());
         assert!(db.list_incomplete_transactions().unwrap().is_empty());

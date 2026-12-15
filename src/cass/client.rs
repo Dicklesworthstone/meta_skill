@@ -780,7 +780,21 @@ impl CassClient {
             // truncating a response would corrupt exports and fingerprints.
             crate::utils::process::output_until(command, deadline, usize::MAX)?
         } else {
-            command.output()?
+            let mut attempts = 0u8;
+            loop {
+                match command.output() {
+                    Ok(output) => break output,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 =>
+                    {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            10 * u64::from(attempts),
+                        ));
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
         };
         self.check_deadline()?;
         Ok(output)
@@ -1494,7 +1508,7 @@ pub struct SessionMatch {
     pub session_id: String,
 
     /// Path to session file (cass 0.6.x: `source_path`).
-    #[serde(alias = "source_path")]
+    #[serde(default, alias = "source_path")]
     pub path: String,
 
     /// Relevance score

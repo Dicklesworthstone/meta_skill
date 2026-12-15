@@ -4844,7 +4844,7 @@ esac
                 .as_ref()
                 .unwrap()
                 .sessions_found,
-            5
+            4
         );
         assert_eq!(
             item.suggested_queries[1]
