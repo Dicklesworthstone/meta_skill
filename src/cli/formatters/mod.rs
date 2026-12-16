@@ -7,7 +7,7 @@ mod search_results;
 mod skill_card;
 mod suggestion;
 
-pub use search_results::SearchResults;
+pub use search_results::{SearchFallbackInfo, SearchResults};
 pub use skill_card::SkillCard;
 pub use suggestion::{
     LoadedSuggestionSkill, ScorePercentageBreakdown, SuggestionContext, SuggestionItem,

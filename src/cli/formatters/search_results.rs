@@ -8,8 +8,25 @@ use serde::Serialize;
 use tracing::debug;
 
 use crate::cli::output::{Formattable, OutputFormat};
+use crate::error::ErrorCode;
 use crate::output::{is_agent_environment, is_ci_environment, search_results_table, warning_panel};
 use crate::storage::sqlite::SkillRecord;
+
+/// Structured metadata describing a labeled lexical fallback.
+///
+/// Present only when a requested hybrid/semantic backend was unavailable or
+/// failed and the caller chose lexical BM25 fallback instead.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct SearchFallbackInfo {
+    /// Requested search mode before falling back (for example, `"hybrid"`).
+    pub requested_mode: String,
+    /// Configured embedding backend that was unavailable or failed.
+    pub requested_backend: String,
+    /// Machine-readable error code for the backend refusal or failure.
+    pub error_code: ErrorCode,
+    /// Human-readable reason explaining why semantic retrieval was skipped.
+    pub reason: String,
+}
 
 /// Search result item with score
 #[derive(Debug, Clone)]
@@ -33,6 +50,8 @@ pub struct SearchResults {
     pub results: Vec<SearchResultItem>,
     /// Search duration in milliseconds
     pub duration_ms: Option<u64>,
+    /// Labeled lexical fallback metadata when semantic retrieval failed
+    pub fallback: Option<SearchFallbackInfo>,
 }
 
 /// Serializable search result for JSON output
@@ -58,6 +77,8 @@ struct SearchResponseJson {
     count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fallback: Option<SearchFallbackInfo>,
     results: Vec<SearchResultJson>,
 }
 
@@ -69,6 +90,7 @@ impl SearchResults {
             search_type: search_type.into(),
             results: Vec::new(),
             duration_ms: None,
+            fallback: None,
         }
     }
 
@@ -102,6 +124,13 @@ impl SearchResults {
         self
     }
 
+    /// Attach labeled fallback details when hybrid search degraded to lexical BM25.
+    #[must_use]
+    pub fn with_fallback(mut self, fallback: SearchFallbackInfo) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+
     /// Build from tuples (for compatibility with existing code)
     pub fn from_tuples(
         query: impl Into<String>,
@@ -122,6 +151,7 @@ impl SearchResults {
             search_type: self.search_type.clone(),
             count: self.results.len(),
             duration_ms: self.duration_ms,
+            fallback: self.fallback.clone(),
             results: self
                 .results
                 .iter()
@@ -273,6 +303,15 @@ impl SearchResults {
         );
         if let Some(ms) = self.duration_ms {
             header.push_str(&format!(" in {ms}ms"));
+        }
+        if let Some(fallback) = &self.fallback {
+            header.push_str(&format!(
+                "\n  Note: fell back from {} ({}) to {}: {}",
+                fallback.requested_mode,
+                fallback.requested_backend,
+                self.search_type,
+                fallback.reason
+            ));
         }
         header
     }

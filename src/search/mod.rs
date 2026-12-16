@@ -43,8 +43,8 @@ pub mod tantivy_index;
 pub use cache::{CacheLayer, CacheStats, CachedQueryResult, SessionFingerprint};
 pub use context::{FilterResult, SearchContext, SearchFilters, SearchLayer};
 pub use embeddings::{
-    ApiEmbedder, Embedder, HashEmbedder, VectorIndex, build_embedder, l2_normalize,
-    skill_embedding_text,
+    ApiEmbedder, Embedder, EmbedderOutcome, HashEmbedder, VectorIndex, build_embedder,
+    l2_normalize, skill_embedding_text,
 };
 pub use embeddings_local::SubwordEmbedder;
 pub use filters::{filter_hybrid_results, filter_skill_ids, matches_skill_record};

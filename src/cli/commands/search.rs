@@ -4,19 +4,21 @@
 //! similarity via RRF fusion.
 
 use clap::Args;
+use serde::Serialize;
 use tracing::debug;
 
 use crate::storage::sqlite::SkillRecord;
 
 use crate::app::AppContext;
-use crate::cli::formatters::SearchResults;
+use crate::cli::formatters::{SearchFallbackInfo, SearchResults};
 use crate::cli::output::{Formattable, OutputFormat};
 use crate::core::resolution::resolve_skill_reference;
 use crate::error::{MsError, Result};
 use crate::search::hybrid::TaskMatch;
 use crate::search::{
-    Embedder, FilterResult, HybridResult, RrfConfig, SearchContext, SearchFilters, SearchLayer,
-    VectorIndex, admit_semantic_candidates, build_embedder, fuse_results, matches_skill_record,
+    Embedder, EmbedderOutcome, FilterResult, HybridResult, RrfConfig, SearchContext, SearchFilters,
+    SearchLayer, VectorIndex, admit_semantic_candidates, build_embedder, fuse_results,
+    matches_skill_record,
 };
 
 #[derive(Args, Debug)]
@@ -57,6 +59,31 @@ pub struct SearchArgs {
     pub explain: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct EmbeddingMetadata {
+    backend: String,
+    identity: String,
+    dimensions: usize,
+}
+
+impl EmbeddingMetadata {
+    fn from_embedder(embedder: &dyn Embedder) -> Self {
+        Self {
+            backend: embedder.name().to_string(),
+            identity: embedder.identity().to_string(),
+            dimensions: embedder.dims(),
+        }
+    }
+}
+
+enum HybridCandidates {
+    Ranked {
+        results: Vec<HybridResult>,
+        embedding: Option<EmbeddingMetadata>,
+    },
+    LexicalFallback(SearchFallbackInfo),
+}
+
 struct RankedSearch {
     results: Vec<(SkillRecord, f32)>,
     explanations: Vec<HybridResult>,
@@ -64,6 +91,8 @@ struct RankedSearch {
     filter_audit: FilterResult,
     search_ctx: SearchContext,
     search_type: &'static str,
+    embedding: Option<EmbeddingMetadata>,
+    fallback: Option<SearchFallbackInfo>,
 }
 
 impl SearchArgs {
@@ -186,6 +215,8 @@ fn execute_search(
             filter_audit: audit,
             search_ctx: SearchContext::default(),
             search_type,
+            embedding: None,
+            fallback: None,
         });
     }
 
@@ -198,31 +229,72 @@ fn execute_search(
         && args.search_type != "bm25"
         && !(filters.layer.is_some() && args.query.trim().is_empty());
     if args.limit == 0 {
+        let (search_type, embedding, fallback) = if args.search_type == "semantic" {
+            let embedder = build_embedder(&ctx.config.search)?;
+            (
+                "semantic",
+                Some(EmbeddingMetadata::from_embedder(embedder.as_ref())),
+                None,
+            )
+        } else if hybrid && config.semantic_weight > 0.0 {
+            match EmbedderOutcome::resolve(&ctx.config.search) {
+                EmbedderOutcome::Ready(embedder) => (
+                    "hybrid",
+                    Some(EmbeddingMetadata::from_embedder(embedder.as_ref())),
+                    None,
+                ),
+                EmbedderOutcome::Disabled => ("bm25", None, None),
+                EmbedderOutcome::Unavailable {
+                    requested_backend,
+                    error,
+                } if config.bm25_weight > 0.0 => (
+                    "bm25",
+                    None,
+                    Some(SearchFallbackInfo {
+                        requested_mode: "hybrid".to_string(),
+                        requested_backend,
+                        error_code: error.code(),
+                        reason: error.to_string(),
+                    }),
+                ),
+                EmbedderOutcome::Unavailable { error, .. } => return Err(error),
+            }
+        } else if hybrid {
+            ("hybrid", None, None)
+        } else {
+            ("bm25", None, None)
+        };
         return Ok(RankedSearch {
             results: Vec::new(),
             explanations: Vec::new(),
             config,
             filter_audit: FilterResult::new(0, filters),
             search_ctx: SearchContext::default(),
-            search_type: match args.search_type.as_str() {
-                "semantic" => "semantic",
-                _ if hybrid => "hybrid",
-                _ => "bm25",
-            },
+            search_type,
+            embedding,
+            fallback,
         });
     }
     if args.search_type == "semantic" {
         return search_semantic(ctx, args, filters, cwd);
     }
-    if hybrid && let Some(fused) = hybrid_candidates(ctx, &args.query, &config)? {
-        return search_hybrid(ctx, args, filters, fused, config, cwd);
+    let mut fallback = None;
+    if hybrid {
+        match hybrid_candidates(ctx, &args.query, &config)? {
+            HybridCandidates::Ranked { results, embedding } => {
+                return search_hybrid(ctx, args, filters, results, config, embedding, cwd);
+            }
+            HybridCandidates::LexicalFallback(info) => {
+                fallback = Some(info);
+            }
+        }
     }
 
     // BM25 on its own is already sorted by final score. Expand the lexical
     // window only when a rare tag or other filter hides the requested hits.
     let mut fetch_limit = args.limit.saturating_mul(50);
     loop {
-        let ranked = search_bm25(ctx, args, filters, fetch_limit, cwd)?;
+        let ranked = search_bm25(ctx, args, filters, fetch_limit, cwd, fallback.clone())?;
         let next = fetch_limit.saturating_mul(2);
         if ranked.results.len() >= args.limit
             || ranked.filter_audit.total_before < fetch_limit
@@ -331,7 +403,8 @@ pub(super) fn task_matches(
         ctx.config.search.semantic_weight,
     );
     if ctx.config.search.use_embeddings
-        && let Some(hits) = hybrid_candidates(ctx, query, &config)?
+        && let HybridCandidates::Ranked { results: hits, .. } =
+            hybrid_candidates(ctx, query, &config)?
     {
         return Ok(hits
             .into_iter()
@@ -368,7 +441,7 @@ fn hybrid_candidates(
     ctx: &AppContext,
     query: &str,
     config: &RrfConfig,
-) -> Result<Option<Vec<HybridResult>>> {
+) -> Result<HybridCandidates> {
     // A candidate ranked 51st by BM25 and first by similarity can win even
     // when --limit is 1. Rank both channels over the same full catalog, then
     // apply filters, context and limits. Cache only the pre-filter ranking.
@@ -390,17 +463,27 @@ fn hybrid_candidates(
     // an unavailable backend must not be hidden by a previously cached hit.
     // A disabled semantic channel does not require credentials or a model.
     let embedder = if config.semantic_weight > 0.0 {
-        match build_embedder(&ctx.config.search) {
-            Ok(embedder) => Some(embedder),
-            Err(err) if config.bm25_weight > 0.0 => {
-                debug!(target: "search", error = %err, "semantic backend unavailable; using BM25");
-                return Ok(None);
+        match EmbedderOutcome::resolve(&ctx.config.search) {
+            EmbedderOutcome::Ready(embedder) => Some(embedder),
+            EmbedderOutcome::Disabled => None,
+            EmbedderOutcome::Unavailable {
+                requested_backend,
+                error,
+            } if config.bm25_weight > 0.0 => {
+                debug!(target: "search", error = %error, "semantic backend unavailable; using BM25");
+                return Ok(HybridCandidates::LexicalFallback(SearchFallbackInfo {
+                    requested_mode: "hybrid".to_string(),
+                    requested_backend,
+                    error_code: error.code(),
+                    reason: error.to_string(),
+                }));
             }
-            Err(err) => return Err(err),
+            EmbedderOutcome::Unavailable { error, .. } => return Err(error),
         }
     } else {
         None
     };
+    let embedding = embedder.as_deref().map(EmbeddingMetadata::from_embedder);
     let (identity, dims) = embedder.as_deref().map_or(("disabled", 0), |backend| {
         (backend.identity(), backend.dims())
     });
@@ -412,7 +495,10 @@ fn hybrid_candidates(
         config.semantic_weight,
     );
     if let Some(cached) = ctx.cache.get_query(&query_cache_key, ALL) {
-        return Ok(Some(cached));
+        return Ok(HybridCandidates::Ranked {
+            results: cached,
+            embedding,
+        });
     }
 
     // With zero semantic weight, never send query text to an external provider.
@@ -423,7 +509,12 @@ fn hybrid_candidates(
             Err(err) if config.bm25_weight > 0.0 => {
                 // Do not cache an outage. The next request can retry.
                 debug!(target: "search", error = %err, "semantic request failed; using BM25");
-                return Ok(None);
+                return Ok(HybridCandidates::LexicalFallback(SearchFallbackInfo {
+                    requested_mode: "hybrid".to_string(),
+                    requested_backend: embedder.name().to_string(),
+                    error_code: err.code(),
+                    reason: err.to_string(),
+                }));
             }
             Err(err) => return Err(err),
         }
@@ -434,7 +525,10 @@ fn hybrid_candidates(
     if fused.len() <= MAX_CACHED_HITS {
         ctx.cache.put_query(&query_cache_key, ALL, fused.clone());
     }
-    Ok(Some(fused))
+    Ok(HybridCandidates::Ranked {
+        results: fused,
+        embedding,
+    })
 }
 
 fn search_hybrid(
@@ -443,6 +537,7 @@ fn search_hybrid(
     filters: &SearchFilters,
     fused: Vec<HybridResult>,
     config: RrfConfig,
+    embedding: Option<EmbeddingMetadata>,
     cwd: Option<&std::path::Path>,
 ) -> Result<RankedSearch> {
     let search_ctx = build_search_context(ctx, cwd);
@@ -505,6 +600,8 @@ fn search_hybrid(
         filter_audit,
         search_ctx,
         search_type: "hybrid",
+        embedding,
+        fallback: None,
     })
 }
 
@@ -514,6 +611,7 @@ fn search_bm25(
     filters: &SearchFilters,
     fetch_limit: usize,
     cwd: Option<&std::path::Path>,
+    fallback: Option<SearchFallbackInfo>,
 ) -> Result<RankedSearch> {
     // Increase limit to allow for filtering
     let ranked = bm25_ranked(
@@ -568,6 +666,8 @@ fn search_bm25(
             SearchContext::default()
         },
         search_type: "bm25",
+        embedding: None,
+        fallback,
     })
 }
 
@@ -582,7 +682,7 @@ fn semantic_candidates(
     let query_embedding = ctx.cache.embed_query(embedder, query)?;
 
     // Load the embeddings that live in the query vector's space
-    let mut vector_index = VectorIndex::new(embedder.dims());
+    let mut vector_index = VectorIndex::for_embedder(embedder);
     let all_embeddings = ctx
         .db
         .get_embeddings_for(embedder.identity(), embedder.dims())?;
@@ -590,14 +690,14 @@ fn semantic_candidates(
     // These rows were just decoded from f16. A cached vector keyed only by
     // skill ID and model could replace the fresh row after a content update.
     for (id, embedding) in all_embeddings {
-        let _ = vector_index.insert(id, embedding);
+        let _ = vector_index.insert_for(embedder.identity(), id, embedding);
     }
 
     // Hash embeddings are lexical evidence. In hybrid mode, use them to
     // re-rank matching skills without introducing collisions as new hits.
     Ok(admit_semantic_candidates(
         lexical.unwrap_or_default(),
-        vector_index.search(&query_embedding, vector_index.len()),
+        vector_index.search_for(embedder.identity(), &query_embedding, vector_index.len()),
         lexical.is_some() && embedder.name() == "hash",
     ))
 }
@@ -609,6 +709,7 @@ fn search_semantic(
     cwd: Option<&std::path::Path>,
 ) -> Result<RankedSearch> {
     let embedder = build_embedder(&ctx.config.search)?;
+    let embedding = Some(EmbeddingMetadata::from_embedder(embedder.as_ref()));
     let search_results = semantic_candidates(ctx, &args.query, None, embedder.as_ref())?;
     let mut filter_audit = FilterResult::new(search_results.len(), filters);
 
@@ -657,6 +758,8 @@ fn search_semantic(
             SearchContext::default()
         },
         search_type: "semantic",
+        embedding,
+        fallback: None,
     })
 }
 
@@ -701,6 +804,8 @@ fn explained_payload(
         filter_audit,
         search_ctx,
         search_type,
+        embedding,
+        fallback,
     } = ranked;
     let items: Vec<serde_json::Value> = results
         .iter()
@@ -744,7 +849,7 @@ fn explained_payload(
         .collect();
     let cache_stats = ctx.cache.stats();
     let (query_cache_size, embedding_cache_size, fingerprint_cache_size) = ctx.cache.sizes();
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "status": "ok",
         "query": args.query,
         "search_type": search_type,
@@ -762,7 +867,16 @@ fn explained_payload(
             }
         },
         "results": items,
-    })
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(embedding) = embedding {
+            obj.insert("embedding".to_string(), serde_json::json!(embedding));
+        }
+        if let Some(fallback) = fallback {
+            obj.insert("fallback".to_string(), serde_json::json!(fallback));
+        }
+    }
+    payload
 }
 
 fn display_explained_results(ctx: &AppContext, args: &SearchArgs, ranked: &RankedSearch) {
@@ -772,6 +886,8 @@ fn display_explained_results(ctx: &AppContext, args: &SearchArgs, ranked: &Ranke
         config,
         filter_audit,
         search_type,
+        embedding,
+        fallback,
         ..
     } = ranked;
 
@@ -781,6 +897,22 @@ fn display_explained_results(ctx: &AppContext, args: &SearchArgs, ranked: &Ranke
         "Search Explain for '{}' (mode: {}, k={}, bm25_w={:.2}, sem_w={:.2}):",
         args.query, search_type, config.k, config.bm25_weight, config.semantic_weight
     );
+    if let Some(embedding) = embedding {
+        println!(
+            "  Embedding: backend={}, identity={}, dims={}",
+            embedding.backend, embedding.identity, embedding.dimensions
+        );
+    }
+    if let Some(fallback) = fallback {
+        println!(
+            "  Fallback: {} ({}) -> {} ({:?}): {}",
+            fallback.requested_mode,
+            fallback.requested_backend,
+            search_type,
+            fallback.error_code,
+            fallback.reason
+        );
+    }
     println!(
         "  Filter Audit: before={}, passed={}, filtered=(tags={}, layer={}, quality={}, deprecated={})",
         filter_audit.total_before,
@@ -843,6 +975,9 @@ fn format_results(args: &SearchArgs, ranked: &RankedSearch, format: OutputFormat
         SearchResults::from_tuples(&args.query, search_type, results)
     };
     search_results = search_results.with_duration(start.elapsed().as_millis() as u64);
+    if let Some(fallback) = &ranked.fallback {
+        search_results = search_results.with_fallback(fallback.clone());
+    }
 
     search_results.format(format)
 }
@@ -999,27 +1134,37 @@ mod tests {
             })
             .unwrap();
         let config = RrfConfig::with_weights(0.0, 1.0);
-        let initial = hybrid_candidates(&ctx, "zebradrive", &config)
-            .unwrap()
-            .unwrap();
+        let initial = match hybrid_candidates(&ctx, "zebradrive", &config).unwrap() {
+            HybridCandidates::Ranked { results, embedding } => {
+                let meta = embedding.expect("hash embedding metadata");
+                assert_eq!(meta.backend, "hash");
+                assert_eq!(meta.identity, "hash");
+                results
+            }
+            HybridCandidates::LexicalFallback(_) => panic!("expected ranked hash results"),
+        };
         assert_eq!(initial.len(), 1);
         assert_eq!(initial[0].skill_id, "backend-canary");
 
         // The new backend has no indexed vectors. Reusing the hash ranking
         // would fabricate a successful retrieval in this different space.
         ctx.config.search.embedding_backend = "subword".into();
-        let changed = hybrid_candidates(&ctx, "zebradrive", &config)
-            .unwrap()
-            .unwrap();
+        let changed = match hybrid_candidates(&ctx, "zebradrive", &config).unwrap() {
+            HybridCandidates::Ranked { results, embedding } => {
+                let meta = embedding.expect("subword embedding metadata");
+                assert_eq!(meta.backend, "subword");
+                assert!(meta.identity.starts_with("subword:"));
+                results
+            }
+            HybridCandidates::LexicalFallback(_) => panic!("expected ranked subword results"),
+        };
         assert!(changed.is_empty());
         ctx.config.search.embedding_backend = "hash".into();
-        assert_eq!(
-            hybrid_candidates(&ctx, "zebradrive", &config)
-                .unwrap()
-                .unwrap()
-                .len(),
-            1
-        );
+        let restored = match hybrid_candidates(&ctx, "zebradrive", &config).unwrap() {
+            HybridCandidates::Ranked { results, .. } => results,
+            HybridCandidates::LexicalFallback(_) => panic!("expected restored hash results"),
+        };
+        assert_eq!(restored.len(), 1);
 
         ctx.config.search.embedding_backend = "local".into();
         #[cfg(not(feature = "local-embeddings"))]
@@ -1033,11 +1178,23 @@ mod tests {
             Err(MsError::Config(_))
         ));
         let fallback = RrfConfig::with_weights(0.5, 0.5);
-        assert!(
-            hybrid_candidates(&ctx, "zebradrive", &fallback)
-                .unwrap()
-                .is_none()
-        );
+        let cache_before = ctx.cache.sizes();
+        match hybrid_candidates(&ctx, "zebradrive", &fallback).unwrap() {
+            HybridCandidates::LexicalFallback(info) => {
+                assert_eq!(info.requested_mode, "hybrid");
+                assert_eq!(info.requested_backend, "local");
+                assert!(info.reason.contains("No model was loaded"));
+                #[cfg(not(feature = "local-embeddings"))]
+                assert_eq!(info.error_code, crate::error::ErrorCode::NotImplemented);
+                #[cfg(feature = "local-embeddings")]
+                assert_eq!(info.error_code, crate::error::ErrorCode::ConfigInvalid);
+            }
+            HybridCandidates::Ranked { .. } => {
+                panic!("unavailable local model must return labeled LexicalFallback")
+            }
+        }
+        // Fallback must never enter the hybrid query or embedding cache.
+        assert_eq!(ctx.cache.sizes(), cache_before);
     }
 
     // ==================== truncate_str Tests ====================

@@ -16,7 +16,7 @@ use crate::core::resolution::{DbSkillRepository, SkillRepository};
 use crate::core::validation::read_skill_package;
 use crate::core::{ResolutionCache, SkillLayer, spec_lens::parse_markdown};
 use crate::error::{MsError, Result};
-use crate::search::{Embedder, SearchIndex, build_embedder, l2_normalize, skill_embedding_text};
+use crate::search::{Embedder, EmbedderOutcome, SearchIndex, l2_normalize, skill_embedding_text};
 use crate::storage::sqlite::EmbeddingRecord;
 use crate::storage::tx::GlobalLock;
 use crate::storage::{SkillRecord, TxManager};
@@ -663,23 +663,17 @@ fn expand_path(input: &str) -> PathBuf {
 /// Build the embedding backend once per index run.
 ///
 /// Semantic search reads `skill_embeddings`, so indexing must populate it
-/// (issue #192). Returns `None` when embeddings are disabled or the backend
-/// cannot be loaded. Lexical discovery remains available; the reason is
-/// reported on stderr and the index report names no active vector backend.
-fn build_index_embedder(ctx: &AppContext) -> Option<Box<dyn Embedder>> {
-    if !ctx.config.search.use_embeddings {
-        return None;
+/// (issue #192). Preserves the typed [`EmbedderOutcome`] so callers can report
+/// unavailable backends explicitly without fabricating vector output.
+fn build_index_embedder(ctx: &AppContext) -> EmbedderOutcome {
+    let outcome = EmbedderOutcome::resolve(&ctx.config.search);
+    if let EmbedderOutcome::Unavailable { error, .. } = &outcome {
+        eprintln!(
+            "warning: skipping embeddings for this index run: {error} \
+             (semantic search will have nothing to rank until the backend is fixed)"
+        );
     }
-    match build_embedder(&ctx.config.search) {
-        Ok(embedder) => Some(embedder),
-        Err(err) => {
-            eprintln!(
-                "warning: skipping embeddings for this index run: {err} \
-                 (semantic search will have nothing to rank until the backend is fixed)"
-            );
-            None
-        }
-    }
+    outcome
 }
 
 /// Whether the stored embedding for `skill_id` was computed by `embedder`
@@ -755,8 +749,13 @@ fn store_skill_embedding(
     // `VectorIndex::search` ranks by dot product, which is cosine similarity
     // only for unit vectors.
     l2_normalize(&mut embedding);
-    ctx.cache
-        .put_embedding(&record.id, content_hash, embedding.clone());
+    ctx.cache.put_embedding_for(
+        embedder.identity(),
+        embedder.dims(),
+        &record.id,
+        content_hash,
+        embedding.clone(),
+    );
     ctx.db.upsert_embedding(&EmbeddingRecord {
         skill_id: record.id.clone(),
         dims: embedder.dims(),
@@ -787,7 +786,11 @@ fn index_human(
         println!("{}", "No SKILL.md files found".yellow());
     }
 
-    let embedder = build_index_embedder(ctx);
+    let embedder_outcome = build_index_embedder(ctx);
+    let embedder = match &embedder_outcome {
+        EmbedderOutcome::Ready(embedder) => Some(embedder.as_ref()),
+        EmbedderOutcome::Disabled | EmbedderOutcome::Unavailable { .. } => None,
+    };
 
     // Progress bar
     let pb = ProgressBar::new(skill_files.len() as u64);
@@ -798,7 +801,7 @@ fn index_human(
             .progress_chars("#>-"),
     );
 
-    let mut pass = run_index_pass(ctx, skill_files, embedder.as_deref(), args, Some(&pb))?;
+    let mut pass = run_index_pass(ctx, skill_files, embedder, args, Some(&pb))?;
     pb.finish_and_clear();
     let unresolved_sources =
         publish_index_source_failures(&ctx.ms_root, previous_failures, &discovery, &pass.errors)?;
@@ -819,12 +822,22 @@ fn index_human(
         elapsed.as_secs_f64(),
         pass.errors.len()
     );
-    if let Some(embedder) = &embedder {
-        println!(
-            "  {} embeddings written via `{}` backend",
-            pass.embedded,
-            embedder.name()
-        );
+    match &embedder_outcome {
+        EmbedderOutcome::Ready(embedder) => {
+            println!(
+                "  {} embeddings written via `{}` backend ({})",
+                pass.embedded,
+                embedder.name(),
+                embedder.identity()
+            );
+        }
+        EmbedderOutcome::Unavailable {
+            requested_backend,
+            error,
+        } => {
+            println!("  0 embeddings written: `{requested_backend}` backend unavailable ({error})");
+        }
+        EmbedderOutcome::Disabled => {}
     }
 
     if !pass.errors.is_empty() {
@@ -858,9 +871,13 @@ fn index_robot(
     // Discover skill files
     let discovery = discover_skill_files(roots);
     let skill_files = &discovery.skills;
-    let embedder = build_index_embedder(ctx);
+    let embedder_outcome = build_index_embedder(ctx);
+    let embedder = match &embedder_outcome {
+        EmbedderOutcome::Ready(embedder) => Some(embedder.as_ref()),
+        EmbedderOutcome::Disabled | EmbedderOutcome::Unavailable { .. } => None,
+    };
 
-    let mut pass = run_index_pass(ctx, skill_files, embedder.as_deref(), args, None)?;
+    let mut pass = run_index_pass(ctx, skill_files, embedder, args, None)?;
     let unresolved_sources =
         publish_index_source_failures(&ctx.ms_root, previous_failures, &discovery, &pass.errors)?;
     pass.errors.extend(
@@ -887,18 +904,34 @@ fn index_robot(
         })
         .collect();
 
+    let mut embeddings_report = serde_json::json!({
+        "backend": embedder.map(|e| e.name().to_string()),
+        "identity": embedder.map(|e| e.identity().to_string()),
+        "dimensions": embedder.map(|e| e.dims()),
+        "written": pass.embedded,
+    });
+    if let EmbedderOutcome::Unavailable {
+        requested_backend,
+        error,
+    } = &embedder_outcome
+        && let Some(obj) = embeddings_report.as_object_mut()
+    {
+        obj.insert("status".to_string(), serde_json::json!("unavailable"));
+        obj.insert(
+            "requested_backend".to_string(),
+            serde_json::json!(requested_backend),
+        );
+        obj.insert("error_code".to_string(), serde_json::json!(error.code()));
+        obj.insert("error".to_string(), serde_json::json!(error.to_string()));
+    }
+
     let payload = serde_json::json!({
         "status": if errors.is_empty() { "ok" } else { "partial" },
         "indexed": pass.indexed,
         "errors": errors,
         "unresolved_source_failures": unresolved_sources,
         "elapsed_ms": elapsed.as_millis() as u64,
-        "embeddings": {
-            "backend": embedder.as_ref().map(|e| e.name().to_string()),
-            "identity": embedder.as_ref().map(|e| e.identity().to_string()),
-            "dimensions": embedder.as_ref().map(|e| e.dims()),
-            "written": pass.embedded,
-        },
+        "embeddings": embeddings_report,
         "package_summary": {
             "skills_discovered": skill_files.len(),
             "skills_with_companions": skills_with_companions,
@@ -1575,7 +1608,9 @@ fn prepare_skill_file<'a>(
                     if !embedding_is_current(ctx, &spec.metadata.id, embedder, &new_hash) {
                         if let Some(record) = ctx.db.get_skill(&spec.metadata.id)? {
                             did_embed = store_skill_embedding(ctx, embedder, &record, &new_hash)?;
-                            mutated_db |= did_embed;
+                            // Even when store_skill_embedding returns Ok(false), it deletes
+                            // any stale row so query/embedding caches must be cleared.
+                            mutated_db = true;
                         }
                     }
                 }
@@ -1665,9 +1700,13 @@ pub(crate) fn refresh_registry_search_locked(ctx: &AppContext) -> Result<usize> 
         cache.invalidate_from_db(ctx.db.conn(), &id)?;
     }
 
-    let embedder = build_index_embedder(ctx);
+    let embedder_outcome = build_index_embedder(ctx);
+    let embedder = match &embedder_outcome {
+        EmbedderOutcome::Ready(embedder) => Some(embedder.as_ref()),
+        EmbedderOutcome::Disabled | EmbedderOutcome::Unavailable { .. } => None,
+    };
     for record in &records {
-        if let Some(embedder) = embedder.as_deref() {
+        if let Some(embedder) = embedder {
             if !embedding_is_current(ctx, &record.id, embedder, &record.content_hash) {
                 // Retire the old vector before calling a fallible backend or
                 // persisting its replacement. Missing vectors can be retried.
@@ -1718,8 +1757,12 @@ pub(super) fn refresh_journaled_search(
 ) -> Result<Vec<(String, String)>> {
     let cache = ResolutionCache::new();
     cache.load_from_db(ctx.db.conn())?;
-    let embedder = build_index_embedder(ctx);
-    let refreshed = refresh_search_records(ctx, &cache, changed_ids, embedder.as_deref())?;
+    let embedder_outcome = build_index_embedder(ctx);
+    let embedder = match &embedder_outcome {
+        EmbedderOutcome::Ready(embedder) => Some(embedder.as_ref()),
+        EmbedderOutcome::Disabled | EmbedderOutcome::Unavailable { .. } => None,
+    };
+    let refreshed = refresh_search_records(ctx, &cache, changed_ids, embedder)?;
     cache.save_graph_to_db(ctx.db.conn())?;
     ctx.search.commit()?;
     TxManager::acknowledge_search_updates(&ctx.ms_root, pending)?;

@@ -30,6 +30,50 @@ pub trait Embedder: Send + Sync {
     }
 }
 
+/// Typed outcome of resolving the configured embedding backend.
+///
+/// Callers that require vectors can match [`Self::Ready`] and propagate
+/// [`Self::Unavailable`] as a typed error; callers that support a labeled
+/// lexical fallback can inspect [`Self::Unavailable`] without silently
+/// substituting another vector producer.
+pub enum EmbedderOutcome {
+    /// Embeddings are explicitly disabled in configuration (`use_embeddings = false`).
+    Disabled,
+    /// The explicitly selected backend validated and initialized cleanly.
+    Ready(Box<dyn Embedder>),
+    /// The requested backend could not be loaded (missing feature, missing or
+    /// incompatible model/tokenizer, missing runtime, or invalid config).
+    Unavailable {
+        requested_backend: String,
+        error: MsError,
+    },
+}
+
+impl EmbedderOutcome {
+    /// Resolve the configured embedding backend into a typed outcome.
+    #[must_use]
+    pub fn resolve(config: &SearchConfig) -> Self {
+        if !config.use_embeddings {
+            return Self::Disabled;
+        }
+        let requested_backend = {
+            let trimmed = config.embedding_backend.trim().to_lowercase();
+            if trimmed.is_empty() {
+                "hash".to_string()
+            } else {
+                trimmed
+            }
+        };
+        match build_embedder(config) {
+            Ok(embedder) => Self::Ready(embedder),
+            Err(error) => Self::Unavailable {
+                requested_backend,
+                error,
+            },
+        }
+    }
+}
+
 /// Build an embedder from search config.
 pub fn build_embedder(config: &SearchConfig) -> Result<Box<dyn Embedder>> {
     let backend = config.embedding_backend.trim().to_lowercase();
@@ -54,16 +98,24 @@ pub fn build_embedder(config: &SearchConfig) -> Result<Box<dyn Embedder>> {
                         .into(),
                 ));
             }
-            let model_path = config.model_path.as_deref().ok_or_else(|| {
-                MsError::Config(
-                    "Local embeddings require search.model_path and search.tokenizer_path. \
-                     No model was loaded. Choose embedding_backend='subword' explicitly for deterministic feature hashing"
-                        .to_string(),
-                )
-            })?;
-            let tokenizer_path = config.tokenizer_path.as_deref().ok_or_else(|| {
-                MsError::Config("Local embeddings require search.tokenizer_path. No model was loaded. Choose embedding_backend='subword' explicitly for feature hashing".to_string())
-            })?;
+            let model_path = config
+                .model_path
+                .as_deref()
+                .filter(|path| !path.to_string_lossy().trim().is_empty())
+                .ok_or_else(|| {
+                    MsError::Config(
+                        "Local embeddings require search.model_path and search.tokenizer_path. \
+                         No model was loaded. Choose embedding_backend='subword' explicitly for deterministic feature hashing"
+                            .to_string(),
+                    )
+                })?;
+            let tokenizer_path = config
+                .tokenizer_path
+                .as_deref()
+                .filter(|path| !path.to_string_lossy().trim().is_empty())
+                .ok_or_else(|| {
+                    MsError::Config("Local embeddings require search.tokenizer_path. No model was loaded. Choose embedding_backend='subword' explicitly for feature hashing".to_string())
+                })?;
             Ok(Box::new(
                 crate::search::embeddings_local::LocalEmbedder::new(
                     &expand_model_path(model_path),
@@ -345,10 +397,16 @@ impl Embedder for ApiEmbedder {
     }
 }
 
-/// In-memory vector index for semantic search
+/// In-memory vector index for semantic search.
+///
+/// Can optionally be bound to a specific embedder vector-space identity
+/// (`(backend, model, tokenizer, dims)`) via [`Self::with_identity`] or
+/// [`Self::for_embedder`], rejecting inserts and queries from other spaces
+/// even when dimensions match.
 pub struct VectorIndex {
     embeddings: HashMap<String, Vec<f32>>,
     dims: usize,
+    identity: Option<String>,
 }
 
 impl VectorIndex {
@@ -358,7 +416,30 @@ impl VectorIndex {
         Self {
             embeddings: HashMap::new(),
             dims,
+            identity: None,
         }
+    }
+
+    /// Create an empty vector index bound to a specific vector-space identity.
+    #[must_use]
+    pub fn with_identity(identity: impl Into<String>, dims: usize) -> Self {
+        Self {
+            embeddings: HashMap::new(),
+            dims,
+            identity: Some(identity.into()),
+        }
+    }
+
+    /// Create an empty vector index bound to `embedder`'s identity and width.
+    #[must_use]
+    pub fn for_embedder(embedder: &dyn Embedder) -> Self {
+        Self::with_identity(embedder.identity(), embedder.dims())
+    }
+
+    /// Vector-space identity this index is bound to, if any.
+    #[must_use]
+    pub fn identity(&self) -> Option<&str> {
+        self.identity.as_deref()
     }
 
     /// Current embedding dimension
@@ -387,6 +468,23 @@ impl VectorIndex {
         }
         self.embeddings.insert(skill_id.into(), embedding);
         true
+    }
+
+    /// Insert or replace an embedding only if `identity` matches this index's vector space.
+    pub fn insert_for(
+        &mut self,
+        identity: &str,
+        skill_id: impl Into<String>,
+        embedding: Vec<f32>,
+    ) -> bool {
+        if self
+            .identity
+            .as_deref()
+            .is_some_and(|expected| expected != identity)
+        {
+            return false;
+        }
+        self.insert(skill_id, embedding)
     }
 
     /// Insert or replace an embedding from a quantized `half::f16` slice
@@ -430,6 +528,26 @@ impl VectorIndex {
         });
         scores.truncate(limit);
         scores
+    }
+
+    /// Cosine similarity search scoped to `identity`.
+    ///
+    /// Returns no hits if the index is bound to a different vector space.
+    #[must_use]
+    pub fn search_for(
+        &self,
+        identity: &str,
+        query_embedding: &[f32],
+        limit: usize,
+    ) -> Vec<(String, f32)> {
+        if self
+            .identity
+            .as_deref()
+            .is_some_and(|expected| expected != identity)
+        {
+            return Vec::new();
+        }
+        self.search(query_embedding, limit)
     }
 }
 
@@ -595,6 +713,80 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("No model was loaded"));
         assert!(message.contains("subword"));
+    }
+
+    #[test]
+    fn configured_local_model_rejects_empty_model_and_tokenizer_paths() {
+        let mut config = SearchConfig::default();
+        config.embedding_backend = "local".to_string();
+        config.model_path = Some(std::path::PathBuf::from("   "));
+        config.tokenizer_path = Some(std::path::PathBuf::from(""));
+        let error = match build_embedder(&config) {
+            Err(error) => error,
+            Ok(_) => panic!("empty model/tokenizer paths must be rejected"),
+        };
+        #[cfg(not(feature = "local-embeddings"))]
+        assert!(matches!(&error, MsError::NotImplemented(_)));
+        #[cfg(feature = "local-embeddings")]
+        assert!(matches!(&error, MsError::Config(_)));
+        assert!(error.to_string().contains("No model was loaded"));
+    }
+
+    #[test]
+    fn embedder_outcome_distinguishes_disabled_ready_and_unavailable() {
+        let mut config = SearchConfig::default();
+        config.use_embeddings = false;
+        assert!(matches!(
+            EmbedderOutcome::resolve(&config),
+            EmbedderOutcome::Disabled
+        ));
+
+        config.use_embeddings = true;
+        config.embedding_backend = "subword".to_string();
+        match EmbedderOutcome::resolve(&config) {
+            EmbedderOutcome::Ready(embedder) => {
+                assert_eq!(embedder.name(), "subword");
+                assert!(embedder.identity().starts_with("subword:"));
+            }
+            _ => panic!("expected explicit subword backend to be ready"),
+        }
+
+        config.embedding_backend = "local".to_string();
+        match EmbedderOutcome::resolve(&config) {
+            EmbedderOutcome::Unavailable {
+                requested_backend,
+                error,
+            } => {
+                assert_eq!(requested_backend, "local");
+                assert!(error.to_string().contains("No model was loaded"));
+            }
+            _ => panic!("expected unconfigured local backend to report Unavailable"),
+        }
+    }
+
+    #[test]
+    fn vector_index_enforces_identity_at_equal_dimensions() {
+        let subword = crate::search::embeddings_local::SubwordEmbedder::new(3);
+        let mut index = VectorIndex::for_embedder(&subword);
+        assert_eq!(index.identity(), Some(subword.identity()));
+
+        // Matching identity at equal dimensions succeeds.
+        assert!(index.insert_for(subword.identity(), "s1", vec![0.6, 0.8, 0.0]));
+        // Different backend or model identity at equal dimensions is rejected.
+        assert!(!index.insert_for("hash", "s2", vec![0.6, 0.8, 0.0]));
+        assert!(!index.insert_for("local:onnx:other", "s3", vec![0.6, 0.8, 0.0]));
+        assert_eq!(index.len(), 1);
+
+        // Queries from another identity at equal dimensions return no matches.
+        assert!(index.search_for("hash", &[0.6, 0.8, 0.0], 5).is_empty());
+        assert!(
+            index
+                .search_for("local:onnx:other", &[0.6, 0.8, 0.0], 5)
+                .is_empty()
+        );
+        let hits = index.search_for(subword.identity(), &[0.6, 0.8, 0.0], 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "s1");
     }
 
     #[test]

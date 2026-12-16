@@ -113,7 +113,7 @@ impl LocalEmbedder {
             let _ = (model_path, tokenizer_path, dims, max_tokens, pooling);
             Err(MsError::NotImplemented(
                 "Local ONNX embeddings require a build with --features local-embeddings. \
-                 Install that build and ONNX Runtime, or explicitly select \
+                 No model was loaded. Install that build and ONNX Runtime, or explicitly select \
                  search.embedding_backend='subword' for feature hashing."
                     .into(),
             ))
@@ -199,6 +199,20 @@ mod onnx {
         MsError::EmbeddingFailed(message.into())
     }
 
+    fn load_failed(error: MsError) -> MsError {
+        match error {
+            MsError::EmbeddingFailed(message) => MsError::EmbeddingFailed(format!(
+                "{message}. No model was loaded; fix the local model/tokenizer or explicitly \
+                 select search.embedding_backend='subword', 'hash', or 'api'"
+            )),
+            MsError::Config(message) => MsError::Config(format!(
+                "{message}. No model was loaded; fix the local model/tokenizer or explicitly \
+                 select search.embedding_backend='subword', 'hash', or 'api'"
+            )),
+            other => other,
+        }
+    }
+
     fn runtime_environment() -> Result<Environment> {
         // ort permits only one environment per process, even after all of its
         // sessions are dropped. Keep it alive and serialize first use; retain
@@ -232,6 +246,17 @@ mod onnx {
 
     impl Backend {
         pub(super) fn load(
+            model_path: &Path,
+            tokenizer_path: &Path,
+            dims: usize,
+            max_tokens: usize,
+            pooling: &str,
+        ) -> Result<(Self, String)> {
+            Self::load_inner(model_path, tokenizer_path, dims, max_tokens, pooling)
+                .map_err(load_failed)
+        }
+
+        fn load_inner(
             model_path: &Path,
             tokenizer_path: &Path,
             dims: usize,
@@ -789,9 +814,69 @@ mod tests {
             8,
             "mean",
         );
-        assert!(
-            matches!(result, Err(MsError::EmbeddingFailed(message)) if message.contains("External ONNX tensor data"))
-        );
+        assert!(matches!(
+            result,
+            Err(MsError::EmbeddingFailed(message))
+                if message.contains("External ONNX tensor data")
+                    && message.contains("No model was loaded")
+                    && message.contains("subword")
+        ));
+    }
+
+    #[cfg(feature = "local-embeddings")]
+    #[test]
+    fn local_onnx_rejects_missing_corrupt_and_url_inputs_without_network_fetch() {
+        use httpmock::prelude::*;
+
+        let temp = tempfile::tempdir().unwrap();
+        let missing_model = temp.path().join("does-not-exist.onnx");
+        let err = LocalEmbedder::new(&missing_model, &fixture("tokenizer.json"), 3, 8, "mean")
+            .err()
+            .expect("missing model file must fail");
+        assert!(matches!(&err, MsError::EmbeddingFailed(_)));
+        assert!(err.to_string().contains("Cannot read local ONNX model"));
+        assert!(err.to_string().contains("No model was loaded"));
+
+        let bad_tokenizer = temp.path().join("bad-tokenizer.json");
+        std::fs::write(&bad_tokenizer, "{not valid json").unwrap();
+        let err = LocalEmbedder::new(&fixture("model.onnx"), &bad_tokenizer, 3, 8, "mean")
+            .err()
+            .expect("invalid tokenizer JSON must fail");
+        assert!(matches!(&err, MsError::EmbeddingFailed(_)));
+        assert!(err.to_string().contains("Invalid tokenizer JSON"));
+        assert!(err.to_string().contains("No model was loaded"));
+
+        let corrupt_onnx = temp.path().join("corrupt.onnx");
+        std::fs::write(&corrupt_onnx, [0xffu8; 32]).unwrap();
+        let err = LocalEmbedder::new(&corrupt_onnx, &fixture("tokenizer.json"), 3, 8, "mean")
+            .err()
+            .expect("corrupt ONNX bytes must fail");
+        assert!(matches!(&err, MsError::EmbeddingFailed(_)));
+        assert!(err.to_string().contains("No model was loaded"));
+
+        // Passing HTTP URLs must never trigger an implicit network download.
+        let server = MockServer::start();
+        let model_mock = server.mock(|when, then| {
+            when.path("/model.onnx");
+            then.status(200).body("unexpected");
+        });
+        let tok_mock = server.mock(|when, then| {
+            when.path("/tokenizer.json");
+            then.status(200).body("unexpected");
+        });
+        let err = LocalEmbedder::new(
+            Path::new(&server.url("/model.onnx")),
+            Path::new(&server.url("/tokenizer.json")),
+            3,
+            8,
+            "mean",
+        )
+        .err()
+        .expect("URL model path must fail as missing local file");
+        assert!(matches!(&err, MsError::EmbeddingFailed(_)));
+        assert!(err.to_string().contains("No model was loaded"));
+        model_mock.assert_calls(0);
+        tok_mock.assert_calls(0);
     }
 
     #[cfg(feature = "local-embeddings")]
@@ -850,6 +935,14 @@ mod tests {
         assert_eq!(mean.dims(), 3);
         assert_eq!(mean.name(), "local");
         assert!(mean.identity().starts_with("local:onnx:"));
+        let subword = SubwordEmbedder::new(3);
+        assert_eq!(subword.dims(), mean.dims());
+        assert_ne!(subword.identity(), mean.identity());
+        assert_ne!(
+            subword.embed("rust").unwrap(),
+            mean.embed("rust").unwrap(),
+            "model vectors must differ from subword vectors even at equal dimensions"
+        );
         let cls = LocalEmbedder::new(&model, &tokenizer, 3, 8, "cls").unwrap();
         close(&cls.embed("rust").unwrap(), &[1.0, 0.0, 0.0]);
         assert_ne!(mean.identity(), cls.identity());

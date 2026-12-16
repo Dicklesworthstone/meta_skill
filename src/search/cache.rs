@@ -353,6 +353,77 @@ impl CacheLayer {
         Ok(embedding)
     }
 
+    fn skill_embedding_key(embedder_identity: &str, dims: usize, skill_id: &str) -> String {
+        format!("__skill__:{embedder_identity}:{dims}:{skill_id}")
+    }
+
+    /// Get cached embedding for a skill scoped to one vector-space identity and width.
+    ///
+    /// Returns `None` if not cached for that `(embedder_identity, dims)`, if
+    /// `content_hash` differs, if the cached vector has the wrong width, or if
+    /// the cache is locked.
+    pub fn get_embedding_for(
+        &self,
+        embedder_identity: &str,
+        dims: usize,
+        skill_id: &str,
+        content_hash: &str,
+    ) -> Option<Vec<f32>> {
+        let key = Self::skill_embedding_key(embedder_identity, dims, skill_id);
+        self.get_embedding(&key, content_hash)
+            .filter(|embedding| embedding.len() == dims)
+    }
+
+    /// Get cached quantized (`half::f16`) embedding for a skill scoped to one
+    /// vector-space identity and width.
+    pub fn get_embedding_quantized_for(
+        &self,
+        embedder_identity: &str,
+        dims: usize,
+        skill_id: &str,
+        content_hash: &str,
+    ) -> Option<Vec<half::f16>> {
+        let key = Self::skill_embedding_key(embedder_identity, dims, skill_id);
+        self.get_embedding_quantized(&key, content_hash)
+            .filter(|quantized| quantized.len() == dims)
+    }
+
+    /// Cache a skill embedding bound to `(embedder_identity, dims, content_hash)`.
+    ///
+    /// Drops vectors whose length does not match `dims` so incompatible widths
+    /// can never enter the cache.
+    pub fn put_embedding_for(
+        &self,
+        embedder_identity: &str,
+        dims: usize,
+        skill_id: &str,
+        content_hash: &str,
+        embedding: Vec<f32>,
+    ) {
+        if embedding.len() != dims {
+            return;
+        }
+        let key = Self::skill_embedding_key(embedder_identity, dims, skill_id);
+        self.put_embedding(&key, content_hash, embedding);
+    }
+
+    /// Cache a pre-quantized (`half::f16`) skill embedding bound to
+    /// `(embedder_identity, dims, content_hash)`.
+    pub fn put_embedding_quantized_for(
+        &self,
+        embedder_identity: &str,
+        dims: usize,
+        skill_id: &str,
+        content_hash: &str,
+        quantized: Vec<half::f16>,
+    ) {
+        if quantized.len() != dims {
+            return;
+        }
+        let key = Self::skill_embedding_key(embedder_identity, dims, skill_id);
+        self.put_embedding_quantized(&key, content_hash, quantized);
+    }
+
     /// Get cached embedding for a skill.
     ///
     /// Returns None if not cached, hash mismatch, or cache is locked.
@@ -732,6 +803,104 @@ mod tests {
 
         // Different hash should miss
         assert!(cache.get_embedding("skill-1", "hash2").is_none());
+    }
+
+    #[test]
+    fn test_skill_embedding_cache_isolates_backends_models_and_dimensions() {
+        let cache = CacheLayer::new();
+        let subword_vec = vec![1.0, 0.0, 0.0];
+        let model_v1_vec = vec![0.6, 0.8, 0.0];
+        let model_v2_vec = vec![0.0, 0.0, 1.0];
+        let wide_vec = vec![0.5, 0.5, 0.5, 0.5];
+
+        cache.put_embedding_for(
+            "subword:fnv1a:char3-4:word1-2:v1",
+            3,
+            "skill-1",
+            "same-content-hash",
+            subword_vec.clone(),
+        );
+        cache.put_embedding_for(
+            "local:onnx:model-v1-tok-v1",
+            3,
+            "skill-1",
+            "same-content-hash",
+            model_v1_vec.clone(),
+        );
+        cache.put_embedding_for(
+            "local:onnx:model-v1-tok-v2",
+            3,
+            "skill-1",
+            "same-content-hash",
+            model_v2_vec.clone(),
+        );
+        cache.put_embedding_for(
+            "local:onnx:model-v1-tok-v1",
+            4,
+            "skill-1",
+            "same-content-hash",
+            wide_vec.clone(),
+        );
+        // Wrong-width insertion is rejected.
+        cache.put_embedding_for(
+            "api:deadbeef",
+            3,
+            "skill-1",
+            "same-content-hash",
+            vec![1.0, 0.0],
+        );
+
+        assert_eq!(
+            cache.get_embedding_for(
+                "subword:fnv1a:char3-4:word1-2:v1",
+                3,
+                "skill-1",
+                "same-content-hash",
+            ),
+            Some(subword_vec)
+        );
+        assert_eq!(
+            cache.get_embedding_for(
+                "local:onnx:model-v1-tok-v1",
+                3,
+                "skill-1",
+                "same-content-hash",
+            ),
+            Some(model_v1_vec)
+        );
+        assert_eq!(
+            cache.get_embedding_for(
+                "local:onnx:model-v1-tok-v2",
+                3,
+                "skill-1",
+                "same-content-hash",
+            ),
+            Some(model_v2_vec)
+        );
+        assert_eq!(
+            cache.get_embedding_for(
+                "local:onnx:model-v1-tok-v1",
+                4,
+                "skill-1",
+                "same-content-hash",
+            ),
+            Some(wide_vec)
+        );
+        assert!(
+            cache
+                .get_embedding_for(
+                    "local:onnx:model-v2-tok-v2",
+                    3,
+                    "skill-1",
+                    "same-content-hash"
+                )
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_embedding_for("api:deadbeef", 3, "skill-1", "same-content-hash")
+                .is_none()
+        );
     }
 
     #[test]

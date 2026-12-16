@@ -857,12 +857,7 @@ fn embedding_outage_preserves_lexical_search_and_recovers_on_retry() -> Result<(
 #[test]
 fn subword_backend_reindexes_legacy_vectors_in_its_own_space() -> Result<()> {
     let mut fixture = setup_search_fixture("search_subword_identity")?;
-    let configured = fixture.run_ms(&[
-        "--robot",
-        "config",
-        "search.embedding_backend",
-        "subword",
-    ]);
+    let configured = fixture.run_ms(&["--robot", "config", "search.embedding_backend", "subword"]);
     fixture.assert_success(&configured, "select explicit subword retrieval");
 
     // Old releases labeled subword vectors as local model output. Retain one
@@ -883,16 +878,13 @@ fn subword_backend_reindexes_legacy_vectors_in_its_own_space() -> Result<()> {
     fixture.assert_success(&before, "ignore incompatible stored vectors");
     assert_eq!(before.json()["count"], 0);
 
-    let embedded = fixture.run_ms(&[
-        "--robot",
-        "embed",
-        "refactoring rust modules",
-        "--full",
-    ]);
+    let embedded = fixture.run_ms(&["--robot", "embed", "refactoring rust modules", "--full"]);
     fixture.assert_success(&embedded, "explicit subword embedding");
     let embedded = embedded.json();
     assert_eq!(embedded["backend"], "subword");
-    let identity = embedded["identity"].as_str().expect("vector space identity");
+    let identity = embedded["identity"]
+        .as_str()
+        .expect("vector space identity");
     assert!(identity.starts_with("subword:"));
     assert_eq!(embedded["dimensions"], 384);
     assert_eq!(embedded["embedding"].as_array().unwrap().len(), 384);
@@ -928,12 +920,7 @@ fn subword_backend_reindexes_legacy_vectors_in_its_own_space() -> Result<()> {
 #[test]
 fn unavailable_local_models_do_not_fabricate_embedding_success() -> Result<()> {
     let mut fixture = setup_search_fixture("search_local_unavailable")?;
-    let configured = fixture.run_ms(&[
-        "--robot",
-        "config",
-        "search.embedding_backend",
-        "local",
-    ]);
+    let configured = fixture.run_ms(&["--robot", "config", "search.embedding_backend", "local"]);
     fixture.assert_success(&configured, "select local model inference");
     for args in [
         vec!["--robot", "embed", "zebradrive"],
@@ -944,9 +931,21 @@ fn unavailable_local_models_do_not_fabricate_embedding_success() -> Result<()> {
             "--search-type",
             "semantic",
         ],
+        vec![
+            "--robot",
+            "search",
+            "zebradrive",
+            "--search-type",
+            "semantic",
+            "--limit",
+            "0",
+        ],
     ] {
         let output = fixture.run_ms(&args);
-        assert!(!output.success, "{args:?} must report unavailable inference");
+        assert!(
+            !output.success,
+            "{args:?} must report unavailable inference"
+        );
         let json = output.json();
         assert_eq!(json["status"], "error");
         let message = json["message"].as_str().expect("error message");
@@ -954,14 +953,235 @@ fn unavailable_local_models_do_not_fabricate_embedding_success() -> Result<()> {
         assert!(message.contains("subword"));
     }
 
+    let hybrid_plain = fixture.run_ms(&["--robot", "search", "zebradrive"]);
+    fixture.assert_success(&hybrid_plain, "plain hybrid lexical fallback");
+    let plain_json = hybrid_plain.json();
+    assert_eq!(plain_json["search_type"], "bm25");
+    assert_eq!(plain_json["fallback"]["requested_mode"], "hybrid");
+    assert_eq!(plain_json["fallback"]["requested_backend"], "local");
+    assert!(
+        plain_json["fallback"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("No model was loaded")
+    );
+
     let hybrid = fixture.run_ms(&["--robot", "search", "zebradrive", "--explain"]);
     fixture.assert_success(&hybrid, "explicitly labeled lexical fallback");
-    assert_eq!(hybrid.json()["search_type"], "bm25");
-    assert_eq!(hybrid.json()["results"][0]["id"], "alpha-search");
+    let hybrid_json = hybrid.json();
+    assert_eq!(hybrid_json["search_type"], "bm25");
+    assert_eq!(hybrid_json["results"][0]["id"], "alpha-search");
+    assert!(hybrid_json.get("embedding").is_none());
+    assert_eq!(hybrid_json["fallback"]["requested_backend"], "local");
 
     let indexed = fixture.run_ms(&["--robot", "index"]);
     fixture.assert_success(&indexed, "lexical index without a model");
-    assert!(indexed.json()["embeddings"]["backend"].is_null());
-    assert_eq!(indexed.json()["embeddings"]["written"], 0);
+    let indexed_json = indexed.json();
+    assert!(indexed_json["embeddings"]["backend"].is_null());
+    assert_eq!(indexed_json["embeddings"]["written"], 0);
+    assert_eq!(indexed_json["embeddings"]["status"], "unavailable");
+    assert_eq!(indexed_json["embeddings"]["requested_backend"], "local");
+    assert!(indexed_json["embeddings"]["error_code"].is_string());
+
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for skill in db.list_skills(100, 0)? {
+        if let Some(record) = db.get_embedding(&skill.id)? {
+            assert!(
+                !record.embedder_type.starts_with("local"),
+                "no vector may be cached as local model output: {}",
+                record.embedder_type
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_or_incompatible_local_model_via_config_and_cli_makes_no_network_fetch() -> Result<()> {
+    use httpmock::prelude::*;
+
+    let mut fixture = setup_search_fixture("search_local_missing_incompatible")?;
+    let server = MockServer::start();
+    let model_mock = server.mock(|when, then| {
+        when.path("/model.onnx");
+        then.status(200).body("unexpected-network-fetch");
+    });
+    let tok_mock = server.mock(|when, then| {
+        when.path("/tokenizer.json");
+        then.status(200).body("unexpected-network-fetch");
+    });
+
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/embeddings");
+    let missing_model = fixture.ms_root.join("missing-model.onnx");
+    let bad_tokenizer = fixture.ms_root.join("bad-tokenizer.json");
+    std::fs::write(&bad_tokenizer, "{not-valid-json")?;
+    let model_url = server.url("/model.onnx");
+    let tok_url = server.url("/tokenizer.json");
+
+    // 1. CLI overrides requesting missing, external-weights, corrupt, or URL models.
+    for (label, model_arg, tok_arg) in [
+        (
+            "missing file via CLI",
+            missing_model.to_string_lossy().into_owned(),
+            assets.join("tokenizer.json").to_string_lossy().into_owned(),
+        ),
+        (
+            "external-weights ONNX via CLI",
+            assets.join("external.onnx").to_string_lossy().into_owned(),
+            assets.join("tokenizer.json").to_string_lossy().into_owned(),
+        ),
+        (
+            "invalid tokenizer via CLI",
+            assets.join("model.onnx").to_string_lossy().into_owned(),
+            bad_tokenizer.to_string_lossy().into_owned(),
+        ),
+        (
+            "URL model/tokenizer via CLI",
+            model_url.clone(),
+            tok_url.clone(),
+        ),
+    ] {
+        let output = fixture.run_ms(&[
+            "--robot",
+            "embed",
+            "zebradrive",
+            "--backend",
+            "local",
+            "--model-path",
+            &model_arg,
+            "--tokenizer-path",
+            &tok_arg,
+            "--dimensions",
+            "3",
+            "--max-tokens",
+            "8",
+        ]);
+        assert!(!output.success, "{label} must fail cleanly");
+        let json = output.json();
+        assert_eq!(json["status"], "error", "{label}: {json}");
+        let msg = json["message"].as_str().unwrap_or("");
+        assert!(msg.contains("No model was loaded"), "{label}: {msg}");
+    }
+
+    // 2. Config requesting missing/URL/incompatible models.
+    let base_config = std::fs::read_to_string(&fixture.config_path)?;
+    for (label, model_cfg, tok_cfg) in [
+        (
+            "missing model in config",
+            missing_model.to_string_lossy().into_owned(),
+            assets.join("tokenizer.json").to_string_lossy().into_owned(),
+        ),
+        ("URL model in config", model_url, tok_url),
+        (
+            "external weights in config",
+            assets.join("external.onnx").to_string_lossy().into_owned(),
+            assets.join("tokenizer.json").to_string_lossy().into_owned(),
+        ),
+    ] {
+        let mut config: toml::Table = base_config.parse().expect("parse base config");
+        let search = config["search"].as_table_mut().expect("search table");
+        search.insert("embedding_backend".into(), "local".into());
+        search.insert("embedding_dims".into(), 3_i64.into());
+        search.insert("model_path".into(), model_cfg.into());
+        search.insert("tokenizer_path".into(), tok_cfg.into());
+        search.insert("local_max_tokens".into(), 8_i64.into());
+        std::fs::write(&fixture.config_path, config.to_string())?;
+
+        let semantic = fixture.run_ms(&[
+            "--robot",
+            "search",
+            "zebradrive",
+            "--search-type",
+            "semantic",
+        ]);
+        assert!(!semantic.success, "{label}: semantic search must fail");
+        assert_eq!(semantic.json()["status"], "error");
+
+        let hybrid = fixture.run_ms(&["--robot", "search", "zebradrive", "--explain"]);
+        fixture.assert_success(&hybrid, label);
+        let hybrid_json = hybrid.json();
+        assert_eq!(hybrid_json["search_type"], "bm25", "{label}: {hybrid_json}");
+        assert_eq!(hybrid_json["fallback"]["requested_backend"], "local");
+        assert!(hybrid_json.get("embedding").is_none());
+
+        let indexed = fixture.run_ms(&["--robot", "index"]);
+        fixture.assert_success(&indexed, label);
+        let indexed_json = indexed.json();
+        assert!(indexed_json["embeddings"]["backend"].is_null());
+        assert_eq!(indexed_json["embeddings"]["written"], 0);
+        assert_eq!(indexed_json["embeddings"]["status"], "unavailable");
+    }
+
+    // Zero implicit network requests must have occurred across every CLI/config attempt.
+    model_mock.assert_calls(0);
+    tok_mock.assert_calls(0);
+
+    // No lexical/stale entry may have been written under a local model identity.
+    let db = Database::open(fixture.ms_root.join("ms.db"))?;
+    for skill in db.list_skills(100, 0)? {
+        if let Some(record) = db.get_embedding(&skill.id)? {
+            assert!(
+                !record.embedder_type.starts_with("local"),
+                "unexpected local embedding row for {}: {}",
+                skill.id,
+                record.embedder_type
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prune_similarity_does_not_mix_incompatible_vector_spaces() -> Result<()> {
+    let mut fixture = setup_search_fixture("prune_vector_space_isolation")?;
+    let unit = {
+        let mut v = vec![0.0f32; 384];
+        v[0] = 1.0;
+        v
+    };
+    {
+        let db = Database::open(fixture.ms_root.join("ms.db"))?;
+        // Place identical 384-d vectors into two different vector spaces (`hash` vs `subword`).
+        let mut alpha = db.get_embedding("alpha-search")?.unwrap();
+        alpha.embedding = unit.clone();
+        alpha.embedder_type = "hash".into();
+        db.upsert_embedding(&alpha)?;
+
+        let mut beta = db.get_embedding("beta-search")?.unwrap();
+        beta.embedding = unit;
+        beta.embedder_type = "subword:fnv1a:char3-4:word1-2:v1".into();
+        db.upsert_embedding(&beta)?;
+
+        db.delete_embedding("gamma-search")?;
+    }
+
+    // Under default `hash`, only one `hash` vector exists so no cross-space pair is emitted.
+    let analysis = fixture.run_ms(&["--robot", "prune", "analyze", "--similarity", "0.99"]);
+    fixture.assert_success(&analysis, "prune analyze under hash");
+    let pairs = analysis.json()["candidates"]["high_similarity"]
+        .as_array()
+        .expect("high_similarity array")
+        .clone();
+    assert!(
+        pairs.is_empty(),
+        "prune must not compare vectors across different backend identities: {pairs:?}"
+    );
+
+    // Under unavailable `local` backend, stale `hash`/`subword` vectors are never used.
+    let cfg = fixture.run_ms(&["--robot", "config", "search.embedding_backend", "local"]);
+    fixture.assert_success(&cfg, "select unavailable local backend");
+    let analysis_local = fixture.run_ms(&["--robot", "prune", "analyze", "--similarity", "0.0"]);
+    fixture.assert_success(
+        &analysis_local,
+        "prune analyze with unavailable local backend",
+    );
+    let pairs_local = analysis_local.json()["candidates"]["high_similarity"]
+        .as_array()
+        .expect("high_similarity array")
+        .clone();
+    assert!(
+        pairs_local.is_empty(),
+        "prune must not reuse stale vectors when local backend is unavailable: {pairs_local:?}"
+    );
     Ok(())
 }

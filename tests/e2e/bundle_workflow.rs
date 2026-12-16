@@ -677,12 +677,15 @@ fn assert_no_task_kit_publication(
     ] {
         assert!(!archive.join("skills/by-id").join(id).exists());
     }
-    let db = rusqlite::Connection::open(consumer.ms_root.join("ms.db"))?;
-    let count: i64 = db.query_row(
-        "SELECT COUNT(*) FROM skills WHERE id IN ('task-source', 'task-base', 'task-conditional', 'task-unrelated')",
-        [],
-        |row| row.get(0),
-    )?;
+    let db = rusqlite::Connection::open(consumer.ms_root.join("ms.db"))
+        .expect("open consumer sqlite database");
+    let count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM skills WHERE id IN ('task-source', 'task-base', 'task-conditional', 'task-unrelated')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count task-kit skills");
     assert_eq!(
         count, 0,
         "failed preflight published indexed task-kit sources"

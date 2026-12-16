@@ -1396,25 +1396,29 @@ fn analyze_similarity(
     name_map: &HashMap<String, String>,
     args: &AnalyzeArgs,
 ) -> Result<Vec<SimilarityCandidate>> {
+    let crate::search::EmbedderOutcome::Ready(embedder) =
+        crate::search::EmbedderOutcome::resolve(&ctx.config.search)
+    else {
+        return Ok(Vec::new());
+    };
     let embeddings: Vec<_> = ctx
         .db
-        .get_all_embeddings()?
+        .get_embeddings_for(embedder.identity(), embedder.dims())?
         .into_iter()
         .filter(|(id, _)| name_map.contains_key(id))
         .collect();
     if embeddings.len() < 2 {
         return Ok(Vec::new());
     }
-    let dims = embeddings[0].1.len();
-    let mut index = VectorIndex::new(dims);
+    let mut index = VectorIndex::for_embedder(embedder.as_ref());
     for (id, embedding) in &embeddings {
-        index.insert(id.clone(), embedding.clone());
+        index.insert_for(embedder.identity(), id.clone(), embedding.clone());
     }
 
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut pairs = Vec::new();
     for (id, embedding) in &embeddings {
-        let matches = index.search(embedding, args.per_skill + 1);
+        let matches = index.search_for(embedder.identity(), embedding, args.per_skill + 1);
         for (other_id, score) in matches {
             if other_id == *id {
                 continue;
