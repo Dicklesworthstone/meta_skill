@@ -14,7 +14,7 @@
 //!
 //! See [`sanitize_mcp_output`] and [`validate_mcp_json`] for details.
 
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc,
@@ -802,6 +802,20 @@ fn define_tools() -> Vec<Tool> {
                     "max_lines": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 400 }
                 },
                 "required": ["skill", "path"]
+            }),
+        },
+        Tool {
+            name: "list_files".to_string(),
+            description: "List companion-file metadata without reading file contents. Use offset/limit for large skill packages.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill": { "type": "string", "description": "Skill ID, name, or alias" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 }
+                },
+                "required": ["skill"]
             }),
         },
         Tool {
@@ -2084,6 +2098,7 @@ fn handle_tools_call(
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
         "read_file" => handle_tool_read_file(ctx, &arguments),
+        "list_files" => handle_tool_list_files(ctx, &arguments),
         "version_history" => handle_tool_version_history(ctx, &arguments),
         "coverage" => handle_tool_coverage(ctx, &arguments),
         "cross_project" => handle_tool_cross_project(ctx, &arguments),
@@ -3019,6 +3034,8 @@ fn handle_tool_version_diff(ctx: &AppContext, args: &Value) -> Result<ToolResult
 const MAX_COMPANION_READ_BYTES: u64 = 1024 * 1024;
 const DEFAULT_COMPANION_READ_LINES: usize = 400;
 const MAX_COMPANION_READ_LINES: usize = 10_000;
+const DEFAULT_COMPANION_LIST_LIMIT: usize = 200;
+const MAX_COMPANION_LIST_LIMIT: usize = 500;
 
 #[derive(Debug, Default)]
 struct CompanionManifest {
@@ -3026,6 +3043,16 @@ struct CompanionManifest {
     files: Vec<String>,
     references: Vec<String>,
     scripts: Vec<String>,
+    entries: Vec<CompanionManifestEntry>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompanionManifestEntry {
+    path: String,
+    kind: &'static str,
+    size_bytes: u64,
+    executable: bool,
 }
 
 fn is_script_path(path: &str) -> bool {
@@ -3062,6 +3089,7 @@ fn companion_manifest(origin: Option<&(String, String)>) -> CompanionManifest {
     let Ok(root) = skill_dir.canonicalize() else {
         return CompanionManifest {
             skill_dir: Some(skill_dir.display().to_string()),
+            warnings: vec!["skill directory could not be canonicalized".to_string()],
             ..Default::default()
         };
     };
@@ -3095,6 +3123,38 @@ fn companion_manifest(origin: Option<&(String, String)>) -> CompanionManifest {
             continue;
         }
         let relative = relative.to_string_lossy().replace('\\', "/");
+        let kind = if relative.starts_with("references/") {
+            "reference"
+        } else if relative.starts_with("scripts/")
+            || (!relative.contains('/') && is_script_path(&relative))
+        {
+            "script"
+        } else if relative.starts_with("tests/") {
+            "test"
+        } else if relative.starts_with("assets/") {
+            "asset"
+        } else {
+            "companion"
+        };
+        let Ok(metadata) = entry.metadata() else {
+            manifest
+                .warnings
+                .push(format!("could not read metadata for {relative}"));
+            continue;
+        };
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        manifest.entries.push(CompanionManifestEntry {
+            path: relative.clone(),
+            kind,
+            size_bytes: metadata.len(),
+            executable,
+        });
         manifest.files.push(relative.clone());
         if relative.starts_with("references/") {
             manifest.references.push(relative);
@@ -3108,6 +3168,9 @@ fn companion_manifest(origin: Option<&(String, String)>) -> CompanionManifest {
     manifest.references.sort();
     manifest.scripts.sort();
     manifest
+        .entries
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    manifest
 }
 
 fn add_companion_manifest(output: &mut Value, origin: Option<&(String, String)>) {
@@ -3116,6 +3179,51 @@ fn add_companion_manifest(output: &mut Value, origin: Option<&(String, String)>)
     output["files"] = serde_json::json!(manifest.files);
     output["references"] = serde_json::json!(manifest.references);
     output["scripts"] = serde_json::json!(manifest.scripts);
+    output["companion_manifest"] = serde_json::json!(manifest.entries);
+    output["companion_warnings"] = serde_json::json!(manifest.warnings);
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListFilesToolArgs {
+    skill: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+fn handle_tool_list_files(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: ListFilesToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid list_files parameters: {err}"))
+    })?;
+    let skill = resolve_skill(ctx, &args.skill)?;
+    let origin = ctx.db.get_skill_origin(&skill.id)?;
+    let manifest = companion_manifest(origin.as_ref());
+    let offset = args.offset.unwrap_or(0);
+    let limit = args.limit.unwrap_or(DEFAULT_COMPANION_LIST_LIMIT);
+    if limit == 0 || limit > MAX_COMPANION_LIST_LIMIT {
+        return Err(MsError::ValidationFailed(format!(
+            "limit must be 1..={MAX_COMPANION_LIST_LIMIT}"
+        )));
+    }
+    let total = manifest.entries.len();
+    let files = manifest
+        .entries
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let next_offset = (offset + files.len() < total).then_some(offset + files.len());
+    let output = serde_json::json!({
+        "skill": skill.id,
+        "skill_dir": manifest.skill_dir,
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "next_offset": next_offset,
+        "files": files,
+        "warnings": manifest.warnings,
+    });
+    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
 
 fn resolve_skill(ctx: &AppContext, skill_id: &str) -> Result<crate::storage::SkillRecord> {
@@ -3196,19 +3304,31 @@ fn handle_tool_read_file(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     }
     let (skill_dir, target) = resolve_companion_path(ctx, skill_id, relative_path)?;
     let file = std::fs::File::open(&target)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_COMPANION_READ_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_COMPANION_READ_BYTES {
-        return Err(MsError::ValidationFailed(
-            "companion file exceeds the 1 MiB read limit".to_string(),
-        ));
+    let mut reader = BufReader::new(file);
+    let start = start_line as usize;
+    let wanted = max_lines as usize;
+    let mut line = String::new();
+    let mut line_number = 0usize;
+    let mut lines = Vec::with_capacity(wanted);
+    let mut output_bytes = 0usize;
+    let mut truncated = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        if line_number < start {
+            continue;
+        }
+        if lines.len() >= wanted || output_bytes + line.len() > MAX_COMPANION_READ_BYTES as usize {
+            truncated = true;
+            break;
+        }
+        output_bytes += line.len();
+        lines.push(line.trim_end_matches(['\r', '\n']).to_string());
     }
-    let text = String::from_utf8(bytes)
-        .map_err(|_| MsError::ValidationFailed("companion file must be valid UTF-8".to_string()))?;
-    let start = start_line as usize - 1;
-    let lines: Vec<&str> = text.lines().skip(start).take(max_lines as usize).collect();
-    let total_lines = text.lines().count();
     let output = serde_json::json!({
         "skill": skill_id,
         "skill_dir": skill_dir,
@@ -3216,7 +3336,7 @@ fn handle_tool_read_file(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         "start_line": start_line,
         "line_count": lines.len(),
         "content": lines.join("\n"),
-        "truncated": start + lines.len() < total_lines,
+        "truncated": truncated,
     });
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }

@@ -176,9 +176,11 @@ Both `show` and `load` return `origin_path` (the indexed source `SKILL.md` file)
 visible companion files. The manifest separates `references` and `scripts` but
 also includes root-level script probes and other non-`SKILL.md` files. It omits
 hidden files and `.git`/`node_modules` trees. After searching, pass the result's
-ID to either tool and call `read_file` only for the reference or script you need;
-`read_file` supports bounded `start_line`/`max_lines` slices and never inlines the
-whole resource bundle into `load`.
+ID to either tool and call `list_files` when a package is large; it returns paginated
+metadata without reading file contents. Call `read_file` only for the reference or
+script you need. `read_file` streams bounded `start_line`/`max_lines` slices, so a
+large companion remains discoverable and can be read incrementally instead of being
+inlined into `load`.
 The skill ID need not match the directory name. Both fields are `null` when no
 filesystem origin was recorded, such as for some imported or bundled skills.
 These are recorded paths, not a guarantee that the files still exist; report a

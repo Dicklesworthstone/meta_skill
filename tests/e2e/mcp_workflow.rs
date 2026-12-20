@@ -5213,6 +5213,10 @@ fn test_mcp_companion_manifest_read_file_and_path_policy() -> Result<()> {
         "prototype line 1\nline 2\n",
     )?;
     std::fs::write(package.join("references/nested/seat.md"), "seat")?;
+    std::fs::write(
+        package.join("references/large.md"),
+        "large line\n".repeat(120_000),
+    )?;
     std::fs::write(package.join("scripts/run.sh"), "#!/bin/sh\necho ok\n")?;
     std::fs::write(package.join("probe.js"), "console.log('probe')\n")?;
     let output = fixture.run_ms(&["--robot", "index", "--force"]);
@@ -5235,7 +5239,7 @@ fn test_mcp_companion_manifest_read_file_and_path_policy() -> Result<()> {
                 .unwrap()
                 .ends_with("rust-error-handling")
         );
-        assert_eq!(result["references"].as_array().unwrap().len(), 2);
+        assert_eq!(result["references"].as_array().unwrap().len(), 3);
         assert_eq!(result["scripts"].as_array().unwrap().len(), 2);
         assert!(
             result["files"]
@@ -5247,12 +5251,31 @@ fn test_mcp_companion_manifest_read_file_and_path_policy() -> Result<()> {
     }
 
     let response = client.call_tool(
+        "list_files",
+        json!({"skill": "rust-error-handling", "limit": 1}),
+    )?;
+    assert!(!response.tool_is_error());
+    let listing: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(listing["total"], 5);
+    assert_eq!(listing["files"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["next_offset"], 1);
+    assert!(listing["files"][0]["size_bytes"].as_u64().unwrap() > 0);
+
+    let response = client.call_tool(
         "read_file",
         json!({"skill": "rust-error-handling", "path": "references/prototype.md", "start_line": 2, "max_lines": 1}),
     )?;
     assert!(!response.tool_is_error());
     let content: Value = serde_json::from_str(response.tool_text().unwrap())?;
     assert_eq!(content["content"], "line 2");
+
+    let response = client.call_tool(
+        "read_file",
+        json!({"skill": "rust-error-handling", "path": "references/large.md", "start_line": 120_000, "max_lines": 1}),
+    )?;
+    assert!(!response.tool_is_error());
+    let content: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(content["content"], "large line");
 
     for path in ["../../.ssh/id_rsa", "/etc/hosts", "references/../SKILL.md"] {
         let response = client.call_tool(
