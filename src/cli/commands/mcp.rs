@@ -14,7 +14,8 @@
 //!
 //! See [`sanitize_mcp_output`] and [`validate_mcp_json`] for details.
 
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -33,6 +34,7 @@ use crate::core::spec_lens::parse_markdown;
 use crate::error::{MsError, Result};
 use crate::lint::rules::all_rules;
 use crate::lint::{ValidationConfig, ValidationEngine};
+use walkdir::WalkDir;
 
 #[path = "mcp_http.rs"]
 mod http_transport;
@@ -761,7 +763,11 @@ fn define_tools() -> Vec<Tool> {
         },
         Tool {
             name: "show".to_string(),
-            description: "Show detailed information about a specific skill".to_string(),
+            description: concat!(
+                "Show detailed information about a specific skill. ",
+                "Returns a compact companion manifest; use read_file for bounded reads."
+            )
+            .to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -774,6 +780,40 @@ fn define_tools() -> Vec<Tool> {
                         "description": "Show full skill content",
                         "default": false
                     }
+                },
+                "required": ["skill"]
+            }),
+        },
+        Tool {
+            name: "read_file".to_string(),
+            description: concat!(
+                "Read a bounded UTF-8 companion file from an indexed skill. ",
+                "The path is relative to skill_dir; absolute paths, traversal, and ",
+                "symlink escapes are rejected. Use the manifest from show/load first."
+            )
+            .to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill": { "type": "string", "description": "Skill ID, name, or alias" },
+                    "path": { "type": "string", "description": "Relative file path inside the skill directory" },
+                    "start_line": { "type": "integer", "minimum": 1, "default": 1 },
+                    "max_lines": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 400 }
+                },
+                "required": ["skill", "path"]
+            }),
+        },
+        Tool {
+            name: "list_files".to_string(),
+            description: "List companion-file metadata without reading file contents. Use offset/limit for large skill packages.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "skill": { "type": "string", "description": "Skill ID, name, or alias" },
+                    "offset": { "type": "integer", "minimum": 0, "default": 0 },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 200 }
                 },
                 "required": ["skill"]
             }),
@@ -2057,6 +2097,8 @@ fn handle_tools_call(
         "evidence_impact" => handle_tool_evidence_impact(ctx, &arguments),
         "list" => handle_tool_list(ctx, &arguments),
         "show" => handle_tool_show(ctx, &arguments),
+        "read_file" => handle_tool_read_file(ctx, &arguments),
+        "list_files" => handle_tool_list_files(ctx, &arguments),
         "version_history" => handle_tool_version_history(ctx, &arguments),
         "coverage" => handle_tool_coverage(ctx, &arguments),
         "cross_project" => handle_tool_cross_project(ctx, &arguments),
@@ -2402,7 +2444,8 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         .ok_or_else(|| MsError::SkillNotFound(loaded.skill_id.clone()))?;
     let token_estimate = loaded.total_token_count();
     let dependencies = loaded.dependency_payloads();
-    let output = serde_json::json!({
+    let origin = ctx.db.get_skill_origin(&skill.id)?;
+    let mut output = serde_json::json!({
         "type": "skill",
         "cwd": working_dir.display().to_string(),
         "skill_id": loaded.skill_id,
@@ -2427,6 +2470,10 @@ fn handle_tool_load(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         "assets": loaded.disclosed.assets,
         "warnings": loaded.warnings,
     });
+
+    output["origin_path"] = serde_json::json!(origin.as_ref().map(|(path, _)| path));
+    output["origin_root"] = serde_json::json!(origin.as_ref().map(|(_, root)| root));
+    add_companion_manifest(&mut output, origin.as_ref());
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
@@ -2984,6 +3031,316 @@ fn handle_tool_version_diff(ctx: &AppContext, args: &Value) -> Result<ToolResult
     Ok(ToolResult::text(serde_json::to_string_pretty(&report)?))
 }
 
+const MAX_COMPANION_READ_BYTES: u64 = 1024 * 1024;
+const DEFAULT_COMPANION_READ_LINES: usize = 400;
+const MAX_COMPANION_READ_LINES: usize = 10_000;
+const DEFAULT_COMPANION_LIST_LIMIT: usize = 200;
+const MAX_COMPANION_LIST_LIMIT: usize = 500;
+
+#[derive(Debug, Default)]
+struct CompanionManifest {
+    skill_dir: Option<String>,
+    files: Vec<String>,
+    references: Vec<String>,
+    scripts: Vec<String>,
+    entries: Vec<CompanionManifestEntry>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CompanionManifestEntry {
+    path: String,
+    kind: &'static str,
+    size_bytes: u64,
+    executable: bool,
+}
+
+fn is_script_path(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some(
+            "sh" | "bash"
+                | "zsh"
+                | "py"
+                | "rb"
+                | "js"
+                | "mjs"
+                | "ts"
+                | "rs"
+                | "go"
+                | "pl"
+                | "php"
+                | "ps1"
+                | "bat"
+                | "cmd"
+        )
+    )
+}
+
+fn companion_manifest(origin: Option<&(String, String)>) -> CompanionManifest {
+    let Some((origin_path, _)) = origin else {
+        return CompanionManifest::default();
+    };
+    let Some(skill_dir) = Path::new(origin_path).parent() else {
+        return CompanionManifest::default();
+    };
+    let Ok(root) = skill_dir.canonicalize() else {
+        return CompanionManifest {
+            skill_dir: Some(skill_dir.display().to_string()),
+            warnings: vec!["skill directory could not be canonicalized".to_string()],
+            ..Default::default()
+        };
+    };
+
+    let mut manifest = CompanionManifest {
+        skill_dir: Some(root.display().to_string()),
+        ..Default::default()
+    };
+    let walker = WalkDir::new(&root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !name.starts_with('.') && !matches!(name.as_ref(), "node_modules" | ".git")
+        });
+    for entry in walker.filter_map(std::result::Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(relative) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        if relative == Path::new("SKILL.md")
+            || relative.components().any(|component| {
+                matches!(component, Component::Normal(name) if name.to_string_lossy().starts_with('.'))
+            })
+        {
+            continue;
+        }
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let kind = if relative.starts_with("references/") {
+            "reference"
+        } else if relative.starts_with("scripts/")
+            || (!relative.contains('/') && is_script_path(&relative))
+        {
+            "script"
+        } else if relative.starts_with("tests/") {
+            "test"
+        } else if relative.starts_with("assets/") {
+            "asset"
+        } else {
+            "companion"
+        };
+        let Ok(metadata) = entry.metadata() else {
+            manifest
+                .warnings
+                .push(format!("could not read metadata for {relative}"));
+            continue;
+        };
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            metadata.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        manifest.entries.push(CompanionManifestEntry {
+            path: relative.clone(),
+            kind,
+            size_bytes: metadata.len(),
+            executable,
+        });
+        manifest.files.push(relative.clone());
+        if relative.starts_with("references/") {
+            manifest.references.push(relative);
+        } else if relative.starts_with("scripts/")
+            || (!relative.contains('/') && is_script_path(&relative))
+        {
+            manifest.scripts.push(relative);
+        }
+    }
+    manifest.files.sort();
+    manifest.references.sort();
+    manifest.scripts.sort();
+    manifest
+        .entries
+        .sort_by(|left, right| left.path.cmp(&right.path));
+    manifest
+}
+
+fn add_companion_manifest(output: &mut Value, origin: Option<&(String, String)>) {
+    let manifest = companion_manifest(origin);
+    output["skill_dir"] = serde_json::json!(manifest.skill_dir);
+    output["files"] = serde_json::json!(manifest.files);
+    output["references"] = serde_json::json!(manifest.references);
+    output["scripts"] = serde_json::json!(manifest.scripts);
+    output["companion_manifest"] = serde_json::json!(manifest.entries);
+    output["companion_warnings"] = serde_json::json!(manifest.warnings);
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListFilesToolArgs {
+    skill: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+fn handle_tool_list_files(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let args: ListFilesToolArgs = serde_json::from_value(args.clone()).map_err(|err| {
+        MsError::ValidationFailed(format!("Invalid list_files parameters: {err}"))
+    })?;
+    let skill = resolve_skill(ctx, &args.skill)?;
+    let origin = ctx.db.get_skill_origin(&skill.id)?;
+    let manifest = companion_manifest(origin.as_ref());
+    let offset = args.offset.unwrap_or(0);
+    let limit = args.limit.unwrap_or(DEFAULT_COMPANION_LIST_LIMIT);
+    if limit == 0 || limit > MAX_COMPANION_LIST_LIMIT {
+        return Err(MsError::ValidationFailed(format!(
+            "limit must be 1..={MAX_COMPANION_LIST_LIMIT}"
+        )));
+    }
+    let total = manifest.entries.len();
+    let files = manifest
+        .entries
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect::<Vec<_>>();
+    let next_offset = (offset + files.len() < total).then_some(offset + files.len());
+    let output = serde_json::json!({
+        "skill": skill.id,
+        "skill_dir": manifest.skill_dir,
+        "offset": offset,
+        "limit": limit,
+        "total": total,
+        "next_offset": next_offset,
+        "files": files,
+        "warnings": manifest.warnings,
+    });
+    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
+fn resolve_skill(ctx: &AppContext, skill_id: &str) -> Result<crate::storage::SkillRecord> {
+    if let Some(skill) = ctx.db.get_skill(skill_id)? {
+        return Ok(skill);
+    }
+    if let Some(alias) = ctx.db.resolve_alias(skill_id)? {
+        return ctx
+            .db
+            .get_skill(&alias.canonical_id)?
+            .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()));
+    }
+    Err(MsError::SkillNotFound(skill_id.to_string()))
+}
+
+fn resolve_companion_path(
+    ctx: &AppContext,
+    skill_id: &str,
+    relative_path: &str,
+) -> Result<(String, PathBuf)> {
+    if relative_path.is_empty() || relative_path.contains('\\') {
+        return Err(MsError::ValidationFailed(
+            "path must be a non-empty relative path using '/' separators".to_string(),
+        ));
+    }
+    let relative = Path::new(relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return Err(MsError::ValidationFailed(
+            "path must stay relative to the indexed skill directory".to_string(),
+        ));
+    }
+    let skill = resolve_skill(ctx, skill_id)?;
+    let Some((origin_path, _)) = ctx.db.get_skill_origin(&skill.id)? else {
+        return Err(MsError::ValidationFailed(
+            "skill has no indexed filesystem origin".to_string(),
+        ));
+    };
+    let skill_dir = Path::new(&origin_path)
+        .parent()
+        .ok_or_else(|| MsError::ValidationFailed("skill origin has no parent directory".into()))?
+        .canonicalize()
+        .map_err(|error| {
+            MsError::ValidationFailed(format!("cannot resolve skill directory: {error}"))
+        })?;
+    let target = crate::security::path_policy::canonicalize_with_root(
+        &skill_dir.join(relative),
+        &skill_dir,
+    )?;
+    if !target.is_file() {
+        return Err(MsError::ValidationFailed(
+            "companion path is not a regular file".to_string(),
+        ));
+    }
+    Ok((skill_dir.display().to_string(), target))
+}
+
+fn handle_tool_read_file(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
+    let skill_id = args.get("skill").and_then(Value::as_str).ok_or_else(|| {
+        MsError::ValidationFailed("Missing required parameter: skill".to_string())
+    })?;
+    let relative_path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| MsError::ValidationFailed("Missing required parameter: path".to_string()))?;
+    let start_line = args.get("start_line").and_then(Value::as_u64).unwrap_or(1);
+    let max_lines = args
+        .get("max_lines")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_COMPANION_READ_LINES as u64);
+    if start_line == 0 || max_lines == 0 || max_lines > MAX_COMPANION_READ_LINES as u64 {
+        return Err(MsError::ValidationFailed(format!(
+            "start_line must be >= 1 and max_lines must be 1..={MAX_COMPANION_READ_LINES}"
+        )));
+    }
+    let (skill_dir, target) = resolve_companion_path(ctx, skill_id, relative_path)?;
+    let file = std::fs::File::open(&target)?;
+    let mut reader = BufReader::new(file);
+    let start = start_line as usize;
+    let wanted = max_lines as usize;
+    let mut line = String::new();
+    let mut line_number = 0usize;
+    let mut lines = Vec::with_capacity(wanted);
+    let mut output_bytes = 0usize;
+    let mut truncated = false;
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        if line_number < start {
+            continue;
+        }
+        if lines.len() >= wanted || output_bytes + line.len() > MAX_COMPANION_READ_BYTES as usize {
+            truncated = true;
+            break;
+        }
+        output_bytes += line.len();
+        lines.push(line.trim_end_matches(['\r', '\n']).to_string());
+    }
+    let output = serde_json::json!({
+        "skill": skill_id,
+        "skill_dir": skill_dir,
+        "path": relative_path,
+        "start_line": start_line,
+        "line_count": lines.len(),
+        "content": lines.join("\n"),
+        "truncated": truncated,
+    });
+    Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
+}
+
 fn handle_tool_show(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
     let skill_id = args.get("skill").and_then(|v| v.as_str()).ok_or_else(|| {
         MsError::ValidationFailed("Missing required parameter: skill".to_string())
@@ -2994,12 +3351,10 @@ fn handle_tool_show(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
-    let skill = ctx
-        .db
-        .get_skill(skill_id)?
-        .ok_or_else(|| MsError::SkillNotFound(skill_id.to_string()))?;
+    let skill = resolve_skill(ctx, skill_id)?;
+    let origin = ctx.db.get_skill_origin(&skill.id)?;
 
-    let output = if full {
+    let mut output = if full {
         serde_json::json!({
             "id": skill.id,
             "name": skill.name,
@@ -3017,6 +3372,10 @@ fn handle_tool_show(ctx: &AppContext, args: &Value) -> Result<ToolResult> {
             "layer": skill.source_layer,
         })
     };
+
+    output["origin_path"] = serde_json::json!(origin.as_ref().map(|(path, _)| path));
+    output["origin_root"] = serde_json::json!(origin.as_ref().map(|(_, root)| root));
+    add_companion_manifest(&mut output, origin.as_ref());
 
     Ok(ToolResult::text(serde_json::to_string_pretty(&output)?))
 }
