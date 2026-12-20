@@ -242,6 +242,31 @@ fn kind_for_directory(name: &str) -> Option<CompanionKind> {
     }
 }
 
+fn is_root_script_path(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str()),
+        Some(
+            "sh" | "bash"
+                | "zsh"
+                | "py"
+                | "rb"
+                | "js"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "rs"
+                | "go"
+                | "pl"
+                | "php"
+                | "ps1"
+                | "bat"
+                | "cmd"
+        )
+    )
+}
+
 fn validate_path(path: &Path, kind: CompanionKind) -> Result<&str> {
     let path = path
         .to_str()
@@ -256,8 +281,10 @@ fn validate_path(path: &Path, kind: CompanionKind) -> Result<&str> {
     let mut parts = path.split('/');
     let prefix = parts.next().unwrap_or_default();
     let tail: Vec<_> = parts.collect();
-    if kind_for_directory(prefix) != Some(kind)
-        || tail.is_empty()
+    let root_script =
+        kind == CompanionKind::Script && tail.is_empty() && is_root_script_path(prefix);
+    if (kind_for_directory(prefix) != Some(kind) && !root_script)
+        || (tail.is_empty() && !root_script)
         || tail
             .iter()
             .any(|part| part.is_empty() || *part == "." || *part == "..")
@@ -333,8 +360,12 @@ fn capture_directory(root: &Path) -> Result<AssetSnapshot> {
             .join("/");
         let portable_path = PathBuf::from(&portable);
         let prefix = portable.split('/').next().unwrap_or_default();
-        let kind =
-            kind_for_directory(prefix).ok_or_else(|| invalid("invalid companion directory"))?;
+        let kind = kind_for_directory(prefix)
+            .or_else(|| {
+                (portable.split('/').count() == 1 && is_root_script_path(&portable))
+                    .then_some(CompanionKind::Script)
+            })
+            .ok_or_else(|| invalid("invalid companion directory"))?;
         validate_path(&portable_path, kind)?;
         // Check again immediately before reading: discovery never trusts a link
         // merely because its parent was inside the package.
@@ -503,7 +534,10 @@ fn capture_packaged_entries(entries: &[(PathBuf, Vec<u8>)]) -> Result<(AssetSnap
     let mut discovered_entries = HashSet::new();
     for (path, bytes) in &files {
         let prefix = path.split('/').next().unwrap_or_default();
-        let Some(kind) = kind_for_directory(prefix) else {
+        let Some(kind) = kind_for_directory(prefix).or_else(|| {
+            (path.split('/').count() == 1 && is_root_script_path(path))
+                .then_some(CompanionKind::Script)
+        }) else {
             continue;
         };
         let nested = nested_packages
@@ -650,6 +684,25 @@ fn companion_paths(root: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let mut directories = Vec::new();
     let mut visited = HashSet::new();
     let mut entry_count = 0usize;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == "SKILL.md" || name_str.starts_with('.') || !is_root_script_path(name_str) {
+            continue;
+        }
+        walk_companions(
+            root,
+            &PathBuf::from(name),
+            0,
+            &mut visited,
+            &mut entry_count,
+            &mut files,
+            &mut directories,
+        )?;
+    }
     for name in ASSET_DIRECTORIES {
         let relative = PathBuf::from(name);
         match fs::symlink_metadata(root.join(&relative)) {
@@ -799,11 +852,13 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         fs::create_dir(directory.path().join("scripts")).unwrap();
         fs::write(directory.path().join("scripts/check.sh"), "echo captured\n").unwrap();
+        fs::write(directory.path().join("probe.js"), "console.log('probe')\n").unwrap();
         let snapshot = discover_in_directory(directory.path()).unwrap();
-        assert_eq!(snapshot.files.len(), 1);
-        assert_eq!(snapshot.files[0].path, PathBuf::from("scripts/check.sh"));
+        assert_eq!(snapshot.files.len(), 2);
+        assert_eq!(snapshot.files[0].path, PathBuf::from("probe.js"));
+        assert_eq!(snapshot.files[1].path, PathBuf::from("scripts/check.sh"));
         assert_eq!(
-            snapshot.files[0].content.as_deref(),
+            snapshot.files[1].content.as_deref(),
             Some("echo captured\n")
         );
         assert!(!directory.path().join("SKILL.md").exists());
