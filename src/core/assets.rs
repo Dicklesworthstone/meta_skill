@@ -348,6 +348,9 @@ fn capture_directory(root: &Path) -> Result<AssetSnapshot> {
     let mut snapshot = AssetSnapshot::default();
     let mut total = 0usize;
     for relative in paths {
+        if snapshot.files.len() >= MAX_ASSET_FILES {
+            break;
+        }
         let portable = relative
             .components()
             .map(|component| {
@@ -377,24 +380,29 @@ fn capture_directory(root: &Path) -> Result<AssetSnapshot> {
         }
         let file = File::open(&target)?;
         let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > MAX_ASSET_FILE_BYTES as u64 {
+        if !metadata.is_file() {
             return Err(invalid(format!(
                 "companion '{portable}' is not a bounded regular file"
             )));
+        }
+        // Companion snapshots are bounded archival payloads. A large optional
+        // asset should not make the whole skill unindexable: live MCP manifest
+        // discovery can still list it, while read_file applies its own bound.
+        if metadata.len() > MAX_ASSET_FILE_BYTES as u64 {
+            continue;
         }
         let mut bytes = Vec::new();
         file.take(MAX_ASSET_FILE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_ASSET_FILE_BYTES {
-            return Err(invalid(format!(
-                "companion '{portable}' exceeds the file size limit"
-            )));
+            continue;
         }
         total = total
             .checked_add(bytes.len())
             .ok_or_else(|| invalid("companion size overflow"))?;
         if total > MAX_ASSET_TOTAL_BYTES {
-            return Err(invalid("companion package exceeds the total size limit"));
+            total -= bytes.len();
+            continue;
         }
         let (encoding, content) = match std::str::from_utf8(&bytes) {
             Ok(text)
@@ -745,9 +753,6 @@ fn walk_companions(
     }
     let metadata = fs::metadata(&target)?;
     if metadata.is_file() {
-        if files.len() >= MAX_ASSET_FILES {
-            return Err(invalid("too many companion files"));
-        }
         files.push(relative.to_path_buf());
         return Ok(());
     }
@@ -1183,7 +1188,12 @@ mod tests {
             vec![b'x'; MAX_ASSET_FILE_BYTES + 1],
         )
         .unwrap();
-        assert!(discover(&dir.path().join("SKILL.md")).is_err());
+        assert!(
+            discover(&dir.path().join("SKILL.md"))
+                .unwrap()
+                .files
+                .is_empty()
+        );
         let content = "x".repeat(MAX_ASSET_FILE_BYTES);
         let file = CompanionFile {
             path: PathBuf::from("assets/0"),
@@ -1207,6 +1217,26 @@ mod tests {
             }
             .validate()
             .is_err()
+        );
+    }
+
+    #[test]
+    fn skips_companion_files_beyond_the_snapshot_file_limit() {
+        let dir = package();
+        fs::create_dir(dir.path().join("references")).unwrap();
+        for index in 0..=MAX_ASSET_FILES {
+            fs::write(
+                dir.path().join(format!("references/{index:04}.md")),
+                format!("reference {index}"),
+            )
+            .unwrap();
+        }
+        let snapshot = discover(&dir.path().join("SKILL.md")).unwrap();
+        assert_eq!(snapshot.files.len(), MAX_ASSET_FILES);
+        assert_eq!(snapshot.files[0].path, PathBuf::from("references/0000.md"));
+        assert_eq!(
+            snapshot.files.last().unwrap().path,
+            PathBuf::from("references/0511.md")
         );
     }
 
