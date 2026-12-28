@@ -5112,6 +5112,233 @@ fn test_mcp_list_show_tools() -> Result<()> {
 }
 
 #[test]
+fn test_mcp_source_paths_resolve_skill_resources() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_source_paths")?;
+    let sources = [
+        ("project", "rust-error-handling", "rust-package"),
+        ("global", "python-async", "python-package"),
+    ];
+    for (layer, id, directory) in sources {
+        let root = &fixture.skills_dirs[layer];
+        let package = root.join(directory);
+        std::fs::rename(root.join(id), &package)?;
+        std::fs::create_dir_all(package.join("references"))?;
+        std::fs::write(
+            package.join("references/guide.md"),
+            format!("Guide for {id}"),
+        )?;
+        let path = package.join("SKILL.md");
+        let mut body = std::fs::read_to_string(&path)?;
+        body.push_str("\nRead [the guide](references/guide.md).\n");
+        std::fs::write(path, body)?;
+    }
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "reindex renamed packages");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for (layer, id, directory) in sources {
+        let response = client.call_tool("search", json!({"query": id, "limit": 10}))?;
+        assert!(response.is_success());
+        let search: Value = serde_json::from_str(response.tool_text().expect("search JSON"))?;
+        assert!(
+            search["results"]
+                .as_array()
+                .expect("search results")
+                .iter()
+                .any(|hit| hit["id"] == id)
+        );
+
+        for (tool, options) in [
+            ("show", json!({})),
+            ("show", json!({"full": true})),
+            ("load", json!({})),
+            ("load", json!({"full": true})),
+            ("load", json!({"level": "overview"})),
+            ("load", json!({"pack": 1000})),
+            ("load", json!({"for_ntm": true})),
+        ] {
+            let mut args = options;
+            args["skill"] = json!(id);
+            let response = client.call_tool(tool, args.clone())?;
+            assert!(response.is_success(), "{tool} {args}");
+            let result: Value = serde_json::from_str(response.tool_text().expect("tool JSON"))?;
+            let path = std::path::Path::new(
+                result["origin_path"]
+                    .as_str()
+                    .expect("show/load must return the indexed SKILL.md source path"),
+            );
+            assert!(path.is_absolute());
+            assert_eq!(
+                path.canonicalize()?,
+                fixture.skills_dirs[layer]
+                    .join(directory)
+                    .join("SKILL.md")
+                    .canonicalize()?
+            );
+            let origin_root =
+                std::path::Path::new(result["origin_root"].as_str().expect("discovery root"));
+            assert!(origin_root.is_absolute());
+            assert_eq!(
+                origin_root.canonicalize()?,
+                fixture.skills_dirs[layer].canonicalize()?
+            );
+
+            // Consume only returned provenance and the source's relative link.
+            let body = std::fs::read_to_string(path)?;
+            let reference = body
+                .split("[the guide](")
+                .nth(1)
+                .expect("guide link")
+                .split(')')
+                .next()
+                .expect("relative target");
+            let guide =
+                std::fs::read_to_string(path.parent().expect("package directory").join(reference))?;
+            assert_eq!(guide, format!("Guide for {id}"));
+        }
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_companion_manifest_read_file_and_path_policy() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_companion_manifest")?;
+    let package = fixture.skills_dirs["project"].join("rust-error-handling");
+    std::fs::create_dir_all(package.join("references/nested"))?;
+    std::fs::create_dir_all(package.join("scripts"))?;
+    std::fs::write(
+        package.join("references/prototype.md"),
+        "prototype line 1\nline 2\n",
+    )?;
+    std::fs::write(package.join("references/nested/seat.md"), "seat")?;
+    std::fs::write(
+        package.join("references/large.md"),
+        "large line\n".repeat(120_000),
+    )?;
+    std::fs::write(package.join("scripts/run.sh"), "#!/bin/sh\necho ok\n")?;
+    std::fs::write(package.join("probe.js"), "console.log('probe')\n")?;
+    let output = fixture.run_ms(&["--robot", "index", "--force"]);
+    fixture.assert_success(&output, "reindex companion files");
+
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for tool in ["show", "load"] {
+        let args = if tool == "show" {
+            json!({"skill": "rust-error-handling", "full": false})
+        } else {
+            json!({"skill": "rust-error-handling", "level": "overview"})
+        };
+        let response = client.call_tool(tool, args)?;
+        assert!(response.is_success());
+        let result: Value = serde_json::from_str(response.tool_text().unwrap())?;
+        assert!(
+            result["skill_dir"]
+                .as_str()
+                .unwrap()
+                .ends_with("rust-error-handling")
+        );
+        assert_eq!(result["references"].as_array().unwrap().len(), 3);
+        assert_eq!(result["scripts"].as_array().unwrap().len(), 2);
+        assert!(
+            result["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "probe.js")
+        );
+    }
+
+    let response = client.call_tool(
+        "list_files",
+        json!({"skill": "rust-error-handling", "limit": 1}),
+    )?;
+    assert!(!response.tool_is_error());
+    let listing: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(listing["total"], 5);
+    assert_eq!(listing["files"].as_array().unwrap().len(), 1);
+    assert_eq!(listing["next_offset"], 1);
+    assert!(listing["files"][0]["size_bytes"].as_u64().unwrap() > 0);
+
+    let response = client.call_tool(
+        "read_file",
+        json!({"skill": "rust-error-handling", "path": "references/prototype.md", "start_line": 2, "max_lines": 1}),
+    )?;
+    assert!(!response.tool_is_error());
+    let content: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(content["content"], "line 2");
+
+    let response = client.call_tool(
+        "read_file",
+        json!({"skill": "rust-error-handling", "path": "references/large.md", "start_line": 120_000, "max_lines": 1}),
+    )?;
+    assert!(!response.tool_is_error());
+    let content: Value = serde_json::from_str(response.tool_text().unwrap())?;
+    assert_eq!(content["content"], "large line");
+
+    for path in ["../../.ssh/id_rsa", "/etc/hosts", "references/../SKILL.md"] {
+        let response = client.call_tool(
+            "read_file",
+            json!({"skill": "rust-error-handling", "path": path}),
+        )?;
+        assert!(response.tool_is_error(), "path must be rejected: {path}");
+    }
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc/hosts", package.join("references/outside.md"))?;
+        let response = client.call_tool(
+            "read_file",
+            json!({"skill": "rust-error-handling", "path": "references/outside.md"}),
+        )?;
+        assert!(response.tool_is_error(), "outside symlink must be rejected");
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
+fn test_mcp_unknown_and_stale_source_paths() -> Result<()> {
+    let mut fixture = setup_mcp_fixture("mcp_unknown_stale_origins")?;
+    // Model an imported/legacy record with no discovery provenance.
+    fixture.open_db();
+    fixture
+        .db
+        .as_ref()
+        .expect("fixture database")
+        .execute(
+            "DELETE FROM skill_origins WHERE skill_id = ?1",
+            ["rust-testing"],
+        )
+        .expect("remove fixture provenance");
+    let old_path = fixture.skills_dirs["global"]
+        .join("python-async/SKILL.md")
+        .canonicalize()?;
+    std::fs::rename(&old_path, old_path.with_extension("moved"))?;
+    let mut client = McpClient::spawn(&fixture, false)?;
+    client.initialize()?;
+    for tool in ["show", "load"] {
+        for full in [false, true] {
+            let response =
+                client.call_tool(tool, json!({"skill": "rust-testing", "full": full}))?;
+            assert!(response.is_success());
+            let result: Value = serde_json::from_str(response.tool_text().expect("tool JSON"))?;
+            assert_eq!(result.get("origin_path"), Some(&Value::Null));
+            assert_eq!(result.get("origin_root"), Some(&Value::Null));
+            let response =
+                client.call_tool(tool, json!({"skill": "python-async", "full": full}))?;
+            assert!(response.is_success());
+            let result: Value = serde_json::from_str(response.tool_text().expect("tool JSON"))?;
+            assert_eq!(result["origin_path"], json!(old_path));
+            assert!(!std::path::Path::new(result["origin_path"].as_str().unwrap()).exists());
+        }
+    }
+    client.kill();
+    Ok(())
+}
+
+#[test]
 fn test_mcp_config_tool_cannot_write() -> Result<()> {
     let mut fixture = setup_mcp_fixture("mcp_config_cannot_write")?;
     let config_before = std::fs::read(&fixture.config_path)?;
