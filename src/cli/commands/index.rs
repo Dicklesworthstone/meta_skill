@@ -849,6 +849,16 @@ fn index_human(
         );
     }
 
+    for collision in &pass.id_collisions {
+        println!(
+            "{} skill ID {} comes from two packages in one layer; indexed {}, not indexed {} (give one a different name)",
+            "!".yellow(),
+            collision.id,
+            collision.indexed,
+            collision.not_indexed
+        );
+    }
+
     if unresolved_sources > 0 {
         println!(
             "  {} unresolved source failure(s); run `ms doctor --check indexing` for paths and reasons",
@@ -929,6 +939,7 @@ fn index_robot(
         "status": if errors.is_empty() { "ok" } else { "partial" },
         "indexed": pass.indexed,
         "errors": errors,
+        "id_collisions": pass.id_collisions.iter().map(IdCollision::to_json).collect::<Vec<_>>(),
         "unresolved_source_failures": unresolved_sources,
         "elapsed_ms": elapsed.as_millis() as u64,
         "embeddings": embeddings_report,
@@ -952,7 +963,27 @@ struct IndexPassSummary {
     indexed: usize,
     embedded: usize,
     errors: Vec<(String, String)>,
+    id_collisions: Vec<IdCollision>,
     mutated_db: bool,
+}
+
+/// Two packages in one layer that produce the same skill ID. Neither layer
+/// shadows the other, so only `indexed` is stored; `not_indexed` is reported
+/// rather than dropped without a word.
+struct IdCollision {
+    id: String,
+    indexed: String,
+    not_indexed: String,
+}
+
+impl IdCollision {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id,
+            "indexed": self.indexed,
+            "not_indexed": self.not_indexed,
+        })
+    }
 }
 
 struct PreparedSkill<'a> {
@@ -981,7 +1012,11 @@ impl IndexCandidate<'_> {
 }
 
 enum PrepareOutcome<'a> {
-    Shadowed,
+    /// The stored owner of this ID outranks the candidate. `same_layer_owner`
+    /// names that owner when both are in one layer (an ID collision).
+    Shadowed {
+        same_layer_owner: Option<PathBuf>,
+    },
     Unchanged {
         embedded: bool,
         mutated_db: bool,
@@ -1001,6 +1036,7 @@ fn run_index_pass(
     let mut indexed = 0usize;
     let mut embedded = 0usize;
     let mut errors: Vec<(String, String)> = Vec::new();
+    let mut id_collisions: Vec<IdCollision> = Vec::new();
     let mut mutated_db = args.force;
     let mut mutated_search = false;
     let mut refresh_ids = Vec::new();
@@ -1057,16 +1093,31 @@ fn run_index_pass(
             if let Some(pb) = pb {
                 pb.inc(1);
             }
+            let keep_previous = !args.from_ru
+                && previous.rank(&ctx.config.layers) <= candidate.rank(&ctx.config.layers);
             if !args.from_ru
-                && previous.rank(&ctx.config.layers) <= candidate.rank(&ctx.config.layers)
+                && previous.rank(&ctx.config.layers).0 == candidate.rank(&ctx.config.layers).0
+                && previous.canonical_path != candidate.canonical_path
             {
+                let (kept, dropped) = if keep_previous {
+                    (previous.skill, candidate.skill)
+                } else {
+                    (candidate.skill, previous.skill)
+                };
+                id_collisions.push(IdCollision {
+                    id: id.clone(),
+                    indexed: kept.path.display().to_string(),
+                    not_indexed: dropped.path.display().to_string(),
+                });
+            }
+            if keep_previous {
                 continue;
             }
         }
         winners.insert(id, candidate);
     }
     let live_ids: HashSet<_> = winners.keys().cloned().collect();
-    for candidate in winners.into_values() {
+    for (skill_id, candidate) in winners {
         let skill = candidate.skill;
         if let Some(pb) = pb {
             pb.set_message(skill.path.display().to_string());
@@ -1081,7 +1132,14 @@ fn run_index_pass(
             &live_ids,
             &scanned_paths,
         ) {
-            Ok(PrepareOutcome::Shadowed) => {
+            Ok(PrepareOutcome::Shadowed { same_layer_owner }) => {
+                if let Some(owner) = same_layer_owner {
+                    id_collisions.push(IdCollision {
+                        id: skill_id.clone(),
+                        indexed: owner.display().to_string(),
+                        not_indexed: skill.path.display().to_string(),
+                    });
+                }
                 if let Some(pb) = pb {
                     pb.inc(1);
                 }
@@ -1240,6 +1298,7 @@ fn run_index_pass(
         indexed,
         embedded,
         errors,
+        id_collisions,
         mutated_db,
     })
 }
@@ -1538,7 +1597,9 @@ fn prepare_skill_file<'a>(
             let content = std::fs::read_to_string(&origin)?;
             let (prior, _) = read_skill_package(Path::new(&origin), &content)?;
             if prior.metadata.id == record.id {
-                return Ok(PrepareOutcome::Shadowed);
+                let same_layer_owner = (prior_rank.0 == candidate.rank(&ctx.config.layers).0)
+                    .then(|| PathBuf::from(&origin));
+                return Ok(PrepareOutcome::Shadowed { same_layer_owner });
             }
         }
     }

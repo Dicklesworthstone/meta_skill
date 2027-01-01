@@ -256,3 +256,79 @@ fn scoped_index_preserves_same_layer_owner_until_its_id_changes() -> Result<()> 
     assert!(show.stdout.contains("Othercontent"));
     Ok(())
 }
+
+/// Two packages in one layer whose titles give one skill ID: one is indexed
+/// and the other is reported in `id_collisions`, by a full and a scoped index.
+/// Packages with different IDs report nothing.
+#[test]
+fn same_layer_packages_with_one_id_are_reported_not_dropped_silently() -> Result<()> {
+    let mut fixture = E2EFixture::new("same_layer_id_collision_reported");
+    let init = fixture.init();
+    fixture.assert_success(&init, "init");
+    fixture.create_skill(
+        "token-expiration-manager-ops",
+        "# Token Expiration Manager — ops\n\n## Instructions\n\nFirstpackage.\n",
+    )?;
+    fixture.create_skill(
+        "token-manager-ops",
+        "# Token Expiration Manager Ops\n\n## Instructions\n\nSecondpackage.\n",
+    )?;
+
+    let indexed = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&indexed, "index colliding packages");
+    let json = indexed.json();
+    assert_eq!(json["indexed"], 1, "{json}");
+    let collisions = json["id_collisions"]
+        .as_array()
+        .expect("id_collisions array");
+    assert_eq!(collisions.len(), 1, "{json}");
+    assert_eq!(collisions[0]["id"], "token-expiration-manager-ops");
+    let kept = collisions[0]["indexed"].as_str().expect("indexed path");
+    let dropped = collisions[0]["not_indexed"]
+        .as_str()
+        .expect("not_indexed path");
+    assert!(
+        kept.ends_with("/token-expiration-manager-ops/SKILL.md"),
+        "{kept}"
+    );
+    assert!(
+        dropped.ends_with("/token-manager-ops/SKILL.md"),
+        "{dropped}"
+    );
+    let show = fixture.run_ms(&["--robot", "show", "--full", "token-expiration-manager-ops"]);
+    fixture.assert_success(&show, "read the indexed package");
+    assert!(show.stdout.contains("Firstpackage"));
+
+    let scoped = fixture.run_ms(&["--robot", "index", "./skills/token-manager-ops"]);
+    fixture.assert_success(&scoped, "scoped index of the package that was not indexed");
+    let json = scoped.json();
+    let collisions = json["id_collisions"]
+        .as_array()
+        .expect("id_collisions array");
+    assert_eq!(collisions.len(), 1, "{json}");
+    assert_eq!(collisions[0]["id"], "token-expiration-manager-ops");
+    let kept = collisions[0]["indexed"].as_str().expect("indexed path");
+    let dropped = collisions[0]["not_indexed"]
+        .as_str()
+        .expect("not_indexed path");
+    assert!(
+        kept.ends_with("/token-expiration-manager-ops/SKILL.md"),
+        "{kept}"
+    );
+    assert!(
+        dropped.ends_with("/token-manager-ops/SKILL.md"),
+        "{dropped}"
+    );
+
+    fixture.create_skill(
+        "token-manager-ops",
+        "# Token Manager Ops\n\n## Instructions\n\nSecondpackage.\n",
+    )?;
+    let distinct = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&distinct, "index packages with distinct IDs");
+    let json = distinct.json();
+    assert_eq!(json["status"], "ok", "{json}");
+    assert_eq!(json["indexed"], 2, "{json}");
+    assert_eq!(json["id_collisions"], serde_json::json!([]), "{json}");
+    Ok(())
+}
