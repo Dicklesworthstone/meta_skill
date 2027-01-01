@@ -540,6 +540,7 @@ fn run_load(ctx: &AppContext, args: &LoadArgs) -> Result<()> {
         mode: crate::core::disclosure::PackMode::Balanced,
         max_per_group: usize::MAX,
         contract: None,
+        group_cap_is_soft: false,
     };
     let mut result =
         manager.load_with_dependencies(&meta_skill, &budget, &condition_ctx, args.deps.into())?;

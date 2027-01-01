@@ -185,9 +185,11 @@ pub struct LoadArgs {
     #[arg(long)]
     pub contract_id: Option<String>,
 
-    /// Max slices per coverage group for individual skills or contracted meta-skills
-    #[arg(long, default_value = "2")]
-    pub max_per_group: usize,
+    /// Max slices per coverage group for individual skills or contracted meta-skills.
+    /// Without it, an individual skill's pack takes up to 2 per group first and
+    /// then fills the rest of the budget from any group
+    #[arg(long)]
+    pub max_per_group: Option<usize>,
 
     /// Alias for --level full
     #[arg(long)]
@@ -2062,8 +2064,9 @@ pub(super) fn load_meta_skill_in_dir(
     let budget = TokenBudget {
         tokens: args.pack.unwrap_or(meta_skill.recommended_context_tokens),
         mode: args.mode.into(),
-        max_per_group: args.max_per_group,
+        max_per_group: args.max_per_group.unwrap_or(DEFAULT_MAX_PER_GROUP),
         contract,
+        group_cap_is_soft: false,
     };
 
     let result =
@@ -2283,6 +2286,9 @@ fn output_robot_meta(
     Ok(())
 }
 
+/// Slices per coverage group when `--max-per-group` is not given.
+const DEFAULT_MAX_PER_GROUP: usize = 2;
+
 fn determine_disclosure_plan(
     disclosure_cfg: &crate::config::DisclosureConfig,
     args: &LoadArgs,
@@ -2293,7 +2299,8 @@ fn determine_disclosure_plan(
         return DisclosurePlan::Pack(TokenBudget {
             tokens,
             mode: args.mode.into(),
-            max_per_group: args.max_per_group,
+            max_per_group: args.max_per_group.unwrap_or(DEFAULT_MAX_PER_GROUP),
+            group_cap_is_soft: args.max_per_group.is_none(),
             contract,
         });
     }
@@ -2322,7 +2329,8 @@ fn determine_disclosure_plan(
         return DisclosurePlan::Pack(TokenBudget {
             tokens: disclosure_cfg.token_budget as usize,
             mode: args.mode.into(),
-            max_per_group: args.max_per_group,
+            max_per_group: args.max_per_group.unwrap_or(DEFAULT_MAX_PER_GROUP),
+            group_cap_is_soft: args.max_per_group.is_none(),
             contract,
         });
     }
@@ -3980,7 +3988,7 @@ mod tests {
             mode: CliPackMode::Balanced,
             contract: None,
             contract_id: None,
-            max_per_group: 2,
+            max_per_group: Some(2),
             full: false,
             complete: false,
             deps: DepsMode::Auto,

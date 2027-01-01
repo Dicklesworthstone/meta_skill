@@ -618,6 +618,7 @@ fn materialize_agent(
             mode: context.mode,
             max_per_group: context.max_per_group,
             contract: None,
+            group_cap_is_soft: false,
         };
         let result = manager.load(recipe, &budget, conditions)?;
         let actual: Vec<_> = result.slices.iter().map(slice_key).collect();
@@ -686,6 +687,7 @@ fn resolve_task_kit(
         mode: context.mode,
         max_per_group: context.max_per_group,
         contract: None,
+        group_cap_is_soft: false,
     };
     let result = manager.load(meta, &budget, conditions)?;
     let fits_agent = |index| {

@@ -344,7 +344,7 @@ fn test_load_args(step: &LoadSkillStep, skill_id: &str) -> Result<LoadArgs> {
         mode: Default::default(),
         contract: None,
         contract_id: None,
-        max_per_group: 2,
+        max_per_group: Some(2),
         full: false,
         complete: false,
         deps: Default::default(),

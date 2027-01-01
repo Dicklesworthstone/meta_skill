@@ -1504,7 +1504,7 @@ fn suggestion_load_args(
         mode: args.mode,
         contract: None,
         contract_id: None,
-        max_per_group: args.max_per_group,
+        max_per_group: Some(args.max_per_group),
         full: false,
         complete: false,
         deps: DepsMode::Auto,

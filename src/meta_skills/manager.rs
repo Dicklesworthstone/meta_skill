@@ -2930,6 +2930,7 @@ mod tests {
             mode: crate::core::disclosure::PackMode::Balanced,
             max_per_group: 10,
             contract: Some(contract),
+            group_cap_is_soft: false,
         }
     }
 

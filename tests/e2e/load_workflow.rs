@@ -2862,3 +2862,49 @@ mod meta_source_resolution {
         Ok(())
     }
 }
+
+/// A pack grows with its budget up to the whole skill. Ten prose sections are
+/// all one kind of slice; the default per-group cap only orders the first
+/// selection, while an explicit `--max-per-group` stays a hard limit.
+#[test]
+fn test_load_pack_grows_with_the_budget() -> Result<()> {
+    let mut fixture = E2EFixture::new("load_pack_grows_with_the_budget");
+    let output = fixture.init();
+    fixture.assert_success(&output, "init");
+    let mut skill = String::from("# Long Skill\n\nA procedure in ten steps.\n");
+    for step in 1..=10 {
+        skill.push_str(&format!(
+            "\n## Step {step}\n\nStepmarker{step}x explains step {step} of the procedure in a sentence long enough to count.\n"
+        ));
+    }
+    fixture.create_skill("long-skill", &skill)?;
+    let output = fixture.run_ms(&["--robot", "index"]);
+    fixture.assert_success(&output, "index");
+
+    let mut load = |extra: &[&str]| {
+        let mut args = vec!["--robot", "load", "long-skill", "--no-track"];
+        args.extend_from_slice(extra);
+        let output = fixture.run_ms(&args);
+        fixture.assert_success(&output, "load --pack");
+        let steps = (1..=10)
+            .filter(|step| output.stdout.contains(&format!("Stepmarker{step}x")))
+            .count();
+        let tokens = output.json()["data"]["token_count"].as_u64().unwrap_or(0);
+        (steps, tokens)
+    };
+    let (small_steps, small_tokens) = load(&["--pack", "200"]);
+    let (large_steps, large_tokens) = load(&["--pack", "5000"]);
+    let (capped_steps, _) = load(&["--pack", "5000", "--max-per-group", "2"]);
+
+    assert!(small_steps < 10, "a 200-token pack holds part of the skill");
+    assert_eq!(large_steps, 10, "a 5000-token pack holds every step");
+    assert!(
+        large_tokens > small_tokens,
+        "{large_tokens} tokens at 5000 vs {small_tokens} at 200"
+    );
+    assert!(
+        capped_steps <= 2,
+        "an explicit cap of 2 keeps {capped_steps} steps"
+    );
+    Ok(())
+}

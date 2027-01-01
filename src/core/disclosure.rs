@@ -128,6 +128,10 @@ pub struct TokenBudget {
     pub max_per_group: usize,
     /// Optional pack contract
     pub contract: Option<crate::core::skill::PackContract>,
+    /// `max_per_group` is a default the caller did not ask for: once the
+    /// first selection has spread across groups, the rest of the budget may
+    /// take more slices from any group. An explicit cap stays a hard limit.
+    pub group_cap_is_soft: bool,
 }
 
 impl TokenBudget {
@@ -139,6 +143,7 @@ impl TokenBudget {
             mode: PackMode::Balanced,
             max_per_group: 2,
             contract: None,
+            group_cap_is_soft: false,
         }
     }
 
@@ -150,6 +155,7 @@ impl TokenBudget {
             mode,
             max_per_group: 2,
             contract: None,
+            group_cap_is_soft: false,
         }
     }
 }
@@ -536,6 +542,7 @@ fn disclose_packed(
         .collect();
     let mut constraints = PackConstraints::new(slice_budget, budget.max_per_group);
     constraints.contract = budget.contract.clone();
+    constraints.fill_past_group_cap = budget.group_cap_is_soft;
     constraints
         .mandatory_slices
         .push(MandatorySlice::ByPredicate(MandatoryPredicate::Always));
@@ -627,6 +634,7 @@ pub fn optimal_disclosure(context: &DisclosureContext) -> DisclosurePlan {
             mode: context.pack_mode.unwrap_or(PackMode::Balanced),
             max_per_group: context.max_per_group.unwrap_or(2),
             contract: None,
+            group_cap_is_soft: context.max_per_group.is_none(),
         });
     }
 

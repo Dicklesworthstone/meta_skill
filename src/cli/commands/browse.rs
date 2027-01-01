@@ -91,7 +91,7 @@ pub fn run(ctx: &AppContext, args: &BrowseArgs) -> Result<()> {
             mode: CliPackMode::Balanced,
             contract: None,
             contract_id: None,
-            max_per_group: 2,
+            max_per_group: Some(2),
             full: true,
             complete: false,
             deps: DepsMode::Auto,

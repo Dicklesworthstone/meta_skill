@@ -175,9 +175,10 @@ pub struct ExperimentLoadArgs {
     #[arg(long)]
     pub contract_id: Option<String>,
 
-    /// Max slices per coverage group
-    #[arg(long, default_value = "2")]
-    pub max_per_group: usize,
+    /// Max slices per coverage group. Without it, a pack takes up to 2 per
+    /// group first and then fills the rest of the budget from any group
+    #[arg(long)]
+    pub max_per_group: Option<usize>,
 
     /// Alias for --level full
     #[arg(long)]
@@ -2090,7 +2091,7 @@ mod tests {
                 assert!(matches!(load.mode, CliPackMode::Balanced));
                 assert!(load.contract.is_none());
                 assert!(load.contract_id.is_none());
-                assert_eq!(load.max_per_group, 2);
+                assert_eq!(load.max_per_group, None);
                 assert!(!load.full);
                 assert!(!load.complete);
                 assert!(matches!(load.deps, DepsMode::Auto));

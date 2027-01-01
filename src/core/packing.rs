@@ -29,6 +29,9 @@ pub struct PackConstraints {
     pub recent_slice_ids: Vec<String>,
     /// Optional pack contract.
     pub contract: Option<PackContract>,
+    /// The per-group cap only orders the first selection: budget left after it
+    /// is filled from any group. A contract's own cap stays a hard limit.
+    pub fill_past_group_cap: bool,
 }
 
 impl PackConstraints {
@@ -44,6 +47,7 @@ impl PackConstraints {
             fail_on_mandatory_omission: true,
             recent_slice_ids: Vec::new(),
             contract: None,
+            fill_past_group_cap: false,
         }
     }
 }
@@ -263,13 +267,22 @@ impl ConstrainedPacker {
         }
 
         // Final greedy fill to utilize any remaining budget
+        let fill_cap = if constraints.fill_past_group_cap
+            && contract
+                .and_then(|contract| contract.max_per_group)
+                .is_none()
+        {
+            usize::MAX
+        } else {
+            max_per_group
+        };
         fill_from_candidates(
             slices,
             &mut selected,
             &mut selected_ids,
             constraints,
             mode,
-            max_per_group,
+            fill_cap,
             &excluded_groups,
         );
 

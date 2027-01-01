@@ -510,7 +510,7 @@ fn define_tools() -> Vec<Tool> {
                     "max_per_group": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Maximum slices per coverage group unless the contract sets its own limit",
+                        "description": "Maximum slices per coverage group unless the contract sets its own limit. When omitted, a pack takes up to 2 per group first and fills the rest of the budget from any group",
                         "default": 2
                     },
                     "no_track": {
@@ -616,7 +616,7 @@ fn define_tools() -> Vec<Tool> {
                         "type": "integer",
                         "minimum": 0,
                         "default": 2,
-                        "description": "Maximum slices per coverage group unless overridden by the contract"
+                        "description": "Maximum slices per coverage group unless overridden by the contract. When omitted, each root takes up to 2 per group first and fills the rest of its budget from any group"
                     },
                     "deps": {
                         "type": "string",
@@ -2358,7 +2358,7 @@ fn load_tool_options(args: &LoadToolArgs) -> Result<(super::load::LoadArgs, std:
         mode,
         contract,
         contract_id: args.contract_id.clone(),
-        max_per_group: args.max_per_group.unwrap_or(2),
+        max_per_group: args.max_per_group,
         full: args.full && args.level.is_none() && args.pack.is_none(),
         complete: false,
         deps,
