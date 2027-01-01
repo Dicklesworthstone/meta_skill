@@ -60,7 +60,7 @@ toon_rust = { package = "tru", git = "https://github.com/Dicklesworthstone/toon_
 # `fsqlite::AsyncConnection`'s `*_sync` worker-thread surface instead — see
 # `src/storage/conn.rs` — which is what the `async-api` feature gates.
 fsqlite = { version = "0.5.1", features = ["fts5", "async-api"] }
-fsqlite-types = "0.5.1"
+fsqlite-types = "0.6.0"
 # Use fsqlite::FrankenError so the error type always matches the driver.
 
 # Search
